@@ -15,13 +15,13 @@ from unittest.mock import patch
 
 from luo import api_profiles, outside, selfupdate, workshop
 from mac import fence, links
-from test_selfupdate import APP, fake_tree, free_port, load_manager, write_patch
+from test_selfupdate import APP, SLOW, fake_tree, free_port, load_manager, write_patch
 
 real_fence = unittest.skipUnless(fence.check(), 'sandbox-exec cannot apply a deny profile')
 
 
 def wait_for(predicate, seconds=8):
-    until = time.monotonic() + seconds
+    until = time.monotonic() + seconds * SLOW
     while time.monotonic() < until:
         if predicate():
             return True
@@ -532,6 +532,8 @@ time.sleep(30)
                     os.killpg(pgid, 0)
                 except ProcessLookupError:
                     return True
+                except PermissionError:     # ended, but not collected by launchd yet
+                    return False
                 return False
             self.assertTrue(wait_for(gone))
         finally:
@@ -561,6 +563,9 @@ for keep_lock in (True, False):
                 except OSError: pass
         else:
             os.closerange(3, 40)
+            while True:     # take the port when the app gives it up, not before it has it
+                try: socket.create_connection(('127.0.0.1', port), 1).close(); break
+                except OSError: time.sleep(.05)
             while True:
                 time.sleep(.05)
                 try:

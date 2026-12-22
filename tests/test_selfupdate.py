@@ -22,6 +22,8 @@ from test_owner_name import use_legacy_owner as setUpModule
 from luo import selfupdate
 from mac import fence
 
+# Waits only. A slow machine (GitHub's) sets this; the limits stay strict everywhere else.
+SLOW = float(os.environ.get('ALUO_TEST_SLOW', '1'))
 REAL = Path.home() / 'Library' / 'Application Support' / 'ALuo'
 
 STUB = '''"""Stand-in workbench for the watchdog tests."""
@@ -45,6 +47,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 http.server.HTTPServer.allow_reuse_address = True
+http.server.HTTPServer.server_bind = http.server.socketserver.TCPServer.server_bind
 http.server.HTTPServer(('127.0.0.1', args.port), H).serve_forever()
 '''
 
@@ -676,7 +679,7 @@ class Supervisor(unittest.TestCase):
 
     def cli(self, tree, *args):
         return subprocess.run([sys.executable, '-I', '-B', str(Path(tree) / 'mac' / 'manager.py'), *args],
-                              env=self.env, capture_output=True, text=True, timeout=60)
+                              env=self.env, capture_output=True, text=True, timeout=60 * SLOW)
 
     def stack(self):
         return json.loads((self.root / 'releases.json').read_text())
@@ -688,7 +691,7 @@ class Supervisor(unittest.TestCase):
         return (self.manager.health(self.port) or {}).get('mode')
 
     def wait(self, check, seconds=15):
-        until = time.monotonic() + seconds
+        until = time.monotonic() + seconds * SLOW
         while time.monotonic() < until:
             if check():
                 return True
@@ -701,7 +704,7 @@ class Supervisor(unittest.TestCase):
                                      'luo/pacing.py': 'VALUE = 1\nNEW = 1\n'})
         updater = selfupdate.SelfUpdate(
             self.home, self.root / 'releases' / self.first, health=lambda: self.manager.health(self.port),
-            **dict(dict(probation_seconds=1.5, health_seconds=4, ready_seconds=2), **limits))
+            **dict(dict(probation_seconds=1.5, health_seconds=4 * SLOW, ready_seconds=2 * SLOW), **limits))
         self.assertIs(updater.manager.ROOT.is_relative_to(self.temp), True)
         record = updater.request('p1')
         self.assertEqual(record['state'], 'ready', record)

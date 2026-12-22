@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 
-from test_selfupdate import APP, fence, STUB, fake_tree, free_port, load_manager, studio_script
+from test_selfupdate import APP, SLOW, fence, STUB, fake_tree, free_port, load_manager, studio_script
 
 
 # Run the real installer with a short deadline. Only the staged _serve in the
@@ -21,9 +21,9 @@ from pathlib import Path
 sys.path.insert(0, sys.argv.pop(1))
 import manager
 manager.SOURCE = Path.cwd()
-manager.START_TIMEOUT = 1.5
+manager.START_TIMEOUT = %s
 manager.STOP_GRACE = 0.3
-"""
+""" % (1.5 * SLOW)
 
 OLD = """
 from pathlib import Path
@@ -86,7 +86,7 @@ class InstallFallback(unittest.TestCase):
         return subprocess.run([sys.executable, '-I', '-B', '-c', driver, str(APP / 'mac'),
                                action, '--no-open', '--port', str(port or self.port)],
                               cwd=self.source, env=dict(os.environ, ALUO_ROOT=str(self.root)),
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=20 * SLOW)
 
     def check_log(self, result, reason):
         log = self.root / 'install.log'
@@ -114,7 +114,7 @@ class InstallFallback(unittest.TestCase):
             (STUB % 'waiting').replace("app='ALuo'", "app='waiting'")))
         done = self.cli('install')
         self.check_restored(done)
-        self.assertIn('1.5 秒', done.stderr)
+        self.assertIn(f'{1.5 * SLOW} 秒', done.stderr)
         self.check_log('fell_back', 'timeout')
 
     def test_warmup_runs_before_stop_and_is_logged(self):
@@ -156,7 +156,7 @@ manager.stop = unexpected_stop
         pid = int((self.root / 'child').read_text())
         self.check_restored(done)
         self.manager.available(port)
-        until = time.monotonic() + 1
+        until = time.monotonic() + SLOW
         while time.monotonic() < until:
             try:
                 os.kill(pid, 0)

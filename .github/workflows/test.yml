@@ -8,9 +8,11 @@ permissions:
 jobs:
   test:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    env:
+      ALUO_TEST_SLOW: 3
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The sandbox only runs a Python from Homebrew or python.org, so not the one of setup-python.
       - name: Python 3.12
         run: |

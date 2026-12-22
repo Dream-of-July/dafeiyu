@@ -32,8 +32,8 @@ _PER_PEER = 12  # A browser opens six. One device cannot take every place.
 _POLL = 10
 
 
-def _run(*args, data=b''):
-    return subprocess.run(args, input=data, capture_output=True, timeout=3, check=True,
+def _run(*args, data=b'', seconds=3):
+    return subprocess.run(args, input=data, capture_output=True, timeout=seconds, check=True,
                           env=_ENV).stdout.decode('utf8')
 
 
@@ -99,7 +99,7 @@ function run() {
 def qr(text):
     try:
         pixels = base64.b64decode(_run('/usr/bin/osascript', '-l', 'JavaScript', '-e', _QR,
-                                       data=text.encode('utf8')).strip(), validate=True)
+                                       data=text.encode('utf8'), seconds=20).strip(), validate=True)
         n = int(len(pixels)**.5)
         if n*n != len(pixels) or not 21 <= n <= 200:
             return []

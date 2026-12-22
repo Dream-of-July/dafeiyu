@@ -50,6 +50,12 @@ class StartupHealthTest(unittest.TestCase):
         finally:
             srv.server_close()
 
+    def test_start_never_waits_for_a_host_name(self):
+        for name in ('getfqdn', 'gethostbyaddr'):
+            self.enterContext(mock.patch('socket.' + name, side_effect=AssertionError('reverse lookup')))
+        with studio.ThreadingHTTPServer(('127.0.0.1', 0), studio.Handler) as server:
+            self.assertEqual((server.server_name, server.server_port), server.server_address)
+
     def test_failed_construction_closes_server(self):
         class Broken:
             def __init__(self, home):

@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socketserver
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
@@ -113,9 +114,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     port = args.port if args.port_override is None else args.port_override
     ThreadingHTTPServer.request_queue_size = 128
+    # No reverse DNS lookup of our own address: it can take many seconds.
+    ThreadingHTTPServer.server_bind = socketserver.TCPServer.server_bind
     with ThreadingHTTPServer(("127.0.0.1", port), Preview) as server:
         server.scenario = args.scenario
-        print(f"合成预览  http://127.0.0.1:{server.server_port}/", flush=True)
+        print(f"合成预览  http://127.0.0.1:{server.server_address[1]}/", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

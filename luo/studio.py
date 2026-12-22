@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import hmac
 import fcntl
 import stat
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -22,6 +22,7 @@ import webbrowser
 from zoneinfo import ZoneInfo, available_timezones
 
 from . import owner as owner_info
+from .loopback import ThreadingHTTPServer
 from . import outside
 from . import forge, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel

@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-from test_selfupdate import APP, fence, STUB, fake_tree, free_port, load_manager
+from test_selfupdate import APP, SLOW, fence, STUB, fake_tree, free_port, load_manager
 
 
 @unittest.skipUnless(fence.check(), 'sandbox-exec cannot apply a deny profile')
@@ -61,12 +61,12 @@ assert os.path.samestat(os.fstat(2), os.stat(root / 'serve-stderr.log'))
         args = [sys.executable, '-IB', str(release / 'mac/manager.py')]
         opts = dict(cwd=release, env=dict(HOME=str(base), ALUO_ROOT=str(m.ROOT),
                     PATH=os.environ['PATH']), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(subprocess.run, args + ['stop'], timeout=15, check=True, **opts)
+        self.addCleanup(subprocess.run, args + ['stop'], timeout=15 * SLOW, check=True, **opts)
         began = time.monotonic()
         with subprocess.Popen(args + ['open', '--no-open', '--port', str(port)], **opts) as cli:
             try:
                 if slow:
-                    while time.monotonic() - began < 6:
+                    while time.monotonic() - began < 6 * SLOW:
                         if (m.health(port) or {}).get('starting') is True:
                             break
                         time.sleep(.05)
@@ -74,7 +74,7 @@ assert os.path.samestat(os.fstat(2), os.stat(root / 'serve-stderr.log'))
                         self.fail('missing early health response')
                     self.assertEqual(m.read(m.LIVE)['phase'], 'starting')
                     self.assertIsNone(cli.poll())
-                self.assertEqual(cli.wait(timeout=max(0, 8 - (time.monotonic() - began))), 0)
+                self.assertEqual(cli.wait(timeout=max(0, 8 * SLOW - (time.monotonic() - began))), 0)
             finally:
                 if cli.poll() is None:
                     cli.terminate()
