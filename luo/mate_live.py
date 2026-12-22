@@ -1,0 +1,1102 @@
+"""Group member turns. Only Live's worker touches the engine, drafts and wire."""
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from itertools import islice
+import json
+import random
+import sqlite3
+import re
+import time
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+from . import owner as owner_info
+from . import (attention, bili_card, cards, chat_style, curiosity, directory, extensions, live,
+               mate, memory, model, names, public_feed, qq, qq_faces, qq_policy,
+               recall, rhythm, scene, stickers, tone, turns, voice)
+from .engine import Config, initiative_level
+
+_ZONE = ZoneInfo('Asia/Shanghai')
+_CRISIS = re.compile(r'想去?死|不想再?活|活不下去|自杀|轻生|割腕|跳楼|吞药|吃药')
+_QUESTION = re.compile(r'[？?吗呢]$|什么|啥|多少|怎么|咋|谁|哪|几点|为什么|为啥|有没有|是不是|能不能')
+_FACES = dict(赞=76, 爱心=66, 笑哭=182, 吃瓜=271, 捂脸=264, 问号=32, 流泪=5, 惊讶=0)
+_UNPROMPTED = ('glance','lull','chain')
+_LOOKS = dict(addressed='有人叫她', talk='接着聊', mention='有人提到她', missed='醒后补看', glance='翻群',
+              lull='群里安静', chain='大家在刷同一句')
+_OUTCOMES = {'said':'说了', 'pass':'没说', 'failed':'没成'}
+_STOPS = dict(stop='对方叫停', newer='对方又说了新的', revoked='设置改了或消息撤回', paused='对方叫停过',
+              blocked='已不适合再发', moved_on='群里聊到别处了', model='模型没连上', worker='处理出错',
+              receipt='没收到发送回执', receipt_unknown='没收到发送回执', send_failed='发送失败',
+              expired='消息过期', disconnected='掉线', empty='没查到也没说', repeat='刚说过同样的话',
+              note='说了不该说的', shape='回答格式不对', code='回答格式不对', marker='回答格式不对', text='回答格式不对',
+              link='带了没核实的链接', long='太长', need='这次不能查', unsupported='编了没发生的理由')
+_ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
+               text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
+               repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
+               unsupported='别编没试过的理由。', empty='直接告诉对方结果，没查到也说一声。')
+
+
+def _stop(text, name, bot, mentions, reply, own, missing, active):
+    if (any(uid != bot for uid in mentions) or reply and not own
+            or set(missing).intersection(('at','reply','malformed','overflow'))):
+        return False
+    return (turns.stop_request(text, name) and
+            (active or own or bot in mentions or turns.norm(text).startswith(turns.norm(name))))
+
+
+def classify(engine, m, peer, quote, notice, at, now, *, active=False, talking=False,
+             marked=False, accepted=False, bot=False, passive=False, recent=False):
+    cfg, db = engine.cfg, engine.db
+    text, room = m['direct_text'].strip(), m['room']
+    other = engine._target(m, quote)
+    own = quote.get('side') == 'self'
+    direct = cfg.bot in m['mentions'] or own or (not other and turns.called(text,cfg.name))
+    stopped = accepted or _stop(text, cfg.name, cfg.bot, m['mentions'], m['reply_to'],
+                                own, m['missing'], active or direct)
+    paused = bool(db.execute('SELECT 1 FROM pause WHERE room=? AND peer=? AND until_ts>?',
+                             (room,peer,now)).fetchone())
+    if stopped and not passive:
+        db.execute('INSERT OR REPLACE INTO pause VALUES(?,?,?)', (room,peer,now+1800))
+    elif direct and notice != 'poke' and paused and not passive:
+        db.execute('DELETE FROM pause WHERE room=? AND peer=?', (room,peer))
+        paused = False
+    addressed = (not paused and (direct or notice == 'poke' or marked and not other))
+    normal = turns.norm(text)
+    crisis = bool(not paused and _CRISIS.search(normal) and (recent or '我' in normal or db.execute(
+        'SELECT 1 FROM notes WHERE room=? AND peer=? AND ts BETWEEN ? AND ? LIMIT 1',
+        (room,peer,now-600,now)).fetchone()))
+    ignore = (bot or text.startswith('/') or stopped or paused
+              or not addressed and not crisis and curiosity.avoid_join(text))
+    route = ('stop' if stopped else 'paused' if paused and notice == 'poke' else other or notice or
+             ('direct' if addressed else 'paused' if paused else 'follow' if talking and not cfg.direct_only else 'listen'))
+    return attention.Heard(room, m['id'], 0, peer, at, m['text'], addressed, bool(other),
+                           bool(m['images'] or 'image' in m['missing']),
+                           bool(m.get('sources') or '[卡片' in m['text']), notice, ignore, crisis), route
+
+
+def quiet(usage):
+    return (usage['calls'] > .92*usage['daily_calls'] or
+            usage['charged_tokens'] > .92*usage['daily_tokens'])
+
+
+def _clock(now):
+    stamp = datetime.fromtimestamp(now,_ZONE)
+    return f"周{'一二三四五六日'[stamp.weekday()]} {stamp:%H:%M}"
+
+
+def share(engine, room, event, now):
+    """One public item she came across, said the way she says everything else."""
+    cfg, db = engine.cfg, engine.db
+    last = db.execute('SELECT max(seq) FROM lines WHERE room=?',(room,)).fetchone()[0] or 0
+    view = scene.build(db,room,now,bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=last,
+                       timeline=getattr(getattr(engine,'studio',None),'timeline',None))
+    facts = '\n'.join(label+'：'+' '.join(str(event[key]).split())[:size] for label,key,size in
+                      (('标题','title',120),('简介','summary',400),('来源','source',60)) if event.get(key))
+    inputs = dict(clock=_clock(now),card=cards.room(db,room,now),facts=facts,
+                       why='群里这会儿没人说话，上面是你刚刷到的一条。想丢进群里就随口说一句你的反应，'
+                           '别复述标题，别播报，别说你只看了简介，链接会自动带上，别自己写链接。没意思就空着。')
+    rules = mate.overlay(getattr(engine,'studio',None))
+    system = mate.system(cfg.name,voice.visible_persona(cfg.persona),cfg.tastes,rules=rules,poke=False,moods=False)
+    extra = ''
+    for attempt in range(2):
+        prompt = mate.user(view,extra=extra,**inputs)
+        try:
+            raw = engine.model.generate(system,model.TextPayload(prompt,task='群聊'),[],now)
+        except model.ModelError as error:
+            if error.code not in ('invalid_output','bad_response'):
+                raise
+            raw = None
+        reply, err = mate.parse(raw,view,own=(),moods=(),allow_need=False)
+        if reply and mate.leaks(reply,cards.notes(db,room),rules):
+            reply,err = None,'note'
+        if reply:
+            if reply.say and reply.worth:
+                return dict(mate.packet(reply,reply.say[0]),move='share'), ''
+            break
+        extra = _ERRORS[err]
+    return None, 'pass'
+
+
+@dataclass
+class _Batch:
+    look: attention.Look
+    left: int
+    baseline: int = 0
+    seen: int = 0
+    answered: set = field(default_factory=set)
+    failed: bool = False
+    reacted: bool = False
+    held: bool = False
+
+
+@dataclass
+class _Turn:
+    batch: _Batch
+    peer: str
+    mid: str
+    target: str = ''
+    speaker: str = ''
+    job: live._Turn | None = None
+    row: live._Turn | None = None
+    cancel: str = ''
+    relook: bool = False
+    passed_gate: bool = False
+    crisis: bool = False
+    new_mids: tuple = ()
+    echo: bool = False
+    tool_at: float = 0
+    yield_inbox: bool = False
+    seen: int = 0
+    shown: int = 0
+    elapsed: int = 0
+    started: float = 0
+    due: float = 0
+    reply: mate.Reply | None = None
+    bubbles: deque = field(default_factory=deque)
+    sent: int = 0
+    spoke: bool = False
+    rules: str = ''
+    controls: dict | None = None
+    cfg: Config | None = None
+    join: int = 12
+    trigger_text: str = ''
+    gesture: str = ''  # the reaction or poke that went through, for the log
+    ask: object = None
+    found: object = None
+    trace: list = field(default_factory=list)
+
+    @property
+    def look(self):
+        return self.batch.look
+
+    @property
+    def room(self):
+        return self.look.room
+
+
+class MateLive:
+    def __init__(self, owner, db):
+        self.live, self.app, self.db = owner, owner.app, db
+        # Dashboard snapshots can pin an older WAL view. Guards always need
+        # the newest committed pause, even from the card builder thread.
+        self.reader = sqlite3.connect(owner.path, check_same_thread=False, isolation_level=None)
+        self.reader.execute('PRAGMA query_only=ON')
+        self.rng = random.Random()
+        self.attention = attention.Attention(owner.rooms, rng=self.rng)
+        self.ready, self.tools = deque(), deque()
+        # A waiting chain excludes every other room, so there is only one
+        # occupied outbox at a time. Incoming messages still take priority.
+        self.outbox = self.current = None
+        self.seen, self.called, self.crisis, self.last_tool = {}, {}, {}, {}
+        self.peers, self.metadata, self.pictures = {}, OrderedDict(), OrderedDict()
+        self.names, self.direct = {}, set()
+        self.model = None
+        self.connection = self._connection()
+        self.share_at = time.monotonic() + live._IDLE_CHECK
+        with db:
+            cards.init(db)
+            directory.init(db)
+
+    def close(self):
+        self.cancel()
+        for t in self._items():
+            if t is not self.current:
+                b = t.batch
+                self.attention.looked(t.room,live._now(),'said' if b.answered else 'pass',
+                                      look=b.look,seen=b.seen,answered=tuple(b.answered),held=b.held)
+        self.ready.clear()
+        self.tools.clear()
+        self.outbox = None
+        self.reader.close()
+
+    def _connection(self):
+        wire = self.live.transport
+        return wire, getattr(wire, 'generation', 0)
+
+    def _items(self):
+        return [t for t in (self.current, self.outbox, *self.ready, *self.tools) if t]
+
+    def cancel(self, room=None):
+        """Called under Live._cv. Never touch the worker's SQLite handle here."""
+        for t in self._items():
+            if room is None or room == t.room:
+                t.cancel = 'revoked'
+        for r in self.live.rooms if room is None else (room,):
+            self.attention.stop(r)
+            self.seen.pop(r, None)
+            for key in [k for k in self.called if k[0] == r]:
+                self.called.pop(key)
+
+    def sync(self):
+        if self.connection != self._connection():
+            self.cancel()
+            self.connection = self._connection()
+
+    def busy(self):
+        if self._items():
+            return True
+        return any(not p.optional for state in self.attention._rooms.values()
+                   for p in (*state.pending.values(), *state.retries.values()))
+
+    def _active(self, room, peer, now):
+        if not peer:
+            return False
+        state = self.attention._rooms[room]
+        return (now - self.called.get((room,peer), -1e12) <= 180 or peer in state.missed or
+                any(p.peer == peer for p in (*state.pending.values(), *state.retries.values())) or
+                any(t.room == room and (peer in (t.peer,t.speaker) or peer in t.look.peers)
+                    for t in self._items()))
+
+    def submitted(self, job):
+        """Fast stop while the worker is inside a provider. No parse side effects."""
+        room, mid = job.key
+        raw = job.event
+        body = raw['message']
+        parts = qq._cq(body) if isinstance(body, str) else body
+        words, mentions, reply = [], [], ''
+        for i, part in enumerate(islice(parts, qq._MAX_SEGMENTS+1)):
+            if i == qq._MAX_SEGMENTS or not isinstance(part,dict) or not isinstance(part.get('data'),dict):
+                return
+            kind, data = part.get('type'), part['data']
+            if kind == 'text' and isinstance(data.get('text'),str):
+                words.append(data['text'])
+            elif kind == 'at':
+                mentions.append(str(data.get('qq')))
+            elif kind == 'reply':
+                if reply or not qq._id(data.get('id')):
+                    return
+                reply = str(data['id'])
+        name = self.names.get(room,'大肥鱼')
+        text = ''.join(words)
+        if not turns.stop_request(text,name):
+            return
+        reader = self.reader
+        if reader.execute('SELECT 1 FROM lines WHERE room=? AND mid=?',job.key).fetchone():
+            return
+        own = reply and reader.execute("SELECT 1 FROM lines WHERE room=? AND mid=? AND side='self'",
+                                       (room,reply)).fetchone()
+        peer = self.peers.get((room,raw['user_id']))
+        if _stop(text,name,self.live.bot,mentions,reply,own,(),self._active(room,peer,live._now())):
+            raw['_accepted_stop'] = True
+            for t in self._items():
+                if t.room == room and (peer in (t.peer,t.speaker) or t is self.current and peer in t.look.peers):
+                    t.cancel = 'stop'
+
+    def _awake(self, now):
+        settings = getattr(self.app,'settings',{})
+        return rhythm.effective_phase(settings.get('schedule'), now, settings.get('timezone','Asia/Shanghai'),
+                                      getattr(self.app,'online_until',0)) != 'sleep'
+
+    def _configure(self):
+        settings = getattr(self.app,'settings',{})
+        rate = settings.get('join',12)/100
+        self.attention.configure(level=initiative_level(rate), tastes=settings.get('tastes',()))
+        return rate
+
+    def _due(self, now):
+        rate = self._configure()
+        modes = {}
+        for room in self.live.rooms:
+            mode = getattr(self.app,'modes',{}).get(room)
+            if mode == 'mute' or not self.app.live_allowed(room):
+                modes[room] = 'off'
+            elif (not rate or mode == 'direct' or room in self.direct or
+                  self.db.execute('SELECT 1 FROM pause WHERE room=? AND until_ts>?',(room,now)).fetchone()):
+                modes[room] = 'direct'
+        usage = getattr(self.model,'usage',None)
+        optional = True
+        if usage:
+            optional = not quiet(usage(int(now)))
+        for look in self.attention.due(now, awake=self._awake(now), optional_ok=optional, modes=modes):
+            asks = look.asks or ((self._line(look.room,look.mid).get('speaker',''), look.mid),)
+            batch = _Batch(look,len(asks),self.seen.get(look.room,0))
+            for peer,mid in asks:
+                self.ready.append(_Turn(batch,peer,mid,mid,peer))
+
+    def pick(self):
+        now = time.time()
+        if self.outbox:
+            t = self.outbox
+            if not t.cancel and now < t.due:
+                return None, max(.05,min(t.due-now,live._IDLE_CHECK))
+        else:
+            if not self.ready:
+                self._due(now)
+            if self.ready or self.tools:
+                overdue = (self.tools and time.monotonic() - self.tools[0].tool_at > 15
+                           and self.ready and not self.ready[0].found)
+                t = (self.tools if overdue or not self.ready else self.ready).popleft()
+            else:
+                deadline = self.attention.next_at()
+                wait = self.share_at - time.monotonic()
+                if wait <= 0:
+                    self.share_at = time.monotonic() + live._IDLE_CHECK
+                    if not self.busy():
+                        return None, None
+                    wait = live._IDLE_CHECK
+                return None, max(.05,min(wait,deadline-now) if deadline is not None else wait)
+        self.current = t
+        return t, 0
+
+    def _line(self,room,mid):
+        return memory.first(self.db, 'SELECT * FROM lines WHERE room=? AND mid=?', room,mid)
+
+    def _uid(self,room,peer):
+        return memory.first(self.db,'SELECT user FROM handles WHERE room=? AND id=?',room,peer[1:]).get('user','')
+
+    def _marked(self,room,peer):
+        return self.crisis.get((room,peer),0) > live._now()
+
+    def ingest(self,job,blocked):
+        room,mid = job.key
+        raw, now = job.event, live._now()
+        if blocked in ('paused','revoked') or job.epoch != self.live._epoch[room] or not self.app.live_allowed(room):
+            self.live._record(self.db,job,'skipped',blocked or 'revoked')
+            return
+        engine = self.app.engine(room,self.db)
+        self.model = engine.model
+        self.names[room] = engine.cfg.name
+        if engine.cfg.direct_only:
+            self.direct.add(room)
+        else:
+            self.direct.discard(room)
+        uid = raw['user_id']
+        peer = self.peers.get((room,uid))
+        if not peer:
+            handle = memory.first(self.db,'SELECT id FROM handles WHERE room=? AND user=?',room,uid)
+            if handle:
+                peer = 'p'+str(handle['id'])
+                previous = self.db.execute("""SELECT max(ts) FROM lines WHERE room=? AND speaker=?
+                    AND kind IN ('direct','poke') AND ts BETWEEN ? AND ?""",(room,peer,now-180,now)).fetchone()[0]
+                if previous:
+                    self.called[room,peer] = previous
+        state = self.attention._rooms[room]
+        person = state.people.get(peer)
+        talking = bool(person and attention._conversation(person,now))
+        resolver = engine.resolve_image
+        if resolver:
+            engine.resolve_image = live._TurnImages(job,resolver,self.live._blocked)
+        try:
+            result = engine.ingest(raw,now,active=self._active(room,peer,now), talking=talking,
+                                   recent=bool(person and person.turns and now-person.turns[-1]<=600),
+                                   marked=self._marked(room,peer),accepted=raw.get('_accepted_stop',False),
+                                   bot=raw.get('_bot',False), passive=bool(blocked))
+        finally:
+            engine.resolve_image = resolver
+        if 'heard' not in result:
+            self.live._record(self.db,job,'silent',result['reason'])
+            return
+        self.live._record(self.db,job,'silent','seen')
+        ev, message = result['heard'], result['message']
+        peer = ev.peer
+        self.peers[room,uid] = peer
+        self.metadata[room,mid] = (raw,result['manage'],message['direct_text'],message['missing'],
+                                   tuple(message.get('sources',())))
+        while len(self.metadata) > 512:
+            self.metadata.popitem(last=False)
+        if message['images']:
+            self.pictures[room,mid] = now,tuple(message['images'])
+        self._trim(now)
+        if blocked or self.live._blocked(job):
+            return
+        if engine.review:
+            self.app.review.add(engine.review,lambda:not self.live._blocked(job))
+        with self.live._cv:
+            if job.epoch != self.live._epoch[room] or self.live._stopped:
+                return
+            self._configure()
+            awake = self._awake(now)
+            if awake != self.attention._awake:
+                self.attention._update_clock(now,awake)
+            if result['route'] == 'stop':
+                self.attention.stop(room,peer,now+1800)
+                for t in self._items():
+                    if t.room == room and peer in (t.peer,t.speaker):
+                        t.cancel = 'stop'
+                return
+            if ev.addressed and not ev.ignorable:
+                self.called[room,peer] = ev.at
+                if person and person.stopped > now:
+                    self.attention.stop(room,peer,0)
+            if not ev.ignorable and ev.crisis and (ev.addressed or talking):
+                self.crisis[room,peer] = now+900  # said to her, not just said out loud
+            self.attention.heard(ev)
+            t = self.outbox
+            if (t and t.room == room and t.row and t.speaker == peer and not self._marked(room,peer)
+                    and any(p.mid == mid and p.reason in ('addressed','talk') for p in state.pending.values())):
+                t.cancel = 'newer'
+
+    def _trim(self,now):
+        for key in [k for k,(stamp,_) in self.pictures.items() if stamp <= now-600]:
+            del self.pictures[key]
+        while len(self.pictures)>24 or sum(len(pic) for _,pics in self.pictures.values() for pic in pics)>24*1024**2:
+            self.pictures.popitem(last=False)
+        for key in [k for k,until in self.crisis.items() if until<=now]:
+            del self.crisis[key]
+
+    def _start(self,t):
+        now = live._now()
+        t.started = time.time()
+        t.job = live._Turn(dict(group_id=t.room,message_id=t.mid), False, now, time.monotonic(),
+                           self.live._epoch[t.room], *self.connection)
+
+    def _guard(self,t):
+        allowed = getattr(getattr(t.found,'session',None),'allowed',None)
+        return self._valid(t) and (not allowed or allowed())
+
+    def _valid(self,t):
+        if t.cancel or not self.live._member() or self.live._blocked(t.job):
+            return False
+        timeline = getattr(self.app,'timeline',None)
+        if timeline and any(timeline.withdrawn(t.room,None,m) for m in (t.mid,t.target)):
+            return False
+        alone = t.look.peers[0] if len(t.look.peers)==1 else ''
+        with self.live._cv:
+            if t.cancel or self.live._stopped or self.live.mate is not self:
+                return False
+            return not self.reader.execute('''SELECT 1 FROM pause WHERE room=?
+                AND peer IN (?,?,?) AND until_ts>?''',(t.room,t.peer,t.speaker,alone,live._now())).fetchone()
+
+    def run(self,t):
+        first = not t.job
+        if first:
+            self._start(t)
+        try:
+            if first and t.look.reason == 'addressed':
+                row = memory.first(self.db,'SELECT done FROM live_turns WHERE room=? AND mid=?',t.room,t.mid)
+                if row.get('done') and live._now()-row['done'] > live.limits.get(
+                        getattr(self.app,'home',None),'message_age_seconds'):
+                    return self._finish(t,'expired')
+            if not self._guard(t):
+                return self._finish(t,t.cancel or 'blocked')
+            engine = self.app.engine(t.room,self.db)
+            if first:
+                t.rules = mate.overlay(self.app)
+                t.controls = engine.controls.copy()
+                t.cfg = engine.cfg
+                t.join = getattr(self.app,'settings',{}).get('join',12)
+                meta = self.metadata.get((t.room,t.mid))
+                t.trigger_text = meta[2] if meta else self._line(t.room,t.mid).get('body','')
+            else:
+                engine.controls = t.controls
+                engine.cfg = t.cfg
+            if t is self.outbox:
+                return self._bubble(t,engine)
+            client = getattr(engine.model,'delegate',engine.model)
+            previous = getattr(client,'guard',None)
+            if hasattr(client,'guard'):
+                client.guard = lambda: self._guard(t) and (not previous or previous())
+            try:
+                if t.ask and t.found is None:
+                    self._collect(t,engine)
+                else:
+                    self._look(t,engine)
+            finally:
+                if hasattr(client,'guard'):
+                    client.guard = previous
+        except model.ModelError:
+            if t.row:
+                raise  # The live worker reconciles the exact claimed row.
+            self._finish(t,'model',failed=self._guard(t))
+        finally:
+            with self.live._cv:
+                self.current = None
+
+    def failed(self,t):
+        self._finish(t,'worker',failed=not t.row)
+
+    def _finish(self,t,why='',*,failed=False):
+        b = t.batch
+        with self.live._cv:
+            if self.outbox is t:
+                self.outbox = None
+            b.left -= 1
+            b.failed |= failed
+            if not b.left:
+                outcome = 'said' if b.answered else 'failed' if b.failed else 'pass'
+                self.attention.looked(t.room,live._now(),outcome,look=t.look,seen=b.seen,
+                                      answered=tuple(b.answered),held=b.held)
+        outcome = 'said' if t.spoke else 'failed' if failed or why in ('receipt','worker','receipt_unknown','send_failed') else 'pass'
+        # The owner reads these lines in the workbench, so no internal codes.
+        done = t.gesture if t.gesture and not t.sent else _OUTCOMES[outcome]
+        summary = [f'{_LOOKS[t.look.reason]} · 看了{t.shown}行 · {t.elapsed/1000:.1f}秒 · {done}', *t.trace]
+        if t.gesture and t.sent:
+            summary.append('还'+t.gesture)
+        if why:
+            summary.append(_STOPS.get(why,'中途停下了')+(f'，{len(t.bubbles)}条没发' if t.bubbles else ''))
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO lookup_log VALUES(?,?,?,?)',
+                            (t.room,t.target,live._now(),json.dumps(summary,ensure_ascii=False)))
+            self.db.execute('DELETE FROM lookup_log WHERE ts<?',(live._now()-14*86400,))
+
+    def _scene(self,t,cfg,now):
+        room = t.room
+        self._trim(now)
+        args = dict(bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=self.seen.get(room,0),
+                    timeline=getattr(self.app,'timeline',None))
+        view = scene.build(self.db,room,now,**args)
+        pictures, missing = {}, []
+        focus_missing = False
+        for line in reversed(view.lines):
+            if not line.new or line.who == 'self':
+                continue
+            key = room,line.mid
+            gaps = self.metadata.get(key,(None,None,None,()))[3]
+            missing.extend(gaps)
+            if 'image' in gaps or '[图]' in line.text:
+                pics = self.pictures.get(key,(0,()))[1]
+                if not pics and len(pictures)<3:
+                    blobs = self.db.execute('''SELECT idx,body FROM display_media WHERE room=?
+                        AND mid=? AND idx BETWEEN 0 AND 2 ORDER BY idx''',key)
+                    stored = []
+                    for idx,blob in blobs:
+                        if idx != len(stored):
+                            break
+                        try:
+                            stored.append(qq._image_uri({'file_id':'preview'},room,lambda *_:blob))
+                        except ValueError:
+                            break
+                    pics = tuple(stored)
+                if pics:
+                    pictures[line.mid] = pics
+                if 'image' in gaps or not pics:
+                    missing.append('image')
+                    focus_missing |= line.who == t.peer
+        if pictures:
+            view = scene.build(self.db,room,now,**args,image_mids=pictures)
+        images = [pictures[mid][i-1] for _,mid,i in view.images[:3] if i<=len(pictures[mid])]
+        return view,images,missing,focus_missing
+
+    def _people(self,t,e,view,now):
+        room, cfg = t.room,e.cfg
+        recent = list(dict.fromkeys(x.who for x in reversed(view.lines[-25:]) if x.who!='self'))
+        owner = self.peers.get((room,cfg.july),'')
+        if cfg.july and not owner:
+            row = memory.first(self.db,'SELECT id FROM handles WHERE room=? AND user=?',room,cfg.july)
+            if row:
+                owner = 'p'+str(row['id'])
+        if not any(x.who==owner for x in view.lines):
+            owner = ''
+        people = []
+        for code in dict.fromkeys([t.peer,owner,*recent]):
+            if not code or code not in view.names or code not in recent and code != owner:
+                continue
+            uid = self._uid(room,code)
+            parts = []
+            if code == owner:
+                parts.append(owner_info.verified())
+                if (cfg.relationship and set(t.look.peers)<={owner} and
+                        self._line(room,t.look.mid).get('speaker') == owner):
+                    parts.append(cfg.relationship)
+            else:
+                familiar = rhythm.closeness(self.db,uid,now,room) or 0
+                if familiar >= rhythm.CLOSE:
+                    parts.append('很熟，随便损')
+                elif familiar >= rhythm.KNOWN:
+                    parts.append('常聊')
+            parts.extend(cards.people(self.db,room,[uid],now,noted=(uid,) if code==t.peer else ()))
+            if parts:
+                people.append(view.names[code]+'：'+'；'.join(parts).replace('。；','。'))
+            if len(people)==5:
+                break
+        return people
+
+    def _diary(self,t,now):
+        room = t.room
+        facts = []
+        stamp,what = self.last_tool.get(room,(0,''))
+        if what and now-stamp<=3600:
+            facts.append(what)
+        prior = memory.first(self.db,'''SELECT t.status,t.reason FROM lines l JOIN live_turns t USING(room,mid)
+            WHERE l.room=? AND l.speaker=? AND l.kind IN ('direct','poke') AND l.mid<>?
+            ORDER BY l.seq DESC LIMIT 1''',room,t.peer,t.mid)
+        reason = {'expired':'消息过期了','disconnected':'掉线了','timeout':'超时了',
+                  'budget':'额度用完了','send_failed':'发送失败','away':'当时不在','interrupted':'中断了',
+                  'stop':'对方叫停了','stale':'消息太多，没赶上'}.get(prior.get('reason'))
+        if reason and prior.get('status') in ('failed','skipped','silent'):
+            facts.append('上次对方叫你没回，因为'+reason)
+        dev = getattr(self.app,'dev',None)
+        if dev:
+            # status() omits creation time. Project only same-room fields under
+            # its lock, without snapshotting private jobs, steps or source code.
+            with dev._lock:
+                jobs = [(j['id'], j['goal'], j['state']) for j in reversed(dev._jobs)
+                        if j.get('origin',{}).get('kind')=='group' and j['origin'].get('room')==room
+                        and now-86400<=j.get('created_at',0)<=now]
+            labels = dict(queued='排队中',running='在写',failed='没写成',published='已上线',
+                          waiting_grant=f'等{owner_info.name}授权',cancelled='已取消',done='已结束，没上线')
+            updates = getattr(self.app,'updates',None)
+            pending = set()
+            if jobs and updates:
+                ids = {ident for ident,_,_ in jobs}
+                for meta in dev.patches():
+                    ident = meta.get('job_id') or meta.get('job')
+                    if ident in ids and updates.status(meta['id']).get('state')=='waiting_owner':
+                        pending.add(ident)
+            for ident,goal,state in jobs:
+                label = f'写好了，等{owner_info.name}装' if ident in pending else labels.get(state)
+                if label:
+                    facts.append(' '.join(goal.split())[:32]+'：'+label)
+        return '\n'.join(filter(None,[cards.diary(self.db,room,now),*facts[:4]]))
+
+    def _why(self,t,cfg,view,now):
+        reason = t.look.reason
+        row = self._line(t.room,t.mid)
+        line = next((x for x in view.lines if x.mid==t.mid),None)
+        who = view.names.get(t.peer) or names.table(self.db,t.room,[t.peer],owner=cfg.july,
+                                                     bot_name=cfg.name).get(t.peer,'群友')
+        n = line.n if line else ''
+        if row.get('kind')=='poke':
+            why = f'{who}戳了戳你。'
+        elif reason=='glance':
+            why = '没人叫你，你就是顺手翻了翻群。'
+        elif reason=='lull':
+            why = '群里安静有一会儿了。你要是正好有想说的就起个头，没有就算了。'
+        elif reason=='chain':
+            why = '他们在刷同一句。'
+        elif not line:
+            stamp = datetime.fromtimestamp(row['ts'],_ZONE)
+            why = ('你刚醒，这会儿才看到' if reason=='missed' else '')+f"{who}在{stamp:%H:%M}叫过你：「{row['body'][:80]}」"
+        elif reason=='missed':
+            why = f'你刚醒，这会儿才看到{who}之前叫过你（#{n}）。'
+        elif reason=='talk':
+            if self._marked(t.room,t.peer) or line and _CRISIS.search(turns.norm(line.text)):
+                why = f'{who}又说话了（#{n}）。' if t.look.dialogue else f'{who}说了这句话（#{n}）。'
+            elif not t.look.dialogue:
+                why = f'你刚插了{who}一句，{who}又说话了（#{n}），多半是在跟别人说。'
+            else:
+                why = f'你刚跟{who}聊过，{who}又说话了（#{n}），多半还在跟你说，也可能不是。'
+        elif reason=='mention':
+            why = f'{who}提到你了（#{n}），不一定是在跟你说话。'
+        else:
+            why = f'{who}在叫你（#{n}）。'
+        person = self.attention._rooms[t.room].people.get(t.peer)
+        if person and len(person.turns)>=4 and now-person.turns[-4]<=240 and not self._marked(t.room,t.peer):
+            why += '你俩已经来回好几轮了，可以让他收尾。'
+        if t.relook and t.reply and t.reply.say:
+            why += '你刚才正要说：「'+' / '.join(t.reply.say)+'」。还合适就原样发，不合适就换。'
+        return why
+
+    def _moderation(self,t,e,view,now):
+        if t.relook or t.found or t.mid!=t.look.mid:
+            return None, []
+        admitted = self.metadata.get((t.room,t.mid),(None,None))[1]
+        messages = [x.mid for x in view.lines if x.seq>t.batch.baseline and x.who==t.peer]
+        if (not admitted or not 0<=now-admitted[3]<=30 or messages!=[t.mid]
+                or self._line(t.room,t.mid).get('kind') not in ('direct','follow')):
+            return None,[]
+        choices = []
+        if e.controls['moderateMute']:
+            choices.append('mute')
+        if e.controls['moderateRelease']:
+            choices.append('release')
+        if e.controls['moderateRecall'] and recall.candidate(*admitted[4:]):
+            choices.append('recall')
+        return admitted,choices
+
+    def _parse(self,raw,view,own,moods,allow,t,images,missing,uncertain):
+        sources = ' '.join([*(t.found.urls if t.found else ()),t.rules]) # a link the owner wrote into the rules may be passed on
+        reply,err = mate.parse(raw,view,own=own,moods=moods,sources=sources,allow_need=allow,allow_echo=True)
+        if reply and mate.leaks(reply,cards.notes(self.db,t.room),t.rules):
+            return None,'note'
+        if isinstance(raw,dict) and isinstance(raw.get('need'),str) and raw['need'].strip():
+            if not allow or reply and reply.to is None and len(t.look.peers)>1:
+                return None,'need'
+        if not reply:
+            return None,err
+        t.echo = mate.echo(reply,view)
+        if not t.echo:
+            reply = mate.shape(reply,view,rng=self.rng)
+        if uncertain:
+            say = tuple(text for text in reply.say if (turns.norm(text) or text) not in uncertain)
+            if reply.say and not say:
+                return None,'repeat'
+            reply = replace(reply,say=say)
+        if reply.need:
+            reply = replace(reply,say=reply.say[:1],mood='',react='',poke=False)
+        text = '\n'.join(reply.say)
+        if mate._CODE.search(text):
+            return None,'code'
+        if '[cq:' in text.lower() or '<think>' in text.lower():
+            return None,'text'
+        if len(list(mate._urls(text)))>1:
+            return None,'link'
+        session = getattr(t.found,'session',None)
+        if tone.unsupported(text,dict(original_count=len(images),missing=missing,
+                                      tool_attempts=getattr(session,'attempted',()))):
+            return None,'unsupported'
+        if re.search(r'(?:bilibili\.com|b23\.tv|xhslink\.com)/|BV[A-Za-z0-9]{10}',text,re.I):
+            video = bili_card.video_link(text)
+            known = {v[0] for u in getattr(t.found,'urls',()) if (v:=bili_card.video_link(u))}
+            if not video or video[0] not in known:
+                return None,'link'
+            packets = [mate.packet(reply,x) for x in reply.say]
+            try:
+                for packet in packets:
+                    public_feed.attach(packet,[],videos=bili_card.known_items(self.app,session))
+            except ValueError:
+                return None,'link'
+            reply = replace(reply,say=tuple(p['text'] for p in packets))
+        if not text:
+            if t.found:
+                return None,'empty'
+            if not (reply.react or reply.poke or reply.need or reply.mood) and t.look.reason in ('addressed','missed'):
+                said = raw.get('say') or []
+                repeats = {turns.norm(x) for x in own}
+                repeats.update(turns.norm(x.text) for x in view.lines if x.who!='self')
+                if any(len(turns.norm(s))>=3 and turns.norm(s) in repeats
+                       for s in ([said] if isinstance(said,str) else said)):
+                    return None,'repeat'
+        return reply,''
+
+    def _look(self,t,e):
+        now,room,cfg = live._now(),t.room,e.cfg
+        view,images,missing,failed_image = self._scene(t,cfg,now)
+        self.db.commit()
+        own = [text for text, in self.db.execute("""SELECT body FROM lines WHERE room=? AND side='self'
+            AND ts BETWEEN ? AND ? AND length(body)>4 ORDER BY seq DESC""",(room,now-7200,now))
+            if not re.fullmatch(r'[哈呵嘿嘻笑hH]+',turns.norm(text))][:40]
+        uncertain = {turns.norm(text) or text for text, in self.db.execute(
+            """SELECT json_extract(payload,'$.text') FROM drafts
+               WHERE room=? AND stage='uncertain' AND ts BETWEEN ? AND ?""",(room,now-7200,now)) if text}
+        own.extend(uncertain)
+        t.new_mids = tuple(x.mid for x in view.lines if x.who==t.peer and (x.new or x.mid in t.new_mids))
+        mode = e.controls['stickers']
+        moods = ()
+        if hasattr(e.album,'mate_moods'):
+            moods = e.album.mate_moods(self.db,room,now,mode)
+        elif hasattr(e.album,'moods') and stickers.mate_ready(self.db,room,now,mode):
+            moods = e.album.moods(self.db,room,now)
+        allow = not t.found and t.look.reason in ('addressed','talk','mention','missed') and e.controls['lookup']!='off'
+        admitted,choices = self._moderation(t,e,view,now)
+        extra = ['有张图没加载出来，别猜图里是什么。'] if failed_image else []
+        if choices:
+            extra.append('只判断这条消息。可选 moderation（'+'、'.join(choices)+'）、category（abuse、spam、harassment）、signal、evidence（原文连续片段）。')
+        facts = (t.found.text or '没查成：'+t.found.error) if t.found else ''
+        inputs = dict(clock=_clock(now),
+                      why=self._why(t,cfg,view,now),people=self._people(t,e,view,now),
+                      card=cards.room(self.db,room,now),diary=self._diary(t,now),facts=facts,stickers=moods)
+        system = mate.system(cfg.name,voice.visible_persona(cfg.persona),cfg.tastes,rules=t.rules,
+                             poke=self._poke(t),moods=bool(moods))
+        for attempt in range(2):
+            if not self._guard(t):
+                return self._finish(t,t.cancel or 'blocked')
+            payload = model.TextPayload(mate.user(view,extra='\n'.join(extra),**inputs),task='群聊')
+            t.seen = max((x.seq for x in view.lines if x.who!='self'),default=0)
+            self.seen[room] = max(t.seen,self.seen.get(room,0))
+            t.batch.seen = t.seen
+            t.shown = len(view.lines)
+            start = time.monotonic()
+            try:
+                raw = e.model.generate(system,payload,images,live._now())
+            except model.ModelError as error:
+                if error.code not in ('invalid_output','bad_response'):
+                    raise
+                raw = None
+            finally:
+                t.elapsed += round((time.monotonic()-start)*1000)
+            if not self._guard(t):
+                return self._finish(t,t.cancel or 'blocked')
+            reply,err = self._parse(raw,view,own,moods,allow,t,images,missing,uncertain)
+            if reply or t.look.optional and not t.found and err!='note':
+                break
+            if err=='need':
+                allow = False
+            extra.append(_ERRORS[err])
+        if not reply:
+            if t.found and t.sent and err!='note':
+                reply = mate.Reply(('没查成',),None,False,'','',False,'','','')
+            else:
+                return self._finish(t,err)
+        target = view.by_n(reply.to)
+        if reply.need and not t.found:
+            target = None
+        t.crisis = t.crisis or self._marked(room,t.peer) or any(
+            x.new and x.who!='self' and _CRISIS.search(turns.norm(x.text)) for x in view.lines)
+        unprompted = t.look.reason in ('glance','lull') or t.look.reason=='talk' and not t.look.dialogue
+        if (unprompted and not t.found and not t.passed_gate and reply.say and not reply.need
+                and not t.crisis and not self._called_in_view(t,view,target,cfg)):
+            kept = mate.unprompted(reply,t.join,rng=self.rng)
+            t.passed_gate = bool(kept.say)
+            t.batch.held |= not t.passed_gate
+            t.trace.append(f"{'觉得值得说' if kept.say else '忍住没说'} · 自评{reply.worth}分")
+            reply = kept
+        if target and target.who!='self' and self.db.execute(
+                'SELECT 1 FROM pause WHERE room=? AND peer=? AND until_ts>?',
+                (room,target.who,live._now())).fetchone():
+            return self._finish(t,'paused')
+        if not t.found:
+            t.target,t.speaker = (target.mid,target.who) if target and target.who!='self' else (t.mid,t.peer)
+        if not self._guard(t):
+            return self._finish(t,'blocked')
+        packet = None
+        if choices:
+            evidence = raw.get('evidence')
+            if not isinstance(evidence,str) or not 2<=len(evidence.strip())<=80 or evidence not in admitted[4]:
+                reply = replace(reply,signal='neutral')
+            elif live._now()-admitted[3]<=30:
+                packet = dict(signal=reply.signal,evidence=evidence,moderation=raw.get('moderation'),
+                              category=raw.get('category'))
+        with self.db:
+            if not t.look.optional and not t.relook and not t.found:
+                rhythm.interact(self.db,room,self._uid(room,t.peer),now,reply.signal or 'neutral')
+            if packet:
+                e._moderate(admitted,t.peer,self._line(room,t.mid)['kind'],
+                            packet,choices,live._now())
+        if packet and e.management and self._guard(t):
+            e.moderator.submit(*e.management)
+        if t.crisis or self._marked(room,t.speaker):
+            reply = replace(reply,mood='',react='',poke=False)
+        t.reply = reply
+        if reply.need:
+            t.ask = self._ask(t,view,images)
+        self._plan(t,e)
+
+    def _called_in_view(self,t,view,target,cfg):
+        if target and ('你' in target.at or cfg.name in target.text or attention.mentioned(target.text)):
+            return True
+        new = {x.seq for x in view.lines if x.new and x.who!='self'}
+        with self.live._cv:
+            state = self.attention._rooms[t.room]
+            return bool(new.intersection(t.look.covered)) or any(
+                p.seq in new and (p.reason=='mention' or p.dialogue)
+                for p in (*state.pending.values(),*state.retries.values()))
+
+    def _ask(self,t,view,images):
+        trigger = self.metadata.get((t.room,t.mid))
+        recent = tuple(dict(who=x.who,said=x.text) for x in view.lines[-12:])
+        own = [x for x in view.lines if x.new and x.who==t.peer]
+        if own:
+            text = '\n'.join(self.metadata.get((t.room,x.mid),(None,None,x.text))[2] for x in own[-6:])
+        else:
+            text = trigger[2] if trigger else self._line(t.room,t.mid)['body']
+        target = next((x for x in view.lines if x.mid==t.mid),None)
+        quote = view.by_n(target.reply) if target else None
+        mids = [x.mid for x in own]
+        if quote:
+            mids.append(quote.mid)
+        elif target and target.reply_hint:
+            # The scene also renders a short hint for a visible quote outside its window.
+            link = memory.first(self.db,'SELECT reply_to FROM line_links WHERE room=? AND mid=?',t.room,t.mid)
+            if link.get('reply_to'):
+                mids.append(link['reply_to'])
+        sources = []
+        timeline = getattr(self.app,'timeline',None)
+        for mid in dict.fromkeys(mids):
+            if timeline and timeline.withdrawn(t.room,None,mid):
+                continue
+            meta = self.metadata.get((t.room,mid))
+            if meta:
+                sources.extend(meta[4])
+            if len(sources)>=2:
+                break
+        return dict(room=t.room,uid=self._uid(t.room,t.peer),mid=t.mid,
+                    name=view.names.get(t.peer,'群友'),speaker=t.peer,
+                    text=text,need=t.reply.need,cards=tuple(sources[:2]),
+                    recent=recent,quote=dict(who=quote.who,said=quote.text) if quote else None,
+                    images=tuple(images),raw=trigger[0] if trigger else None,private=None)
+
+    def _collect(self,t,e):
+        if e.controls['lookup']=='off' or not self._guard(t):
+            return self._finish(t,'blocked')
+        try:
+            from . import mate_tools
+            t.found = mate_tools.collect(self.app,self.db,e.model,mate_tools.Ask(**t.ask),
+                                         now=live._now(),guard=lambda:self._valid(t))
+        except Exception:
+            t.found = SimpleNamespace(text='',urls=(),error='工具没有返回结果',trace=(),session=None)
+        if not self._guard(t):
+            return self._finish(t,t.cancel or 'blocked')
+        recheck = getattr(t.found.session,'recheck',None)
+        if recheck and not recheck():
+            return self._finish(t,'revoked')
+        # Store host tool labels and outcomes only. A tool summary can contain
+        # a search phrase, a returned title, or a verbatim line.
+        tools = getattr(t.found.session,'tools',{})
+        labels = {tool.title for tool in tools.values() if hasattr(tool,'title')}
+        label = '工具'
+        for entry in t.found.trace:
+            title,_,detail = str(entry).partition(' · ')
+            label = title if title in labels else '工具'
+            outcome = next((s for s in ('已执行','完成','未执行','失败','未确认','暂时无法核验')
+                            if s in detail),'已调用')
+            t.trace.append(label+' · '+outcome)
+        self.last_tool[t.room] = (live._now(),'刚用过'+label+('，拿到了结果' if t.found.text else '，没查成'))
+        t.row = None
+        t.spoke = False
+        t.peer,t.mid = t.speaker,t.target
+        t.relook = False
+        self._start(t)
+        self.ready.appendleft(t)
+
+    def _sticker(self,t,e):
+        room,now,mood = t.room,live._now(),t.reply.mood
+        uid = self._uid(room,t.speaker)
+        state = rhythm.state(self.db,room,uid,now,e.cfg.timezone,e.online_until)
+        if getattr(e,'relations',None):
+            e.relations.tone(room,uid,state)
+        state['sticker'] = mood
+        options = (e.album.mate_offer(self.db,room,mood,now,e.controls['stickers'])
+                   if hasattr(e.album,'mate_offer') else e.album.offer(self.db,room,mood,now))
+        packet = mate.packet(t.reply,' '.join(t.reply.say) or mood)
+        packet['signal'] = t.reply.signal or 'neutral'
+        text = self._line(room,t.target)['body']
+        # Frequency is decided before the prompt. Keep the shared safety and candidate checks.
+        return chat_style.choose(packet,state,text,options,'lively',selected=mood)
+
+    def _plan(self,t,e):
+        reply = t.reply
+        for i,text in enumerate(reply.say):
+            packet = mate.packet(reply,text,first=i==0)
+            t.bubbles.append(packet)
+        if reply.mood and (sticker:=self._sticker(t,e)):
+            packet = mate.packet(reply,'[表情：'+reply.mood+']',first=not t.bubbles)
+            packet.update(_sticker_only=True,sticker=sticker,_label=reply.mood)
+            t.bubbles.append(packet)
+        self.db.commit()
+        if t.bubbles:
+            t.due = t.started + mate.pause_seconds(t.bubbles[0]['text'],self.rng)
+            self.outbox = t
+        elif reply.need:
+            t.tool_at = time.monotonic()
+            self.tools.append(t)
+        else:
+            self._react(t,e)
+            self._finish(t)
+
+    def _poke(self,t,trace=None):
+        return extensions.mate_poke(self.app,t.room,t.trigger_text,
+                                    same_peer=t.peer==t.speaker,trace=trace)
+
+    def _react(self,t,e):
+        reply = t.reply
+        if (t.batch.reacted or not (reply.react or reply.poke) or self._marked(t.room,t.speaker)
+                or not self._guard(t)):
+            return
+        uid = self._uid(t.room,t.speaker)
+        ctx = qq_policy.Context(room=t.room,peer=uid,message=t.target,bot=e.cfg.bot,owner=e.cfg.july)
+        if reply.react:
+            code = _FACES.get(reply.react)
+            if reply.react=='嘿哈':
+                code = next((k for k,v in qq_faces._cache[1].items() if v=='嘿哈'),None)
+            if code is None or t.target.startswith('notice.'):
+                return
+            action,params = 'set_msg_emoji_like',dict(message_id=t.target,emoji_id=str(code),set=True)
+        else:
+            if not self._poke(t,t.trace):
+                return
+            action,params = 'group_poke',dict(group_id=t.room,user_id=uid)
+        t.batch.reacted = True
+        try:
+            result = self.app.forge.qq.execute(action,params,ctx,
+                guard=lambda:self._guard(t) and (bool(reply.react) or self._poke(t)))
+            if result.get('status')=='ok':
+                t.gesture = f'贴了「{reply.react}」' if reply.react else '戳了一下'
+                self._spoke(t)
+                return
+        except Exception:
+            pass
+        t.trace.append('互动未确认')
+
+    def _spoke(self,t):
+        if t.spoke:
+            return
+        t.spoke = True
+        peers = (t.speaker,) if t.speaker else t.look.peers
+        t.batch.answered.update(peers)
+        with self.live._cv:
+            now = live._now()
+            renew = t.speaker == t.peer and (t.look.reason in ('addressed','missed') or t.look.called)
+            if renew:
+                self.called[t.room,t.peer] = now
+            self.attention.spoke(t.room,now,peers,renew=renew,
+                                 question=not t.echo and any(_QUESTION.search(x) for x in t.reply.say),
+                                 unprompted=t.look.reason in _UNPROMPTED)
+
+    def _fresh(self,t):
+        rows = self.db.execute("""SELECT speaker,mid FROM lines WHERE room=? AND seq>? AND side='human'
+            AND kind<>'history'""",(t.room,t.seen))
+        timeline = getattr(self.app,'timeline',None)
+        newer = [peer for peer,mid in rows if not timeline or not timeline.withdrawn(t.room,None,mid)]
+        if t.look.optional and not t.found and len(newer)>=5:
+            self._finish(t,'moved_on')
+            return False
+        withdrawn = timeline and any(timeline.withdrawn(t.room,None,mid) for mid in t.new_mids)
+        if withdrawn and t.relook:
+            self._finish(t,'revoked')
+            return False
+        if not t.relook and (withdrawn or set(newer).intersection((t.peer,t.speaker))):
+            t.trace.append('发之前有消息撤回，重看了一遍' if withdrawn else '发之前又有新消息，重看了一遍')
+            t.bubbles.clear()
+            t.relook = True
+            t.ask = None
+            self.outbox = None
+            self.ready.appendleft(t)
+            return False
+        return True
+
+    def _quote(self,t,packet):
+        mid = t.mid if t.look.reason=='missed' else t.target
+        if t.echo or mid.startswith('notice.') or packet.get('_sticker_only'):
+            return
+        target = self._line(t.room,mid)
+        timeline = getattr(self.app,'timeline',None)
+        rows = self.db.execute("""SELECT mid FROM lines WHERE room=? AND seq>? AND side='human'
+            AND speaker!=?""",(t.room,target['seq'],target['speaker']))
+        after = sum(1 for mid, in rows if not timeline or not timeline.withdrawn(t.room,None,mid))
+        if (after>=2 or t.look.reason=='missed' or t.found and after
+                or t.look.reason=='addressed' and t.reply.quote and after):
+            packet['_quote_mid'] = mid
+
+    def _stage(self,t,e,packet):
+        room,mid = t.room,t.target
+        now = live._now()
+        with self.db:
+            updated = self.db.execute("""UPDATE live_turns SET status='thinking',reason='',done=0
+                WHERE room=? AND mid=? AND status='silent' AND reason='seen'""",(room,mid))
+            if not updated.rowcount:
+                key = mid
+                k = 0
+                while not self.db.execute("""INSERT OR IGNORE INTO live_turns(room,mid,ts,status)
+                        VALUES(?,?,?,'thinking')""",(room,key,now)).rowcount:
+                    k += 1
+                    key = f'{mid}#{k}'
+                mid = key
+            t.row = replace(t.job,event=dict(group_id=room,message_id=mid),model=getattr(e.model,'model',''),
+                            mate_guard=lambda:self._guard(t))
+            return e._stage(room,t.speaker,now,t.target,mid,t.look.reason,packet)
+
+    def _bubble(self,t,e):
+        first = t.row is None
+        if first:
+            # A bounded inbox slice must also let the first bubble through.
+            with self.live._cv:
+                if not t.yield_inbox and self.live._queues.get(t.room):
+                    return
+            if not self._fresh(t):
+                return
+            self._react(t,e)
+            self._quote(t,t.bubbles[0])
+        packet = t.bubbles[0]
+        if not self._guard(t) or packet.get('_sticker_only') and (
+                self._marked(t.room,t.speaker) or self._marked(t.room,t.peer) or e.controls['stickers']=='off'):
+            return self._finish(t,'blocked')
+        result = self._stage(t,e,packet)
+        e.research = getattr(t.found,'session',None)
+        if not self.live._deliver(self.db,t.row,e,result,self.live._blocked(t.row)):
+            status = memory.first(self.db,'SELECT reason FROM live_turns WHERE room=? AND mid=?',*t.row.key)
+            return self._finish(t,status.get('reason') or 'receipt')
+        t.sent += 1
+        t.bubbles.popleft()
+        self._spoke(t)
+        if t.bubbles:
+            t.due = time.time()+mate.pause_seconds(t.bubbles[0]['text'],self.rng)
+        elif t.reply.need:
+            self.outbox = None
+            t.tool_at = time.monotonic()
+            self.tools.append(t)
+        else:
+            self._finish(t)

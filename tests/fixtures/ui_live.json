@@ -1,0 +1,1209 @@
+{
+ "state": {
+  "paused": false,
+  "connected": true,
+  "connection": "connected",
+  "wiring": "ready",
+  "schedulePhase": "chat",
+  "enabled": 3,
+  "groups": 3,
+  "rooms": [
+   {
+    "room": "100200301",
+    "alias": "海边放映室",
+    "avatar": "/demo-icon/0.svg",
+    "preview": "第一个",
+    "latest": 1797774538,
+    "side": "self",
+    "mode": "auto",
+    "sent": 7,
+    "received": 212,
+    "shared": 1,
+    "failed": 0,
+    "unknown": 0,
+    "running": true,
+    "queue": 0,
+    "phase": "idle",
+    "error": ""
+   },
+   {
+    "room": "100200302",
+    "alias": "周末散步社",
+    "avatar": "/demo-icon/3.svg",
+    "preview": "明天下雨吗",
+    "latest": 1797773068,
+    "side": "human",
+    "mode": "direct",
+    "sent": 2,
+    "received": 96,
+    "shared": 0,
+    "failed": 1,
+    "unknown": 0,
+    "running": true,
+    "queue": 0,
+    "phase": "idle",
+    "error": ""
+   },
+   {
+    "room": "100200303",
+    "alias": "深夜读书会和一个名字特别长的群",
+    "avatar": "",
+    "preview": "这章看哭了",
+    "latest": 1797767368,
+    "side": "human",
+    "mode": "auto",
+    "sent": 3,
+    "received": 41,
+    "shared": 0,
+    "failed": 0,
+    "unknown": 0,
+    "running": true,
+    "queue": 0,
+    "phase": "idle",
+    "error": ""
+   }
+  ],
+  "alarm": "",
+  "modelLink": {
+   "available": true,
+   "subscription": true,
+   "authorized": true,
+   "status": "",
+   "selected": "subscription",
+   "route": "auto",
+   "activeModel": "gpt-demo-chat",
+   "last": {
+    "at": 1797774538,
+    "route": "subscription",
+    "model": "gpt-demo-chat",
+    "http": 200
+   },
+   "issue": null
+  },
+  "usage": {
+   "day": "2026-12-20",
+   "calls": 231,
+   "daily_calls": 2000,
+   "charged_tokens": 2911000,
+   "daily_tokens": 8000000,
+   "actual_tokens": 2880000,
+   "prompt_tokens": 2700000,
+   "completion_tokens": 180000,
+   "metered_calls": 231,
+   "images": 12,
+   "search_calls": 5,
+   "failures": 2,
+   "cached_tokens": 1900000,
+   "reserved_tokens": 0,
+   "resets_at": 1797811200,
+   "quiet": false
+  },
+  "settings": {
+   "persona": "嘴欠但心软，喜欢起哄，不爱讲道理。\n看到好看的画会认真问是怎么画的，看到有人立 flag 会记下来等着翻旧账。\n不说客套话，不总结别人刚说过的话，困了就直说困。",
+   "relationship": "合成示例：最亲近的人，会撒娇，也会顶嘴。",
+   "schedule": [
+    [
+     "00:30",
+     "late"
+    ],
+    [
+     "01:30",
+     "sleep"
+    ],
+    [
+     "08:30",
+     "wake"
+    ],
+    [
+     "09:30",
+     "focus"
+    ],
+    [
+     "12:00",
+     "free"
+    ],
+    [
+     "14:00",
+     "focus"
+    ],
+    [
+     "18:30",
+     "free"
+    ],
+    [
+     "20:00",
+     "chat"
+    ]
+   ],
+   "tastes": [
+    {
+     "topic": "蓝莓",
+     "stance": "不好吃，谁来都不好使"
+    },
+    {
+     "topic": "动画电影",
+     "stance": "喜欢手绘的，讨厌说教"
+    },
+    {
+     "topic": "拼图",
+     "stance": "要先拼边"
+    }
+   ],
+   "voiceLines": [
+    "笑死",
+    "你完了",
+    "不至于吧"
+   ],
+   "share": true,
+   "shareDaily": 3,
+   "daily": 2000,
+   "tokens": 8000000
+  },
+  "recent": [
+   {
+    "room": "100200302",
+    "mid": "x1",
+    "ts": 1797773168,
+    "status": "failed",
+    "reason": "transport"
+   },
+   {
+    "room": "100200301",
+    "mid": "L31",
+    "ts": 1797774538,
+    "status": "sent",
+    "out_id": "L32",
+    "ms": 4300
+   }
+  ],
+  "current": {
+   "room": "100200301",
+   "alias": "海边放映室",
+   "avatar": "/demo-icon/0.svg",
+   "preview": "第一个",
+   "latest": 1797774538,
+   "side": "self",
+   "mode": "auto",
+   "sent": 7,
+   "received": 212,
+   "shared": 1,
+   "failed": 0,
+   "unknown": 0,
+   "running": true,
+   "queue": 0,
+   "phase": "idle",
+   "error": "",
+   "lines": [
+    {
+     "mid": "L0",
+     "seq": 1,
+     "ts": 1797765368,
+     "body": "昨晚谁说要六点起床跑步的",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "木棉",
+     "side": "human",
+     "speaker": "demo-1",
+     "avatar": "/demo-icon/2.svg",
+     "role": "管理员",
+     "is_july": false
+    },
+    {
+     "mid": "L1",
+     "seq": 2,
+     "ts": 1797765388,
+     "body": "不是我",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "星河",
+     "side": "human",
+     "speaker": "demo-2",
+     "avatar": "/demo-icon/3.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L2",
+     "seq": 3,
+     "ts": 1797765418,
+     "body": "聊天记录在这呢",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小满",
+     "side": "human",
+     "speaker": "demo-0",
+     "avatar": "/demo-icon/1.svg",
+     "role": "群主",
+     "is_july": true
+    },
+    {
+     "mid": "L3",
+     "seq": 4,
+     "ts": 1797765428,
+     "body": "你原话是 不起是狗",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小满",
+     "side": "human",
+     "speaker": "demo-0",
+     "avatar": "/demo-icon/1.svg",
+     "role": "群主",
+     "is_july": true
+    },
+    {
+     "mid": "L4",
+     "seq": 5,
+     "ts": 1797765468,
+     "body": "汪一声听听",
+     "images": [],
+     "basis": [
+      "群里在笑星河没起床。",
+      "星河常拿自己开玩笑，可以接。"
+     ],
+     "parts": [],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "speaker": "self",
+     "ms": 4348,
+     "model": "gpt-demo-chat",
+     "trigger": "L3",
+     "move": "起哄",
+     "cause": "L3"
+    },
+    {
+     "mid": "L5",
+     "seq": 6,
+     "ts": 1797765488,
+     "body": "汪",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "星河",
+     "side": "human",
+     "speaker": "demo-2",
+     "avatar": "/demo-icon/3.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L6",
+     "seq": 7,
+     "ts": 1797765498,
+     "body": "哈哈哈哈哈哈",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "木棉",
+     "side": "human",
+     "speaker": "demo-1",
+     "avatar": "/demo-icon/2.svg",
+     "role": "管理员",
+     "is_july": false
+    },
+    {
+     "mid": "L7",
+     "seq": 8,
+     "ts": 1797769168,
+     "body": "有人用过那个新出的手柄吗",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "青柠",
+     "side": "human",
+     "speaker": "demo-3",
+     "avatar": "/demo-icon/4.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L8",
+     "seq": 9,
+     "ts": 1797769188,
+     "body": "震动听说改了",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "青柠",
+     "side": "human",
+     "speaker": "demo-3",
+     "avatar": "/demo-icon/4.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L9",
+     "seq": 10,
+     "ts": 1797769238,
+     "body": "贵",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小满",
+     "side": "human",
+     "speaker": "demo-0",
+     "avatar": "/demo-icon/1.svg",
+     "role": "群主",
+     "is_july": true
+    },
+    {
+     "mid": "L10",
+     "seq": 11,
+     "ts": 1797769268,
+     "body": "等年货节吧，每年都降",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "南风",
+     "side": "human",
+     "speaker": "demo-5",
+     "avatar": "/demo-icon/6.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L11",
+     "seq": 12,
+     "ts": 1797769278,
+     "body": "等不及了",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "青柠",
+     "side": "human",
+     "speaker": "demo-3",
+     "avatar": "/demo-icon/4.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L12",
+     "seq": 13,
+     "ts": 1797769328,
+     "body": "等不及的人最后都买了两个",
+     "images": [],
+     "basis": [
+      "在聊买不买手柄。",
+      "记得小满上个月也买了两次。"
+     ],
+     "parts": [],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "speaker": "self",
+     "ms": 4644,
+     "model": "gpt-demo-chat",
+     "trigger": "L11",
+     "move": "吐槽",
+     "cause": "L11"
+    },
+    {
+     "mid": "L13",
+     "seq": 14,
+     "ts": 1797769368,
+     "body": "你点我呢",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小满",
+     "side": "human",
+     "speaker": "demo-0",
+     "avatar": "/demo-icon/1.svg",
+     "role": "群主",
+     "is_july": true
+    },
+    {
+     "mid": "L14",
+     "seq": 15,
+     "ts": 1797769378,
+     "body": "没点名啊 你自己答应的",
+     "images": [],
+     "basis": [
+      "小满接了上一句。"
+     ],
+     "parts": [],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "speaker": "self",
+     "ms": 4718,
+     "model": "gpt-demo-chat",
+     "trigger": "L13",
+     "move": "接话",
+     "cause": "L13"
+    },
+    {
+     "mid": "L15",
+     "seq": 16,
+     "ts": 1797772468,
+     "body": "今天试着画了海边的日落",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小葵",
+     "side": "human",
+     "speaker": "demo-4",
+     "avatar": "/demo-icon/5.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L16",
+     "seq": 17,
+     "ts": 1797772478,
+     "body": "",
+     "images": [
+      "/demo-icon/5.svg"
+     ],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小葵",
+     "side": "human",
+     "speaker": "demo-4",
+     "avatar": "/demo-icon/5.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L17",
+     "seq": 18,
+     "ts": 1797772528,
+     "body": "好看！颜色好舒服",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "木棉",
+     "side": "human",
+     "speaker": "demo-1",
+     "avatar": "/demo-icon/2.svg",
+     "role": "管理员",
+     "is_july": false
+    },
+    {
+     "mid": "L18",
+     "seq": 19,
+     "ts": 1797772568,
+     "body": "这个紫是怎么调的",
+     "images": [],
+     "basis": [
+      "小葵发了一张自己画的画。",
+      "她对画画有兴趣，真的想知道。"
+     ],
+     "parts": [],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "speaker": "self",
+     "ms": 4866,
+     "model": "gpt-demo-chat",
+     "trigger": "L17",
+     "move": "好奇",
+     "cause": "L17"
+    },
+    {
+     "mid": "L19",
+     "seq": 20,
+     "ts": 1797772608,
+     "body": "群青加一点点玫瑰红，别多",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小葵",
+     "side": "human",
+     "speaker": "demo-4",
+     "avatar": "/demo-icon/5.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L20",
+     "seq": 21,
+     "ts": 1797773268,
+     "body": "周末拼图局还有人吗",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "南风",
+     "side": "human",
+     "speaker": "demo-5",
+     "avatar": "/demo-icon/6.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L21",
+     "seq": 22,
+     "ts": 1797773278,
+     "body": "三缺一",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "南风",
+     "side": "human",
+     "speaker": "demo-5",
+     "avatar": "/demo-icon/6.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L22",
+     "seq": 23,
+     "ts": 1797773328,
+     "body": "我可以，但是我只拼天空",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "星河",
+     "side": "human",
+     "speaker": "demo-2",
+     "avatar": "/demo-icon/3.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L23",
+     "seq": 24,
+     "ts": 1797773368,
+     "body": "天空最难了好吧",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "木棉",
+     "side": "human",
+     "speaker": "demo-1",
+     "avatar": "/demo-icon/2.svg",
+     "role": "管理员",
+     "is_july": false
+    },
+    {
+     "mid": "L24",
+     "seq": 25,
+     "ts": 1797773378,
+     "body": "所以交给我",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "星河",
+     "side": "human",
+     "speaker": "demo-2",
+     "avatar": "/demo-icon/3.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L25",
+     "seq": 26,
+     "ts": 1797774168,
+     "body": "@大肥鱼 你来不来",
+     "images": [],
+     "basis": [],
+     "parts": [
+      {
+       "kind": "at",
+       "label": "大肥鱼"
+      }
+     ],
+     "status": "silent",
+     "name": "小满",
+     "side": "human",
+     "speaker": "demo-0",
+     "avatar": "/demo-icon/1.svg",
+     "role": "群主",
+     "is_july": true
+    },
+    {
+     "mid": "L26",
+     "seq": 27,
+     "ts": 1797774188,
+     "body": "来啊 我负责把最后一块藏起来",
+     "images": [],
+     "basis": [
+      "小满叫了她。",
+      "在约周末的拼图局。"
+     ],
+     "parts": [
+      {
+       "kind": "reply",
+       "label": "小满",
+       "detail": "你来不来"
+      }
+     ],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "speaker": "self",
+     "ms": 5162,
+     "model": "gpt-demo-chat",
+     "trigger": "L25",
+     "move": "答应",
+     "cause": "L25"
+    },
+    {
+     "mid": "L27",
+     "seq": 28,
+     "ts": 1797774208,
+     "body": "你敢",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小满",
+     "side": "human",
+     "speaker": "demo-0",
+     "avatar": "/demo-icon/1.svg",
+     "role": "群主",
+     "is_july": true
+    },
+    {
+     "mid": "L28",
+     "seq": 29,
+     "ts": 1797774218,
+     "body": "上次那块找了三天",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "木棉",
+     "side": "human",
+     "speaker": "demo-1",
+     "avatar": "/demo-icon/2.svg",
+     "role": "管理员",
+     "is_july": false
+    },
+    {
+     "mid": "L29",
+     "seq": 30,
+     "ts": 1797774478,
+     "body": "刚下单了",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "青柠",
+     "side": "human",
+     "speaker": "demo-3",
+     "avatar": "/demo-icon/4.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L30",
+     "seq": 31,
+     "ts": 1797774488,
+     "body": "手柄",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "青柠",
+     "side": "human",
+     "speaker": "demo-3",
+     "avatar": "/demo-icon/4.svg",
+     "role": "成员",
+     "is_july": false
+    },
+    {
+     "mid": "L31",
+     "seq": 32,
+     "ts": 1797774508,
+     "body": "？",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小满",
+     "side": "human",
+     "speaker": "demo-0",
+     "avatar": "/demo-icon/1.svg",
+     "role": "群主",
+     "is_july": true
+    },
+    {
+     "mid": "L32",
+     "seq": 33,
+     "ts": 1797774538,
+     "body": "第一个",
+     "images": [],
+     "basis": [
+      "青柠说买了手柄。",
+      "接自己前面说的「等不及的人都买两个」。"
+     ],
+     "parts": [],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "speaker": "self",
+     "ms": 5384,
+     "model": "gpt-demo-chat",
+     "trigger": "L31",
+     "move": "接梗",
+     "cause": "L31"
+    }
+   ],
+   "looks": [
+    {
+     "mid": "L2",
+     "ts": 1797765438,
+     "said": false,
+     "notes": [
+      "木棉和小满在逗星河，再看看。"
+     ]
+    },
+    {
+     "mid": "L10",
+     "ts": 1797769278,
+     "said": false,
+     "notes": [
+      "青柠在问手柄，她没用过，先不说。"
+     ]
+    },
+    {
+     "mid": "L24",
+     "ts": 1797773388,
+     "said": false,
+     "notes": [
+      "星河和木棉在斗嘴，插不进去。"
+     ]
+    },
+    {
+     "mid": "L31",
+     "ts": 1797774518,
+     "said": true,
+     "notes": [
+      "青柠买了手柄。"
+     ]
+    }
+   ],
+   "deliveries": [],
+   "notes": {
+    "on": true,
+    "vibe": "白天聊工作和模型，晚上聊番和吃的，谁立 flag 都会被翻旧账",
+    "memes": [
+     {
+      "name": "纸桥",
+      "gloss": "说好要做一直没做的事"
+     },
+     {
+      "name": "云开会",
+      "gloss": "人在群里装忙"
+     }
+    ],
+    "ongoing": [
+     "周末拼图局三缺一",
+     "青柠买了新手柄"
+    ],
+    "diary": [
+     {
+      "day": "2026-12-20",
+      "did": [
+       "答应去周末拼图局",
+       "逼星河学狗叫"
+      ],
+      "views": [
+       "等不及的人最后都会买两个"
+      ],
+      "promises": [
+       "周末提醒大家拼图"
+      ],
+      "mood": "得意"
+     },
+     {
+      "day": "2026-12-19",
+      "did": [
+       "跟木棉吵了蓝莓好不好吃"
+      ],
+      "views": [
+       "蓝莓就是不好吃"
+      ],
+      "promises": [],
+      "mood": "不服"
+     }
+    ]
+   }
+  }
+ },
+ "responses": {
+  "lines": {
+   "100200302": [
+    {
+     "mid": "S0",
+     "seq": 0,
+     "ts": 1797771568,
+     "body": "周日走哪条线",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "木棉",
+     "side": "human",
+     "trigger": "S-1",
+     "cause": "S-1",
+     "speaker": "demo-1",
+     "avatar": "/demo-icon/2.svg"
+    },
+    {
+     "mid": "S1",
+     "seq": 1,
+     "ts": 1797771608,
+     "body": "江边吧",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "南风",
+     "side": "human",
+     "trigger": "S0",
+     "cause": "S0",
+     "speaker": "demo-5",
+     "avatar": "/demo-icon/6.svg"
+    },
+    {
+     "mid": "S2",
+     "seq": 2,
+     "ts": 1797771668,
+     "body": "江边风大 上次谁帽子飞了",
+     "images": [],
+     "basis": [
+      "顺着刚才的话接的。"
+     ],
+     "parts": [],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "trigger": "S1",
+     "cause": "S1",
+     "speaker": "self",
+     "avatar": ""
+    },
+    {
+     "mid": "S3",
+     "seq": 3,
+     "ts": 1797773068,
+     "body": "明天下雨吗",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "木棉",
+     "side": "human",
+     "trigger": "S2",
+     "cause": "S2",
+     "speaker": "demo-1",
+     "avatar": "/demo-icon/2.svg"
+    }
+   ],
+   "100200303": [
+    {
+     "mid": "S0",
+     "seq": 0,
+     "ts": 1797766668,
+     "body": "看到第几章了",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "星河",
+     "side": "human",
+     "trigger": "S-1",
+     "cause": "S-1",
+     "speaker": "demo-2",
+     "avatar": "/demo-icon/3.svg"
+    },
+    {
+     "mid": "S1",
+     "seq": 1,
+     "ts": 1797766768,
+     "body": "十二",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小葵",
+     "side": "human",
+     "trigger": "S0",
+     "cause": "S0",
+     "speaker": "demo-4",
+     "avatar": "/demo-icon/5.svg"
+    },
+    {
+     "mid": "S2",
+     "seq": 2,
+     "ts": 1797766808,
+     "body": "别剧透 我还在第九章装死",
+     "images": [],
+     "basis": [
+      "顺着刚才的话接的。"
+     ],
+     "parts": [],
+     "status": "sent",
+     "name": "大肥鱼",
+     "side": "self",
+     "trigger": "S1",
+     "cause": "S1",
+     "speaker": "self",
+     "avatar": ""
+    },
+    {
+     "mid": "S3",
+     "seq": 3,
+     "ts": 1797767368,
+     "body": "这章看哭了",
+     "images": [],
+     "basis": [],
+     "parts": [],
+     "status": "silent",
+     "name": "小葵",
+     "side": "human",
+     "trigger": "S2",
+     "cause": "S2",
+     "speaker": "demo-4",
+     "avatar": "/demo-icon/5.svg"
+    }
+   ]
+  },
+  "people": [
+   {
+    "room": "100200301",
+    "uid": "demo-0",
+    "name": "小满",
+    "avatar": "/demo-icon/1.svg",
+    "into": [
+     "拼图",
+     "独立游戏"
+    ],
+    "jokes": [
+     "欠我一座纸桥"
+    ],
+    "with_her": "爱逗她，经常互损",
+    "now": "在挑手柄",
+    "note": "别拿加班开玩笑",
+    "affection": 86,
+    "updated": 1797774168
+   },
+   {
+    "room": "100200301",
+    "uid": "demo-1",
+    "name": "木棉",
+    "avatar": "/demo-icon/2.svg",
+    "into": [
+     "跑步",
+     "摄影"
+    ],
+    "jokes": [
+     "三天找一块"
+    ],
+    "with_her": "会给她撑腰",
+    "now": "",
+    "note": "",
+    "affection": 54,
+    "updated": 1797765568
+   },
+   {
+    "room": "100200301",
+    "uid": "demo-2",
+    "name": "星河",
+    "avatar": "/demo-icon/3.svg",
+    "into": [
+     "天文",
+     "睡觉"
+    ],
+    "jokes": [
+     "汪"
+    ],
+    "with_her": "老被她抓包",
+    "now": "早睡计划第三天",
+    "note": "",
+    "affection": 40,
+    "updated": 1797754568
+   },
+   {
+    "room": "100200301",
+    "uid": "demo-3",
+    "name": "青柠",
+    "avatar": "/demo-icon/4.svg",
+    "into": [
+     "手柄",
+     "格斗游戏"
+    ],
+    "jokes": [
+     "等不及"
+    ],
+    "with_her": "什么都问她",
+    "now": "刚买了手柄",
+    "note": "",
+    "affection": 33,
+    "updated": 1797714568
+   },
+   {
+    "room": "100200301",
+    "uid": "demo-4",
+    "name": "小葵",
+    "avatar": "/demo-icon/5.svg",
+    "into": [
+     "画画"
+    ],
+    "jokes": [],
+    "with_her": "她很喜欢看对方的画",
+    "now": "在画海边系列",
+    "note": "",
+    "affection": 61,
+    "updated": 1797684568
+   },
+   {
+    "room": "100200301",
+    "uid": "demo-5",
+    "name": "南风",
+    "avatar": "/demo-icon/6.svg",
+    "into": [],
+    "jokes": [],
+    "with_her": "",
+    "now": "",
+    "note": "",
+    "affection": null,
+    "updated": 1797574568
+   }
+  ],
+  "usage-history": {
+   "resets_hour_utc": 0,
+   "days": [
+    {
+     "day": "2026-12-07",
+     "calls": 0,
+     "tokens": 0,
+     "chat": 0,
+     "notes": 0,
+     "other": 0
+    },
+    {
+     "day": "2026-12-08",
+     "calls": 0,
+     "tokens": 0,
+     "chat": 0,
+     "notes": 0,
+     "other": 0
+    },
+    {
+     "day": "2026-12-09",
+     "calls": 0,
+     "tokens": 0,
+     "chat": 0,
+     "notes": 0,
+     "other": 0
+    },
+    {
+     "day": "2026-12-10",
+     "calls": 0,
+     "tokens": 0,
+     "chat": 0,
+     "notes": 0,
+     "other": 0
+    },
+    {
+     "day": "2026-12-11",
+     "calls": 0,
+     "tokens": 0,
+     "chat": 0,
+     "notes": 0,
+     "other": 0
+    },
+    {
+     "day": "2026-12-12",
+     "calls": 0,
+     "tokens": 0,
+     "chat": 0,
+     "notes": 0,
+     "other": 0
+    },
+    {
+     "day": "2026-12-13",
+     "calls": 0,
+     "tokens": 0,
+     "chat": 0,
+     "notes": 0,
+     "other": 0
+    },
+    {
+     "day": "2026-12-14",
+     "calls": 42,
+     "tokens": 310000,
+     "chat": 217000,
+     "notes": 68200,
+     "other": 24800
+    },
+    {
+     "day": "2026-12-15",
+     "calls": 96,
+     "tokens": 840000,
+     "chat": 588000,
+     "notes": 184800,
+     "other": 67200
+    },
+    {
+     "day": "2026-12-16",
+     "calls": 188,
+     "tokens": 1710000,
+     "chat": 1197000,
+     "notes": 376200,
+     "other": 136800
+    },
+    {
+     "day": "2026-12-17",
+     "calls": 160,
+     "tokens": 1402000,
+     "chat": 981400,
+     "notes": 308440,
+     "other": 112160
+    },
+    {
+     "day": "2026-12-18",
+     "calls": 128,
+     "tokens": 546000,
+     "chat": 382200,
+     "notes": 120120,
+     "other": 43680
+    },
+    {
+     "day": "2026-12-19",
+     "calls": 217,
+     "tokens": 1802000,
+     "chat": 1261400,
+     "notes": 396440,
+     "other": 144160
+    },
+    {
+     "day": "2026-12-20",
+     "calls": 231,
+     "tokens": 2911000,
+     "chat": 2037700,
+     "notes": 640420,
+     "other": 232880
+    }
+   ]
+  }
+ }
+}

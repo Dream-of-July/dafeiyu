@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>连上大肥鱼</title>
+<link rel="icon" type="image/webp" href="/ui-face.webp">
+<link rel="apple-touch-icon" href="/ui-icon.png">
+<meta name="apple-mobile-web-app-title" content="大肥鱼">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="/ui-pair.css">
+</head>
+<body>
+<main>
+  <img src="/ui-face.webp" alt="" width="112" height="112">
+  <h1 id="head">连上大肥鱼</h1>
+  <p id="line" role="status">在 Mac 上打开工作台的「设置 → 手机」，那里有 6 位配对码。</p>
+  <form id="form">
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="7" aria-label="6 位配对码" placeholder="000 000">
+    <button id="go">连接</button>
+  </form>
+</main>
+<script type="module" src="/ui-pair.mjs"></script>
+</body>
+</html>

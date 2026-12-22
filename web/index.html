@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="token" content="__CSRF__">
+<meta name="viewer" content="__VIEWER__">
+<title>大肥鱼</title>
+<link rel="icon" type="image/webp" href="/ui-face.webp">
+<link rel="apple-touch-icon" href="/ui-icon.png">
+<meta name="apple-mobile-web-app-title" content="大肥鱼">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/ui-kit.css">
+<link rel="stylesheet" href="/ui-sea.css">
+<link rel="stylesheet" href="/ui-home.css">
+<link rel="stylesheet" href="/ui-chat.css">
+<link rel="stylesheet" href="/ui-her.css">
+<link rel="stylesheet" href="/ui-voice.css">
+<link rel="stylesheet" href="/ui-tools.css">
+<link rel="stylesheet" href="/ui-settings.css">
+</head>
+<body>
+<!--SEA-->
+<div id="scene"></div>
+<div id="app">
+  <nav id="nav" class="clear" data-lens aria-label="工作台"></nav><i class="rim rim-nav"></i>
+  <section id="list" class="pane" aria-label="列表" hidden></section>
+  <main id="main" class="pane">
+    <header id="bar"></header>
+    <div id="alert" role="alert" hidden></div>
+    <div id="body"><div class="boot"><span class="spin"></span>正在打开…</div></div>
+  </main><i class="rim rim-main"></i>
+  <aside id="side" class="pane" aria-label="详情" hidden></aside>
+</div>
+<nav id="tabs" class="clear" data-lens aria-label="工作台"></nav>
+<dialog id="sheet"></dialog>
+<dialog id="ask"></dialog>
+<dialog id="zoom"></dialog>
+<script src="/app.js"></script>
+</body>
+</html>

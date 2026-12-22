@@ -1,0 +1,727 @@
+// Real page modules and store, with synthetic state, recorded requests and no browser.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createApp} from '../web/ui-store.mjs';
+import {ApiError, words} from '../web/ui-api.mjs';
+import model from '../web/ui-model.mjs';
+import {catalog} from '../web/ui-model-facts.mjs';
+import {canonicalBase} from '../web/ui-connection.mjs';
+import voice from '../web/ui-voice.mjs';
+import memory from '../web/ui-memory.mjs';
+import emoji from '../web/ui-emoji.mjs';
+import groups from '../web/ui-groups.mjs';
+import usage from '../web/ui-usage.mjs';
+import {advanced, advancedActions} from '../web/ui-advanced.mjs';
+import {grants} from '../web/ui-skill-grants.mjs';
+
+const {responses, ...fixture} = JSON.parse(readFileSync(new URL('./fixtures/ui_state.json', import.meta.url)));
+const ROOM = 'fixture-room', VERSION = 9, RAW = 'fixture upstream detail <raw>';
+const [P1, P2, P3] = ['1', '2', '3'].map(digit => digit.repeat(32));
+const rows = [
+  {id: P1, name: '示例甲', format: 'openai', style: 'chat', base: 'https://alpha.example.test/v1', model: 'vendor/model-1', configured: true},
+  {id: P2, name: '<示例乙>', format: 'anthropic', style: 'messages', base: 'https://relay.example.test/v1', model: 'relay:claude', configured: true},
+  {id: P3, name: '待重填', format: 'openai', style: 'responses', base: 'https://gone.example.test/v1', model: 'vendor/lost', configured: false},
+];
+const sampleKey = () => ['fixture', 'only', 'value'].join('-');
+const officialKey = provider => ['sk', provider === 'anthropic' ? 'ant' : 'proj', 'x'.repeat(24)].join('-');
+const invalidModel = '<invalid-model>';
+const clone = structuredClone;
+const has = (html, ...words) => { for (const word of words) assert(String(html).includes(word), 'expected rendered wording'); };
+const lacks = (html, ...words) => { for (const word of words) assert(!String(html).includes(word), 'unexpected rendered content'); };
+const shown = (page, app) => String(page.view(app).body);
+const element = (value = '', arg = '') => ({value, dataset: {arg}});
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const failures = [];
+let total = 0;
+async function check(name, test) {
+  total++;
+  try { await test(); }
+  catch (error) {
+    const matches = [...String(error.stack).matchAll(/test_controls\.mjs:(\d+)/g)];
+    const at = (matches.find(([, line]) => Number(line) > 100) || matches[0])?.[1];
+    // Assertion values can contain fake passwords. Only print the case name and source line.
+    failures.push(at ? name + '@' + at : name);
+  }
+}
+
+function setup(controls = {}, state = {}) {
+  const calls = [], asked = [];
+  const initial = {
+    ...clone(fixture),
+    controls: {...fixture.controls, mate: false, route: 'auto', retry: false, apiProfile: P1, ...controls},
+    modelLink: {available: true, authorized: true, selected: 'subscription'},
+    controlVersion: VERSION, providers: {openai: true, anthropic: false}, apiProfiles: clone(rows),
+    current: {...clone(fixture.current), room: ROOM, moderation: {enabled: true, role: 'admin', active: [], recent: []}},
+    rooms: [{room: ROOM, alias: '示例群', mode: 'auto'}],
+    ...state,
+  };
+  let stored = clone(initial);
+  const apply = (route, body) => {
+    if (route === 'state') return clone(stored);
+    if (route === 'model-options') return clone(responses['model-options']);
+    if (route === 'controls') {
+      Object.assign(stored.controls, body.controls);
+      for (const name of Object.keys(body.credentials || {})) stored.providers[name] = true;
+      return {saved: true, version: ++stored.controlVersion};
+    }
+    if (route === 'settings') {
+      Object.assign(stored.settings, body.patch);
+      return {};
+    }
+    if (route === 'api-profile') {
+      if (body.op === 'remove') stored.apiProfiles = stored.apiProfiles.filter(p => p.id !== body.id);
+      else {
+        const {key, ...row} = body.profile;
+        row.id ||= '4'.repeat(32);
+        stored.apiProfiles = [...stored.apiProfiles.filter(p => p.id !== row.id), {...row, configured: true}];
+      }
+      return {saved: true, id: body.profile?.id || '4'.repeat(32), version: ++stored.controlVersion};
+    }
+    throw Error('unexpected synthetic route');
+  };
+  const app = createApp({api: async (route, body = {}) => {
+    calls.push([route, clone(body)]);
+    return (app.respond || apply)(route, body);
+  }});
+  Object.assign(app, {
+    S: initial, room: ROOM, answer: true, look: 'calm',
+    confirm: async question => { asked.push(question); return app.answer; },
+    open(render, opts = {}) { app.sheet = {render, ...opts}; },
+    close() { const sheet = app.sheet; app.sheet = null; sheet?.closed?.(); },
+  });
+  return {app, calls, asked, apply, stored: () => stored};
+}
+
+const selected = (html, binding, value) => assert.match(html, new RegExp('<input[^>]*value="' + value + '"[^>]*' + binding + '[^>]*checked'));
+const act = (app, name, el) => model.actions[name](app, el);
+const edit = (app, name, value) => act(app, 'draft', {name, value, checked: value});
+const openProfile = (app, id = '') => act(app, 'profile', element('', id));
+const sheet = app => String(app.sheet.render());
+const profileForm = (key = '') => ({elements: {key: {value: key, focus() {}}}});
+const stateRead = ['state', {room: ROOM}];
+const profileWrite = (op, payload, version = VERSION) => ['api-profile', {version, op, ...payload}];
+const controlsWrite = (controls, version = VERSION, credentials) => ['controls', {room: ROOM, version, controls, ...(credentials === undefined ? {} : {credentials, manual: true})}];
+
+await check('settings panels have one owner per control', () => {
+  const {app, calls} = setup();
+  app.S.settings.voiceLines = ['一句 "<示例>"'];
+  const html = Object.fromEntries(Object.entries({model, voice, memory, emoji, groups, usage}).map(([name, page]) => [name, shown(page, app)]));
+  html.tools = String(grants(app));
+  const owners = {
+    route: ['model', 'data-change="route"'], retry: ['model', 'data-change="retry"'],
+    cooldown: ['model'], channelModel: ['model', 'data-change="channelModel"'], lookup: ['tools'],
+    casual: ['voice'], stickers: ['emoji'], collect: ['emoji'], review: ['emoji'],
+    background: ['memory'], recipes: ['memory'], moderateMute: ['groups'], moderateRecall: ['groups'], moderateRelease: ['groups'],
+  };
+  for (const [name, [owner, tag = 'data-save="controls.' + name + '"']] of Object.entries(owners)) {
+    assert.deepEqual(Object.keys(html).filter(page => html[page].includes(tag)), [owner]);
+  }
+  for (const provider of ['openai', 'anthropic']) {
+    act(app, 'official', element('', provider));
+    has(sheet(app), 'type="password"', 'name="model"');
+    app.close();
+  }
+  has(html.voice, '&quot;&lt;示例&gt;&quot;');
+  has(html.model, '聊天内容', '按用量收费');
+  has(html.usage, '群聊、私聊和认表情共用。');
+  has(html.tools, '允许她查资料和用工具', '私聊时也能翻你们都在的群', '私聊时看不到群里说过什么');
+  assert.deepEqual(calls, []);
+});
+
+await check('model state and profile names are escaped', () => {
+  const {app} = setup({channelModel: '<示例型号>', apiModel: '"><示例型号>'}, {controlVersion: '<示例版本>'});
+  const html = shown(model, app);
+  has(html, '&lt;示例型号&gt;', '&lt;示例乙&gt;');
+  lacks(html, '<示例型号>', '<示例乙>', '<示例版本>');
+  act(app, 'official', element('', 'openai'));
+  has(sheet(app), '&quot;&gt;&lt;示例型号&gt;');
+  lacks(sheet(app), '"><示例型号>');
+});
+
+await check('model controls explain absent provider or profile data', () => {
+  const {app} = setup({}, {providers: undefined, apiProfiles: undefined});
+  const html = shown(model, app);
+  has(html, '看不到密钥状态', '现在的版本还不能添加别家的连接');
+  lacks(html, '加一个别家的连接');
+});
+
+await check('route cancellation and two confirmations describe recipients and cost', async () => {
+  const {app, calls, asked} = setup({route: 'subscription'});
+  let html = shown(model, app);
+  selected(html, 'data-change="route"', 'subscription');
+  lacks(html, 'data-change="retry"', 'data-save="controls.cooldown"');
+  app.answer = false;
+  await act(app, 'route', element('auto'));
+  assert.deepEqual(calls, []);
+  selected(shown(model, app), 'data-change="route"', 'subscription');
+  app.answer = true;
+  await act(app, 'route', element('auto'));
+  html = shown(model, app);
+  has(html, 'data-change="retry"', 'data-save="controls.cooldown"');
+  selected(html, 'data-change="route"', 'auto');
+  for (const message of asked) has(message.text, '群聊', '私聊', '图片', 'alpha.example.test', '按用量收费');
+  assert.deepEqual(calls, [controlsWrite({route: 'auto'}, VERSION, {}), stateRead]);
+});
+
+await check('API-only route refuses missing credentials', async () => {
+  const {app, calls, asked} = setup({apiProfile: '', apiProvider: 'anthropic'});
+  await act(app, 'route', element('api'));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(asked, []);
+  has(shown(model, app), '先在下面填好付费接口的密钥');
+});
+
+await check('a route or model the service refuses leaves the old one in place', async () => {
+  // The service checks every value again. The page only has to say so and go back.
+  for (const [action, el, key] of [['route', element('subscription'), 'route'], ['channelModel', element('gpt-not-in-catalog'), 'channelModel']]) {
+    const {app} = setup(), before = app.S.controls[key];
+    app.respond = () => { throw new ApiError(words('请检查供应商、密钥格式和模型名。', 400), 400); };
+    await act(app, action, el);
+    assert.equal(app.S.controls[key], before);
+    has(shown(model, app), '密钥或型号的格式不对');
+  }
+});
+
+await check('custom model validates before confirmation and preserves the entered name on refusal', async () => {
+  const {app, calls, asked} = setup();
+  await act(app, 'channelModel', element(''));
+  await act(app, 'model-name', {model: {value: invalidModel}});
+  assert.deepEqual(calls, []);
+  assert.deepEqual(asked, []);
+  has(sheet(app), '&lt;invalid-model&gt;', '型号以 gpt- 开头');
+  app.respond = () => { throw Error(RAW); };
+  await act(app, 'model-name', {model: {value: 'gpt-fixture-custom'}});
+  assert.equal(app.S.controls.channelModel, fixture.controls.channelModel);
+  assert.equal(asked.length, 1);
+  has(asked[0].title, 'gpt-fixture-custom');
+  assert.deepEqual(calls, [controlsWrite({channelModel: 'gpt-fixture-custom'}, VERSION, {})]);
+  lacks(shown(model, app), 'fixture upstream detail', '&lt;raw&gt;');
+  assert(app.sheet, 'a refused model change must leave the draft available');
+  has(sheet(app), 'gpt-fixture-custom');
+});
+
+await check('catalog reads once and filters the offered and informational model IDs', async () => {
+  const {app, calls, apply} = setup();
+  const listed = {
+    subscription: [fixture.controls.channelModel, 'gpt-fixture', 'gpt-fixture', '<svg>', 'sk-fixture'],
+    api: [fixture.controls.apiModel, 'gpt-4o'],
+    confirmed: {subscription: 2, api: 2}, catalogued: {subscription: 2, api: 6}, baseListed: {subscription: false, api: true},
+    apiOther: ['gpt-5-pro', 'gpt-5-codex', 'gpt-4o-audio-preview', 'gpt-4o', '<img>', 'sk-fixture', 'gpt-sk-fixture'],
+  };
+  app.respond = (route, body) => route === 'model-options' ? listed : apply(route, body);
+  model.enter(app);
+  await turn();
+  let html = shown(model, app);
+  model.enter(app);
+  await turn();
+  assert.deepEqual(calls, [['model-options', {}]]);
+  assert.deepEqual(app.catalog.channelModel, ['gpt-fixture']);
+  assert.deepEqual(app.catalog.apiModel, [...new Set([fixture.controls.apiModel, 'gpt-4o'])]);
+  act(app, 'official', element('', 'openai'));
+  has(sheet(app), 'value="gpt-4o"');
+  lacks(sheet(app), 'gpt-5-pro', 'gpt-5-codex', 'gpt-4o-audio-preview');
+  app.close();
+  assert.equal((html.match(/value="gpt-fixture"/g) || []).length, 1);
+  has(html, fixture.controls.channelModel + '（不在列表里）', '不能用来聊天的型号有 3 个', 'gpt-5-pro', '写代码专用', '语音专用');
+  lacks(html, '<svg>', '<img>', 'sk-fixture');
+  app.respond = () => ({subscription: [], api: [], confirmed: {subscription: -1, api: -1}, apiOther: ['gpt-5-pro']});
+  await act(app, 'catalog');
+  html = shown(model, app);
+  lacks(html, 'gpt-5-pro', '候选 1 个');
+  has(html, '有的型号没读到', '再读一次');
+  app.respond = () => { throw Error(RAW); };
+  await act(app, 'catalog');
+  html = shown(model, app);
+  has(html, '暂时读不到有哪些型号', '再读一次');
+  lacks(html, RAW, '&lt;raw&gt;');
+});
+
+await check('catalog says which lane was not read and what the others offer', async () => {
+  for (const [subscription, api, wanted] of [
+    [-1, 0, ['有的型号没读到', '没读到', '一共 6 个，能聊天的 0 个']],
+    [2, -1, ['有的型号没读到', '一共 3 个，能聊天的 2 个', '没读到']],
+    [0, 4, ['一共 3 个，能聊天的 0 个', '一共 6 个，能聊天的 4 个']],
+  ]) {
+    const {app} = setup();
+    app.respond = () => ({subscription: [], api: [], confirmed: {subscription, api}, catalogued: {subscription: 3, api: 6}});
+    await act(app, 'catalog');
+    has(shown(model, app), ...wanted);
+  }
+});
+
+await check('duplicate model save blocked while first POST is pending', async () => {
+  const {app, calls, apply} = setup();
+  let release;
+  app.respond = (route, body) => route === 'controls'
+    ? new Promise(resolve => { release = () => resolve(apply(route, body)); })
+    : apply(route, body);
+  const first = act(app, 'route', element('api'));
+  await turn();
+  assert(app.note('controls.route').busy);
+  await act(app, 'route', element('api'));
+  const pending = calls.length;
+  release();
+  await first;
+  assert.equal(pending, 1);
+  assert.deepEqual(calls, [controlsWrite({route: 'api'}, VERSION, {}), stateRead]);
+});
+
+await check('immediate switches save only changed keys in order without confirmation', async () => {
+  const {app, calls, asked} = setup();
+  const targets = {background: false, recipes: false, casual: false, stickers: 'quiet', collect: false, review: false,
+    moderateMute: false, moderateRecall: false, moderateRelease: false, lookup: 'off'};
+  Object.assign(app.S.controls, {background: true, recipes: true, casual: true, stickers: 'lively', collect: true,
+    review: true, moderateMute: true, moderateRecall: true, moderateRelease: true, lookup: 'adaptive'});
+  const jobs = Object.entries(targets).map(([key, value]) => app.save('controls.' + key, value));
+  assert.deepEqual(await Promise.all(jobs), jobs.map(() => true));
+  assert.deepEqual(calls, Object.entries(targets).map(([key, value], i) => controlsWrite({[key]: value}, VERSION + i)));
+  assert.deepEqual(asked, []);
+  for (const [key, value] of Object.entries(targets)) assert.equal(app.S.controls[key], value);
+  await app.save('controls.lookup', 'local');
+  assert.equal(app.S.controls.lookup, 'local');
+  assert.deepEqual(calls.slice(-1), [controlsWrite({lookup: 'local'}, VERSION + jobs.length)]);
+});
+
+await check('stale control versions reread before saving, then use the current version for the next write', async () => {
+  const {app, calls, apply, stored} = setup({background: true, recipes: true});
+  let first = true;
+  app.respond = (route, body) => {
+    if (route === 'controls' && first) {
+      first = false;
+      stored().controlVersion += 4;
+      throw Error('设置已被更新，请刷新后再改。');
+    }
+    return apply(route, body);
+  };
+  assert.deepEqual(await Promise.all([app.save('controls.background', false), app.save('controls.recipes', false)]), [true, true]);
+  assert.deepEqual(calls, [controlsWrite({background: false}), stateRead,
+    controlsWrite({background: false}, VERSION + 4), controlsWrite({recipes: false}, VERSION + 5)]);
+  assert.equal(app.S.controlVersion, VERSION + 6);
+  assert.equal(app.S.controls.background, false);
+  assert.equal(app.S.controls.recipes, false);
+});
+
+await check('lookup scope names the private and group privacy boundaries', () => {
+  const {app} = setup({lookup: 'adaptive'});
+  const html = String(grants(app));
+  has(html, '两个人都在的群', '只翻这个群', '不带原话', '别人的私聊她不会翻');
+});
+
+await check('retry asks before sending the failed turn to a paid provider', async () => {
+  const {app, calls, asked} = setup();
+  app.answer = false;
+  await act(app, 'retry', {checked: true});
+  assert.deepEqual(calls, []);
+  has(asked[0].text, 'alpha.example.test', '按用量收费');
+  app.answer = true;
+  await act(app, 'retry', {checked: true});
+  await turn();
+  assert.deepEqual(calls, [controlsWrite({retry: true})]);
+});
+
+await check('the subscription retry interval saves at once and offers only the listed times', async () => {
+  const {app, calls} = setup({cooldown: 600});
+  has(shown(model, app), 'data-save="controls.cooldown"', '出错后多久再试订阅', '30 分钟');
+  await app.save('controls.cooldown', 1800);
+  assert.deepEqual(calls, [controlsWrite({cooldown: 1800})]);
+});
+
+await check('immediate refusal keeps attempted value retryable and hides raw errors', async () => {
+  const {app, calls, apply} = setup({background: true});
+  const diagnostic = '工作台保存失败：' + RAW;
+  app.respond = () => { throw new ApiError(words(diagnostic, 409), 409); };
+  assert.equal(await app.save('controls.background', false), false);
+  assert.equal(app.S.controls.background, true);
+  assert.equal(app.note('controls.background').tried, false);
+  const html = shown(memory, app);
+  app.respond = apply;
+  await app.save('controls.background', false);
+  assert.deepEqual(calls, [controlsWrite({background: false}), controlsWrite({background: false})]);
+  lacks(html, RAW, '&lt;raw&gt;', 'fixture upstream detail');
+});
+
+await check('missing controls do not draw writable settings', () => {
+  const {app, calls} = setup({}, {controls: undefined});
+  const html = shown(model, app);
+  lacks(html, 'data-change="route"', 'data-submit="official-save"');
+  assert.deepEqual(calls, []);
+});
+
+await check('OAuth accepts only the OpenAI authorization origin and path', async () => {
+  const {app, calls} = setup(), visits = [];
+  const original = globalThis.location;
+  globalThis.location = {assign: value => visits.push(value)};
+  const good = 'https://auth.openai.com/api/accounts/authorize?client_id=fixture&state=fixture';
+  try {
+    for (const url of ['https://example.test/api/accounts/authorize', 'http://auth.openai.com/api/accounts/authorize',
+      'https://auth.openai.com:8443/api/accounts/authorize', 'https://auth.openai.com.evil.test/api/accounts/authorize',
+      'https://auth.openai.com/api/accounts/authorize/extra', 'https://auth.openai.com/api/accounts/authorizes', RAW]) {
+      app.respond = () => ({url});
+      await act(app, 'authorize');
+      assert.deepEqual(visits, []);
+      assert(app.note('authorize').error);
+      lacks(shown(model, app), url, RAW, '&lt;raw&gt;');
+    }
+    app.respond = () => ({url: good});
+    await act(app, 'authorize');
+    assert.deepEqual(visits, [good]);
+    assert.deepEqual(calls, Array.from({length: 8}, () => ['authorize', {}]));
+  } finally {
+    if (original === undefined) delete globalThis.location;
+    else globalThis.location = original;
+  }
+});
+
+await check('profile list and editor explain saved endpoints without credential echo', () => {
+  const {app, calls} = setup();
+  Object.assign(app.S.apiProfiles[0], {key: sampleKey(), slot: 'fixture-storage-slot'});
+  const html = shown(model, app);
+  has(html, 'OpenAI 官方', 'Claude 官方', '示例甲', '&lt;示例乙&gt;', '密钥失效了', '加一个别家的连接');
+  lacks(html, sampleKey(), 'fixture-storage-slot', '<示例乙>');
+  openProfile(app, P1);
+  has(sheet(app), 'https://alpha.example.test/v1/chat/completions', '会发给 alpha.example.test', '正在用它或拿它当备用',
+    '已保存，留空就不改', 'type="password"', 'name="ack"', '看看有哪些型号');
+  lacks(sheet(app), sampleKey(), 'fixture-storage-slot');
+  assert.doesNotMatch(sheet(app).match(/<input[^>]*name="key"[^>]*>/)?.[0] || '', /\bvalue=/);
+  openProfile(app, P2);
+  has(sheet(app), '&lt;示例乙&gt;', 'https://relay.example.test/v1/messages', 'Claude 的接口');
+  lacks(sheet(app), '<示例乙>', 'name="ack"');
+  assert.deepEqual(calls, []);
+});
+
+await check('profile editor refuses writes while provider state is missing', async () => {
+  const {app, calls} = setup({}, {providers: undefined});
+  const html = shown(model, app);
+  has(html, '看不到密钥状态');
+  lacks(html, '加一个别家的连接');
+  assert.deepEqual(calls, []);
+});
+
+await check('profile addition validates all fields and saves without selecting', async () => {
+  const {app, calls, asked} = setup({route: 'subscription', apiProfile: ''});
+  const form = profileForm();
+  const save = () => act(app, 'profile-save', form);
+  openProfile(app);
+  has(sheet(app), '加一个别家的连接', '保存只是记下来');
+  await save();
+  has(sheet(app), '起个名字');
+  edit(app, 'name', '新连接');
+  await save();
+  has(sheet(app), '要用 https 开头的地址');
+  edit(app, 'base', 'https://New.Example.test/v1/chat/completions/');
+  await save();
+  has(sheet(app), '新连接要填自己的密钥');
+  form.elements.key.value = sampleKey();
+  edit(app, 'key', form.elements.key.value);
+  await save();
+  has(sheet(app), '照服务商写的型号填');
+  edit(app, 'model', 'vendor/new-1');
+  has(sheet(app), 'https://new.example.test/v1/chat/completions');
+  lacks(sheet(app), sampleKey());
+  assert.deepEqual(calls, []);
+  await save();
+  assert.deepEqual(calls, [profileWrite('save', {profile: {id: '', name: '新连接', model: 'vendor/new-1',
+    base: 'https://new.example.test/v1', format: 'openai', style: 'chat', key: sampleKey()}}), stateRead]);
+  assert.deepEqual(asked, []);
+  assert.equal(form.elements.key.value, '');
+  assert.equal(app.sheet, null);
+  assert.equal(app.S.controls.apiProfile, '');
+  assert.equal(app.S.controls.route, 'subscription');
+  assert.equal(app.S.apiProfiles.length, rows.length + 1);
+  lacks(shown(model, app), sampleKey());
+});
+
+await check('profile editor requires new credentials when changing endpoint or format', async () => {
+  for (const [field, value] of [['base', 'https://other.example.test/v1'], ['format', 'anthropic:messages']]) {
+    const {app, calls} = setup();
+    openProfile(app, P1);
+    edit(app, field, value);
+    edit(app, 'ack', true);
+    await act(app, 'profile-save', profileForm());
+    assert.deepEqual(calls, []);
+    has(sheet(app), '重新填一次密钥');
+    lacks(sheet(app), '已保存，留空就不改');
+  }
+  assert.equal(canonicalBase('https://New.Example.test/v1/chat/completions/'), 'https://new.example.test/v1');
+  assert.equal(canonicalBase('http://localhost:19090/v1/responses'), 'http://127.0.0.1:19090/v1');
+  for (const base of ['http://example.test/v1', 'https://example.test/v1?foo=bar', 'https://example.test/v1#part',
+    'https://user@example.test/v1', 'http://127.0.0.1:18765/v1']) assert.equal(canonicalBase(base), '');
+});
+
+await check('inactive profile edit opens with a blank key and cannot move the saved address without a new key', async () => {
+  const {app, calls} = setup();
+  openProfile(app, P2);
+  has(sheet(app), rows[1].base, rows[1].model, '已保存，留空就不改');
+  assert.doesNotMatch(sheet(app).match(/<input[^>]*name="key"[^>]*>/)?.[0] || '', /\bvalue=/);
+  edit(app, 'base', 'https://moved.example.test/v1');
+  await act(app, 'profile-save', profileForm());
+  has(sheet(app), '重新填一次密钥');
+  assert.deepEqual(calls, []);
+  assert.equal(app.S.controls.apiProfile, P1);
+  app.close();
+  openProfile(app, P2);
+  has(sheet(app), rows[1].base, rows[1].model);
+});
+
+await check('editing active profile clears the acknowledgment on every edit', async () => {
+  const {app, calls} = setup();
+  openProfile(app, P1);
+  edit(app, 'model', 'vendor/model-9');
+  await act(app, 'profile-save', profileForm());
+  has(sheet(app), '先核对地址，再打勾');
+  assert.deepEqual(calls, []);
+  for (const [field, value] of [['name', '示例甲'], ['base', rows[0].base], ['model', 'vendor/model-8'], ['format', 'openai:chat'], ['key', sampleKey()]]) {
+    edit(app, 'ack', true);
+    edit(app, field, value);
+    assert.equal(app.ui.draft.ack, false);
+  }
+  edit(app, 'ack', true);
+  await act(app, 'profile-save', profileForm());
+  assert.deepEqual(calls, [profileWrite('save', {profile: {id: P1, name: '示例甲', model: 'vendor/model-8',
+    base: rows[0].base, format: 'openai', style: 'chat', key: ''}}), stateRead]);
+  assert.equal(app.S.controls.apiProfile, P1);
+  assert.equal(app.sheet, null);
+});
+
+await check('active profile refusal hides raw errors and preserves every entered field', async () => {
+  const {app, calls} = setup();
+  const form = profileForm(sampleKey());
+  openProfile(app, P1);
+  edit(app, 'name', '编辑中的连接');
+  edit(app, 'base', 'https://moved.example.test/v1');
+  edit(app, 'format', 'openai:responses');
+  edit(app, 'model', 'vendor/model-8');
+  edit(app, 'key', form.elements.key.value);
+  edit(app, 'ack', true);
+  app.respond = () => { throw Error('上游拒绝 ' + sampleKey()); };
+  await act(app, 'profile-save', form);
+  has(sheet(app), '没有保存成功，请检查地址、型号和密钥', '编辑中的连接', 'https://moved.example.test/v1/responses', 'vendor/model-8');
+  lacks(sheet(app), sampleKey(), '上游拒绝');
+  assert.equal(form.elements.key.value, sampleKey());
+  assert.equal(app.ui.draft.format, 'openai:responses');
+  assert.equal(calls.length, 1);
+  assert.equal(app.S.controls.apiProfile, P1);
+});
+
+await check('a profile version conflict requires a new submit before sending another write', async () => {
+  const {app, calls, apply, stored} = setup();
+  openProfile(app, P1);
+  edit(app, 'model', 'vendor/edited');
+  edit(app, 'ack', true);
+  stored().controlVersion++;
+  app.respond = (route, body) => {
+    if (route === 'api-profile' && body.version !== stored().controlVersion) throw Error('设置已被更新，请刷新后再改。');
+    return apply(route, body);
+  };
+  await act(app, 'profile-save', profileForm());
+  const profile = {id: P1, name: rows[0].name, model: 'vendor/edited', base: rows[0].base, format: 'openai', style: 'chat', key: ''};
+  assert.deepEqual(calls.filter(([route]) => route === 'api-profile'), [profileWrite('save', {profile})]);
+  assert.equal(stored().apiProfiles[0].model, rows[0].model);
+  has(sheet(app), 'vendor/edited', '设置');
+});
+
+await check('profile version conflict explains the refusal and preserves the entered draft', async () => {
+  const {app, calls} = setup();
+  openProfile(app, P1);
+  edit(app, 'model', 'vendor/edited');
+  edit(app, 'ack', true);
+  app.respond = route => {
+    if (route === 'state') return {...app.S, controlVersion: VERSION + 1};
+    throw Error('设置已被更新，请刷新后再改。');
+  };
+  await act(app, 'profile-save', profileForm());
+  const profile = {id: P1, name: rows[0].name, model: 'vendor/edited', base: rows[0].base, format: 'openai', style: 'chat', key: ''};
+  assert.deepEqual(calls[0], profileWrite('save', {profile}));
+  has(sheet(app), 'vendor/edited');
+  assert.match(sheet(app), /设置刚在别处改过，已经重新读取，请再按一次|设置已被更新，请刷新后再改/);
+  assert.equal(app.S.apiProfiles.find(row => row.id === P1).model, rows[0].model);
+});
+
+await check('profile copy starts independently with an empty password and keeps the selected profile', async () => {
+  const {app, calls} = setup();
+  openProfile(app, P2);
+  await act(app, 'profile-copy');
+  has(sheet(app), '复制成新的连接', '&lt;示例乙&gt; 副本', rows[1].base, rows[1].model);
+  lacks(sheet(app), 'name="ack"', '已保存，留空就不改', sampleKey());
+  assert.doesNotMatch(sheet(app).match(/<input[^>]*name="key"[^>]*>/)?.[0] || '', /\bvalue=/);
+  await act(app, 'profile-save', profileForm());
+  assert.deepEqual(calls, []);
+  await act(app, 'profile-save', profileForm(sampleKey()));
+  assert.deepEqual(calls, [profileWrite('save', {profile: {id: '', name: rows[1].name + ' 副本',
+    model: rows[1].model, base: rows[1].base, format: rows[1].format, style: rows[1].style, key: sampleKey()}}), stateRead]);
+  assert.equal(app.S.controls.apiProfile, P1);
+  assert.equal(app.S.apiProfiles.length, rows.length + 1);
+});
+
+await check('profile switching and removal require separate confirmations', async () => {
+  const {app, calls, asked} = setup();
+  openProfile(app, P1);
+  await act(app, 'profile-remove');
+  has(sheet(app), '正选着它，先换到别的再删');
+  assert.deepEqual(calls, []);
+  assert.deepEqual(asked, []);
+  app.close();
+
+  app.answer = false;
+  await act(app, 'pay', element(P2));
+  assert.deepEqual(calls, []);
+  selected(shown(model, app), 'data-change="pay"', P1);
+  has(asked[0].text, 'relay.example.test');
+  app.answer = true;
+  await act(app, 'pay', element(P2));
+  assert.deepEqual(calls.splice(0), [controlsWrite({apiProfile: P2}, VERSION, {}), stateRead]);
+  selected(shown(model, app), 'data-change="pay"', P2);
+  assert.deepEqual(app.S.apiProfiles, rows);
+  await act(app, 'pay', element(P3));
+  assert.deepEqual(calls, []);
+  has(sheet(app), '密钥失效了，重新填一次再选用');
+
+  app.answer = false;
+  openProfile(app, P1);
+  await act(app, 'profile-remove');
+  assert.deepEqual(calls, []);
+  has(asked.at(-1).title, '删除', '示例甲');
+  app.answer = true;
+  await act(app, 'profile-remove');
+  await turn();
+  assert.deepEqual(calls, [profileWrite('remove', {id: P1}, VERSION + 1), stateRead]);
+  lacks(shown(model, app), rows[0].name);
+  assert.deepEqual(app.S.apiProfiles.map(row => row.id), [P2, P3]);
+  assert.equal(app.S.controls.apiProfile, P2);
+});
+
+await check('profile testing asks about cost, sends one request and never switches', async () => {
+  const {app, calls, asked} = setup();
+  const test = id => act(app, 'profile-test', element('', id));
+  app.answer = false;
+  await test(P2);
+  assert.deepEqual(calls, []);
+  has(asked[0].text, 'relay.example.test', '按用量收费', '不会发聊天内容', '不会换掉现在用的');
+  app.answer = true;
+  let release;
+  app.respond = () => new Promise(resolve => { release = resolve; });
+  const first = test(P2);
+  await turn();
+  has(shown(model, app), '正在等它回话');
+  assert(app.note('test').busy);
+  await test(P2);
+  const pending = calls.length;
+  release({ok: true, latency: 230.4, reply: '<示例回复>'});
+  await first;
+  assert.equal(pending, 1);
+  assert.deepEqual(calls, [['profile-test', {id: P2, version: VERSION}]]);
+  has(shown(model, app), '能用', '&lt;示例回复&gt;', '0.2 秒');
+  lacks(shown(model, app), '<示例回复>');
+  assert.equal(app.S.controls.apiProfile, P1);
+  assert(!app.note('test').busy);
+
+  app.respond = () => ({ok: false, message: '密钥无效或没有权限（HTTP 401），请编辑这套配置。'});
+  await test(P2);
+  has(shown(model, app), '没有通过：密钥无效', 'HTTP 401');
+  app.respond = () => { throw Error('本机模型服务没有响应，请先在连接页检查连接。'); };
+  await test(P2);
+  has(shown(model, app), '没有试成：本机模型服务没有响应');
+  app.respond = () => { throw Error(RAW); };
+  await test(P2);
+  has(shown(model, app), '没有试成：没有收到回应');
+  lacks(shown(model, app), 'fixture upstream detail');
+  const before = calls.length;
+  await test(P3);
+  assert.equal(calls.length, before);
+  has(shown(model, app), '密钥失效了，点「设置」重新填一次');
+});
+
+await check('official provider setup validates, clears keys and records exact provider changes', async () => {
+  const {app, calls, apply} = setup({apiProfile: '', apiProvider: 'openai', route: 'api', apiStyle: 'chat'});
+  app.respond = (route, body) => route === 'model-options'
+    ? {subscription: ['gpt-fixture'], api: ['gpt-5-mini'], anthropic: ['claude-fixture']}
+    : apply(route, body);
+  await act(app, 'pay', element('anthropic'));
+  const form = profileForm();
+  edit(app, 'model', 'claude-fixture');
+  await act(app, 'official-save', form);
+  assert.deepEqual(calls, []);
+  has(sheet(app), '先粘贴密钥');
+  form.elements.key.value = officialKey('openai');
+  await act(app, 'official-save', form);
+  assert.deepEqual(calls, []);
+  has(sheet(app), '格式不对');
+  form.elements.key.value = officialKey('anthropic');
+  edit(app, 'key', form.elements.key.value);
+  lacks(sheet(app), form.elements.key.value);
+  await act(app, 'official-save', form);
+  await turn();
+  assert.deepEqual(calls.splice(0), [
+    controlsWrite({claudeModel: 'claude-fixture', apiProvider: 'anthropic'}, VERSION, {anthropic: officialKey('anthropic')}),
+    stateRead, ['model-options', {}],
+  ]);
+  assert.equal(form.elements.key.value, '');
+  assert.equal(app.sheet, null);
+  assert.equal(app.S.controls.route, 'api');
+  assert.equal(app.S.controls.apiProvider, 'anthropic');
+  lacks(shown(model, app), officialKey('anthropic'));
+
+  act(app, 'official', element('', 'openai'));
+  edit(app, 'style', 'responses');
+  edit(app, 'model', 'gpt-5-mini');
+  form.elements.key.value = officialKey('openai');
+  await act(app, 'official-save', form);
+  await turn();
+  assert.deepEqual(calls.splice(0), [
+    controlsWrite({apiModel: 'gpt-5-mini', apiStyle: 'responses'}, VERSION + 1, {openai: officialKey('openai')}),
+    stateRead, ['model-options', {}],
+  ]);
+  assert.equal(form.elements.key.value, '');
+  assert.equal(app.S.controls.apiProvider, 'anthropic');
+  await act(app, 'pay', element('openai'));
+  await act(app, 'route', element('auto'));
+  await act(app, 'pay', element('anthropic'));
+  assert.deepEqual(calls, [
+    controlsWrite({apiProvider: 'openai', apiProfile: ''}, VERSION + 2, {}), stateRead,
+    controlsWrite({route: 'auto'}, VERSION + 3, {}), stateRead,
+    controlsWrite({apiProvider: 'anthropic', apiProfile: ''}, VERSION + 4, {}), stateRead,
+  ]);
+  assert.deepEqual(app.S.providers, {openai: true, anthropic: true});
+  assert.equal(app.S.controls.apiProvider, 'anthropic');
+  assert.equal(app.S.controls.route, 'auto');
+  lacks(shown(model, app), officialKey('openai'), officialKey('anthropic'));
+});
+
+await check('the official sheet says who receives the chat and that saving counts at once', async () => {
+  // The sheet is the question: it names the recipient and has its own cancel.
+  const {app, calls} = setup({apiProfile: '', apiProvider: 'openai', apiStyle: 'chat', route: 'auto'});
+  act(app, 'official', element('', 'openai'));
+  has(sheet(app), '保存后马上生效', 'api.openai.com', '按用量收费', 'data-do="sheet-no"');
+  edit(app, 'model', 'gpt-fixture-replacement');
+  edit(app, 'style', 'responses');
+  assert.deepEqual(calls, []);
+  lacks(sheet(app), officialKey('openai'));
+});
+
+await check('advanced reply limit has an exact route and usage limits confirm before silencing', async () => {
+  const {app, calls, asked, apply} = setup();
+  app.ws = clone(responses['ws-state']);
+  app.respond = (route, body) => route === 'ws-limits' ? {limits: app.ws.limits} : apply(route, body);
+  const original = globalThis.location;
+  globalThis.location = {origin: 'http://127.0.0.1:19090'};
+  try { has(advanced(app), '一句最多多长', '群友模式'); }
+  finally {
+    if (original === undefined) delete globalThis.location;
+    else globalThis.location = original;
+  }
+  await advancedActions.limit(app, {value: '280', closest: () => ({dataset: {key: 'limits.reply_chars'}})});
+  await turn();
+  assert.deepEqual(calls.splice(0), [['ws-limits', {patch: {reply_chars: 280}, open: []}]]);
+  app.answer = false;
+  await usage.actions.daily(app, element('0'));
+  assert.deepEqual(calls, []);
+  has(asked[0].text, '群里和私聊她都不说话');
+  app.answer = true;
+  await usage.actions.daily(app, element('0'));
+  await turn();
+  assert.deepEqual(calls, [['settings', {room: ROOM, patch: {daily: 0}}], stateRead]);
+});
+
+const passed = total - failures.length;
+console.log('Controls ' + passed + '/' + total + ' passed' + (failures.length ? ' | FAILED: ' + failures.join(', ') : '.'));
+process.exit(failures.length ? 1 : 0);

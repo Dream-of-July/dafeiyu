@@ -1,0 +1,244 @@
+// Named compatible endpoints. The browser never passes an address or key with a chat request.
+import http from 'node:http';
+import https from 'node:https';
+import {lookup} from 'node:dns';
+import {isIP,BlockList} from 'node:net';
+import {createHash} from 'node:crypto';
+
+function check(ok){if(!ok)throw Error('invalid profile')}
+const id=s=>typeof s==='string'&&/^[a-f0-9]{32}$/.test(s);
+export const customModel=s=>typeof s==='string'&&/^[a-zA-Z0-9_@][a-zA-Z0-9_.@:+/-]{0,159}$/.test(s)&&
+  !/\/\/|\.\.|(?:^|[/: .-])sk-[a-z0-9_-]{8,}/i.test(s);
+const denied=new BlockList();
+for(const [address,n] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],
+  ['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.88.99.0',24],['192.168.0.0',16],
+  ['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',3]])denied.addSubnet(address,n);
+const publicIP=ip=>isIP(ip)===4?!denied.check(ip):isIP(ip)===6&&/^[23]/i.test(ip)&&
+  !/^(?:2001:(?:0*:|db8:|0{0,3}[0-9a-f]{1,2}:)|2002:|3fff:)/i.test(ip);
+function resolvePublic(host,options,callback){
+  // Pass the checked address directly to the TLS socket; preserve the original name for SNI.
+  lookup(host,{all:true,verbatim:true},(err,answers)=>{
+    if(err||!answers?.length||!answers.every(x=>publicIP(x.address)))return callback(Error('address'));
+    answers.sort((a,b)=>a.family-b.family);
+    return options.all?callback(null,answers):callback(null,answers[0].address,answers[0].family)
+  })
+}
+function target(base){
+  check(typeof base==='string'&&base.length<=512&&/^[\x21-\x7e]+$/.test(base));
+  const u=new URL(base);
+  check(!u.username&&!u.password&&!u.search&&!u.hash&&u.href===base&&/^(?:\/[a-zA-Z0-9_.:@+~-]+)+$/.test(u.pathname));
+  if(['127.0.0.1','[::1]'].includes(u.hostname)){
+    check(['http:','https:'].includes(u.protocol)&&Number(u.port)>0&&!['18765','18766','18767'].includes(u.port))
+  }else{
+    check(u.protocol==='https:'&&(isIP(u.hostname)?publicIP(u.hostname):
+      /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(u.hostname)&&
+      !/\.(?:local|localhost|internal)$/.test(u.hostname)))
+  }
+  return u
+}
+export function profile(c,selection=c.apiProfile){
+  if(selection===undefined||selection==='')return null;
+  check(id(selection)&&Array.isArray(c.apiProfiles)&&c.apiProfiles.length<=64);
+  const matches=c.apiProfiles.filter(x=>x?.id===selection);
+  check(matches.length===1);
+  const p=matches[0];
+  check(id(p.slot)&&customModel(p.model)&&
+    (p.format==='openai'&&['chat','responses'].includes(p.style)||p.format==='anthropic'&&p.style==='messages'));
+  target(p.base);
+  return p
+}
+export function keyFor(p,read){
+  try{
+    check(id(p.slot));
+    const bound=JSON.parse(read('profile-'+p.slot+'.secret'));
+    check(bound.id===p.id&&bound.format===p.format&&bound.base===p.base&&typeof bound.key==='string'&&/^[\x21-\x7e]{1,4096}$/.test(bound.key));
+    check(![p.model,p.base,p.name].some(x=>x===bound.key||bound.key.length>=8&&String(x).includes(bound.key)));
+    return bound.key
+  }catch{return ''}
+}
+function send(p,path,key,body,signal){
+  const u=target(p.base);
+  check(key);
+  const headers={'Content-Type':'application/json','Accept-Encoding':'identity',Accept:'application/json',
+    ...(p.format==='anthropic'?{'x-api-key':key,'anthropic-version':'2023-06-01'}:{Authorization:'Bearer '+key})};
+  const payload=body?Buffer.from(JSON.stringify(body)):null;
+  if(payload)headers['Content-Length']=payload.length;
+  return new Promise((resolve,reject)=>{
+    const transport=u.protocol==='https:'?https:http;
+    const request=transport.request(p.base+path,{method:payload?'POST':'GET',headers,agent:false,lookup:resolvePublic,signal},async res=>{
+      try{
+        const status=res.statusCode;
+        if(status!==200){
+          // Keep a short error body only to recognise an unsupported response_format; never forwarded.
+          let detail='';
+          const timer=setTimeout(()=>res.destroy(),2000);
+          try{
+            for await(const piece of res){
+              detail+=piece.toString('utf8');
+              if(detail.length>=4096)break
+            }
+          }catch{}
+          clearTimeout(timer);
+          res.destroy();
+          if(key.length>=8&&detail.includes(key))detail='';
+          resolve({ok:false,status:status>=400&&status<=599&&status!==424?status:502,detail:detail.slice(0,4096)});
+          return
+        }
+        let size=0;
+        const parts=[];
+        for await(const piece of res){
+          size+=piece.length;
+          check(size<=2097152);
+          parts.push(piece)
+        }
+        check(res.complete);
+        const bytes=Buffer.concat(parts);
+        check(!bytes.includes(key)||key.length<8);
+        resolve({ok:true,status,body:[bytes],json:()=>JSON.parse(bytes.toString('utf8'))})
+      }catch{res.destroy();reject(Error('bad response'))}
+    });
+    request.on('error',()=>reject(Error('provider unavailable')));
+    request.end(payload)
+  })
+}
+// Profiles whose upstream rejected response_format; remembered for the process lifetime.
+const noFormat=new Set();
+const hasFormat=b=>Boolean(b?.response_format||b?.text?.format);
+function stripFormat(b){
+  const o={...b};
+  delete o.response_format;
+  if(o.text?.format){
+    const t={...o.text};
+    delete t.format;
+    if(Object.keys(t).length)o.text=t;else delete o.text
+  }
+  return o
+}
+const formatComplaint=/response_format|json_object|json_schema|json[ _-]?mode|text\.format|json.{0,40}(?:support|available|enabled)|(?:support|available).{0,40}json/i;
+export async function generate(p,key,body,signal){
+  const path={chat:'/chat/completions',responses:'/responses',messages:'/messages'}[p.style];
+  check(path);
+  if(!hasFormat(body))return send(p,path,key,body,signal);
+  if(noFormat.has(p.id))return send(p,path,key,stripFormat(body),signal);
+  const first=await send(p,path,key,body,signal);
+  if(!first.ok&&first.status===400&&formatComplaint.test(first.detail||'')){
+    noFormat.add(p.id);
+    return send(p,path,key,stripFormat(body),signal)
+  }
+  return first
+}
+export const formatDropped=ident=>noFormat.has(ident);
+export async function catalog(c,ident,receipt,read){
+  const p=profile(c,ident);
+  check(createHash('sha256').update(p.slot).digest('hex').slice(0,24)===receipt);
+  const key=keyFor(p,read);
+  const response=await send(p,'/models',key,null,AbortSignal.timeout(7900));
+  check(response.ok);
+  const raw=response.json();
+  const list=Array.isArray(raw)?raw:raw?.data??raw?.models;
+  check(Array.isArray(list));
+  const names=new Set();
+  for(const row of list){
+    const name=typeof row==='string'?row:row?.id??row?.name;
+    if(customModel(name)&&!name.includes(key)&&!key.includes(name))names.add(name);
+    if(names.size>=250)break
+  }
+  return {models:[...names]}
+}
+export function chatReply(raw){
+  const choice=raw?.choices?.[0],usage={};
+  check(choice&&choice.message?.role!=='tool'&&typeof choice.message?.content==='string');
+  for(const k of ['prompt_tokens','completion_tokens','total_tokens']){
+    const n=raw.usage?.[k];
+    if(Number.isSafeInteger(n)&&n>=0&&n<=1e10)usage[k]=n
+  }
+  const done=choice.finish_reason==='stop'&&!choice.message.tool_calls?.length&&!choice.message.refusal;
+  const content=done?choice.message.content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1'):'';
+  return {choices:[{finish_reason:done?'stop':'length',message:{role:'assistant',content}}],usage}
+}
+
+function object(text){
+  try{
+    const v=JSON.parse(text);
+    return v&&typeof v==='object'&&!Array.isArray(v)
+  }catch{return false}
+}
+function balanced(text){
+  // First top-level {...} that parses as an object; string and escape aware.
+  for(let start=text.indexOf('{');start>=0;start=text.indexOf('{',start+1)){
+    let depth=0,quoted=false,escaped=false;
+    for(let i=start;i<text.length;i++){
+      const ch=text[i];
+      if(quoted){
+        if(escaped)escaped=false;
+        else if(ch==='\\')escaped=true;
+        else if(ch==='"')quoted=false;
+        continue
+      }
+      if(ch==='"')quoted=true;
+      else if(ch==='{')depth++;
+      else if(ch==='}'&&--depth===0){
+        const piece=text.slice(start,i+1);
+        if(object(piece))return piece;
+        break
+      }
+    }
+  }
+  return ''
+}
+// Third-party models often wrap the JSON in prose or fences. Recover it; if the task wants a chat
+// packet (luo/turns.py move schema) and nothing parses, treat the plain text as an answer.
+export function tolerant(content,wantMove=false){
+  if(typeof content!=='string')return content;
+  const text=content.replace(/<think>[\s\S]*?<\/think>/gi,'').trim();
+  if(object(text))return text;
+  for(const m of text.matchAll(/```[a-z]*\s*([\s\S]*?)\s*```/gi)){
+    const inner=m[1].trim();
+    if(object(inner))return inner;
+    const found=balanced(inner);
+    if(found)return found
+  }
+  const found=balanced(text);
+  if(found)return found;
+  if(wantMove&&text&&!/^[{[]/.test(text))return JSON.stringify({move:'answer',text});
+  return text
+}
+export const wantsMove=messages=>Array.isArray(messages)&&messages.some(m=>m?.role==='system'&&
+  typeof m.content==='string'&&/\bmove\b/.test(m.content));
+
+const PROBE='Reply with exactly this JSON and nothing else: {"ok":"pong"}';
+function probeBody(p){
+  if(p.style==='responses')return {model:p.model,input:[{role:'user',content:[{type:'input_text',text:PROBE}]}],
+    store:false,stream:false,max_output_tokens:16,text:{format:{type:'json_object'}}};
+  if(p.style==='messages')return {model:p.model,messages:[{role:'user',content:[{type:'text',text:PROBE}]}],max_tokens:16,stream:false};
+  return {model:p.model,messages:[{role:'user',content:PROBE}],max_tokens:16,stream:false,response_format:{type:'json_object'}}
+}
+function probeText(p,raw){
+  const parts=v=>Array.isArray(v)?v.map(x=>typeof x==='string'?x:x?.text).filter(x=>typeof x==='string').join(''):v;
+  let t;
+  if(p.style==='messages')t=parts(raw?.content);
+  else if(p.style==='responses')t=typeof raw?.output_text==='string'?raw.output_text:
+    parts((raw?.output||[]).flatMap(x=>Array.isArray(x?.content)?x.content:[]));
+  else t=parts(raw?.choices?.[0]?.message?.content);
+  return typeof t==='string'?t.replace(/<think>[\s\S]*?<\/think>/gi,'').trim():''
+}
+const categoryOf=status=>status===401||status===403?'auth':status===402?'billing':status===404?'notfound':
+  status===408||status===504?'timeout':status===429?'ratelimit':status===400||status===422?'badrequest':
+  status>=500?'server':'http';
+// One tiny real request through generate() for a saved profile; never touches the active selection.
+export async function probe(c,ident,receipt,read){
+  const p=profile(c,ident);
+  check(p&&createHash('sha256').update(p.slot).digest('hex').slice(0,24)===receipt);
+  const key=keyFor(p,read);
+  if(!key)return {ok:false,category:'key',latency:0};
+  const signal=AbortSignal.timeout(20000),start=Date.now();
+  let result;
+  try{result=await generate(p,key,probeBody(p),signal)}
+  catch{return {ok:false,category:signal.aborted?'timeout':'network',latency:Date.now()-start}}
+  const latency=Date.now()-start;
+  if(!result.ok)return {ok:false,status:result.status,category:categoryOf(result.status),latency};
+  let reply='';
+  try{reply=probeText(p,result.json())}catch{}
+  if(!reply||reply.includes(key))return {ok:false,status:200,category:'format',latency};
+  return {ok:true,status:200,latency,reply:reply.slice(0,80),format:formatDropped(p.id)?'plain':'json'}
+}

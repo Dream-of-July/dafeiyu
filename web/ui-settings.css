@@ -1,0 +1,95 @@
+/* 用量 模型 维护. The first card of each page says how things are, in one sentence. */
+.lead.card { margin-top: 8px; padding: 22px 24px 22px; }
+.lead h2 { font-size: 24px; line-height: 32px; font-weight: 700; letter-spacing: -.01em; }
+.lead p { margin-top: 3px; color: var(--label2); }
+.lead.bad h2 { color: var(--red-text); } .lead.warn h2 { color: var(--orange-text); }
+.lead-top { display: flex; align-items: center; gap: 20px; } .lead-top > div:first-child { flex: 1; min-width: 0; }
+.lead-act { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none; }
+
+/* 用量: one calm meter, with a mark where she goes quiet. */
+.lead .meter { position: relative; height: 14px; margin-top: 20px; border-radius: 7px; background: var(--fill); box-shadow: inset 0 1px 2px rgb(8 20 56/.12); }
+.lead .meter i { display: block; height: 100%; min-width: 14px; border-radius: 7px; background: linear-gradient(90deg, var(--accent), var(--accent-hi)); box-shadow: inset 0 1px 0 rgb(255 255 255/.45); transition: width .7s var(--smooth); }
+.warn .meter i { background: linear-gradient(90deg, #e87d1c, #ffb05a); } .bad .meter i { background: linear-gradient(90deg, #d8323f, #ff7a80); }
+.lead .meter b { position: absolute; top: -4px; bottom: -4px; width: 2px; border-radius: 1px; background: var(--label2); }
+.lead .meter-note { display: flex; flex-wrap: wrap; gap: 0 20px; margin-top: 10px; font-size: 12.5px; line-height: 19px; color: var(--label2); }
+.lead .meter-note .mark { margin-left: auto; }
+
+/* Two weeks in one hue, three tones: talking darkest, the rest lightest. Checked for contrast on both panes. */
+.chart { --chat: light-dark(#1f55c6, #a9caff); --notes: light-dark(#5a89ee, #5f97fb); --other: light-dark(#8caeef, #3a69c4); }
+.chart .card { padding: 18px 20px 14px; }
+.chart .chat > i, .chart i.chat { background: var(--chat); } .chart .notes > i, .chart i.notes { background: var(--notes); } .chart .other > i, .chart i.other { background: var(--other); }
+.chart .read { display: flex; align-items: flex-end; gap: 12px 24px; flex-wrap: wrap; min-height: 46px; }
+.chart .read > div { display: grid; grid-template-columns: auto auto; align-items: baseline; column-gap: 10px; }
+.chart .read > div b { grid-column: 1 / -1; font-size: 12.5px; font-weight: 500; line-height: 18px; color: var(--label2); }
+.chart .read strong { font-size: 22px; line-height: 28px; } .chart .read small { color: var(--label2); font-size: 12.5px; }
+.chart .read ul { display: flex; flex-wrap: wrap; gap: 2px 18px; margin-left: auto; font-size: 12.5px; color: var(--label2); }
+.chart .read li { display: flex; align-items: center; gap: 6px; } .chart .read li i { width: 9px; height: 9px; border-radius: 3px; } .chart .read li b { color: var(--label); font-weight: 600; }
+.chart .plot { position: relative; height: 196px; margin: 22px 0 24px; border-bottom: 1px solid var(--label3); }
+.chart .plot .grid { position: absolute; left: 0; right: 0; border-top: 1px solid var(--line); font-style: normal; }
+.chart .plot .grid span { position: absolute; left: 0; bottom: 2px; font-size: 11px; line-height: 14px; color: var(--label2); }
+.chart .plot .grid.cap { border-top: 1.5px dashed var(--label3); } .chart .plot .grid.cap span { left: auto; right: 0; }
+.chart .days { position: absolute; inset: 0 0 0 46px; display: flex; }
+.chart .day { position: relative; flex: 1; display: flex; justify-content: center; height: 100%; }
+.chart .day input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; }
+.chart .day .stack { position: relative; display: flex; flex-direction: column-reverse; gap: 2px; width: min(24px, 100% - 6px); height: 100%; transition: opacity .2s; pointer-events: none; }
+.chart .day .stack i { display: block; min-height: 2px; } .chart .day .stack i:last-child { border-radius: 4px 4px 0 0; }
+.chart .days:has(input:focus-visible) .day:not([data-on]) .stack, .chart .days:hover .day:not([data-on]) .stack { opacity: .5; }
+.chart .day::before { content: ""; position: absolute; inset: -6px 1px 0; border-radius: 9px 9px 0 0; transition: background .15s; } .chart .day[data-on]::before { background: var(--fill); }
+.chart .day:has(input:focus-visible)::before { box-shadow: 0 0 0 2px var(--ring); }
+.chart .day em { position: absolute; top: calc(100% + 5px); font-size: 11px; line-height: 16px; font-style: normal; color: var(--label2); white-space: nowrap; pointer-events: none; } .chart .day em.now { font-weight: 700; color: var(--label); }
+.usage .ops { width: 100%; margin-top: 14px; border-collapse: collapse; } .usage .ops caption { text-align: left; font-weight: 600; padding-bottom: 4px; } .usage .ops td { padding: 4px 10px 4px 0; border-top: 1px solid var(--line); } .usage .ops td:last-child { padding-right: 0; text-align: right; }
+
+/* 模型: the two lines side by side. The lit one is answering now, the link between them shows whether one may take over. */
+.lead .lines { display: grid; grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr); align-items: center; margin-top: 20px; }
+.lead .stop { display: grid; gap: 1px; min-width: 0; padding: 13px 18px 14px; border-radius: 20px; background: var(--fill); }
+.lead .stop small, .lead .stop span { font-size: 12.5px; line-height: 18px; color: var(--label2); } .lead .stop b { font-size: 15px; font-weight: 650; }
+.lead .stop.on { color: #fff; background: linear-gradient(168deg, var(--accent-hi), var(--accent) 70%); box-shadow: inset 0 1px 0 rgb(255 255 255/.5), inset 0 0 0 .5px rgb(255 255 255/.24), 0 8px 24px color-mix(in srgb, var(--accent) 32%, transparent); }
+.lead .stop.on small, .lead .stop.on span { color: rgb(255 255 255/.88); }
+.lead .stop.off { background: none; box-shadow: inset 0 0 0 1px var(--line); } .lead .stop.off b { color: var(--label2); }
+.lead .join { height: 0; margin: 0 8px; border-top: 2px dotted var(--label3); } .lead .join.live { border-top: 2px solid var(--accent-hi); }
+.model .row .acts { gap: 16px; } .model .row > .radio { align-self: flex-start; margin-top: 2px; }
+.model .aside { margin: 10px 18px 0; font-size: 12.5px; color: var(--label2); } .model .aside .text { padding: 0 0 0 6px; }
+.model .row .main small.ok-text { color: var(--green-text); } .model .row .main small.bad-text { color: var(--red-text); }
+.model .names { display: grid; gap: 8px; max-height: 300px; overflow: auto; } .model .names li { display: flex; justify-content: space-between; gap: 14px; } .model .names small { flex: none; color: var(--label2); } .model .names span { overflow-wrap: anywhere; min-width: 0; }
+.pick.wide { width: 100%; height: 38px; border-radius: 19px; } #sheet .field small { display: block; margin: 5px 4px 0; font-size: 12.5px; color: var(--label2); } #sheet .field small.bad-text { color: var(--red-text); }
+#sheet .under { margin: 6px 4px 0; font-size: 12.5px; } #sheet .under .text:disabled { color: var(--label2); font-weight: 400; } .foot .left { display: flex; gap: 16px; margin-right: auto; }
+#sheet .ack { display: flex; align-items: center; gap: 12px; margin-top: 18px; padding: 12px 15px; border-radius: 18px; background: var(--fill); font-weight: 500; } #sheet .ack small { display: block; }
+#sheet .refused { margin: 18px 4px -10px; color: var(--red-text); }
+#sheet .fold { margin-top: 8px; } #sheet .fold > div { overflow-wrap: anywhere; }
+
+.value.bad-text { color: var(--red-text); }
+
+/* 手机: the code to scan, on white in every appearance because cameras need it. */
+.phone .pairing { display: flex; align-items: center; gap: 26px; padding: 20px 22px; }
+.phone .qr { flex: none; width: 196px; height: 196px; border-radius: 20px; }
+.phone .pairing > div { flex: 1; min-width: 0; } .phone .pairing ol { display: grid; gap: 4px; list-style: decimal; padding-left: 20px; } .phone .pairing p { margin-top: 12px; } .phone .pairing .text { padding: 0 0 0 6px; }
+.phone .digits { display: block; margin-top: 4px; font-size: 30px; line-height: 38px; font-weight: 700; letter-spacing: .06em; }
+.phone .copy { -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; } .phone .lead .copy { font-weight: 600; color: var(--label); }
+.phone .tap { display: flex; align-items: center; min-height: 44px; } .phone .joined b { display: flex; align-items: center; gap: 6px; } .phone .joined .ic { color: var(--green-text); } .phone .again { margin-top: 16px; } .phone .quiet { text-align: left; font-size: 12.5px; line-height: 19px; }
+@media (max-width: 799px) { .phone .pairing { flex-direction: column; } .phone .qr { width: min(260px, 100%); height: auto; } }
+
+/* 维护: how far an update has come. */
+.lead .track { position: relative; display: grid; grid-template-columns: 1fr 2fr 2fr 1fr; margin-top: 24px; font-size: 12.5px; color: var(--label2); }
+.lead .track li { position: relative; padding-top: 22px; text-align: center; } .lead .track li:first-child { text-align: left; } .lead .track li:last-child { text-align: right; }
+.lead .track li::before { content: ""; position: absolute; top: 6px; left: 0; right: 0; height: 4px; background: var(--fill); } .lead .track li:first-child::before { border-radius: 2px 0 0 2px; } .lead .track li:last-child::before { border-radius: 0 2px 2px 0; }
+.lead .track li.past::before { background: var(--accent-hi); } .lead .track li.here::before { background: linear-gradient(90deg, var(--accent-hi) calc(50% + 50% * var(--part)), var(--fill) 0); } .lead .track li.here:first-child::before { background: var(--fill); }
+.lead .track i { position: absolute; z-index: 1; top: 0; left: 50%; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; background: light-dark(#fff, #33405f); box-shadow: inset 0 0 0 2px var(--label3); } .lead .track li:first-child i { left: 8px; } .lead .track li:last-child i { left: auto; right: 0; }
+.lead .track .past i { background: var(--accent-hi); box-shadow: inset 0 1px 0 rgb(255 255 255/.5); } .lead .track .here { color: var(--label); font-weight: 650; } .lead .track .here i { background: #fff; box-shadow: inset 0 0 0 4.5px var(--accent), 0 0 0 5px color-mix(in srgb, var(--accent) 20%, transparent); }
+.rare { margin-top: 30px; } .rare > summary { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 18px; list-style: none; font-size: 18px; font-weight: 700; } .rare > summary::-webkit-details-marker { display: none; }
+.rare > summary::after { content: ""; width: 7px; height: 7px; border: solid var(--label2); border-width: 0 2px 2px 0; border-radius: 1px; rotate: -45deg; transition: rotate .3s var(--spring); } .rare[open] > summary::after { rotate: 45deg; }
+.rare > .group { margin-top: 22px; }  .rare > .group:has(> header) { margin-top: 26px; }
+.model .card > [role=radiogroup] + .row { border-top: 1px solid var(--line); }
+
+@media (max-width: 980px) { .chart .read ul { margin-left: 0; } }
+@media (max-width: 799px) {
+  .lead.card { padding: 20px 18px; } .lead h2 { font-size: 23px; line-height: 30px; }
+  .lead-top { flex-wrap: wrap; } .lead-top > div:first-child { flex-basis: 100%; } .lead-act { flex-direction: row; align-items: center; flex-wrap: wrap; width: 100%; }
+  .lead .meter-note { display: grid; gap: 2px; font-size: 13.5px; } .lead .meter-note .mark { margin-left: 0; }
+  .chart .card { padding: 16px 14px 12px; } .chart .read ul { font-size: 13px; gap: 2px 14px; }
+  .chart .days { left: 0; } .chart .plot .grid span { bottom: 100%; } .chart .plot .grid:not(.cap) + .grid:not(.cap) span { display: none; }
+  .chart .day em { font-size: 11px; } .chart .day:not([data-on]):not(:nth-last-child(3n+1)) em { visibility: hidden; }
+  .lead .lines { grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr); } .lead .join { margin: 0 4px; } .lead .stop { padding: 12px 14px 13px; border-radius: 19px; }
+  .pick.wide { height: 46px; border-radius: 23px; } .model .row .text { min-height: 44px; } .model .aside { font-size: 13.5px; } #sheet .field small { font-size: 13px; } .foot .left { width: 100%; } #sheet .foot { flex-wrap: wrap; }
+  #sheet .foot .left .text { min-height: 44px; }
+  .rare > summary { min-height: 44px; font-size: 21px; } .lead .track { font-size: 13px; }
+}

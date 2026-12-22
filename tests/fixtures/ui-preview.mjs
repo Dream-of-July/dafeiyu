@@ -1,0 +1,229 @@
+// Stand-in for the local service in scripts/ui_preview.py. It only changes the synthetic state in memory.
+const wait = ms => new Promise(r => setTimeout(r, ms));
+export function createApi(data) {
+  const {inbox, record} = privateChats(data);
+  const w = data.responses['ws-state'], reply = data.responses;
+  const other = room => ({...data.current, moderation: orderElsewhere(data, room), ...data.rooms.find(r => r.room === room), lines: reply.lines?.[room] || data.current.lines, room});
+  // As in the service, the current group carries no name or picture of its own.
+  const state = room => ({...structuredClone(data), now: data.now, current: data.current && structuredClone(room && room !== data.current.room ? other(room) : data.current)});
+  // Rhythm, stickers and reading need more than the shared state file holds: all phases and zones, 57 stickers, seven sources.
+  data.phases = {sleep: '睡觉', wake: '刚醒', focus: '专注', free: '休息', chat: '闲聊', late: '准备休息'};
+  data.zones = [...new Set([...data.zones, ...Intl.supportedValuesOf('timeZone')])].sort();
+  const intents = '会心一笑 得意 无语 困 惊讶 疑惑 委屈 期待 加油 赞同 害羞 围观 庆祝 打招呼 感谢 可爱'.split(' ');
+  const album = Array.from({length: 57}, (_, i) => {
+    const state = i % 14 === 6 ? 'disabled' : i % 7 === 3 ? 'pending' : 'approved', waits = state === 'pending' && i % 2 > 0, locked = i === 34;
+    return {id: 's' + i, url: `/demo-icon/${i * 5 % 7}.svg`, state, intent: state === 'pending' || locked ? '' : intents[i * 3 % 16], source: i > 40 ? 'legacy' : 'learned', created: data.now - i * 9000, usable: state === 'approved', locked,
+      reason: locked ? '不适合用作群聊表情，已停用' : waits ? '已收藏，等待识别情绪' : state === 'pending' ? '没有确认合适的情绪，仅收藏' : state === 'disabled' ? '由本人设置' : '已根据画面识别情绪，仅在本群搭配回复', still: i % 11 === 0, removed: false, restorable: state === 'disabled' && !locked, auto_reviewable: waits, authorized: !locked};
+  });
+  const count = test => album.filter(x => !x.removed && test(x)).length;
+  const news = {'B 站热门': ['用一张纸折出会走路的小狗', '凌晨四点的菜市场在卖什么', '把老相机修到能拍照为止', '这只猫学会了按电梯', '六个人合奏一首下课铃'], '少数派': ['把手账搬回纸上的三个月', '给通勤包减重一公斤', '一个人的周末菜单'], '爱范儿': ['新一代折叠屏的铰链有多薄', '耳机为什么越来越像首饰'], '机核游戏文化': ['像素海面是怎么画出来的', '独立游戏里的雨声', '桌游店老板的一天'], 'IT之家': ['系统更新后续航变化实测', '开源字体新增两千个汉字']};
+  const items = Object.entries(news).flatMap(([source, titles]) => titles.map((title, i) => ({source, title, url: 'https://example.com/read/' + encodeURIComponent(title), summary: i ? '' : '合成示例的摘要，说明这篇大概讲了什么，长度和真实内容差不多，会折成两行左右。', ts: data.now - 1500})));
+  if (reply.browse.channels.length) reply.browse = {updated: data.now - 1500, refreshing: false, items, channels: ['B 站热门', '小红书公开笔记', 'IT之家', '少数派', '爱范儿', 'B 站番剧更新', '机核游戏文化'].map((name, i) => ({id: ['bilibili', 'xiaohongshu', 'ithome', 'sspai', 'ifanr', 'bangumi', 'gcores'][i], name, enabled: true, count: news[name]?.length || 0, status: i === 1 ? '仅公开笔记链接' : i === 5 ? 'failed' : 'ok'}))};
+  const own = {
+    state: p => state(p.room), 'forge-qq': () => ({qq: data.forge.qq}),
+    pause: p => { data.paused = p.paused; return state(p.room); },
+    mode: p => { data.rooms.find(r => r.room === p.room).mode = p.mode; if (data.current.room === p.room) data.current.mode = p.mode; return state(p.room); },
+    settings: p => { const {moderation, ...rest} = p.patch; Object.assign(data.settings, rest); Object.assign(data.settings.moderation, moderation); data.usage.daily_calls = data.settings.daily; data.usage.daily_tokens = data.settings.tokens; return state(p.room); },
+    'online-override': p => { data.onlineOverride.until = p.hours ? data.now + (p.hours === 'next' ? 7200 : p.hours * 3600) : 0; return state(p.room); },
+    'failures-seen': p => { data.recent = data.recent.filter(r => r.status !== 'failed' || p.room && r.room !== p.room); return state(p.room); },
+    'forge-search': p => { data.forge.autonomy.search = p.enabled; return state(); },
+    'forge-config': p => { Object.assign(data.forge, p); return state(); },
+    'forge-poke-mode': p => { data.forge.extension.mode = p.mode; return state(); },
+    'media-pause': p => { data.mediaPaused = p.paused; return state(); },
+    learn: p => { const l = data.current.learning; if (p.mode === 'rollback') l.canRollback = false; else l.mode = p.mode; return state(p.room); },
+    govern: p => { data.current.moderation.enabled = p.enabled; return state(p.room); },
+    'ws-overlay': p => { w.overlay = p.text; return w; }, 'ws-dev-config': ({open, ...p}) => { Object.assign(w.settings, p); return w; },
+    'ws-limits': p => { Object.assign(w.limits.values, p.patch); return w; }, 'ws-bonus': p => { w.budget.bonus = p.tokens; return w; },
+    'ws-patch': p => w.updates.pending.find(x => x.id === p.id) || {diff: ''},
+    'ws-submit': p => { w.jobs.push({goal: p.goal, id: 'demo-' + w.jobs.length, state: 'queued', label: '排队中', updated_at: data.now, created_at: data.now}); return w; },
+    'ws-update-approve': p => { w.updates.pending = w.updates.pending.filter(x => x.id !== p.patch_id); return w; },
+    'ws-repair': p => { w.repairs = w.repairs.filter(x => x.signature !== p.signature); w.needs_human = w.repairs.filter(x => x.needs_human); return w; },
+    'forge-qq-confirm': p => { const r = w.qq.requests.find(x => x.id === p.id); w.qq.requests = w.qq.requests.filter(x => x !== r); if (p.allow) w.qq.grants.push({action: r.action, title: r.title, scope: p.scope || r.scope_id, scope_label: p.scope ? '全部会话' : r.scope, at: data.now}); data.forge.qq = w.qq; return state(p.room); },
+    'forge-qq-revoke': p => { w.qq.grants = w.qq.grants.filter(x => x.action !== p.action || x.scope !== p.scope); data.forge.qq = w.qq; return state(p.room); },
+    'private-switch': p => { reply.inbox.accepting = p.enabled; return inbox(); },
+    inbox: () => inbox(), private: p => record(p.id),
+    'diary-clear': p => { data.current.notes.diary = []; return state(p.room); },
+    'browse-refresh': () => reply.browse,
+    'browse-toggle': p => { const c = reply.browse.channels.find(x => x.id === p.id); Object.assign(c, {enabled: p.enabled, count: 0, status: 'idle'}); reply.browse.items = reply.browse.items.filter(x => x.source !== c.name); return reply.browse; },
+    album: p => { const rows = album.filter(x => !x.removed && (p.state === 'all' || p.state === 'auto' ? p.state === 'all' || x.auto_reviewable : x.state === p.state)), at = p.offset || 0;
+      return {items: rows.slice(at, at + 24), total: rows.length, offset: at, intents, protected: false, stats: {total: count(() => true), approved: count(x => x.state === 'approved'), pending: count(x => x.state === 'pending'), disabled: count(x => x.state === 'disabled'), learned: count(x => x.source === 'learned'), legacy: count(x => x.source === 'legacy'), collecting: true, auto_reviewable: count(x => x.auto_reviewable), locked: 1}}; },
+    'review-sticker': p => { const x = album.find(s => s.id === p.key); if (p.state === 'approved' && (!p.intent || !x.usable && !x.restorable)) throw Error('请检查参数格式');
+      Object.assign(x, {state: p.state === 'removed' ? 'disabled' : p.state, removed: p.state === 'removed', intent: p.intent || x.intent, usable: p.state === 'approved', restorable: p.state === 'disabled' && (x.usable || x.restorable), auto_reviewable: false, reason: '由本人设置'}); const {url, ...rest} = x; return rest; },
+    member: p => { const x = reply.people?.find(x => (x.speaker || x.uid) === p.speaker) || {}, card = x.into ? {into: x.into, jokes: x.jokes, with_her: x.with_her, now: x.now, note: x.note, hidden: false, updated: x.updated} : reply.member.card;
+      return {...reply.member, ...(x.into ? {affinity: {score: x.affection, label: x.affection >= 60 ? '很熟' : x.affection >= 35 ? '常聊' : '有过接触'}} : {}), ...(data.current.members.find(m => m.speaker === p.speaker) || {}), card, speaker: p.speaker}; },
+    card: p => { const x = reply.people?.find(x => (x.speaker || x.uid) === p.speaker) || reply.member.card; if (p.op === 'edit') Object.assign(x, p.card, {updated: data.now}); if (p.op === 'drop') x[p.field] = Array.isArray(x[p.field]) ? x[p.field].filter(v => v !== p.value) : ''; if (p.op === 'hide' || p.op === 'show') x.hidden = p.op === 'hide'; return {...own.member(p), card: {...own.member(p).card, hidden: !!x.hidden}}; },
+    people: p => (reply.people || []).map(({uid, ...x}) => ({...x, speaker: x.speaker || uid})).filter(x => !p.q || JSON.stringify([x.name, x.into, x.jokes, x.with_her, x.now, x.note]).includes(p.q)),
+    ...settingsRoutes(data, w, state),
+    ...toolRoutes(data, w, state),
+    ...phoneRoutes(data),
+  };
+  return async (route, body = {}) => {
+    (window.sent ||= []).push([route, structuredClone(body)]);
+    await wait(route === 'state' ? 20 : 120);
+    if (window.failNext) { const text = window.failNext; window.failNext = ''; throw Error(text); }
+    const make = own[route] || (reply[route] && (() => reply[route]));
+    if (!make) throw Error('合成预览不执行这个操作。');
+    const out = structuredClone(make(body));
+    if (route === 'state') await wait(0);
+    return out;
+  };
+}
+
+/** 手机. A phone comes in 9 s after its code was shown, as if someone had scanned it. The code leads nowhere. */
+function phoneRoutes(data) {
+  const QR = '1fd12ee47f 1044b58b41 17480f0d5d 1759f7cc5d 175e774e5d 1050248541 1fd555557f 114e8f00 117744eef9 2a39b2396 1d48d1f230 1c1b4c87ce 1a496733fb 11063e5df8 1b5ba578dc 15b7b20644 86a31540d c30cea6f6 10416a7e70 b3bf2556 10c8c9b40c 178f649581 16d7a9d9bf 17a99c8c2d 15cb05e6e4 15325b3914 253505aa0 95cc891e 1e562a69f7 17ef9910 1fd927d95f 1045122519 175f3119f4 1744cf3e21 174a637732 10457c8efe 1fd7877587'.split(' ').map(x => parseInt(x.slice(0, -6) || '0', 16).toString(2).concat(parseInt(x.slice(-6), 16).toString(2).padStart(24, '0')).padStart(37, '0').slice(-37));
+  const address = 'http://192.168.0.2:18768', now = () => Date.now() / 1000;
+  const p = {viewer: 'mac', on: false, state: 'off', address: '', limit: 10, phones: [], pairing: null, ...data.phoneAccess};
+  const told = () => {
+    if (p.pairing && now() > p.pairing.shown + 9 && !data.phoneAccess?.hold) { p.phones.unshift({id: 'p' + p.phones.length, name: 'iPhone', added: data.now, seen: data.now, stale: false}); p.pairing = null; }
+    data.phones = {on: p.on, state: p.state, count: p.phones.filter(x => !x.stale).length};
+    return p;
+  };
+  told();
+  return {
+    'phone-state': () => data.viewer === 'phone' ? {viewer: 'phone', name: 'iPhone', added: data.now - 7200, address} : told(),
+    'phone-switch': ({on}) => { Object.assign(p, {on, state: on ? 'open' : 'off', address: on ? address : '', pairing: null}); return told(); },
+    'phone-pair': () => { p.pairing = {shown: now(), expires: now() + 300, url: address + '/pair#sample', code: '204816', codeDead: false, qr: QR}; return told(); },
+    'phone-remove': ({id}) => { p.phones = p.phones.filter(x => x.id !== id); return told(); },
+    'phone-leave': () => ({ok: true}),
+  };
+}
+
+/** Private chats of the connected scenario: every state a message can end in. Other scenarios keep the small sample. */
+function privateChats(data) {
+  const box = data.responses.inbox, live = Boolean(data.responses.people), at = minutes => data.now - minutes * 60;
+  const them = (text, minutes, status, ...basis) => ({side: 'human', text, ts: at(minutes), images: [], basis, status});
+  const her = (text, minutes, ...basis) => ({side: 'self', text, ts: at(minutes) + 9, images: [], basis: [...basis, '已收到平台回执。'], status: 'sent'});
+  const talks = {
+    'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), her('行 八点\n别赖', 30.7, '已发 2 条', '使用 9 行，模型 3120 毫秒')], notes: [['本人指定的称呼', '小七', 5000]]},
+    'demo-dm-1': {mood: '很亲近', name: '小满', avatar: '/demo-icon/1.svg', items: [them('周末见！', 1500, 'sent'), her('你先把拼图带上', 1500, '已发 1 条', '使用 4 行，模型 1890 毫秒'), them('[图片]', 66, 'silent', '这次没有接话。'), them('这个手柄咋样', 65.8, 'sent'), her('摇杆会飘的那款吧', 65.8, '刚才用了搜网页', '已发 1 条', '搜网页 · 已核对', '使用 12 行，模型 5400 毫秒'), them('那买哪个', 64, 'sent'), her('等周末去店里摸一下再说', 64, '回复无效：long', '已发 1 条', '使用 14 行，模型 2600 毫秒'), them('好', 63, 'silent', '已发 0 条', '使用 15 行，模型 1500 毫秒', '这次没有接话。')], notes: [['本人指定的称呼', '满满', 8000], ['本人指定的语气', '直接一点', 8000]]},
+    'demo-dm-2': {mood: '普通朋友', name: '一个名字特别特别长的朋友', avatar: '/demo-icon/5.svg', items: [them('在吗', 900, 'limit', '今天已达到私聊回复上限。'), them('帮我看看这个文件', 880, 'unsupported', '消息内容无法完整读取，未回复。'), them('别回我了', 870, 'stopped', '已遵守停止回复的请求。'), them('可以继续回复我了', 860, 'resumed', '对方已明确恢复私聊，自下一条新消息生效。'), them('海边今天风大吗', 850, 'failed', '模型失败：timeout', '处理失败，未再尝试。'), them('？', 840, 'skipped', '已停止或本次授权失效。'), them('那晚安', 830, 'unknown', '没有确认送达，不会重发。'), them('在忙啊', 0.2, 'thinking', '已核对发送者身份，正在处理新私信。')], notes: []},
+  };
+  const card = ([id, t]) => ({id, name: t.name, avatar: t.avatar, mood: t.mood, is_july: !!t.is_july, last: t.items.at(-1).ts, received: t.items.filter(x => x.side === 'human' && x.ts > at(720)).length, sent: t.items.filter(x => x.side === 'self' && x.ts > at(720)).length});
+  if (live) box.contacts = Object.entries(talks).map(card).sort((a, b) => b.last - a.last);
+  const inbox = () => ({...box, enabled: box.accepting && !data.paused && data.connected, limit: data.settings.privatePerPersonDaily, limitEnabled: data.settings.privateDailyLimit});
+  const record = id => {
+    const t = live ? talks[id] : null, small = data.responses.private;
+    if (live && !t) throw Error('请检查参数格式');
+    return t ? {contact: card([id, t]), items: t.items, memories: [{title: '相处方式', text: t.mood, ts: 0}, ...t.notes.map(([title, text, ago]) => ({title, text, ts: data.now - ago}))]}
+      : {...small, items: small.items.map(({body, ...x}) => ({text: body, status: 'sent', basis: ['已收到平台回执。'], images: [], ...x})), memories: []};
+  };
+  return {inbox, record};
+}
+
+/** Model, usage and upkeep: what the settings pages send. No key is kept, only that there is one. */
+function settingsRoutes(data, w, state) {
+  const reply = data.responses, updates = w.updates;
+  const range = (name, value, minimum, maximum) => { w.limits.values[name] ??= value; return {name, default: value, minimum, maximum}; };
+  w.limits.ranges = [range('model_calls_per_turn', 8, 1, 16), range('tool_steps_per_turn', 24, 1, 64), range('turn_seconds', 90, 10, 300), range('tool_call_chars', 4000, 200, 16000),
+    range('tool_results_bytes', 48000, 8000, 200000), range('calls_per_lookup', 6, 1, 8), range('message_age_seconds', 180, 30, 900), range('reply_chars', 560, 40, 2000)];
+  reply['usage-history'] ||= {resets_hour_utc: 0, days: Array.from({length: 14}, (_, i) => ({day: new Date((data.now - (13 - i) * 86400) * 1000).toISOString().slice(0, 10), calls: 0, tokens: 0, chat: 0, notes: 0, other: 0}))};
+  const check = (ok, text) => { if (!ok) throw Error(text); };
+  const fresh = p => check(p.version === data.controlVersion, '设置已被更新，请刷新后再改。');
+  const own = id => data.apiProfiles.find(x => x.id === id);
+  const link = () => {
+    const m = data.modelLink, c = data.controls, profile = own(c.apiProfile);
+    if (!m?.available) return;
+    const ready = c.apiProfile ? profile?.configured : data.providers[c.apiProvider];
+    m.route = c.route;
+    m.selected = c.route !== 'api' && m.authorized && !m.status ? 'subscription' : c.route !== 'subscription' && ready && (c.route === 'api' || c.retry) ? 'api' : 'blocked';
+    m.activeModel = m.selected === 'subscription' ? c.channelModel : profile?.model || (c.apiProvider === 'anthropic' ? c.claudeModel : c.apiModel);
+  };
+  const restarted = extra => { const {patch_id: id, ...rest} = data.restart?.waiting || {}; data.restart = {...data.restart, waiting: null, busy: false, ...(id ? {probation: {patch_id: id, release: rest.release, restarted_at: data.now, seconds: 600, running: true}} : {}), ...extra}; updates.restart = data.restart; return w; };
+  return {
+    controls: p => {
+      fresh(p);
+      const next = {...data.controls, ...p.controls}, keys = p.credentials || {};
+      check(next.route !== 'api' || next.apiProfile || data.providers[next.apiProvider] || keys[next.apiProvider], '请先填写所选 API 的密钥。');
+      Object.assign(data.controls, p.controls);
+      for (const name of Object.keys(keys)) data.providers[name] = true;
+      link();
+      return {saved: true, version: ++data.controlVersion};
+    },
+    'api-profile': p => {
+      fresh(p);
+      if (p.op === 'remove') { check(data.controls.apiProfile !== p.id, '这套配置正在使用，请先切换到别的。'); data.apiProfiles = data.apiProfiles.filter(x => x.id !== p.id); return {saved: true, version: ++data.controlVersion}; }
+      const {key, id: given, ...rest} = p.profile, id = given || 'demo-' + (data.apiProfiles.length + 1), old = own(id);
+      if (old) Object.assign(old, rest, {configured: old.configured || !!key}); else data.apiProfiles.push({...rest, id, configured: !!key});
+      link();
+      return {saved: true, version: ++data.controlVersion, id};
+    },
+    'profile-models': p => ({models: [own(p.id).model, 'demo-large', 'demo-small']}),
+    'profile-test': () => ({ok: true, category: 'ok', status: 200, latency: 840, message: '连接正常', reply: '在的'}),
+    reconnect: p => state(p.room), authorize: () => ({url: 'https://auth.openai.com/api/accounts/authorize?preview=1'}),
+    'ws-restart': () => ({...restarted(), message: '正在重启，约半分钟后恢复'}),
+    'ws-rollback': () => { check(data.restart?.previous, '没有更早的 1.0 版本可以回退'); return {...restarted({probation: null, previous: ''}), message: '正在退回上一版，约半分钟后恢复'}; },
+    'bio-run': p => { Object.assign(data.current.backgroundStats, {state: 'working', canRun: false, canStop: true}); return state(p.room); },
+    'bio-stop': p => { Object.assign(data.current.backgroundStats, {state: 'stopped', canRun: true, canStop: false}); return state(p.room); },
+    'forge-bonus': p => { data.forge.extension.studio.bonus = p.ceiling ? p.ceiling - data.forge.limit : 0; return state(); },
+  };
+}
+
+/** Who keeps order in the other groups: she is not an administrator everywhere, and nobody is muted there. */
+const orderElsewhere = (data, room) => ({...data.current.moderation, role: ['owner', 'member', 'admin'][data.rooms.findIndex(r => r.room === room) % 3], active: [], recent: []});
+
+/** What she learns, can do and may do. The connected scenario gets a workshop that has been in use for a while. */
+function toolRoutes(data, w, state) {
+  const now = data.now, ago = h => now - Math.round(h * 3600), iso = h => new Date(ago(h) * 1000).toISOString().replace('.000', '');
+  const live = Boolean(data.responses.people), rooms = data.rooms.map(r => r.room), order = data.current?.moderation;
+  if (live) {
+    const versions = (...hours) => hours.map((h, i) => ({version: i + 1, at: iso(h), active: i === hours.length - 1}));
+    const step = (n, thought, tool, result, ok = true) => ({n, at: ago(.4 - n * .03), thought, tool, args: '{"path": "tools/demo.py"}', result, ok, tokens: 900});
+    Object.assign(w.settings, {dev_tokens: 2000000, dev_max_steps: 40});
+    w.budget = {used: 640000, calls: 41, limit: 2000000, bonus: 0, remaining: 1360000};
+    w.jobs = [
+      {id: 'd1', kind: 'build', goal: '帮大家记住谁答应过什么。有人说过「下次我请」之类的话，过几天可以拿出来提醒。', state: 'published', created_at: ago(52), updated_at: ago(51), step: 18, steps_total: 18, steps: [], summary: '能记下谁答应了什么，到日子会提醒。试了三种说法都认得出来。'},
+      {id: 'd2', kind: 'build', goal: '看到有人发番剧截图，认出是哪一部的第几集', state: 'failed', created_at: ago(9), updated_at: ago(7), step: 40, steps_total: 40, steps: [step(39, '换了两种办法比对画面，还是经常认错相邻的两集。', 'run_tests', '4 failed', false)], needs: '用完了 40 步还没做完，任务已停下，可以重试或调高每个任务的步数上限'},
+      {id: 'd3', kind: 'build', goal: '学会算拼图局怎么分组：人数、谁和谁不能一组、每组多少块，最后给一句能直接发到群里的话。', state: 'running', label: '进行中', created_at: ago(1), updated_at: ago(.02), step: 12, steps_total: 5, steps: [
+        step(1, '先看看以前拼图局是怎么分的。', 'search_chat', '找到 6 条'), step(2, '人数是单数的时候，要有一组多一个人。', 'write_file', 'ok'), step(3, '「不能一组」的两个人撞在一起了，换个分法。', 'run_tests', '1 failed', false),
+        step(4, '改成先排不能一组的，再放剩下的人。', 'write_file', 'ok'), step(5, '七个人、两对不能一组，这次分对了，再试试只有三个人的时候。', 'run_tests', '5 passed')]},
+      {id: 'd4', kind: 'build', goal: '每周日晚上问一圈大家这周看了什么', state: 'queued', label: '排队中', needs: '前面还有 1 个任务在排队或进行', created_at: ago(.5), updated_at: ago(.5), step: 0, steps_total: 0, steps: []},
+    ];
+    w.tools = [
+      {name: 'promises', title: '记着谁答应过什么', description: '有人说「下次我请」这类话就记下来，到日子提醒一声。', params: [], active: true, version: 2, dirty: false, path: 'tools/promises.py', history: versions(120, 51)},
+      {name: 'calendar', title: '放映日历', description: '按日期整理场次，跨月的单独放一页。', params: [], active: true, version: 3, dirty: true, path: 'tools/calendar.py', history: versions(400, 200, 74)},
+      {name: 'dice', title: '掷骰子', description: '群里拿不定主意的时候帮忙选一个，会带上她的点评。', params: [], active: true, version: 1, path: 'tools/dice.py', history: versions(620)},
+      {name: 'weather', title: '看天气', description: '出门散步前看一眼会不会下雨。', params: [], active: false, version: 0, path: 'tools/weather.py', history: versions(300).map(h => ({...h, active: false}))},
+    ];
+    w.incidents = [{id: 'f1', tool: 'calendar', version: 3, at: iso(5), error: 'KeyError: date', args: '{"title": "晚场"}'}];
+    w.repairs = [{signature: 'r2', incidents: ['f1'], tool: 'calendar', attempts: 1, error: 'KeyError: date', updated_at: ago(.3)}];
+    w.needs_human = [];
+    w.updates.history = [{patch_id: 'u1', outcome: 'kept', at: ago(30), reason: '回消息前先看一眼对方是不是还在打字'}, {patch_id: 'u2', outcome: 'rolled_back', at: ago(76), reason: '把长回复拆成两条发'}];
+    const grant = (title, action, scope, h) => ({title, action, scope, scope_label: scope, at: ago(h)});
+    w.qq.grants = [grant('发群公告', 'send_group_notice', rooms[0], 60), grant('设置精华消息', 'set_essence_msg', rooms[0], 190), grant('给消息贴表情', 'set_msg_emoji_like', 'all', 260), grant('改自己的群名片', 'set_group_card', rooms[1], 40)];
+    w.qq.receipts = [{title: '给消息贴表情', status: 'confirmed', at: ago(1.2), note: '收到成功回执'}, {title: '发群公告', status: 'unknown', at: ago(6), note: '回执未核实，不重试'}];
+    w.qq.catalog = {total: 227, free: 150, grant: 60, sealed: 17};
+    data.forge.qq = w.qq;
+    Object.assign(data.forge, {enabled: true, reason: '', used: 3, limit: 8});
+    data.forge.tools = [{id: 't1', key: 'custom_notes', title: '整理观影笔记', spec: '按片名把大家的短评归到一起，去掉重复的。', kind: 'text', version: 3, previous: 2, time: ago(90), passed: 5, calls: 7, scope: '全部会话', status: 'live'},
+      {id: 't2', key: 'reader_example', title: '读放映表网页', spec: '有人贴放映表链接时，把场次读出来。', kind: 'reader', action: 'example.com', version: 5, previous: 0, time: ago(22), passed: 8, calls: 12, scope: '全部会话', status: 'live',
+        route: {access: 'gated', granted: true, compiled: true, receipt: 'demo', scope: '获准会话中出现该域名时', notice: '访问当前消息中 example.com 的公开 HTTPS 页面，网站可见本机公网地址和页面路径。'}}];
+    data.forge.autonomy.repairs = [{title: '整理观影笔记', version: 2, replacement: 3, reason: '片名里带书名号时分错了组', status: 'fixed', at: ago(90), checks: 5, replayed: true}];
+    const did = (id, action, status, reason, h, seconds = 0) => ({id, at: ago(h), action, status, reason, seconds});
+    Object.assign(order, {role: 'admin', active: [{id: 'm1', name: '蓝莓大王', until: now + 95, seconds: 120, can_release: true, reason: '已核实本次禁言来源'}],
+      recent: [did('a1', 'mute', 'sent', '持续辱骂', .01, 120), did('a2', 'recall', 'sent', '恶意刷屏', 3), did('a3', 'release', 'sent', '本人道歉', 20), did('a4', 'mute', 'blocked', '权限、时效、额度或目标核验未通过', 26)]});
+  }
+  data.forge.jobs.forEach(j => { j.source ??= '工作台'; j.scope ??= '全部会话'; });
+  const check = (ok, text) => { if (!ok) throw Error(text); return ok; };
+  const job = id => check(w.jobs.find(j => j.id === id), '没有这个任务'), built = id => check(data.forge.jobs.find(j => j.id === id), '没有这次开发记录');
+  const moved = (row, change) => { Object.assign(row, change, {updated_at: now, time: now}); };
+  const workshop = (p = {}) => ({...w, jobs: w.jobs.map(j => ({...j, steps: p.open?.includes(j.id) ? j.steps || [] : []}))});
+  return {
+    'ws-state': workshop,
+    'ws-cancel': p => { moved(job(p.id), {state: 'cancelled', label: '已取消', needs: '已取消'}); return workshop(p); },
+    'ws-retry': p => { moved(job(p.id), {state: 'queued', label: '排队中', not_before: 0, needs: '等开发线程开工'}); return workshop(p); },
+    'ws-incident': p => { w.incidents = w.incidents.filter(x => x.id !== p.id); return workshop(p); },
+    'ws-revert': p => { const t = w[p.kind + 's'].find(x => x.name === p.name); t.history.forEach(h => { h.active = h.version === p.version; }); Object.assign(t, {active: p.version > 0, version: p.version}); return workshop(p); },
+    'ws-file': p => ({path: p.path, text: '# 合成示例\ndef run(args, ctx):\n    return {"ok": True}\n', clipped: false}),
+    'ws-update-request': p => { const x = w.updates.patches.find(x => x.id === p.patch_id); x.busy = 'testing'; return workshop(p); },
+    'ws-update-deploy': p => { w.updates.patches.find(x => x.id === p.patch_id).state = 'restarting'; return workshop(p); },
+    'ws-revoke': p => { w.qq.grants = w.qq.grants.filter(x => x.action !== p.action || x.scope !== p.scope); return workshop(p); },
+    'forge-detail': p => { const j = built(p.id); return {code: 'def run(text):\n    return text.strip()\n', tests: [{input: '夜航船 9 分', expected: '夜航船：9 分'}, {input: '', expected: ''}], logs: [{time: j.time - 200, note: '第 1 次编写函数和自测'}, {time: j.time, note: j.note}], mend: j.mend || false, guide: ''}; },
+    'forge-mend': p => { moved(built(p.id), {status: 'live', note: '通过 5 项检查，已上线'}); return state(p.room); }, 'forge-retest': p => { moved(built(p.id), {status: 'testing', note: '使用原代码和全部原样例重新验收，不调用模型'}); return state(p.room); },
+    'forge-cancel': p => { moved(built(p.id), {status: 'stopped', note: '小满手动取消，未上线'}); return state(p.room); }, 'forge-now': p => { moved(built(p.id), {waiting_until: 0}); return state(p.room); },
+    'forge-run': p => ({output: '试跑结果：' + p.text}),
+    'forge-revert': p => { const list = data.forge.tools, t = check(list.find(x => x.key === p.key && x.version === p.version), '工具已更新或已下架，请刷新'); if (t.candidate || !t.previous) list.splice(list.indexOf(t), 1); else Object.assign(t, {version: t.previous, previous: 0}); return state(p.room); },
+    'forge-grant': p => { const t = check(data.forge.tools.find(x => p.parent ? x.id === p.parent : x.action === p.action), '工具已更新或已下架，请刷新'); t.route.granted = p.enabled; return state(p.room); },
+    'release-mute': p => { check(order.active.some(x => x.id === p.id), '归属或权限已改变，未提交解除。'); setTimeout(() => { order.active = order.active.filter(x => x.id !== p.id); }, 700); return state(p.room); },
+  };
+}

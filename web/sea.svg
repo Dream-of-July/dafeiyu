@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+  <!-- The shore behind her, used by ui-sea.mjs. It takes its colours from ui-sea.css. -->
+  <symbol id="sea-isles" viewBox="860 70 220 112">
+    <path fill="var(--isle-far)" d="M860 170l40-7 26-6 14-1 8-6 12-2 5-9 7 5 10-2 10-10 15 6 15-10 3 2 9-8 10 5 6-4 30 3v56H860z"/>
+    <path fill="var(--isle)" d="M900 176l33-5 26-6 3-4 11-3 8-7 10 2 5-5 10 5 18-4 12-5 12 4 17-1 15-5v40H900z"/>
+    <path fill="var(--tower)" d="M1003 103h17l5 49h-27z"/>
+    <path fill="var(--tower-band)" d="M1002 112h19l1 10h-21zM1000 133h23l1 10h-25z"/>
+    <path fill="var(--isle)" d="M998 101h27v2l-6 4h-15l-6-4zM1000 89q3-7 11-9 8 2 12 9z"/>
+    <path fill="var(--lamp)" d="M1005 89h13v12h-13z"/>
+  </symbol>
+</svg>

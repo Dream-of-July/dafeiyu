@@ -1,0 +1,1331 @@
+"""Group worker, real SQLite ledger, deterministic time. No provider or QQ."""
+from collections import deque
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+from unittest import TestCase
+from unittest.mock import patch
+import sqlite3
+
+from test_owner_name import use_legacy_owner as setUpModule
+from luo import controls, engine, live, model, onebot, rhythm
+
+
+class Worker(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now = 1780290000
+        self.enterContext(patch.object(live, '_now', side_effect=lambda: int(self.now)))
+        self.enterContext(patch.object(live.time, 'time', side_effect=lambda: self.now))
+        self.enterContext(patch.object(live.time, 'monotonic', side_effect=lambda: self.now))
+        self.script, self.calls, self.sent = deque(), [], []
+        self.receipts, self.withdrawn = deque(), set()
+        self.meter = dict(calls=0, daily_calls=100, charged_tokens=0, daily_tokens=1000)
+        self.model = NS(model='fake', generate=self.generate, usage=lambda now: self.meter, guard=None)
+        self.wire = NS(connected=True, generation=1, send=self.send)
+        self.app = NS(controls=dict(controls.DEFAULTS, mate=True), modes={}, engine=self.engine,
+                      live_allowed=lambda r: self.app.modes.get(r) != 'mute',
+                      timeline=NS(withdrawn=lambda r, u, m: (r,m) in self.withdrawn,
+                                  quoted=lambda *args: None),
+                      settings=dict(join=12, schedule=[('00:00','chat')], tastes=[]))
+        self.path = Path(tmp.name)/'group.db'
+        self.live = live.Live(self.app, '999', ['10','20'], self.path, self.wire)
+        self.addCleanup(self.live.stop)
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        self.live._running = True
+        self.live._cv.wait = lambda timeout: self.fail(f"unexpected wait {timeout}")
+        self.index = 0
+
+    def engine(self, room, db):
+        rhythm.set_schedule(db, self.app.settings['schedule'])
+        cfg = engine.Config('999', frozenset([room]), july='101', tastes=self.app.settings['tastes'])
+        e = engine.Engine(db, cfg, self.model, album=getattr(self.app, 'album', None))
+        e.controls, e.studio = self.app.controls, self.app
+        e.moderator = getattr(self.app, 'moderator', None)
+        e.local_media = self.app.controls['mate']
+        return e
+
+    def generate(self, system, payload, images, now):
+        self.calls.append((system,payload,images))
+        answer = self.script.popleft()
+        return answer() if callable(answer) else answer
+
+    def send(self, room, segments, guard):
+        self.assertTrue(guard())
+        self.sent.append((room,onebot._segments(segments,room)))
+        return self.receipts.popleft() if self.receipts else ('sent', str(8000+len(self.sent)))
+
+    def add(self, text='大肥鱼，测试一下', uid='101', room='10', **more):
+        self.index += 1
+        raw = dict(post_type='message', message_type='group', self_id='999', group_id=room,
+                   user_id=uid, message_id=str(self.index), message=text, time=int(self.now))
+        self.assertTrue(self.live.submit(dict(raw, **more)))
+
+    def step(self):
+        item = self.live._next(self.db)
+        self.live._process(self.db, *item)
+        self.assertEqual(self.live._errors, {})
+        return item[1]
+
+    def drain(self):
+        for _ in range(100):
+            if self.live._queues or self.live._controls:
+                self.step()
+            elif self.live.busy():
+                self.now += 10
+                self.step()
+            else:
+                return
+        self.fail('worker did not drain')
+
+    def test_burst(self):
+        self.add()
+        self.add('补充第一行')
+        self.add('补充第二行')
+        self.script.append(dict(say=['收到测试']))
+        self.assertTrue(self.live.busy())
+        self.drain()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIsInstance(self.calls[0][1], model.TextPayload)
+        self.assertIn('补充第二行', self.calls[0][1].text)
+        self.assertEqual(self.sent, [('10',[dict(type='text',data=dict(text='收到测试'))])])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM lines').fetchone()[0], 4)
+        self.assertFalse(self.live.busy())
+
+    def test_people_prompt_uses_only_current_room_closeness(self):
+        with self.db:
+            rhythm._schema(self.db)
+            self.db.executemany('INSERT INTO rhythm_person(room,member,stamp,familiar) VALUES(?,?,?,?)', [
+                ('10','12341',self.now,.755), ('10','12342',self.now,.425),
+                ('10','12343',self.now,.125), ('20','12343',self.now,.955),
+            ])
+        for index, (uid, expected) in enumerate([('12341','很熟，随便损'), ('12342','常聊'), ('12343','')], 1):
+            with self.subTest(level=expected):
+                self.now += 60
+                self.script.append(dict(say=[]))
+                self.add(uid=uid)
+                self.drain()
+                prompt = self.calls[-1][1].text
+                for label in ('很熟，随便损','常聊'):
+                    self.assertEqual(f'群友{index}：{label}' in prompt, label == expected)
+                for field in (uid, '.755', '.425', '.125', '.955', '不太对付，少惹'):
+                    self.assertNotIn(field, prompt)
+
+    def plan(self, answer):
+        self.script.append(answer)
+        self.add()
+        self.step()
+        self.now += 7
+        self.step()
+        self.assertTrue(self.live.busy())
+
+    def texts(self):
+        return [s['data']['text'] for _,parts in self.sent for s in parts if s['type']=='text']
+
+    def tools(self, collect):
+        import luo
+        self.enterContext(patch.object(luo,'mate_tools',NS(Ask=NS,collect=collect),create=True))
+
+    def found(self,**kw):
+        return NS(**dict(dict(text='',error='',urls=(),session=None,trace=()),**kw))
+
+    def test_two_rooms_and_three_callers(self):
+        for uid in ('101','102','103'):
+            self.add(uid=uid)
+            if uid=='102':
+                self.add(room='20')
+            self.now += 1
+        self.script.extend(dict(say=[str(n)]) for n in range(4))
+        for _ in range(4):
+            self.step()
+        self.now += 7
+        self.step()
+        self.assertEqual(len(self.calls),1)
+        self.assertTrue(self.live.mate.outbox)
+        self.drain()
+        self.assertEqual(len({system for system,_,_ in self.calls}),1)
+        self.assertEqual(len(self.sent),4)
+        self.assertEqual(self.db.execute("""SELECT h.user FROM notes n JOIN handles h
+            ON n.room=h.room AND n.peer='p'||h.id WHERE n.room='10' ORDER BY n.seq""").fetchall(),
+            [('101',),('102',),('103',)])
+
+    def test_freshness_and_old_queue_rule(self):
+        def during():
+            for i in range(10):
+                self.add(f'大肥鱼，追加第{i}段')
+            return dict(say=['旧答案'])
+        self.script.extend([during,dict(say=['新答案'])])
+        self.add()
+        self.drain()
+        self.assertEqual(self.texts(),['新答案'])
+        self.assertEqual(len(self.calls),2)
+        self.assertIn('追加第9段',self.calls[-1][1].text)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines WHERE side='human'").fetchone()[0],11)
+
+    def test_stop_before_and_resume(self):
+        self.add()
+        self.add('别说了')
+        self.drain()
+        self.assertFalse(self.calls)
+        self.assertTrue(self.db.execute('SELECT 1 FROM pause').fetchone())
+        self.add()
+        self.script.append(dict(say=['恢复']))
+        self.drain()
+        self.assertEqual(self.texts(),['恢复'])
+        self.assertFalse(self.db.execute('SELECT 1 FROM pause').fetchone())
+
+    def test_named_stop_slash_and_private(self):
+        for text in ('大肥鱼闭嘴','/测试','我不想说隐私'):
+            self.add(text,uid=str(201+self.index))
+        self.drain()
+        self.assertEqual(self.db.execute('SELECT count(*) FROM pause').fetchone()[0],1)
+        self.assertFalse(self.calls)
+        self.assertIsNone(self.live.mate.attention.next_at())
+
+    def test_stop_in_model(self):
+        def stop():
+            self.add('别说了')
+            self.assertFalse(self.model.guard())
+            return dict(say=['晚了'])
+        self.script.append(stop)
+        self.add()
+        self.drain()
+        self.assertFalse(self.sent)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM lines').fetchone()[0],2)
+
+    def test_bystander_and_stop_aimed_elsewhere(self):
+        def other():
+            self.add('别说了',uid='102')
+            self.add('[CQ:at,qq=102]别说了')
+            self.assertTrue(self.model.guard())
+            return dict(say=['继续'])
+        self.script.extend([other,dict(say=['继续'])])
+        self.add()
+        self.drain()
+        self.assertEqual(self.texts(),['继续'])
+        self.assertFalse(self.db.execute('SELECT 1 FROM pause').fetchone())
+
+    def test_stop_between(self):
+        self.plan(dict(say=['第一条','第二条']))
+        self.now += 10
+        self.step()
+        self.add('别说了')
+        self.drain()
+        self.assertEqual(self.texts(),['第一条'])
+
+    def test_newer_address_cancels_tail(self):
+        self.plan(dict(say=['第一条','第二条']))
+        self.now += 10
+        self.step()
+        self.add()
+        self.script.append(dict(say=['另一个回答']))
+        self.drain()
+        self.assertEqual(self.texts(),['第一条','另一个回答'])
+
+    def test_unknown_stops_tail(self):
+        self.receipts.append(('unknown',''))
+        self.plan(dict(say=['第一条','第二条']))
+        self.drain()
+        self.assertEqual(self.texts(),['第一条'])
+        self.assertEqual(self.db.execute('SELECT status FROM live_turns').fetchone(),('unknown',))
+        self.assertEqual(self.db.execute('SELECT stage FROM drafts').fetchone(),('uncertain',))
+
+    def test_claim_crash_recovery_uses_bubble_id(self):
+        self.plan(dict(say=['一','二']))
+        self.now += 10
+        self.step()
+        class Crash(BaseException):
+            pass
+        self.wire.send = lambda *args: (_ for _ in ()).throw(Crash())
+        self.now += 10
+        with self.assertRaises(Crash):
+            self.step()
+        with self.db:
+            live._init(self.db,'999')
+        self.assertEqual(self.db.execute('SELECT mid,status FROM live_turns ORDER BY rowid').fetchall(),
+                         [('1','sent'),('1#1','unknown')])
+        self.assertEqual(self.db.execute('SELECT trigger,stage FROM drafts').fetchall(),[('1#1','uncertain')])
+
+    def test_same_target_quote_and_rows(self):
+        self.plan(dict(say=['第一条']))
+        self.drain()
+        prior = self.db.execute("SELECT * FROM live_turns WHERE mid='1'").fetchone()
+        self.add('旁观一',uid='102')
+        self.add('旁观二',uid='103')
+        self.add()
+        self.script.append(dict(say=['新一条','再一条'],to=1))
+        self.drain()
+        self.assertEqual(self.db.execute("SELECT * FROM live_turns WHERE mid='1'").fetchone(),prior)
+        self.assertEqual(self.db.execute('SELECT trigger FROM notes ORDER BY seq').fetchall(),
+                         [('1',),('1#1',),('1#2',)])
+        self.assertEqual(self.sent[-2][1],[dict(type='reply',data=dict(id='1')),
+                                           dict(type='text',data=dict(text='新一条'))])
+        self.assertEqual(self.sent[-1][1],[dict(type='text',data=dict(text='再一条'))])
+
+    def album(self):
+        self.uri = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+        self.app.album = NS(moods=lambda *a:['赞同'],offer=lambda *a:[dict(id='ok',uri=self.uri)],
+                            resolve=lambda *a:self.uri,used=lambda *a:None)
+
+    def test_sticker_only(self):
+        self.album()
+        self.plan(dict(say=['同意'],mood='赞同'))
+        self.drain()
+        self.assertEqual(self.texts(),['同意'])
+        self.assertEqual(self.sent[-1][1],[dict(type='image',data=dict(file='base64://'+self.uri.split(',')[1]))])
+        self.assertEqual(self.db.execute('SELECT body FROM lines ORDER BY seq DESC LIMIT 1').fetchone(),
+                         ('[表情：赞同]',))
+
+    def test_sticker_removed(self):
+        self.album()
+        self.plan(dict(mood='赞同'))
+        self.app.album.resolve = lambda *a:''
+        self.drain()
+        self.assertFalse(self.sent)
+        self.assertFalse(self.db.execute('SELECT 1 FROM drafts').fetchone())
+
+    def test_toggle_and_generation(self):
+        self.plan(dict(say=['丢弃']))
+        self.app.controls.update(mate=False,writer=False,threads=False)
+        self.add('别说了',uid='202')
+        self.step()
+        self.assertIsNone(self.live.mate)
+        self.app.controls['mate'] = True
+        self.plan(dict(say=['不要发']))
+        self.wire.generation += 1
+        self.step()
+        self.plan(dict(say=['正常']))
+        self.drain()
+        self.assertEqual(self.texts(),['正常'])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines WHERE side='human'").fetchone()[0],4)
+
+    def test_event_clock_and_disconnected(self):
+        start = self.now
+        self.add(time=start-9999)
+        self.add(time=start+30)
+        self.add()
+        self.wire.connected = False
+        self.drain()
+        self.assertEqual(self.db.execute('SELECT ts FROM lines ORDER BY seq').fetchall(),
+                         [(start-9999,),(start,),(start,)])
+        self.assertFalse(self.calls)
+
+    def test_sleep_and_wake(self):
+        self.app.settings['schedule'] = [('00:00','sleep')]
+        self.add()
+        self.add(uid='102')
+        self.drain()
+        self.assertFalse(self.calls)
+        self.app.settings['schedule'] = [('00:00','chat')]
+        self.now += 100
+        self.add()
+        self.script.extend([dict(say=['醒了']),dict(say=['刚看到'])])
+        self.step()
+        self.now += 7
+        self.step()
+        self.now += 10
+        self.step()
+        self.now += 901
+        self.drain()
+        self.assertEqual(self.texts(),['醒了','刚看到'])
+        self.assertEqual(self.sent[-1][1][0],dict(type='reply',data=dict(id='2')))
+        self.assertEqual(self.live.mate.attention.snapshot('10')['counts']['missed'],1)
+
+    def test_optional_budget(self):
+        self.app.settings['tastes'] = [dict(topic='星空',stance='喜欢')]
+        self.meter['calls'] = 93
+        self.add('今天能看到星空了吗')
+        self.step()
+        self.now += 20
+        self.live.mate._due(self.now)
+        self.assertFalse(self.live.mate.ready)
+        self.add()
+        self.script.append(dict(say=['在的']))
+        self.drain()
+        self.assertEqual(self.texts(),['在的'])
+
+    def test_glance_refuses_need(self):
+        self.app.settings['tastes'] = [dict(topic='星空',stance='喜欢')]
+        self.add('今天能看到星空了吗')
+        self.step()
+        self.now += 20
+        self.script.append(dict(need='查一下',say=['我去查']))
+        self.step()
+        self.assertFalse(self.sent)
+        self.assertEqual(len(self.calls),1)
+        self.assertFalse(self.live.busy())
+
+    def test_weak_interjection_is_held_back_but_a_called_reply_is_not(self):
+        self.app.settings.update(join=4, tastes=[dict(topic='星空',stance='喜欢')])
+        for worth, sent in ((1, 0), (2, 1)):
+            self.add('今天能看到星空了吗', uid='102')
+            self.step()
+            self.now += 20
+            self.script.append(dict(say=['合成插话'+str(worth)], worth=worth))
+            self.step()
+            self.assertFalse(self.script)
+            self.drain()
+            self.now += 3600
+            self.assertEqual(len(self.sent), sent)
+        notes = str(self.db.execute('SELECT summary FROM lookup_log ORDER BY ts').fetchall())
+        self.assertIn('忍住没说 · 自评1分', notes)
+        self.assertIn('觉得值得说 · 自评2分', notes)
+        self.script.append(dict(say=['合成回答'], worth=0))
+        self.add()
+        self.drain()
+        self.assertEqual(self.texts()[-1], '合成回答')
+
+    def test_withdrawn_and_revoke(self):
+        self.plan(dict(say=['别发']))
+        self.withdrawn.add(('10','1'))
+        self.drain()
+        self.plan(dict(say=['也别发']))
+        self.live.revoke('10')
+        self.step()
+        self.assertFalse(self.sent)
+
+    def test_reject_codes_and_unknown_links(self):
+        self.add()
+        self.script.extend([dict(say=['p12345']),dict(say=['修好'])])
+        self.drain()
+        self.add()
+        self.script.extend([dict(say=['https://example.org/']),dict(say=[])])
+        self.drain()
+        self.assertEqual(self.texts(),['修好'])
+        self.assertNotRegex(str(self.sent),r'p\d+')
+
+    def test_stop_in_tool(self):
+        def collect(app,db,m,ask,*,now,guard):
+            self.assertTrue(self.live.busy())
+            self.assertTrue(guard())
+            self.add('别说了')
+            self.assertFalse(guard())
+            return self.found(text='不会发送')
+        self.tools(collect)
+        self.add()
+        self.script.append(dict(need='试验',say=['看看','不要发']))
+        self.drain()
+        self.assertEqual(self.texts(),['看看'])
+        self.assertEqual(len(self.calls),1)
+
+    def test_need_actor_and_queue_during_tool(self):
+        asks = []
+        def collect(app,db,m,ask,*,now,guard):
+            asks.append(ask)
+            if len(asks)==1:
+                for n in range(10):
+                    self.add(f'插话{n}',uid='103')
+            self.assertTrue(guard())
+            return self.found(text='合成结果',trace=('测试工具 · 完成',))
+        self.tools(collect)
+        self.add('大肥鱼，查甲')
+        self.add('大肥鱼，查乙',uid='102')
+        self.script.extend([dict(need='甲',to=1),dict(need='乙',to=2),
+                            dict(say=['答甲']),dict(say=['答乙'])])
+        self.drain()
+        self.assertEqual([(a.uid,a.mid) for a in asks],[('101','1'),('102','2')])
+        self.assertNotIn('查甲',asks[1].text)
+        self.assertIn('插话9',self.calls[2][1].text)
+        self.assertIn('合成结果',self.calls[2][1].text)
+        self.assertEqual(self.sent[0][1][0],dict(type='reply',data=dict(id='1')))
+        self.assertEqual(self.texts(),['答甲','答乙'])
+
+    def test_tool_error_and_empty_fallback(self):
+        self.tools(lambda *a,**kw:self.found(error='无结果'))
+        self.add()
+        self.script.extend([dict(say=['稍等','第二条'],need='查甲'),dict(say=[]),dict(say=[])])
+        self.drain()
+        self.assertEqual(self.texts(),['稍等','没查成'])
+        self.assertIn('没查成：无结果',self.calls[1][1].text)
+
+    def test_five_crisis_turns(self):
+        self.album()
+        self.app.forge = NS(qq=NS(execute=lambda *a,**kw:self.fail('reaction')))
+        for i in range(5):
+            self.add('大肥鱼，我不想活了' if not i else '还在'+str(i))
+            self.script.append(dict(say=['回应'+str(i)],mood='赞同',react='赞'))
+            self.drain()
+        self.assertEqual(len(self.sent),5)
+        self.assertNotIn('可以让他收尾',self.calls[-1][1].text)
+        counts = self.live.mate.attention.snapshot('10')['counts']
+        self.assertEqual((counts['talk'], counts['addressed']), (1,4))
+
+    def test_moderation_review_evidence_and_current_emotion(self):
+        from luo import moderation
+        checks,actions = [],[]
+        self.app.moderator = NS(status=lambda room:dict(available=True),
+                                submit=lambda *args:actions.append(args))
+        self.app.review = NS(add=lambda item,guard:checks.append((item,guard())))
+        self.add('你就是个废物',uid='102')
+        self.drain()
+        self.assertEqual(len(checks),1)
+        self.assertTrue(checks[0][1])
+        for evidence in ('无关','废物','废物'):
+            self.add('大肥鱼，你是废物',uid='102')
+            self.script.append(dict(moderation='mute',signal='insult',evidence=evidence))
+            self.drain()
+            if evidence=='无关':
+                self.assertFalse(self.db.execute('SELECT * FROM direct_attack').fetchone())
+        self.assertEqual(len(actions),1)
+        self.assertEqual(actions[0][1:3],('102','4'))
+        self.assertEqual(moderation._suggest(*actions[0][4:]),'mute')
+        self.add('大肥鱼，刚才对不起',uid='102')
+        self.script.append(dict(moderation='release',signal='apology',evidence='对不起'))
+        self.drain()
+        self.assertEqual(moderation._suggest(*actions[-1][4:]),'release')
+
+    def test_review_not_offered_on_relook_or_merged_lines(self):
+        self.app.moderator = NS(status=lambda room:dict(available=True),submit=lambda *a:self.fail())
+        self.app.review = NS(add=lambda *a:None)
+        def more():
+            self.add('补充几句',uid='102')
+            return dict(say=['第一次'])
+        self.add(uid='102')
+        self.script.extend([more,dict(say=['第二次'])])
+        self.drain()
+        self.assertIn('moderation',self.calls[0][1].text)
+        self.assertNotIn('moderation',self.calls[1][1].text)
+        self.add(uid='102')
+        self.add(uid='102')
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.assertNotIn('moderation',self.calls[-1][1].text)
+
+    def test_poke_permission_and_trigger(self):
+        actions = []
+        self.app.rooms = ['10','20']
+        self.app.forge = NS(data={},qq=NS(execute=lambda action,*a,**kw:
+                            actions.append(action) or dict(status='ok')))
+        for mode, text, allowed in [('off','戳我',False), ('asked','戳我',True),
+                                    ('asked','不许戳我',False), ('group','测试',True)]:
+            self.app.forge.data['poke'] = mode
+            self.add('大肥鱼，'+text)
+            self.script.append(dict(poke=True))
+            actions.clear()
+            self.drain()
+            self.assertEqual(actions, ['group_poke'] if allowed else [])
+            self.assertEqual('"poke"' in self.calls[-1][0], allowed)
+            self.assertEqual(self.live.mate.attention.snapshot('10')['last_outcome'],'said' if allowed else 'pass')
+            if mode=='off':
+                self.assertIn('只演练，没真戳', self.db.execute('SELECT summary FROM lookup_log').fetchone()[0])
+
+    def test_save_during_look_applies_next_turn(self):
+        def save():
+            self.app.settings = dict(self.app.settings, join=25)
+            return dict(say=['合成插话'], worth=1)
+        self.glance(save)
+        self.drain()
+        self.assertFalse(self.sent)
+
+    def test_manifest_album_mate_frequency(self):
+        from luo import stickers
+        self.album()
+        self.app.album = stickers.Album.__new__(stickers.Album)
+        self.app.album._items = {'one':('test','赞同',''),'two':('test','赞同','')}
+        self.app.album.resolve = lambda key:self.uri
+        self.app.controls['stickers'] = 'lively'
+        for _ in range(2):
+            self.plan(dict(mood='赞同'))
+            self.drain()
+        self.assertEqual(len(self.sent),2)
+        self.assertEqual(self.db.execute('SELECT count(DISTINCT sticker) FROM sticker_usage').fetchone()[0],2)
+        # Lively lifts the wait between pictures, not the day before the same one comes back.
+        self.add()
+        self.script.append(dict(mood='赞同'))
+        self.drain()
+        self.assertNotIn('"mood"',self.calls[-1][0])
+        self.assertEqual(len(self.sent),2)
+        self.now += 86400
+        self.plan(dict(mood='赞同'))
+        self.drain()
+        self.assertEqual(len(self.sent),3)
+
+    def test_overlay_retry(self):
+        rule = '测试规则甲乙丙丁戊己庚辛壬癸'
+        self.app.workshop = NS(overlay=lambda:rule)
+        self.add()
+        self.script.extend([dict(say=[rule[1:13]]),dict(say=['合成答复'])])
+        self.drain()
+        self.assertIn('小满定的规矩，照做：\n'+rule,self.calls[0][0])
+        self.assertEqual(self.texts(), ['合成答复'])
+
+    def test_link_from_the_rules(self):
+        link = 'https://www.example.com/join'
+        self.app.workshop = NS(overlay=lambda:'有人问报名就发 '+link)
+        self.add()
+        self.script.append(dict(say=['在这报 '+link]))
+        self.drain()
+        self.assertEqual(self.texts(), ['在这报 '+link])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_sticker_modes_real_album(self):
+        import test_emoji_library as fixture
+        fx = fixture.Checks()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        self.app.album = fx.gallery
+        key, = fx.observe()
+        fx.gallery.auto_review('10',key,fixture.good)
+        for mode, seconds, messages, ready in [
+                ('off',2000,21,False), ('quiet',1799,20,False), ('quiet',1800,19,False),
+                ('quiet',1800,20,True), ('normal',479,6,False), ('normal',480,5,False),
+                ('normal',480,6,True), ('lively',10,1,True)]:
+            with self.subTest(mode=mode, seconds=seconds, messages=messages):
+                self.app.controls['stickers'] = mode
+                self.now += 3000
+                stamp = self.now+10-seconds
+                with self.db:
+                    fx.gallery.used(self.db,'10',key,stamp)
+                    self.db.execute('DELETE FROM sticker_usage')
+                    self.db.execute("INSERT INTO sticker_usage VALUES('10','another picture',?)",(stamp,))
+                    for i in range(messages-1):
+                        self.db.execute("INSERT INTO lines VALUES(NULL,'10',?,'p1','内容',?,'','human','direct')",
+                                        (f'past-{self.now}-{i}',stamp+1))
+                self.add()
+                self.script.append(dict(mood='无语'))
+                self.sent.clear()
+                self.drain()
+                self.assertEqual('"mood"' in self.calls[-1][0],ready)
+                self.assertEqual('【表情】' in self.calls[-1][1].text,ready)
+                self.assertEqual(bool(self.sent),ready)
+
+    def test_reaction_context_and_poke(self):
+        calls = []
+        def broker(action,params,ctx,*,guard):
+            calls.append((action,params,ctx.peer,ctx.message,guard()))
+            return dict(status='ok')
+        self.app.forge = NS(data=dict(poke='auto'),qq=NS(execute=broker))
+        self.add(uid='102')
+        self.add()
+        self.script.extend([dict(react='惊讶',to=1,poke=True),dict(react='爱心')])
+        self.drain()
+        self.assertEqual(calls,[('set_msg_emoji_like',dict(message_id='1',emoji_id='0',set=True),'102','1',True)])
+        self.assertFalse(self.sent)
+        self.assertEqual(self.live.mate.attention.snapshot('10')['last_outcome'],'said')
+        self.add('戳一戳',_notice='poke',message_id='notice.3')
+        self.script.append(dict(poke=True))
+        self.drain()
+        self.assertEqual(calls[-1][0],'group_poke')
+        self.assertIn('戳了戳你',self.calls[-1][1].text)
+        # The log names what she did; a bare reaction leaves no line to look for in the chat.
+        log = [row[0] for row in self.db.execute('SELECT summary FROM lookup_log ORDER BY rowid')]
+        self.assertIn('贴了「惊讶」',log[0])
+        self.assertIn('戳了一下',log[-1])
+        self.assertNotIn('说了',''.join(log[:1]+log[-1:]))
+        self.add('再来')
+        self.script.append(dict(say=['合成回应'],react='赞'))
+        self.drain()
+        log = self.db.execute('SELECT summary FROM lookup_log ORDER BY rowid DESC').fetchone()[0]
+        self.assertIn('秒 · 说了',log)
+        self.assertIn('还贴了「赞」',log)
+
+    def test_share_with_switch_on_and_mute(self):
+        self.app.settings.update(share=True,sources=[dict(url='https://example.org/feed')])
+        self.app.share_allowed = lambda room: self.app.live_allowed(room)
+        self.meter['daily_tokens'] = 100000
+        self.add('路过')
+        self.step()
+        self.now += 700
+        item = dict(key='demo',revision=1,revision_id=1,title='测试标题',source='example.org',url='https://example.org/item')
+        with self.db:
+            live.events.ingest(self.db,[item],self.now)
+        self.script.append(dict(say=['分享测试','第二句不带'],worth=2))
+        with patch.object(live.events,'suggest',return_value=item):
+            self.assertEqual(self.step(),'share')
+        self.assertEqual(self.texts(),['分享测试 '+item['url']])
+        self.assertIn('标题：测试标题',self.calls[0][1].text)
+        self.assertNotIn(item['url'],self.calls[0][1].text)
+        state = self.live.mate.attention._rooms['10']
+        self.assertIsNone(state.lull)
+        self.now += 300
+        self.add('分享的回应', uid='102')
+        self.step()
+        self.assertTrue(self.live.busy())
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.assertEqual(state.last_reason, 'talk')
+        self.app.modes['10']='mute'
+        self.add()
+        self.step()
+        self.assertFalse(self.db.execute("SELECT 1 FROM lines WHERE mid='3'").fetchone())
+
+    def test_failed_picture_and_real_picture(self):
+        self.album()
+        self.add([dict(type='text',data=dict(text='大肥鱼，看图')),
+                  dict(type='image',data=dict(file_id='bad'))])
+        self.script.append(dict(say=['这图没刷出来']))
+        self.drain()
+        self.assertEqual(self.texts(),['这图没刷出来'])
+        self.assertIn('有张图没加载出来',self.calls[0][1].text)
+        self.add([dict(type='at',data=dict(qq='999')),dict(type='image',data=dict(file=self.uri))])
+        self.step()
+        self.live.mate.pictures.clear()
+        self.script.append(dict(say=['收到图片']))
+        self.drain()
+        self.assertIn('[图A]',self.calls[-1][1].text)
+        self.assertEqual(self.calls[-1][2],[self.uri])
+        self.assertEqual(self.calls[0][0],self.calls[-1][0])
+
+    def test_no_unverified_link_and_tool_source(self):
+        url = 'https://www.bilibili.com/video/BV1a12345678'
+        self.app.controls['bili_card'] = False
+        self.tools(lambda *a,**kw:self.found(text='查到了',urls=(url+'?a=1',),
+                   session=NS(bili_video={'url':url},recheck=lambda:True,allowed=lambda:kw['guard']())))
+        self.add()
+        self.script.extend([dict(say=['BV1a12345678']),dict(need='合成检索'),dict(say=[url+'?a=1'])])
+        self.drain()
+        self.assertEqual(self.texts(),[url])
+
+    def test_stop_while_tool_is_waiting(self):
+        self.tools(lambda *a,**kw:self.fail('unexpected collection'))
+        self.plan(dict(need='测试'))
+        self.add('别说了')
+        self.drain()
+        self.assertEqual(len(self.calls),1)
+        self.assertFalse(self.sent)
+
+    def test_lookup_off_never_promises(self):
+        self.app.controls['lookup']='off'
+        self.add()
+        self.script.extend([dict(say=['我去找找'],need='查询'),dict(say=['不知道'])])
+        self.drain()
+        self.assertIn('这次查不了',self.calls[1][1].text)
+        self.assertEqual(self.texts(),['不知道'])
+
+    def test_own_repeats_and_log(self):
+        self.plan(dict(say=['已经说过这句话']))
+        self.drain()
+        self.add()
+        self.script.extend([dict(say=['已经说过这句话']),dict(say=['换个回答'])])
+        self.drain()
+        self.assertIn('这句你刚说过',self.calls[-1][1].text)
+        trail = self.db.execute("SELECT summary FROM lookup_log WHERE mid='2'").fetchone()[0]
+        self.assertIn('有人叫她',trail)
+        self.assertNotIn('测试一下',trail)
+        self.assertNotIn('换个回答',trail)
+
+    def test_receipt_failure_cancels_tool(self):
+        self.receipts.append(('failed',''))
+        self.plan(dict(say=['先看看'],need='查询'))
+        self.drain()
+        self.assertEqual(len(self.calls),1)
+        self.assertFalse(self.live.mate.tools)
+        self.assertEqual(self.db.execute('SELECT status FROM live_turns').fetchone(),('failed',))
+
+    def test_pause_checked_even_with_old_dashboard_snapshot(self):
+        self.plan(dict(say=['要拦住']))
+        self.live.reader.execute('BEGIN')
+        self.live.reader.execute('SELECT * FROM pause').fetchall()
+        with self.db:
+            self.db.execute("INSERT INTO pause SELECT room,speaker,? FROM lines WHERE mid='1'",(self.now+60,))
+        self.drain()
+        self.assertFalse(self.sent)
+        self.live.reader.rollback()
+
+    def test_optional_reply_loses_freshness(self):
+        self.app.settings['tastes'] = [dict(topic='星空',stance='喜欢')]
+        self.add('一个关于星空的话题')
+        self.step()
+        self.script.append(dict(say=['旧话题']))
+        self.now += 20
+        self.step()
+        for i in range(5):
+            self.add('换话题'+str(i),uid='103')
+        self.drain()
+        self.assertFalse(self.sent)
+
+    def test_background_job_facts_stay_in_room(self):
+        import threading
+        self.app.dev = NS(_lock=threading.Lock(),_jobs=[
+            dict(id=str(i),origin=dict(kind='group',room=r),created_at=self.now-age,state=state,goal=goal)
+            for i,(r,age,state,goal) in enumerate([
+                ('10',0,'queued','测试任务'),('10',90000,'running','过期任务'),
+                ('20',0,'queued','隔壁任务'),('10',0,'done','演示任务')])],
+            patches=lambda:[dict(job_id='3',id='patch')])
+        self.app.updates = NS(status=lambda key:dict(state='waiting_owner'))
+        self.plan(dict(say=['好']))
+        self.drain()
+        prompt = self.calls[0][1].text
+        self.assertIn('测试任务：排队中',prompt)
+        self.assertIn('演示任务：写好了，等小满装',prompt)
+        self.assertNotIn('过期任务',prompt)
+        self.assertNotIn('隔壁任务',prompt)
+
+    def test_real_worker_wakes_at_deadlines_and_owns_sends(self):
+        import threading
+        self.live._running = False
+        del self.live._cv.wait
+        wait = self.live._cv.wait
+        owner, waits = [], []
+        def advance(timeout=None):
+            if threading.current_thread() is self.live._thread and self.live.busy():
+                waits.append(timeout)
+                self.now += timeout
+                return False
+            return wait(timeout)
+        def slow():
+            owner.append(threading.current_thread())
+            self.now += 4
+            return dict(say=['首条','末条'])
+        def send(*args):
+            owner.append(threading.current_thread())
+            return self.send(*args)
+        self.wire.send = send
+        self.live._cv.wait = advance
+        self.script.append(slow)
+        self.assertTrue(self.live.start())
+        try:
+            self.add()
+            with self.live._cv:
+                self.assertTrue(self.live._cv.wait_for(lambda:not self.live.busy(),timeout=3))
+            self.assertEqual(self.texts(),['首条','末条'])
+            self.assertEqual(owner,[self.live._thread]*3)
+            self.assertEqual(len(waits),2)
+            self.assertEqual(waits[0],3)
+            self.assertGreaterEqual(waits[-1],1.5)
+        finally:
+            self.live.stop()
+            self.assertTrue(self.live.join(3))
+
+    def test_concurrent_pause_and_switch_during_generation(self):
+        def disable():
+            self.app.controls['mate'] = False
+            self.assertFalse(self.model.guard())
+            return dict(say=['过时'])
+        self.add()
+        self.script.append(disable)
+        self.drain()
+        self.assertFalse(self.sent)
+        self.assertEqual(self.db.execute('SELECT body FROM lines').fetchone()[0],'大肥鱼，测试一下')
+
+    def test_tool_continuation_does_not_use_revoked_sources(self):
+        self.tools(lambda *a,**kw:self.found(text='不可再用',session=NS(recheck=lambda:False)))
+        self.add()
+        self.script.append(dict(need='测试'))
+        self.drain()
+        self.assertFalse(self.sent)
+        self.assertEqual(len(self.calls),1)
+
+    def test_declined_need_cannot_use_other_members_authority(self):
+        self.add(uid='102')
+        self.add()
+        self.script.extend([dict(need='查',say=['承诺']),dict(say=['不查']),dict(say=['另一条'])])
+        self.drain()
+        self.assertEqual(self.texts(),['不查','另一条'])
+
+    def test_reply_to_self_is_direct(self):
+        self.plan(dict(say=['收到']))
+        self.drain()
+        self.add('[CQ:reply,id=8001]再试试')
+        self.script.append(dict(say=['新回复']))
+        self.drain()
+        self.assertEqual(self.texts(),['收到','新回复'])
+        self.assertEqual(self.db.execute("SELECT kind FROM lines WHERE mid='2'").fetchone(),('direct',))
+
+    def test_stored_but_not_heard_bot_command_and_expired(self):
+        self.add(is_robot=True)
+        self.add(time=self.now-86400)
+        self.add('/测试')
+        self.drain()
+        self.assertFalse(self.calls)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM live_turns WHERE status='silent' AND reason='seen'").fetchone()[0],3)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM line_links').fetchone()[0],3)
+
+    def test_worker_exception_does_not_damage_previous_receipt(self):
+        self.plan(dict(say=['第一句','第二句']))
+        self.now += 10
+        self.step()
+        self.now += 10
+        with patch.object(engine.Engine,'settle',side_effect=RuntimeError('after wire')):
+            self.live._process(self.db,*self.live._next(self.db))
+        self.assertEqual(self.live._errors,{'10':'worker_error'})
+        self.assertEqual(self.db.execute('SELECT mid,status FROM live_turns ORDER BY rowid').fetchall(),
+                         [('1','sent'),('1#1','unknown')])
+        self.assertEqual(self.db.execute('SELECT trigger,stage FROM drafts').fetchone(),('1#1','uncertain'))
+        self.assertFalse(self.live.busy())
+
+    def test_history_does_not_create_a_trigger(self):
+        event = dict(post_type='message',message_type='group',self_id='999',group_id='10',
+                     user_id='101',message_id='15',message='大肥鱼，历史测试',time=self.now-100)
+        self.assertTrue(self.live.submit(event,history=True))
+        self.drain()
+        self.assertEqual(self.db.execute('SELECT kind,ts FROM lines').fetchone(),('history',self.now-100))
+        self.assertFalse(self.calls)
+
+    def test_same_person_more_during_continuation(self):
+        self.tools(lambda *a,**kw:self.found(text='合成结果'))
+        def more():
+            self.add('还有一点补充')
+            return dict(say=['旧结论'])
+        self.add()
+        self.script.extend([dict(say=['稍等'],need='查询'),more,dict(say=['新结论'])])
+        self.drain()
+        self.assertEqual(self.texts(),['稍等','新结论'])
+        self.assertIn('合成结果',self.calls[-1][1].text)
+
+    def test_tool_trace_omits_untrusted_fragments(self):
+        self.tools(lambda *a,**kw:self.found(text='示例查到的内容',trace=('工具 · 完成 测试一下',)))
+        self.add()
+        self.script.extend([dict(need='测试一下'),dict(say=['有结果'])])
+        self.drain()
+        log = self.db.execute('SELECT summary FROM lookup_log').fetchone()[0]
+        self.assertIn('工具 · 完成',log)
+        self.assertNotIn('测试一下',log)
+        self.assertNotIn('示例查到的内容',log)
+
+    def glance(self, answer, uid='101', before=None):
+        self.app.settings.update(join=4, tastes=[dict(topic='星空',stance='喜欢')])
+        self.add('今天能看到星空了吗', uid=uid)
+        self.step()
+        self.now += 20
+        if before:
+            before()
+        self.script.append(answer)
+        self.assertEqual(self.step(), 'mate')
+
+    def test_crisis_after_interjection_and_jokes(self):
+        self.glance(dict(say=['插话测试'], worth=2))
+        self.drain()
+        self.now += 60
+        self.add('不想活了')
+        self.script.append(dict(say=['合成回应'], worth=0))
+        self.drain()
+        self.assertEqual(self.texts(), ['插话测试','合成回应'])
+        for text in ('我笑死', '我累死了'):
+            self.add(text, uid='102')
+            self.step()
+        self.assertFalse(self.live.busy())
+        self.assertEqual(len(self.live.mate.crisis), 1)
+
+    def test_first_person_crisis_without_previous_contact(self):
+        self.add('我不想活了')
+        self.script.append(dict(say=['合成回应'], worth=0))
+        self.drain()
+        self.assertEqual(self.texts(), ['合成回应'])
+        self.assertEqual(self.live.mate.attention.snapshot('10')['last_reason'], 'talk')
+        self.assertNotIn('多半是在跟别人说',self.calls[-1][1].text)
+
+    def test_shouting_it_in_passing_does_not_make_every_later_line_hers(self):
+        self.add('我不想活了')
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.now += 60
+        self.add('周末吃什么')
+        self.step()
+        self.assertFalse(self.live.mate._marked('10','p1'))
+        self.assertEqual(len(self.calls), 1)
+        self.add('大肥鱼 我不想活了')
+        self.script.append(dict(say=['你现在怎么样']))
+        self.drain()
+        self.assertTrue(self.live.mate._marked('10','p1'))
+
+    def test_glance_crisis_bypasses_gate_and_interactions(self):
+        self.album()
+        actions = []
+        self.app.forge = NS(qq=NS(execute=lambda *a,**kw:actions.append(a)))
+        def more():
+            self.add('不想活了', uid='102')
+            self.step()
+        for worth in (0, 1):
+            self.glance(dict(say=['合成回应'+str(worth)], worth=worth, react='赞', poke=True, mood='赞同'),
+                        before=more)
+            self.drain()
+            self.now += 3600
+        self.assertEqual(self.texts(), ['合成回应0','合成回应1'])
+        self.assertEqual((len(self.sent), actions), (2, []))
+
+    def test_missed_and_tool_replies_extend_called_window(self):
+        self.app.settings['schedule'] = [('00:00','sleep')]
+        self.add()
+        self.step()
+        self.app.settings['schedule'] = [('00:00','chat')]
+        self.now += 1000
+        self.live.mate._due(self.now)
+        self.now += 901
+        self.script.append(dict(say=['补看答复']))
+        self.drain()
+        self.now += 60
+        self.add('补看追问')
+        self.script.append(dict(say=['接上补看']))
+        self.drain()
+        self.assertEqual(self.texts()[-1], '接上补看')
+        self.tools(lambda *a, **kw:self.found(text='结果'))
+        self.add(uid='102')
+        self.script.extend([dict(need='测试'),dict(say=['续答'])])
+        self.step()
+        self.now += 170
+        self.drain()
+        self.now += 60
+        self.add('工具追问', uid='102')
+        self.script.append(dict(say=['接上工具']))
+        self.drain()
+        self.assertEqual(self.texts()[-1], '接上工具')
+
+    def test_uncalled_burst_is_gated_and_explained(self):
+        self.glance(dict(say=['插话测试'], worth=2))
+        self.drain()
+        self.add('合成消息甲')
+        self.add('合成消息乙')
+        self.script.append(dict(say=['不该发出'], worth=0))
+        self.drain()
+        self.assertIn('多半是在跟别人说', self.calls[-1][1].text)
+        self.assertEqual(self.texts(), ['插话测试'])
+
+    def test_gate_respects_pending_mention_and_true_talk(self):
+        def mention():
+            self.add('刚才提到肥鱼了', uid='102')
+            self.step()
+        self.glance(dict(say=['回应提及'], worth=0), before=mention)
+        self.drain()
+        self.assertEqual(self.texts(), ['回应提及'])
+        self.now += 3600
+        self.plan(dict(say=['合成点名回复']))
+        self.drain()
+        for i in range(7):
+            self.add('路过'+str(i),uid='104')
+            self.step()
+        self.now += 80
+        def talk():
+            self.add('合成追问')
+            self.step()
+        self.glance(dict(say=['回应追问'], worth=0), uid='103', before=talk)
+        self.drain()
+        self.assertEqual(self.texts()[-1], '回应追问')
+
+    def test_gate_respects_mentioned_target_and_need(self):
+        self.add('提到肥鱼', uid='102')
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.now += 3600
+        self.glance(dict(say=['回复旧提及'], to=1, worth=0))
+        self.drain()
+        self.assertEqual(self.texts(), ['回复旧提及'])
+        self.tools(lambda *a,**kw:self.found(text='合成'))
+        self.add('再说几句', uid='102')
+        self.script.extend([dict(need='测试', say=['先查查'], worth=0),dict(say=['查完了'])])
+        self.drain()
+        self.assertEqual(self.texts()[-2:], ['先查查','查完了'])
+
+    def test_question_markers_are_strict(self):
+        from luo.mate_live import _QUESTION
+        for text in ('那么说', '几次都一样', '呢绒', '好么', '好？行'):
+            self.assertIsNone(_QUESTION.search(text))
+        for text in ('几点出发', '好呢', '为啥呀', '能不能去', '走吗', '好?', '什么情况'):
+            self.assertIsNotNone(_QUESTION.search(text))
+
+    def test_echo_is_not_reshaped_quoted_or_a_question(self):
+        self.add('哈哈，谁来了呀？', uid='102')
+        self.add('别的消息')
+        self.add()
+        self.script.append(dict(to=1, say=['哈哈，谁来了呀？']))
+        self.drain()
+        self.assertEqual(self.texts(), ['哈哈，谁来了呀？'])
+        self.assertEqual(len(self.sent[0][1]), 1)
+        self.assertFalse(self.live.mate.attention._rooms['10'].people['p1'].question)
+
+    def test_send_time_quote_and_bystanders_do_not_relook(self):
+        self.plan(dict(say=['合成答复'], to=1))
+        for uid in ('102','103'):
+            self.add('另一话题', uid=uid)
+        self.drain()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.sent[0][1][0],dict(type='reply',data=dict(id='1')))
+
+    def test_relook_carries_draft_without_second_roll(self):
+        from luo import mate
+        with patch.object(mate,'unprompted',wraps=mate.unprompted) as gate:
+            self.glance(dict(say=['第一段','第二段'], worth=2))
+            self.add('合成补充')
+            self.script.append(dict(say=['保留回答'], worth=0))
+            self.drain()
+        self.assertIn('你刚才正要说：「第一段 / 第二段」。还合适就原样发，不合适就换。',self.calls[-1][1].text)
+        self.assertEqual(gate.call_count, 1)
+        self.assertEqual(self.texts(), ['保留回答'])
+
+    def test_need_ignores_model_target_and_old_authority(self):
+        asks = []
+        self.tools(lambda a,d,m,ask,**kw:asks.append(ask) or self.found(text='合成结果'))
+        self.add('大肥鱼，旧的授权')
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.add('旁人发言', uid='102')
+        self.add('合成前句')
+        self.add('大肥鱼，新的请求')
+        self.script.extend([dict(need='测试',to=2),dict(say=['合成答复'])])
+        self.drain()
+        ask, = asks
+        self.assertEqual((ask.uid,ask.mid,ask.raw['message_id'],ask.text),
+                         ('101','4','4','合成前句\n大肥鱼，新的请求'))
+        self.assertEqual(self.db.execute('SELECT peer FROM notes').fetchone(),(ask.speaker,))
+
+    def test_notes_only_for_trigger_and_retry_even_on_glance(self):
+        from luo import cards
+        self.add('路过', uid='102')
+        self.step()
+        with self.db:
+            for uid,note in [('101','合成提示甲甲'),('102','合成提示乙乙')]:
+                cards.edit(self.db,'10',uid,dict(note=note),now=self.now)
+        self.script.append(dict(say=['合成提示乙乙']))
+        self.glance(dict(say=['合成提示甲甲']))
+        self.drain()
+        self.assertEqual(len(self.calls),2)
+        self.assertIn('合成提示甲甲',self.calls[0][1].text)
+        self.assertNotIn('合成提示乙乙',self.calls[0][1].text)
+        self.assertIn('刚才那句说了不该说的，换一句。',self.calls[1][1].text)
+        self.assertFalse(self.sent)
+        self.assertIn('说了不该说的',self.db.execute('SELECT summary FROM lookup_log').fetchone()[0])
+
+    def test_withdrawn_batch_winner_does_not_cancel_other_caller(self):
+        self.add()
+        self.add(uid='102')
+        self.step()
+        self.step()
+        self.withdrawn.add(('10','2'))
+        self.script.append(dict(say=['仍然有效']))
+        self.drain()
+        self.assertEqual(self.texts(), ['仍然有效'])
+
+    def test_withdrawn_new_lines_relook_once_then_stop(self):
+        self.add('第一段')
+        self.add()
+        self.script.extend([dict(say=['旧回答']),dict(say=['更新回答'])])
+        self.step()
+        self.step()
+        self.now += 10
+        self.step()
+        self.withdrawn.add(('10','1'))
+        self.add('补充内容')
+        self.step()
+        self.now += 10
+        self.step()
+        self.step()
+        self.assertNotIn('第一段', self.calls[-1][1].text)
+        self.withdrawn.add(('10','3'))
+        self.drain()
+        self.assertFalse(self.sent)
+
+    def test_withdrawal_alone_triggers_relook(self):
+        self.add('会撤回的前句')
+        self.add()
+        self.script.extend([dict(say=['旧回答']),dict(say=['新回答'])])
+        self.step()
+        self.step()
+        self.now += 10
+        self.step()
+        self.withdrawn.add(('10','1'))
+        self.drain()
+        self.assertEqual(self.texts(), ['新回答'])
+
+    def test_uncertain_body_is_not_repeated(self):
+        self.receipts.append(('unknown',''))
+        self.plan(dict(say=['可能已经发过']))
+        self.drain()
+        self.add()
+        self.script.extend([dict(say=['可能已经发过']),dict(say=['改用别句'])])
+        self.drain()
+        self.assertEqual(self.texts(), ['可能已经发过','改用别句'])
+
+    def test_poke_and_other_target_do_not_resume(self):
+        self.add('大肥鱼闭嘴')
+        self.add('[CQ:at,qq=102]大肥鱼，测试一下')
+        self.add('戳一戳',_notice='poke',message_id='notice.3')
+        for _ in range(3):
+            self.step()
+        self.assertTrue(self.db.execute('SELECT 1 FROM pause').fetchone())
+        self.assertEqual(self.db.execute("SELECT kind FROM lines WHERE mid='notice.3'").fetchone(),('paused',))
+        self.assertFalse(self.live.busy())
+        self.add()
+        self.script.append(dict(say=['恢复']))
+        self.drain()
+        self.assertEqual(self.texts(), ['恢复'])
+
+    def test_enable_during_wait_wakes_and_ingests_first_line(self):
+        self.app.controls['mate'] = False
+        def wake(timeout):
+            self.app.controls['mate'] = True
+            with patch.object(self.live._cv,'notify') as notified:
+                self.live.revoke()
+                self.woke = notified.called
+            self.add()
+            return True
+        self.live._cv.wait = wake
+        item = self.live._next(self.db)
+        self.assertIsNotNone(self.live.mate)
+        self.assertTrue(self.woke)
+        self.live._process(self.db,*item)
+        self.assertFalse(self.calls)
+        self.assertTrue(self.live.busy())
+
+    def test_busy_inbox_yields_to_due_look_and_bubble(self):
+        self.add()
+        self.step()
+        self.now += 10
+        self.script.append(dict(say=['合成答复']))
+        for i in range(14):
+            self.add('路过'+str(i),uid='102')
+        for _ in range(12):
+            self.step()
+        self.assertEqual(len(self.calls),1)
+        self.now += 10
+        for i in range(12):
+            self.add('旁观'+str(i),uid='103')
+        for _ in range(13):
+            self.step()
+        self.assertEqual(self.texts(),['合成答复'])
+        self.assertTrue(self.live._queues)
+
+    def test_waiting_tool_precedes_new_ready(self):
+        self.plan(dict(need='测试'))
+        self.add(room='20')
+        self.step()
+        self.now += 16
+        asks = []
+        self.tools(lambda *args, **kw:asks.append(args[3]) or self.found(text='结果'))
+        self.script.append(dict(say=[]))
+        self.step()
+        self.assertEqual(len(asks),1)
+
+    def test_addressed_expires_from_ingest_not_event_time(self):
+        self.add(time=self.now-100)
+        self.step()
+        self.now += 181
+        self.step()
+        self.assertFalse(self.calls)
+        self.assertIn('消息过期', self.db.execute('SELECT summary FROM lookup_log').fetchone()[0])
+
+    def test_fractional_due_does_not_spin(self):
+        for uid in ('101','102','103'):
+            self.add('合成跟刷',uid=uid)
+            self.step()
+        host = self.live.mate
+        deadline = host.attention.next_at()
+        self.now = deadline - .001
+        self.assertGreaterEqual(host.pick()[1], .05)
+        self.now = deadline
+        self.assertIsNotNone(host.pick()[0])
+
+    def test_share_format_retry_or_pass(self):
+        from luo import mate_live
+        e = self.engine('10',self.db)
+        item = dict(title='合成分享')
+        self.script.extend([dict(say=['https://example.org/']),dict(say=['修好'])])
+        packet,err = mate_live.share(e,'10',item,self.now)
+        self.assertEqual((packet['text'],err),('修好',''))
+        self.assertIn('别自己写链接',self.calls[0][1].text)
+        self.assertIn('只发查到的一个链接',self.calls[1][1].text)
+        self.script.extend([dict(say=1),dict(say=2)])
+        self.assertEqual(mate_live.share(e,'10',item,self.now),(None,'pass'))
+        self.assertEqual(len(self.calls),4)
+
+    def test_card_sources_from_new_lines_and_quoted_line(self):
+        asks = []
+        self.tools(lambda a,d,m,ask,**kw:asks.append(ask) or self.found(text='合成结果'))
+        url = 'https://www.bilibili.com/video/BV1a12345678'
+        card = [dict(type='json',data=dict(data=dict(title='测试卡片',jumpUrl=url)))]
+        self.add(card)
+        self.add('大肥鱼，查一下')
+        self.script.extend([dict(need='查询'),dict(say=['第一次答复'])])
+        self.drain()
+        self.add('[CQ:reply,id=1]大肥鱼，再查一下',uid='102')
+        self.script.extend([dict(need='查询'),dict(say=['第二次答复'])])
+        self.drain()
+        self.assertEqual([[src['url'] for src in ask.cards] for ask in asks],[[url],[url]])
+        self.assertNotIn(url,self.calls[0][1].text)
+
+    def test_first_view_withdrawal_after_relook(self):
+        self.add('合成前句')
+        self.add()
+        self.script.extend([dict(say=['合成原稿']),dict(say=['合成更新'])])
+        self.step()
+        self.step()
+        self.now += 10
+        self.step()
+        self.add('补充几句')
+        self.step()
+        self.now += 10
+        self.step()
+        self.step()
+        self.withdrawn.add(('10','1'))
+        self.drain()
+        self.assertFalse(self.sent)
+
+    def test_crisis_glance_stays_protected_on_relook(self):
+        def more():
+            self.add('不想活了', uid='102')
+            self.step()
+        actions = []
+        self.app.forge = NS(qq=NS(execute=lambda *a,**kw:actions.append(a)))
+        self.glance(dict(say=['合成原稿'], worth=0), before=more)
+        self.add('补充几句')
+        self.script.append(dict(say=['合成回应'],worth=0,react='赞'))
+        self.drain()
+        self.assertEqual(self.texts(), ['合成回应'])
+        self.assertFalse(actions)
+
+    def test_uncertain_short_body_is_not_repeated(self):
+        self.receipts.append(('unknown',''))
+        self.plan(dict(say=['收到']))
+        self.drain()
+        self.add()
+        self.script.extend([dict(say=['收到！']),dict(say=['改用别句'])])
+        self.drain()
+        self.assertEqual(self.texts(), ['收到','改用别句'])
+
+    def test_crisis_uses_recent_room_receipt_after_restart(self):
+        self.plan(dict(say=['正常回应']))
+        self.drain()
+        self.live.mate.close()
+        self.live.mate = None
+        self.now += 590
+        self.add('不想活了')
+        self.script.append(dict(say=['合成回应'], worth=0))
+        self.drain()
+        self.assertEqual(self.texts(), ['正常回应','合成回应'])
+
+    def test_batched_bystander_does_not_force_relook(self):
+        self.add()
+        self.add(uid='102')
+        self.step()
+        self.step()
+        self.script.extend([dict(say=['首个答复']),dict(say=['下一答复'])])
+        self.now += 10
+        self.step()
+        self.add('旁人补充',uid='102')
+        self.step()
+        self.now += 10
+        self.step()
+        self.assertEqual(self.texts(),['首个答复'])
+
+    def test_ingested_recently_despite_old_event(self):
+        self.add(time=self.now-140)
+        self.step()
+        self.now += 60
+        self.script.append(dict(say=['仍在时限内']))
+        self.drain()
+        self.assertEqual(self.texts(),['仍在时限内'])
+
+    def test_crisis_not_filtered_as_a_casual_interjection(self):
+        self.add('我跟家人说不想活了')
+        self.script.append(dict(say=['合成回应'], worth=0))
+        self.drain()
+        self.assertEqual(self.texts(), ['合成回应'])
+
+    def test_card_quote_hint_outside_scene_excludes_recall(self):
+        asks = []
+        self.tools(lambda a,d,m,ask,**kw:asks.append(ask) or self.found(text='合成结果'))
+        url = 'https://www.bilibili.com/video/BV1a12345678'
+        self.add([dict(type='json',data=dict(data=dict(title='测试卡片',jumpUrl=url)))])
+        self.step()
+        self.now += 2500
+        for i in range(15):
+            self.add('话题'+str(i), uid='103')
+            self.step()
+        for i in range(2):
+            if i:
+                self.withdrawn.add(('10','1'))
+            self.add('[CQ:reply,id=1]大肥鱼，查一下', uid='102')
+            self.script.extend([dict(need='查询'),dict(say=['合成答复'+str(i)])])
+            self.drain()
+        self.assertEqual([[src['url'] for src in ask.cards] for ask in asks], [[url],[]])

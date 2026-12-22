@@ -1,0 +1,1182 @@
+{
+  "now": 1797774568,
+  "settings": {
+    "timezone": "Asia/Shanghai",
+    "schedule": [
+      [
+        "00:00",
+        "sleep"
+      ],
+      [
+        "08:00",
+        "wake"
+      ],
+      [
+        "09:00",
+        "focus"
+      ],
+      [
+        "12:00",
+        "free"
+      ],
+      [
+        "19:00",
+        "chat"
+      ]
+    ],
+    "sources": [],
+    "share": false,
+    "join": 12,
+    "auto": true,
+    "persona": "合成示例",
+    "daily": 600,
+    "tokens": 500000,
+    "privateDailyLimit": true,
+    "name": "大肥鱼",
+    "relationship": "合成示例，彼此信任，愿意分享近况。",
+    "followSeconds": 120,
+    "privatePerPersonDaily": 60,
+    "replyLength": "auto",
+    "voiceLines": [
+      "我也想试试",
+      "有空一起看看"
+    ],
+    "tastes": [
+      {
+        "topic": "动画电影",
+        "stance": "喜欢用画面讲故事"
+      }
+    ],
+    "shareDaily": 2,
+    "moderation": {
+      "muteMaxMinutes": 10,
+      "perPersonDaily": 2,
+      "perHour": 4
+    },
+    "curiosity": true
+  },
+  "enabled": 5,
+  "connected": false,
+  "paused": true,
+  "connection": "stopped",
+  "rooms": [
+    {
+      "room": "sample-room-0",
+      "avatar": "/demo-icon/0.svg",
+      "alias": "海边放映室",
+      "preview": "叫「橘子汽水」吧，刚好载着一船晚霞",
+      "latest": 1797774538,
+      "running": true,
+      "mode": "auto",
+      "sent": 1,
+      "received": 4,
+      "side": "self",
+      "failed": 1,
+      "unknown": 0
+    },
+    {
+      "room": "sample-room-1",
+      "avatar": "/demo-icon/1.svg",
+      "alias": "周末散步社",
+      "preview": "下次去湖边吧",
+      "latest": 1797774128,
+      "running": true,
+      "mode": "auto",
+      "sent": 0,
+      "received": 1,
+      "side": "human",
+      "failed": 0,
+      "unknown": 0
+    },
+    {
+      "room": "sample-room-2",
+      "avatar": "/demo-icon/2.svg",
+      "alias": "小小观星台",
+      "preview": "今晚的月亮很好看",
+      "latest": 1797773138,
+      "running": true,
+      "mode": "auto",
+      "sent": 0,
+      "received": 1,
+      "side": "human",
+      "failed": 0,
+      "unknown": 0
+    },
+    {
+      "room": "sample-room-3",
+      "avatar": "/demo-icon/3.svg",
+      "alias": "植物收集册",
+      "preview": "窗台上又冒新芽了",
+      "latest": 1797771648,
+      "running": true,
+      "mode": "auto",
+      "sent": 0,
+      "received": 1,
+      "side": "human",
+      "failed": 0,
+      "unknown": 0
+    },
+    {
+      "room": "sample-room-4",
+      "avatar": "/demo-icon/4.svg",
+      "alias": "书签交换站",
+      "preview": "周六读哪一章？",
+      "latest": 1797770658,
+      "running": true,
+      "mode": "auto",
+      "sent": 0,
+      "received": 1,
+      "side": "human",
+      "failed": 0,
+      "unknown": 0
+    }
+  ],
+  "current": {
+    "room": "sample-room-0",
+    "sent": 1,
+    "phase": "idle",
+    "queue": 0,
+    "cooldowns": [
+      {
+        "kind": "join",
+        "until": 1797774868
+      }
+    ],
+    "members": [
+      {
+        "speaker": "demo-0",
+        "name": "小满",
+        "avatar": "/demo-icon/1.svg",
+        "role": "群主"
+      },
+      {
+        "speaker": "demo-1",
+        "name": "木棉",
+        "avatar": "/demo-icon/2.svg",
+        "role": "管理员"
+      },
+      {
+        "speaker": "demo-2",
+        "name": "星河",
+        "avatar": "/demo-icon/3.svg",
+        "role": "成员"
+      },
+      {
+        "speaker": "demo-3",
+        "name": "青柠",
+        "avatar": "/demo-icon/4.svg",
+        "role": "成员"
+      },
+      {
+        "speaker": "demo-4",
+        "name": "小葵",
+        "avatar": "/demo-icon/5.svg",
+        "role": "成员"
+      },
+      {
+        "speaker": "demo-5",
+        "name": "南风",
+        "avatar": "/demo-icon/6.svg",
+        "role": "成员"
+      },
+      {
+        "name": "大肥鱼",
+        "speaker": "self",
+        "role": "大肥鱼"
+      }
+    ],
+    "lines": [
+      {
+        "status": "silent",
+        "side": "human",
+        "images": [],
+        "basis": [],
+        "parts": [
+          {
+            "kind": "video",
+            "label": "视频"
+          }
+        ],
+        "speaker": "demo-1",
+        "name": "木棉",
+        "avatar": "/demo-icon/2.svg",
+        "role": "管理员",
+        "body": "今天试着画了海边的日落",
+        "mid": "sample-0",
+        "seq": 1,
+        "ts": 1797774398
+      },
+      {
+        "status": "silent",
+        "side": "system",
+        "images": [],
+        "basis": [],
+        "parts": [
+          {
+            "kind": "poke",
+            "label": "小满 戳了戳 大肥鱼"
+          }
+        ],
+        "kind": "notice",
+        "body": "",
+        "mid": "sample-1",
+        "seq": 2,
+        "ts": 1797774433
+      },
+      {
+        "status": "silent",
+        "side": "human",
+        "images": [],
+        "basis": [],
+        "parts": [
+          {
+            "kind": "recall",
+            "label": "星河 撤回了一条消息"
+          }
+        ],
+        "speaker": "demo-2",
+        "name": "星河",
+        "avatar": "/demo-icon/3.svg",
+        "role": "成员",
+        "body": "",
+        "recalled": true,
+        "mid": "sample-2",
+        "seq": 3,
+        "ts": 1797774468
+      },
+      {
+        "status": "sent",
+        "side": "human",
+        "images": [],
+        "basis": [],
+        "parts": [
+          {
+            "kind": "at",
+            "label": "大肥鱼"
+          }
+        ],
+        "speaker": "demo-0",
+        "name": "小满",
+        "avatar": "/demo-icon/1.svg",
+        "role": "群主",
+        "body": "你觉得这艘小船适合叫什么？",
+        "mid": "sample-3",
+        "seq": 4,
+        "ts": 1797774503
+      },
+      {
+        "status": "sent",
+        "side": "self",
+        "images": [],
+        "basis": [
+          "对方在消息里提到了大肥鱼。",
+          "这条回复引用了当前提问。",
+          "群聊主线 · t3 · 讨论放映计划"
+        ],
+        "parts": [
+          {
+            "kind": "reply",
+            "label": "小满",
+            "detail": "你觉得这艘小船适合叫什么？"
+          }
+        ],
+        "speaker": "self",
+        "name": "大肥鱼",
+        "body": "叫「橘子汽水」吧，刚好载着一船晚霞",
+        "trigger": "sample-3",
+        "mid": "sample-4",
+        "seq": 5,
+        "ts": 1797774538
+      }
+    ],
+    "deliveries": [
+      {
+        "mid": "sample-3",
+        "ts": 1797774538,
+        "status": "sent",
+        "room": "sample-room-0",
+        "out_id": "sample-4",
+        "model": "gpt-demo-chat",
+        "ms": 500
+      },
+      {
+        "mid": "sample-failure",
+        "ts": 1797774382,
+        "status": "failed",
+        "reason": "transport",
+        "room": "sample-room-0"
+      }
+    ],
+    "digest": [
+      {
+        "title": "周末放映",
+        "text": "大家想看一部与海有关的短片。",
+        "ts": 1797770968
+      }
+    ],
+    "views": [
+      {
+        "topic": "海边日落",
+        "stance": "画面里可以留一点空白",
+        "point": "让人自己想象小船驶向哪里。",
+        "ts": 1797774118
+      }
+    ],
+    "clues": [
+      {
+        "topic": "下次放映",
+        "detail": "等大家选定周末的时间。",
+        "reason": "还没敲定",
+        "updated": 1797774208
+      }
+    ],
+    "rhythm": {
+      "speaker": "demo-1",
+      "mood": "轻松",
+      "emotion": "开心",
+      "tone": "随意聊聊"
+    },
+    "evolution": {
+      "sample": {
+        "n": 46,
+        "median": 12,
+        "dot": 10
+      },
+      "sent": 27,
+      "dots": 7,
+      "pictures": 2,
+      "tracked": 20,
+      "backgrounds": 3,
+      "tools": [
+        {
+          "id": "sample-recipe",
+          "title": "回顾片单",
+          "state": "active",
+          "steps": [
+            "查找片名",
+            "按日期排列"
+          ],
+          "origin": "本群",
+          "hits": 2,
+          "checks": 3,
+          "used": 1,
+          "why": "方便回顾",
+          "changed": 1797774068
+        }
+      ]
+    },
+    "backgroundStats": {
+      "members": 4,
+      "facts": 6,
+      "state": "idle",
+      "canRun": true,
+      "canStop": false
+    },
+    "learning": {
+      "mode": "auto",
+      "canRollback": true,
+      "changes": [
+        {
+          "stamp": 1797773334,
+          "version": 1,
+          "summary": "群聊里多用短句"
+        }
+      ]
+    },
+    "gaps": [
+      {
+        "kind": "视频卡片",
+        "misses": 1,
+        "status": "label_only"
+      }
+    ],
+    "moderation": {
+      "enabled": true,
+      "role": "admin",
+      "available": true,
+      "limits": {
+        "seconds": 600,
+        "per_user": 2,
+        "global_hour": 4
+      },
+      "recent": [],
+      "active": [
+        {
+          "id": "sample-mute",
+          "until": 1797774768,
+          "can_release": true,
+          "reason": "合成禁言示例"
+        }
+      ]
+    },
+    "notes": {
+      "on": true,
+      "vibe": "白天聊工作和模型，晚上聊番和吃的",
+      "memes": [
+        {
+          "name": "纸桥",
+          "gloss": "说好要做一直没做的事"
+        },
+        {
+          "name": "云开会",
+          "gloss": "人在群里装忙"
+        }
+      ],
+      "ongoing": [
+        "周末拼图局",
+        "新出的手柄"
+      ],
+      "diary": [
+        {
+          "day": "2026-12-21",
+          "did": [
+            "陪小满选手柄"
+          ],
+          "views": [
+            "拼图要先拼边"
+          ],
+          "promises": [
+            "周末提醒大家拼图"
+          ],
+          "mood": "还行"
+        },
+        {
+          "day": "2026-12-20",
+          "did": [
+            "跟木棉吵了蓝莓好不好吃"
+          ],
+          "views": [],
+          "promises": [],
+          "mood": "得意"
+        }
+      ]
+    }
+  },
+  "groups": 5,
+  "wiring": "ready",
+  "phases": {
+    "sleep": "睡觉",
+    "wake": "起床",
+    "focus": "专注",
+    "free": "休息",
+    "chat": "闲聊"
+  },
+  "relation": "合成示例",
+  "onlineOverride": {
+    "until": 0
+  },
+  "controls": {
+    "mate": true,
+    "route": "subscription",
+    "apiProvider": "openai",
+    "apiStyle": "chat",
+    "apiProfile": "",
+    "channelModel": "gpt-demo-chat",
+    "apiModel": "gpt-demo-api",
+    "claudeModel": "claude-demo-alt",
+    "cooldown": 300,
+    "stickers": "normal",
+    "lookup": "adaptive",
+    "retry": false,
+    "casual": true,
+    "background": true,
+    "recipes": true,
+    "collect": true,
+    "review": true,
+    "moderateMute": false,
+    "moderateRecall": false,
+    "moderateRelease": true,
+    "threads": true,
+    "tone": true,
+    "oldvoice": false,
+    "writer": true
+  },
+  "controlDefaults": {
+    "mate": false,
+    "route": "subscription",
+    "apiProvider": "openai",
+    "apiStyle": "chat",
+    "apiProfile": "",
+    "channelModel": "gpt-demo-chat",
+    "apiModel": "gpt-demo-api",
+    "claudeModel": "claude-demo-alt",
+    "cooldown": 300,
+    "stickers": "normal",
+    "lookup": "adaptive",
+    "retry": false,
+    "casual": true,
+    "background": true,
+    "recipes": true,
+    "collect": true,
+    "review": true,
+    "moderateMute": false,
+    "moderateRecall": false,
+    "moderateRelease": true,
+    "threads": true,
+    "tone": true,
+    "oldvoice": false,
+    "writer": true
+  },
+  "controlVersion": 1,
+  "providers": {
+    "openai": false,
+    "anthropic": false
+  },
+  "apiProfiles": [],
+  "usage": {
+    "calls": 12,
+    "daily_calls": 600,
+    "charged_tokens": 3400,
+    "daily_tokens": 500000,
+    "actual_tokens": 3400,
+    "prompt_tokens": 2800,
+    "completion_tokens": 600,
+    "metered_calls": 12
+  },
+  "operations": [
+    {
+      "task": "群聊",
+      "lane": "合成预览",
+      "outcome": "ok",
+      "ts": 1797774538
+    }
+  ],
+  "recent": [
+    {
+      "room": "sample-room-1",
+      "mid": "failure-latest",
+      "ts": 1797774548,
+      "status": "failed",
+      "reason": "transport"
+    },
+    {
+      "mid": "sample-3",
+      "ts": 1797774538,
+      "status": "sent",
+      "room": "sample-room-0",
+      "out_id": "sample-4",
+      "model": "gpt-demo-chat",
+      "ms": 500
+    },
+    {
+      "mid": "sample-failure",
+      "ts": 1797774382,
+      "status": "failed",
+      "reason": "transport",
+      "room": "sample-room-0"
+    },
+    {
+      "room": "sample-room-1",
+      "mid": "spoken-1",
+      "ts": 1797774268,
+      "status": "sent",
+      "preview": "合成发言示例 1"
+    },
+    {
+      "room": "sample-room-2",
+      "mid": "spoken-2",
+      "ts": 1797773968,
+      "status": "sent",
+      "preview": "合成发言示例 2"
+    },
+    {
+      "room": "sample-room-3",
+      "mid": "spoken-3",
+      "ts": 1797773668,
+      "status": "sent",
+      "preview": "合成发言示例 3"
+    },
+    {
+      "room": "sample-room-4",
+      "mid": "spoken-4",
+      "ts": 1797773368,
+      "status": "sent",
+      "preview": "合成发言示例 4"
+    },
+    {
+      "room": "sample-room-0",
+      "mid": "spoken-5",
+      "ts": 1797773068,
+      "status": "sent",
+      "preview": "合成发言示例 5"
+    },
+    {
+      "room": "sample-room-1",
+      "mid": "spoken-6",
+      "ts": 1797772768,
+      "status": "sent",
+      "preview": "合成发言示例 6"
+    },
+    {
+      "room": "sample-room-2",
+      "mid": "spoken-7",
+      "ts": 1797772468,
+      "status": "sent",
+      "preview": "合成发言示例 7"
+    }
+  ],
+  "session": {
+    "model": "gpt-demo-chat",
+    "lane": "offline"
+  },
+  "modelLink": {
+    "available": false,
+    "selected": "blocked",
+    "route": "subscription"
+  },
+  "restart": {
+    "probation": {
+      "running": true,
+      "release": "demo-2",
+      "restarted_at": 1797774468,
+      "seconds": 600
+    },
+    "previous": "demo-1",
+    "busy": false
+  },
+  "mediaPaused": false,
+  "stickers": 2,
+  "feed": {
+    "state": "idle"
+  },
+  "forge": {
+    "enabled": true,
+    "used": 1,
+    "limit": 5,
+    "tools": [
+      {
+        "id": "sample-tool",
+        "key": "custom_notes",
+        "title": "整理观影笔记",
+        "spec": "按片名整理短评",
+        "version": 3,
+        "previous": 2,
+        "time": 1797773868,
+        "passed": 5,
+        "calls": 7,
+        "last_used": 1797770968
+      }
+    ],
+    "jobs": [
+      {
+        "id": "sample-unresolved-attempt",
+        "key": "custom_schedule",
+        "kind": "tool",
+        "title": "整理排期草稿",
+        "version": 4,
+        "time": 1797773968,
+        "status": "failed",
+        "note": "日期排序未通过自测"
+      },
+      {
+        "id": "sample-old-attempt",
+        "key": "custom_notes",
+        "title": "整理观影笔记",
+        "version": 1,
+        "time": 1797773668,
+        "status": "failed",
+        "note": "旧版未通过自测"
+      },
+      {
+        "id": "sample-build",
+        "key": "custom_notes",
+        "title": "整理观影笔记",
+        "spec": "按片名整理短评",
+        "version": 2,
+        "previous": 1,
+        "time": 1797773868,
+        "passed": 5,
+        "calls": 7,
+        "status": "superseded",
+        "attempts": 1,
+        "note": "完成初版",
+        "source": "示例"
+      }
+    ],
+    "qq": {
+      "catalog": {
+        "total": 18,
+        "free": 8,
+        "grant": 6,
+        "sealed": 4
+      },
+      "requests": [
+        {
+          "id": "sample-action-1",
+          "title": "查看群公告",
+          "action": "get_group_notice",
+          "scope": "海边放映室",
+          "scope_id": "sample-room-0",
+          "params": {},
+          "notice": "核对放映时间",
+          "write": false,
+          "at": 1797774068,
+          "until": 4102444800
+        },
+        {
+          "id": "sample-action-2",
+          "title": "更新群名片",
+          "action": "set_group_card",
+          "scope": "周末散步社",
+          "scope_id": "sample-room-1",
+          "params": {
+            "card": "散步记录员"
+          },
+          "notice": "标注本周记录员",
+          "write": true,
+          "at": 1797773668,
+          "until": 4102444800
+        }
+      ],
+      "grants": [
+        {
+          "title": "查看群文件",
+          "scope": "example",
+          "scope_label": "示例群",
+          "action": "group_files",
+          "at": 1797774068
+        }
+      ],
+      "receipts": []
+    },
+    "extension": {
+      "version": "demo",
+      "count": 18,
+      "mode": "asked",
+      "recent": [],
+      "studio": {
+        "maxCeiling": 100,
+        "bonus": 0
+      }
+    },
+    "autonomy": {
+      "search": true,
+      "searchReady": false,
+      "lookups": 3,
+      "repairs": []
+    }
+  },
+  "responses": {
+    "inbox": {
+      "contacts": [
+        {
+          "id": "sample-contact",
+          "name": "小满",
+          "avatar": "/demo-icon/1.svg",
+          "last": 1797774368,
+          "sent": 0,
+          "received": 1
+        }
+      ],
+      "accepting": true,
+      "enabled": true,
+      "limit": 60
+    },
+    "private": {
+      "contact": {
+        "id": "sample-contact",
+        "name": "小满",
+        "avatar": "/demo-icon/1.svg",
+        "last": 1797774368,
+        "sent": 0,
+        "received": 1
+      },
+      "items": [
+        {
+          "side": "human",
+          "body": "周末见！",
+          "ts": 1797774368
+        }
+      ]
+    },
+    "member": {
+      "speaker": "demo-0",
+      "stats": {
+        "messages": 2,
+        "last": 1797774508
+      },
+      "biography": {
+        "background": [
+          {
+            "title": "小满补充",
+            "text": "示例背景",
+            "source": "示例备注",
+            "id": "sample-note",
+            "ts": 1797774568,
+            "expires": 1797778168
+          }
+        ],
+        "recent": []
+      },
+      "card": {
+        "into": [
+          "拼图",
+          "独立游戏"
+        ],
+        "jokes": [
+          "欠我一座纸桥"
+        ],
+        "with_her": "爱逗她，经常互损",
+        "now": "在挑手柄",
+        "note": "别拿加班开玩笑",
+        "hidden": false,
+        "updated": 1797774568
+      }
+    },
+    "search-history": {
+      "offset": 0,
+      "total": 0,
+      "items": []
+    },
+    "browse": {
+      "channels": [
+        {
+          "id": "sample-source",
+          "name": "海边周刊",
+          "enabled": true,
+          "status": "updated",
+          "count": 1
+        }
+      ],
+      "items": [
+        {
+          "source": "海边周刊",
+          "title": "寻找潮间带的小生物",
+          "summary": "退潮后，沿着岩石边缘观察小水洼。",
+          "ts": 1797773968
+        },
+        {
+          "title": "公开资料示例 2",
+          "source": "示例信息源",
+          "ts": 1797774368
+        },
+        {
+          "title": "公开资料示例 3",
+          "source": "示例信息源",
+          "ts": 1797774268
+        },
+        {
+          "title": "公开资料示例 4",
+          "source": "示例信息源",
+          "ts": 1797774168
+        },
+        {
+          "title": "公开资料示例 5",
+          "source": "示例信息源",
+          "ts": 1797774068
+        },
+        {
+          "title": "公开资料示例 6",
+          "source": "示例信息源",
+          "ts": 1797773968
+        },
+        {
+          "title": "公开资料示例 7",
+          "source": "示例信息源",
+          "ts": 1797773868
+        },
+        {
+          "title": "公开资料示例 8",
+          "source": "示例信息源",
+          "ts": 1797773768
+        }
+      ],
+      "updated": 1797774468
+    },
+    "album": {
+      "items": [
+        {
+          "id": "sample-emoji-1",
+          "url": "/demo-icon/1.svg",
+          "intent": "开心",
+          "reason": "微笑的小猫",
+          "state": "approved",
+          "usable": true
+        },
+        {
+          "id": "sample-emoji-2",
+          "url": "/demo-icon/4.svg",
+          "intent": "鼓励",
+          "reason": "一朵小花",
+          "state": "approved",
+          "usable": true
+        }
+      ],
+      "intents": [
+        "开心",
+        "鼓励"
+      ],
+      "stats": {
+        "collecting": true,
+        "total": 2,
+        "approved": 2,
+        "pending": 0,
+        "disabled": 0,
+        "legacy": 0,
+        "learned": 2
+      },
+      "total": 2
+    },
+    "ws-state": {
+      "available": true,
+      "now": 1797774568,
+      "qq": {
+        "catalog": {
+          "total": 18,
+          "free": 8,
+          "grant": 6,
+          "sealed": 4
+        },
+        "requests": [
+          {
+            "id": "sample-action-1",
+            "title": "查看群公告",
+            "action": "get_group_notice",
+            "scope": "海边放映室",
+            "scope_id": "sample-room-0",
+            "params": {},
+            "notice": "核对放映时间",
+            "write": false,
+            "at": 1797774068,
+            "until": 4102444800
+          },
+          {
+            "id": "sample-action-2",
+            "title": "更新群名片",
+            "action": "set_group_card",
+            "scope": "周末散步社",
+            "scope_id": "sample-room-1",
+            "params": {
+              "card": "散步记录员"
+            },
+            "notice": "标注本周记录员",
+            "write": true,
+            "at": 1797773668,
+            "until": 4102444800
+          }
+        ],
+        "grants": [
+          {
+            "title": "查看群文件",
+            "scope": "example",
+            "scope_label": "示例群",
+            "action": "group_files",
+            "at": 1797774068
+          }
+        ],
+        "receipts": []
+      },
+      "worker": {
+        "alive": true
+      },
+      "settings": {
+        "dev_enabled": true,
+        "dev_tokens": 100000,
+        "dev_max_steps": 20
+      },
+      "budget": {
+        "used": 1500,
+        "limit": 100000,
+        "remaining": 98500,
+        "calls": 3
+      },
+      "jobs": [
+        {
+          "id": "sample-job",
+          "goal": "整理本月放映计划，按日期、类型与时长排序，支持把跨月场次放到单独一页，遇到未公布时间的场次保留原有顺序。整理本月放映计划，按日期、类型与时长排序，支持把跨月场次放到单独一页，遇到未公布时间的场次保留原有顺序。整理本月放映计划，按日期、类型与时长排序，支持把跨月场次放到单独一页，遇到未公布时间的场次保留原有顺序。整理本月放映计划，按日期、类型与时长排序，支持把跨月场次放到单独一页，遇到未公布时间的场次保留原有顺序。整理本月放映计划，按日期、类型与时长排序，支持把跨月场次放到单独一页，遇到未公布时间的场次保留原有顺序。",
+          "state": "queued",
+          "label": "排队中",
+          "step": 0,
+          "updated_at": 1797774368,
+          "steps": [
+            {
+              "n": 1,
+              "at": 1797774448,
+              "tool": "读取计划",
+              "result": "找到 3 项"
+            }
+          ],
+          "steps_total": 1,
+          "not_before": 1797778168
+        }
+      ],
+      "tools": [
+        {
+          "name": "calendar",
+          "title": "放映日历",
+          "version": 1,
+          "active": true,
+          "description": "按日期整理场次",
+          "history": [
+            {
+              "version": 1,
+              "at": 1797774368,
+              "active": true
+            }
+          ]
+        }
+      ],
+      "incidents": [
+        {
+          "id": "sample-fault",
+          "tool": "calendar",
+          "version": 1,
+          "at": 1797774368,
+          "error": "未找到放映时间",
+          "args": "{}"
+        }
+      ],
+      "repairs": [
+        {
+          "signature": "repair-1",
+          "tool": "日历导入",
+          "attempts": 3,
+          "needs_human": "请核对日期格式。",
+          "error": "缺少日期",
+          "updated_at": 1797774553
+        }
+      ],
+      "updates": {
+        "available": true,
+        "restart": {
+          "probation": {
+            "running": true,
+            "release": "demo-2",
+            "restarted_at": 1797774468,
+            "seconds": 600
+          },
+          "previous": "demo-1",
+          "busy": false
+        },
+        "history": [
+          {
+            "patch_id": "demo-old",
+            "outcome": "kept",
+            "at": 1797771068,
+            "reason": "兼容跨月日期"
+          }
+        ],
+        "patches": [
+          {
+            "id": "demo-fix",
+            "state": "waiting_owner",
+            "reason": "调整日期格式",
+            "at": 1797774540
+          }
+        ],
+        "pending": [
+          {
+            "id": "demo-fix",
+            "reason": "调整日期格式",
+            "files": [
+              {
+                "path": "web/app.js",
+                "added": 1,
+                "removed": 1,
+                "protected": true
+              }
+            ],
+            "diff": "- old\n+ new",
+            "at": 1797774540
+          }
+        ]
+      },
+      "overlay": "保留片名原文。",
+      "overlay_cap": 6000,
+      "limits": {
+        "available": true,
+        "values": {
+          "reply_chars": 560
+        },
+        "ranges": [
+          {
+            "name": "reply_chars",
+            "default": 560,
+            "minimum": 40,
+            "maximum": 2000
+          }
+        ]
+      },
+      "needs_human": [
+        {
+          "signature": "repair-1",
+          "tool": "日历导入",
+          "attempts": 3,
+          "needs_human": "请核对日期格式。",
+          "error": "缺少日期",
+          "updated_at": 1797774553
+        }
+      ]
+    },
+    "model-options": {
+      "subscription": [
+        "gpt-demo-chat",
+        "gpt-demo-other"
+      ],
+      "api": [
+        "gpt-demo-api"
+      ],
+      "confirmed": {
+        "subscription": 2,
+        "api": 1
+      }
+    }
+  },
+  "version": "1.0",
+  "defaults": {
+    "timezone": "Asia/Shanghai",
+    "schedule": [
+      [
+        "00:00",
+        "sleep"
+      ],
+      [
+        "08:00",
+        "wake"
+      ],
+      [
+        "09:00",
+        "focus"
+      ],
+      [
+        "12:00",
+        "free"
+      ],
+      [
+        "19:00",
+        "chat"
+      ]
+    ],
+    "sources": [],
+    "share": false,
+    "join": 12,
+    "auto": true,
+    "persona": "合成默认性格",
+    "daily": 600,
+    "tokens": 500000,
+    "privateDailyLimit": true,
+    "name": "大肥鱼",
+    "relationship": "合成默认关系",
+    "followSeconds": 90,
+    "privatePerPersonDaily": 60,
+    "replyLength": "auto",
+    "voiceLines": [
+      "好的"
+    ],
+    "tastes": [],
+    "shareDaily": 2,
+    "moderation": {
+      "muteMaxMinutes": 10,
+      "perPersonDaily": 2,
+      "perHour": 4
+    },
+    "curiosity": true
+  },
+  "zones": [
+    "Asia/Shanghai",
+    "UTC",
+    "Europe/London",
+    "Australia/Sydney",
+    "Asia/Seoul"
+  ]
+}

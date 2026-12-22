@@ -1,0 +1,958 @@
+"""Local OneBot 11 universal WebSocket for the production group worker.
+
+Identify a connection, read a referenced image or issue one bound reply. There is no generic RPC dispatcher, fallback sender, or retry queue.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+from itertools import islice
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+
+from . import bili_card, bridge, limits, qq, qq_faces, qq_media
+
+
+LOGIN_TIMEOUT = 8.0
+RECEIPT_TIMEOUT = 12.0
+IMAGE_TIMEOUT = 30.0
+IMAGE_BUDGET = 60.0
+PING_AFTER = 30.0
+DEAD_AFTER = 60.0
+_FAILED = ('failed', '')
+_UNKNOWN = ('unknown', '')
+
+
+def _frame(data, opcode=1):
+    """Client frames, including control frames, must be masked."""
+    n = len(data)
+    if n < 126:
+        size = bytes([128 | n])
+    elif n < 65536:
+        size = b'\xfe' + n.to_bytes(2, 'big')
+    else:
+        size = b'\xff' + n.to_bytes(8, 'big')
+    key = os.urandom(4)
+    masked = bytes(v ^ key[i % 4] for i, v in enumerate(data))
+    return bytes([128 | opcode]) + size + key + masked
+
+
+def _event_time(value, since, now):
+    """Only messages from the current connection, with a real event time."""
+    if type(value) not in (str,int) or not re.fullmatch(r'[0-9]{10}|[0-9]{13}',str(value)):
+        return None
+    stamp = int(value)
+    if len(str(value))==13:
+        stamp //= 1000
+    return stamp if max(since,now-60) <= stamp <= now+15 else None
+
+
+def _mid(value):
+    if type(value) in (str, int):
+        text = str(value)
+        if (re.fullmatch(r'[\w.-]{1,96}', text, re.ASCII) and
+                text not in ('.', '..', '-', '0') and not re.fullmatch('-?0+', text)):
+            return text
+    return ''
+
+
+def _segments(value, room):
+    """Make a fresh, strict wire representation. Never send a URL or path."""
+    if type(value) is str:
+        value = [{'type':'text', 'data':{'text':value}}]
+    if type(value) is not list or not 1 <= len(value) <= 3:
+        raise ValueError('segments')
+    result = []
+    kinds = []
+    for item in value:
+        if (type(item) not in (dict,bili_card.CardSegment) or set(item) != {'type','data'}
+                or type(item['data']) is not dict):
+            raise ValueError('segment')
+        kind, data = item['type'], item['data']
+        if kind == 'reply' and set(data) == {'id'} and _mid(data['id']):
+            clean = {'id':_mid(data['id'])}
+        elif kind == 'text' and set(data) == {'text'}:
+            text = data['text']
+            if (type(text) is not str or not 1 <= len(text) <= limits.REPLY_CHARS_MAX or not text.strip()
+                    or '[cq:' in text.lower() or '<think>' in text.lower()
+                    or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', text)):
+                raise ValueError('text')
+            clean = {'text':text}
+        elif kind == 'json' and type(item) is bili_card.CardSegment:
+            clean = {'data':data['data']}
+        elif kind == 'image' and set(data) == {'file'}:
+            # A reviewed sticker already resolved to bytes by the local album.
+            uri = qq._image_uri(data, room, None)
+            clean = {'file':'base64://' + uri.split(',', 1)[1]}
+        else:
+            raise ValueError('segment')
+        result.append({'type':kind,'data':clean})
+        kinds.append(kind)
+    if kinds not in (['image'], ['json'], ['reply','json'], ['text'], ['reply','text'], ['text','image'], ['reply','text','image']):
+        raise ValueError('message')
+    return result
+
+
+def _ack(packet, room, bot):
+    status, code, data = packet.get('status'), packet.get('retcode'), packet.get('data')
+    info = data if type(data) is dict else {}
+    if type(code) is not int or any(
+            key in obj and str(obj[key]) != expected
+            for obj in (packet,info)
+            for key,expected in (('self_id',bot),('group_id',room),('message_type','group'))):
+        return _UNKNOWN
+    mid = _mid(info.get('message_id'))
+    if status == 'ok' and code == 0 and mid:
+        if 'message_id' in packet and _mid(packet['message_id']) != mid:
+            return _UNKNOWN
+        return ('sent', mid)
+    if (status == 'failed' and code not in (0, 1) and 'message_id' not in packet
+            and 'message_id' not in info and data in (None, {}, '')):
+        return _FAILED
+    return _UNKNOWN
+
+
+def _private_ack(packet,uid,bot):
+    data=packet.get('data')
+    for obj in (packet,data if type(data) is dict else {}):
+        if obj.get('group_id') not in (None,0,'0') or obj.get('message_type','private')!='private':
+            return _UNKNOWN
+        if any(str(obj.get(k,uid))!=uid for k in ('target_id','user_id','peer_id')):
+            return _UNKNOWN
+    clean={k:v for k,v in packet.items() if k not in ('message_type','group_id')}
+    if type(data) is dict:
+        clean['data']={k:v for k,v in data.items() if k not in ('message_type','group_id')}
+    return _ack(clean,uid,bot)
+
+
+def _file_id(x):
+    return (type(x) is str and re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,95}',x)
+            and '..' not in x)
+
+
+def _incoming_files(body):
+    content = qq._cq(body) if isinstance(body,str) else body
+    for part in islice(content,128):
+        if not isinstance(part,dict) or part.get('type') not in ('image','mface','market_face','sticker'):
+            continue
+        data = part.get('data')
+        if type(data) is not dict:
+            continue
+        key = str(data.get('file_id') or data.get('file') or '')
+        if _file_id(key):
+            yield key
+
+
+def _image(packet, room, bot):
+    data = packet.get('data')
+    if (packet.get('status')!='ok' or type(packet.get('retcode')) is not int
+            or packet['retcode']!=0 or type(data) is not dict
+            or any(key in obj and str(obj[key])!=wanted
+                   for obj in (packet,data) for key,wanted in (('group_id',room),('self_id',bot)))):
+        return b''
+    failure = ''
+    for field in ('base64','file','data'):
+        value = data.get(field)
+        if type(value) is not str or not value:
+            continue
+        if not value.startswith(('base64://','data:image/')):
+            if field != 'base64':
+                continue
+            value = 'base64://'+value
+        try:
+            uri=qq._image_uri({'file':value},room,None)
+            return base64.b64decode(uri.partition(',')[2],validate=True)
+        except (ValueError,TypeError) as exc:
+            failure = str(exc) if isinstance(exc,qq._ImageMiss) else 'bad_bytes'
+    ref = qq_media.reference(data)
+    if failure and not ref:
+        qq_media.miss(room,failure)
+        return None
+    return ref or b''
+
+
+def _friend_file(data):
+    """Only opaque transport identifiers or QQ digest filenames, never paths."""
+    if type(data) is not dict:return ''
+    key=data.get('file_id')
+    if type(key) in (str,int) and re.fullmatch(r'[1-9][0-9]{4,19}|[A-Za-z0-9_-]{20,256}',str(key)):
+        return str(key)
+    for value in (key,data.get('file')):
+        if type(value) is str and re.fullmatch(r'(?:[0-9a-f]{32}|[0-9a-f]{64})(?:\.(?:png|jpg|jpeg|webp|gif|image))?',value,re.I):
+            return value
+    return ''
+
+
+def _friend_result(packet,request,bot,uid,mid,source):
+    if type(packet) is not dict or packet.get('echo')!=request.echo or 'post_type' in packet:
+        return b''
+    data=packet.get('data')
+    if (type(data) is not dict or packet.get('status')!='ok'
+            or type(packet.get('retcode')) is not int or packet['retcode']!=0):
+        return b''
+    for obj in (packet,data):
+        if (obj.get('message_type','private')!='private' or obj.get('group_id') not in (None,0,'0')
+                or any(k in obj and str(obj[k])!=expected for k,expected in (
+                    ('self_id',bot),('user_id',uid),('peer_id',uid),('message_id',mid),
+                    ('target_id',bot),('file_id',source)))):
+            return b''
+        if 'sender' in obj and (type(obj['sender']) is not dict or str(obj['sender'].get('user_id'))!=uid):
+            return b''
+    try:
+        uri=qq._image_uri(data,'',None)
+        return base64.b64decode(uri.partition(',')[2],validate=True)
+    except (ValueError,TypeError):
+        return qq_media.private_reference(data) or b''
+
+
+class _Wire:
+    """Share a write lock with the bridge's automatic Pong and Close replies."""
+    def __init__(self, sock, halt):
+        self.sock = sock
+        self.since = int(time.time())
+        self.halt = halt
+        self.lock = threading.RLock()
+        self.last = time.monotonic()
+        self.deadline = self.last + LOGIN_TIMEOUT
+        self.probed = False
+        self.closed = False
+        self.pending = None
+        self.admin=None
+        self.extension_pending=None
+        self.private_pending = None
+        self.friend_fetch = None
+        self.friend_gate = threading.Lock()
+        self.friend_files = {}
+        self.thumbnail = None
+        self.fetch = None
+        self.files = {}
+        self.references = {}
+
+    def recv(self, n):
+        now = time.monotonic()
+        if self.deadline:
+            if now > self.deadline:
+                raise bridge.BridgeError('identity_unverified')
+        elif now - self.last > DEAD_AFTER:
+            raise ConnectionAbortedError
+        elif now - self.last > PING_AFTER and not self.probed:
+            self.sendall(_frame(os.urandom(4), 9))
+            self.probed = True
+        part = self.sock.recv(n)
+        if part:
+            self.last = time.monotonic()
+            self.probed = False
+        return part
+
+    def sendall(self, data):
+        with self.lock:
+            if self.closed or self.halt.is_set():
+                raise InterruptedError
+            self.sock.sendall(data)
+            if data[0] == 0x88:
+                self.closed = True
+
+    def drop(self):
+        with self.lock:
+            self.closed = True
+            if self.pending:
+                self.pending.ready.set()
+            if self.admin:self.admin.ready.set()
+            if self.extension_pending:self.extension_pending.ready.set()
+            if self.private_pending:
+                self.private_pending.ready.set()
+            if self.friend_fetch:
+                self.friend_fetch.ready.set()
+            if self.fetch:
+                self.fetch.ready.set()
+            if self.thumbnail:self.thumbnail.ready.set()
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class _Receipt:
+    def __init__(self, room):
+        self.room = room
+        self.echo = secrets.token_hex(16)
+        self.ready = threading.Event()
+        self.result = _UNKNOWN
+
+
+class OneBot:
+    """Run on a dedicated reader thread. The callback only enqueues work.
+
+    send() runs on the separate serial generation worker. Its guard rechecks
+    consent, room state and message age just before bytes leave the process.
+    """
+    def __init__(self, url, access, bot, rooms, on_message, halt, on_status):
+        bridge.validate(url, access, bot, rooms)
+        self.port, self.path = bridge.parse_url(url)
+        if self.path.rstrip('/').lower().endswith(('/event', '/api')):
+            raise ValueError('universal_ws_required')
+        if not callable(on_message) or not callable(on_status):
+            raise ValueError('callbacks')
+        self.bot, self.rooms = bridge._scope(bot, rooms)
+        self._access = access
+        self.halt = halt
+        self.on_message = on_message
+        self.inbox=self.moderator=self._verified_recall=None
+        self.on_status = on_status
+        self._current = None
+        self._runner = threading.Lock()
+        self._face_refresh = None
+        self.generation = 0
+
+    @property
+    def connected(self):
+        wire = self._current
+        return wire is not None and not wire.closed and not self.halt.is_set()
+
+    def _status(self, code):
+        try:
+            self.on_status(code)
+        except Exception:
+            pass
+
+    def _refresh_qq_faces(self):
+        if not self.rooms or not qq_faces.stale():
+            return
+        if self._face_refresh is not None and self._face_refresh.is_alive():
+            return
+        room = next(iter(self.rooms))
+        self._face_refresh = threading.Thread(
+            target=qq_faces.refresh,
+            args=(lambda: self._admin_call('fetch_sys_faces', room, {}, lambda: self.connected),),
+            daemon=True,
+        )
+        try:
+            self._face_refresh.start()
+        except RuntimeError:
+            pass
+
+    def send(self, room, segments, guard):
+        """An attempted write is unknown unless a matching receipt proves otherwise."""
+        wire = self._current
+        if not wire or not self.connected or not callable(guard):
+            return _FAILED
+        try:
+            room = bridge._account(room)
+            if room not in self.rooms:
+                return _FAILED
+            request = _Receipt(room)
+            params = {'group_id':int(room), 'message':_segments(segments,room)}
+            frame = _frame(bridge._encode(dict(action='send_group_msg',
+                                               params=params, echo=request.echo)))
+        except (TypeError, ValueError, RecursionError):
+            return _FAILED
+        with wire.lock:
+            if self._current is not wire or wire.closed or wire.pending or self.halt.is_set():
+                return _FAILED
+            try:
+                if not guard():
+                    return _FAILED
+            except Exception:
+                return _FAILED
+            if self._current is not wire or wire.closed or self.halt.is_set():
+                return _FAILED
+            wire.pending = request
+            try:
+                wire.sendall(frame)
+            except OSError:
+                # A partial frame or a dropped connection does not prove failure.
+                wire.drop()
+        deadline = time.monotonic() + RECEIPT_TIMEOUT
+        while not self.halt.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0 or request.ready.wait(min(.15,left)):
+                break
+        with wire.lock:
+            if wire.pending is request:
+                wire.pending = None
+            return request.result
+
+    def send_private(self,uid,text,guard):
+        """Only the inbox's single-use grant can supply a native reply target."""
+        wire=self._current
+        if (not wire or not self.connected or not self.inbox or type(uid) is not str
+                or uid not in self.inbox.contacts or uid==self.bot
+                or not (type(text) is str or type(text) is list and len(text)==1 and type(text[0]) is bili_card.CardSegment)):
+            return _FAILED
+        request=_Receipt(uid)
+        try:
+            target=bridge._account(uid)
+            message=_segments(text,target)
+        except (TypeError,ValueError):
+            return _FAILED
+        with wire.lock:
+            if self._current is not wire or wire.private_pending or wire.closed or self.halt.is_set():
+                return _FAILED
+            try:
+                if not guard():return _FAILED
+                grant=self.inbox.claim_reply(uid,text,guard)
+                if grant is not True:
+                    if type(grant) is not str or not _mid(grant):return _FAILED
+                    message.insert(0,{'type':'reply','data':{'id':grant}})
+                params={'user_id':int(target),'message':message}
+                frame=_frame(bridge._encode(dict(action='send_private_msg',params=params,echo=request.echo)))
+                if self._current is not wire or wire.closed or self.halt.is_set() or not guard():return _FAILED
+            except Exception:return _FAILED
+            wire.private_pending=request
+            try:wire.sendall(frame)
+            except OSError:wire.drop()
+        request.ready.wait(RECEIPT_TIMEOUT)
+        with wire.lock:
+            if wire.private_pending is request:wire.private_pending=None
+            return request.result
+
+    def extension(self,action,params,room,uid,guard,*,mid=None):
+        """Only a verified frame for this interaction. No generic action entry point."""
+        from .snow_tools import frame
+        if uid==self.bot or not callable(guard) or not guard():raise ValueError('revoked')
+        if room is None:
+            if not self.inbox or not self.inbox._accepting or uid not in self.inbox.contacts:
+                raise ValueError('private')
+        elif room not in self.rooms:raise ValueError('scope')
+        plan=frame(action,room,uid,params,mid=mid)
+        return self._admin_call(plan['action'],room,plan['params'],guard,private_peer=uid if room is None else '',extension=True)
+
+    def bound_protocol(self,action,plan,room,uid,mid,guard):
+        from . import protocol
+        if room not in self.rooms or uid==self.bot or not callable(guard) or not guard():raise ValueError('inactive')
+        return protocol.dispatch(self._admin_call,action,plan,room,uid,mid,guard)
+
+    def bound_driver(self,action,plan,room,uid,mid,guard):
+        # No caller-supplied wire parameters. Reconstruct exactly the frozen SDK plan.
+        from .driver_runtime import bind,links,joins
+        if room not in self.rooms or uid==self.bot or not callable(guard) or not guard():raise ValueError('inactive')
+        params=bind(action,plan,room,uid,mid)
+        origins=links.lineage(joins(action),params)
+        params=links.resolve(params,origins,self._admin_call,room,uid,mid,guard)
+        return self._admin_call(action,room,params,guard,extension=True)
+
+    def approved_qq(self,ticket):
+        """Consume one in-memory approval on the exact connection and original turn."""
+        from .qq_broker import _Ticket
+        if type(ticket) is not _Ticket:raise ValueError('invalid approval')
+        t=ticket.turn
+        params=ticket.claim(self)
+        return self._admin_call(ticket.action,t.room,params,ticket.valid,extension=True,
+                                private_peer=t.uid if t.room is None else '',approval=ticket)
+
+    def _admin_call(self,action,room,params,guard,*,private_peer='',extension=False,approval=None):
+        wire=self._current
+        if not wire or not self.connected or not callable(guard):raise ValueError('inactive')
+        if approval is not None:
+            from .qq_broker import _Ticket
+            if (type(approval) is not _Ticket or not extension
+                    or not approval.matches(self,action,room,params,private_peer)):
+                raise ValueError('invalid approval')
+            with approval.broker.lock:
+                if approval.broker.issued.get(approval)!='claimed':raise ValueError('invalid approval')
+                approval.broker.issued[approval]='used'
+            guard=approval.valid
+        card=action=='send_packet'
+        if card and (not extension or set(params)!={'cmd','data','rsp'} or params['cmd']!=bili_card.CMD or params['rsp'] is not True):
+            raise ValueError('invalid card request')
+        if private_peer:
+            from .snow_tools import frame
+            if room is not None or private_peer==self.bot:raise ValueError('private')
+            if approval is None and not card:frame(action,None,private_peer,params)
+            elif not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts:
+                raise ValueError('private')
+        elif room not in self.rooms:raise ValueError('inactive')
+        req=_Receipt(room)
+        req.result=None
+        req.peer=private_peer
+        slot='extension_pending' if extension else 'admin'
+        frame=_frame(bridge._encode(dict(action=action,params=params,echo=req.echo)))
+        with wire.lock:
+            if self._current is not wire or wire.closed or getattr(wire,slot,None) or not guard():
+                raise ValueError('revoked')
+            if self._current is not wire or wire.closed or self.halt.is_set():
+                raise ValueError('changed')
+            setattr(wire,slot,req)
+            try:wire.sendall(frame)
+            except OSError:
+                setattr(wire,slot,None)
+                wire.drop()
+                raise
+        try:
+            if not req.ready.wait(5):raise TimeoutError('unconfirmed')
+            result=req.result
+            if not result or self._current is not wire:raise OSError('unconfirmed')
+            return result[0]
+        finally:
+            with wire.lock:
+                if getattr(wire,slot,None) is req:setattr(wire,slot,None)
+
+    def moderation(self,action,params,guard):
+        keys={'get_group_member_info':{'group_id','user_id','no_cache'},
+              'get_group_shut_list':{'group_id'},'set_group_ban':{'group_id','user_id','duration'}}
+        if action not in keys or type(params) is not dict or not set(params)<=keys[action]:
+            raise ValueError('unsupported')
+        room=bridge._account(params.get('group_id'))
+        if room not in self.rooms:raise ValueError('scope')
+        values=dict(group_id=int(room))
+        if action!='get_group_shut_list':
+            uid=bridge._account(params.get('user_id'))
+            values['user_id']=int(uid)
+            if action=='set_group_ban':
+                seconds=params.get('duration')
+                if uid==self.bot or type(seconds) is not int or not 0<=seconds<=600:
+                    raise ValueError('scope')
+                values['duration']=seconds
+            else:values['no_cache']=True
+        return self._admin_call(action,room,values,guard)
+
+    def verify_recall(self,room,uid,mid,ts,raw_text,guard):
+        from .recall import verified
+        wire=self._current
+        def allowed():
+            return wire is self._current and 0<=int(time.time())-ts<=60 and guard()
+        if (not wire or room not in self.rooms or not re.fullmatch(r'-?[1-9][0-9]{0,18}',mid)
+                or uid==self.bot or not allowed()):
+            raise ValueError('scope')
+        info=self.thumbnail_message(room,mid)
+        if not verified(info,self.bot,room,uid,mid,ts,raw_text):raise ValueError('unverified')
+        if not allowed():raise ValueError('revoked')
+        import hashlib
+        self._verified_recall=(wire,room,uid,mid,ts,hashlib.sha256(raw_text.encode()).digest(),time.monotonic())
+        return True
+
+    def recall(self,room,uid,mid,ts,raw_text,guard):
+        import hashlib
+        proof=getattr(self,'_verified_recall',None)
+        self._verified_recall=None
+        if not proof or proof[:-1]!=(self._current,room,uid,mid,ts,hashlib.sha256(raw_text.encode()).digest()):
+            raise ValueError('unverified')
+        def allowed():
+            return (self._current is proof[0] and time.monotonic()-proof[-1]<3 and 0<=int(time.time())-ts<=30 and guard())
+        if not allowed():raise ValueError('expired')
+        self._admin_call('delete_msg',room,{'message_id':int(mid)},allowed)
+        return True
+
+    def thumbnail_message(self,room,mid,*,until=None):
+        """One local read for a missing group image. Never dispatch it as a new event."""
+        wire=self._current
+        if not wire or room not in self.rooms or not re.fullmatch(r'-?[0-9]{1,19}',mid):return None
+        request=_Receipt(room)
+        request.result=None
+        frame=_frame(bridge._encode(dict(action='get_msg',params={'message_id':int(mid)},echo=request.echo)))
+        with wire.lock:
+            if not self.connected or self._current is not wire or wire.thumbnail:return None
+            if until is not None and time.monotonic()>=until:return None
+            wire.thumbnail=request
+        try:
+            wire.sendall(frame)
+            wait=IMAGE_TIMEOUT if until is None else min(IMAGE_TIMEOUT,until-time.monotonic())
+            if wait<=0 or not request.ready.wait(wait):return None
+            return request.result if self._current is wire and self.connected else None
+        finally:
+            with wire.lock:
+                if wire.thumbnail is request:wire.thumbnail=None
+
+    def _incoming_friend(self,wire,event):
+        """Grant only after Inbox has checked the real friend, its controls and freshness."""
+        if (not self.inbox or self._current is not wire or wire.deadline or not self.connected
+                or event.get('post_type')!='message' or event.get('message_type')!='private'
+                or event.get('sub_type') not in ('friend','other') or str(event.get('self_id'))!=self.bot):
+            return False
+        uid,mid=str(event.get('user_id')),_mid(event.get('message_id'))
+        gen=self.generation
+        sender=event.get('sender',{})
+        if (not mid or uid==self.bot or (uid not in self.inbox.contacts and getattr(wire,'direct_event',None) is not event)
+                or type(sender) is not dict or str(sender.get('user_id',uid))!=uid
+                or str(event.get('target_id',self.bot))!=self.bot or str(event.get('peer_id',uid))!=uid
+                or event.get('group_id') not in (None,0,'0') or event.get('anonymous') is not None
+                or event.get('temp_source') not in (None,-1,'-1')
+                or any(k in event for k in ('action','retcode','echo','group','history'))
+                or _event_time(event.get('time'),wire.since,int(time.time())) is None):
+            return False
+        body=event.get('message')
+        grants=[]
+        # Only structured image segments from the verified OneBot event may
+        # issue a get_image lookup. Never interpret user-entered CQ text here.
+        if type(body) is list and len(body)<=32:
+            for part in body:
+                if type(part) is not dict or part.get('type') not in ('image','mface','sticker','market_face'):
+                    continue
+                data=part.get('data')
+                source=_friend_file(data)
+                if source:
+                    grants.append(((gen,uid,mid,source),hashlib.sha256(bridge._encode(data)).digest()))
+        if not grants:
+            return self.inbox.submit(event,gen)
+        # Prevent a consumer racing the submit decision. Never hold the
+        # websocket write lock around inbox admission or image decoding.
+        with wire.friend_gate:
+            if self.inbox.submit(event,gen) is not True:return False
+            now=time.monotonic()
+            wire.friend_files={k:v for k,v in wire.friend_files.items() if v[0]>now}
+            for slot,digest in grants[:2]:
+                wire.friend_files.setdefault(slot,(now+60,digest))
+            while len(wire.friend_files)>128:
+                del wire.friend_files[next(iter(wire.friend_files))]
+        return True
+
+    def resolve_friend_image(self,uid,mid,data,generation,guard):
+        """One receipt, one current friend event. Never borrow a group capability."""
+        wire=self._current
+        source=_friend_file(data)
+        mid=_mid(mid)
+        if (not wire or not mid or not source or type(generation) is not int or not callable(guard)
+                or type(uid) is not str or uid==self.bot or not self.inbox or uid not in self.inbox.contacts):
+            return b''
+        def valid():
+            try:
+                return (self._current is wire and not wire.deadline and self.connected
+                        and self.generation==generation and uid in self.inbox.contacts and bool(guard()))
+            except Exception:
+                return False
+        if not valid():return b''
+        slot=(generation,uid,mid,source)
+        try:digest=hashlib.sha256(bridge._encode(data)).digest()
+        except (ValueError,TypeError,RecursionError):return b''
+        with wire.friend_gate:
+            expires,bound=wire.friend_files.get(slot,(0,None))
+            if expires<=time.monotonic() or bound!=digest:return b''
+            wire.friend_files[slot]=(expires,None)
+        req=_Receipt(uid)
+        req.result=None
+        frame=_frame(bridge._encode(dict(action='get_image',params={'file':source},echo=req.echo)))
+        with wire.lock:
+            if wire.friend_fetch or not valid() or expires<=time.monotonic():return b''
+            wire.friend_fetch=req
+            try:wire.sendall(frame)
+            except OSError:wire.drop()
+        try:
+            if not req.ready.wait(IMAGE_TIMEOUT) or not valid():return b''
+            result=_friend_result(req.result,req,self.bot,uid,mid,source)
+            if isinstance(result,tuple):
+                if result==qq_media.private_reference(data) or not valid():return b''
+                result=qq_media.load(result,expires)
+            return result if valid() and expires>time.monotonic() else b''
+        finally:
+            with wire.lock:
+                if wire.friend_fetch is req:wire.friend_fetch=None
+
+    def resolve_image(self, room, key, *, until=None):
+        """Resolve only a current event's QQ image reference or file ID."""
+        wire = self._current
+        if not wire or not self.connected or not _file_id(key):
+            if room in self.rooms:qq_media.miss(room,'no_reference')
+            return b''
+        try:
+            room = bridge._account(room)
+        except ValueError:
+            return b''
+        if room not in self.rooms:
+            return b''
+        with wire.lock:
+            if (self._current is not wire or wire.closed or self.halt.is_set()
+                    or wire.files.get((room,key),0)<=time.monotonic()):
+                qq_media.miss(room,'no_reference')
+                return b''
+            ref,source=wire.references.get((room,key),(None,key))
+        cap=time.monotonic()+IMAGE_BUDGET
+        until=cap if until is None else min(cap,until)
+        if ref:
+            data=qq_media.load(ref,until,room=room)
+            if data or not _file_id(source):return data
+        req = _Receipt(room)
+        req.result = b''
+        frame = _frame(bridge._encode(dict(action='get_image',params={'file':source},echo=req.echo)))
+        with wire.lock:
+            if (self._current is not wire or wire.closed or self.halt.is_set() or wire.fetch
+                    or time.monotonic() >= until
+                    or wire.files.get((room,key),0) <= time.monotonic()):
+                return b''
+            wire.fetch = req
+            try:
+                wire.sendall(frame)
+            except OSError:
+                wire.drop()
+        deadline = min(time.monotonic() + IMAGE_TIMEOUT, until)
+        while not self.halt.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0 or req.ready.wait(min(.15,left)):
+                break
+        with wire.lock:
+            if wire.fetch is req:
+                wire.fetch = None
+            result=req.result
+        if not req.ready.is_set():
+            qq_media.miss(room,'get_image_timeout')
+            return b''
+        if isinstance(result,tuple):
+            if result!=ref and not self.halt.is_set():
+                return qq_media.load(result,until,room=room)
+            result=b''
+        if result==b'':
+            qq_media.miss(room,'get_image_empty')
+        return result or b''
+
+    def _notice_trigger(self, wire, packet, stamp):
+        """A poke at her or a group recall becomes a light turn trigger. Nothing is sent here:
+        the event enters the ordinary inboxes and passes their gates, and she may ignore it."""
+        kind = packet.get('notice_type')
+        if kind == 'notify':
+            kind = packet.get('sub_type')
+        if kind not in ('poke','group_recall') or str(packet.get('self_id')) != self.bot:
+            return False
+        try:
+            room = packet.get('group_id')
+            room = bridge._account(room) if room not in (None,'',0,'0') else ''
+            actor = bridge._account(packet.get('operator_id') if kind == 'group_recall' and packet.get('operator_id')
+                                    else packet.get('user_id') or packet.get('sender_id'))
+        except ValueError:
+            return False
+        if actor == self.bot:
+            return False
+        if kind == 'poke':
+            if str(packet.get('target_id')) != self.bot:
+                return False
+            label, text, ref = 'poke', '[戳了戳你]', stamp
+        else:
+            ref = _mid(packet.get('message_id'))
+            if not room or not ref:
+                return False
+            own = str(packet.get('user_id')) == actor
+            label, text = 'recall', '[撤回了一条消息]' if own else '[撤回了别人的一条消息]'
+        if room and room not in self.rooms:
+            return False
+        # One trigger per person, conversation and kind a minute. Repeats are only shown in the timeline.
+        now = time.monotonic()
+        seen = self.__dict__.setdefault('_notice_seen', {})
+        for key in [k for k, t in seen.items() if now-t > 60]:
+            del seen[key]
+        slot = room, actor, label
+        if slot in seen or len(seen) >= 256:
+            return False
+        seen[slot] = now
+        mid = 'notice.'+label+'.'+hashlib.sha256('\0'.join((room,actor,label,str(ref))).encode()).hexdigest()[:20]
+        body = [{'type':'text','data':{'text':text}}]
+        if room:
+            event = bridge.normalize(dict(post_type='message',message_type='group',self_id=packet.get('self_id'),
+                group_id=room,user_id=actor,message_id=mid,time=stamp,message=body,sender={'user_id':actor}),self.bot,self.rooms)
+            if not event or wire.deadline or not self.connected:
+                return False
+            event['_notice'] = label
+            self.on_message(event)
+            return True
+        if not self.inbox or actor not in self.inbox.contacts:
+            return False
+        event = dict(post_type='message',message_type='private',sub_type='friend',self_id=packet.get('self_id'),
+                     user_id=int(actor),message_id=mid,time=stamp,message=body,sender={'user_id':int(actor)},_notice=label)
+        wire.direct_event = event
+        try:
+            return bool(self._incoming_friend(wire,event))
+        finally:
+            wire.direct_event = None
+
+    def _incoming(self, event):
+        if self.connected:
+            try:
+                # Only the live, verified inbound path can issue a media capability.
+                wire = self._current
+                refs={}
+                parts=event['message']
+                if isinstance(parts,str):
+                    decoded=list(islice(qq._cq(parts),129))
+                    if len(decoded)<=128 and any(p.get('type') in ('image','mface','market_face','sticker') for p in decoded):
+                        parts=event['message']=decoded
+                if isinstance(parts,list):
+                    for part in parts[:128]:
+                        if type(part) is not dict or part.get('type') not in ('image','sticker','mface','market_face'):continue
+                        d=part.get('data')
+                        if type(d) is not dict:continue
+                        ref=qq_media.reference(d)
+                        if ref:
+                            source=str(d.get('file_id') or d.get('file') or '')
+                            unique='img_'+secrets.token_hex(16)
+                            refs[unique]=(ref,source if _file_id(source) else '')
+                            d['file_id']=unique
+                keys = list(_incoming_files(event['message']))
+                if keys:
+                    with wire.lock:
+                        for key in keys:
+                            slot = event['group_id'],key
+                            wire.files.pop(slot,None)
+                            wire.files[slot] = time.monotonic()+180
+                            if key in refs:wire.references[slot]=refs[key]
+                        while len(wire.files)>128:
+                            expired=next(iter(wire.files))
+                            wire.references.pop(expired,None)
+                            del wire.files[expired]
+                if getattr(self,'timeline',None):
+                    try:self.timeline.capture(event)
+                    except Exception:pass
+                self.on_message(event)
+            except Exception:
+                self._status('consumer_error')
+
+    def _read(self, wire):
+        reader = bridge._Read(wire,self.halt)
+        bridge._handshake(reader,self.port,self.path,self._access)
+        if self.halt.is_set():
+            return
+        self._status('verifying')
+        wire.deadline = time.monotonic()+LOGIN_TIMEOUT
+        login = secrets.token_hex(16)
+        wire.sendall(_frame(bridge._encode(dict(action='get_login_info',params={},echo=login))))
+        deferred = []
+        for packet in bridge._events(reader,envelope_limit=3*1024*1024):
+            if self.halt.is_set():
+                return
+            if wire.deadline and time.monotonic() > wire.deadline:
+                raise bridge.BridgeError('identity_unverified')
+            if type(packet) is not dict:
+                continue
+            if 'self_id' in packet and str(packet['self_id']) != self.bot:
+                raise bridge.BridgeError('identity_mismatch')
+            if 'echo' in packet:
+                if 'post_type' in packet:
+                    continue
+                if wire.deadline and packet['echo'] == login:
+                    data = packet.get('data')
+                    if (packet.get('status') != 'ok' or type(packet.get('retcode')) is not int
+                            or packet['retcode'] != 0 or type(data) is not dict or 'user_id' not in data):
+                        raise bridge.BridgeError('identity_unverified')
+                    if str(data['user_id']) != self.bot:
+                        raise bridge.BridgeError('identity_mismatch')
+                    wire.deadline = 0
+                    self.generation += 1
+                    self._current = wire
+                    self._status('connected')
+                    self._refresh_qq_faces()
+                    for event in deferred:
+                        self._incoming(event)
+                    deferred.clear()
+                elif not wire.deadline:
+                    with wire.lock:
+                        req = wire.pending
+                        if req and packet['echo'] == req.echo and not req.ready.is_set():
+                            req.result = _ack(packet,req.room,self.bot)
+                            req.ready.set()
+                        for admin in (wire.admin,getattr(wire,'extension_pending',None)):
+                            if not admin or packet['echo']!=admin.echo or admin.ready.is_set():continue
+                            if (packet.get('status')=='ok' and type(packet.get('retcode')) is int
+                                    and packet['retcode']==0 and str(packet.get('self_id',self.bot))==self.bot
+                                    and (str(packet.get('group_id',admin.room))==admin.room if admin.room else
+                                         'group_id' not in packet and str(packet.get('user_id',admin.peer))==admin.peer)):
+                                admin.result=(packet.get('data'),)
+                            admin.ready.set()
+                        priv=wire.private_pending
+                        if priv and packet['echo']==priv.echo and not priv.ready.is_set():
+                            priv.result=_private_ack(packet,priv.room,self.bot)
+                            priv.ready.set()
+                        friend=getattr(wire,'friend_fetch',None)
+                        if friend and packet['echo']==friend.echo and not friend.ready.is_set():
+                            friend.result=packet
+                            friend.ready.set()
+                        thumb=wire.thumbnail
+                        if thumb and packet['echo']==thumb.echo and not thumb.ready.is_set():
+                            if (packet.get('status')=='ok' and type(packet.get('retcode')) is int
+                                    and packet['retcode']==0 and str(packet.get('group_id',thumb.room))==thumb.room):
+                                thumb.result=packet.get('data')
+                            thumb.ready.set()
+                        photo = wire.fetch
+                        if photo and packet['echo'] == photo.echo and not photo.ready.is_set():
+                            photo.result = _image(packet,photo.room,self.bot)
+                            photo.ready.set()
+                continue
+            if (packet.get('post_type')=='notice' and not wire.deadline and self._current is wire
+                and self.connected and not any(k in packet for k in ('echo','action','retcode'))):
+                stamp=_event_time(packet.get('time'),wire.since,int(time.time()))
+                if stamp is not None:
+                    if getattr(self,'timeline',None):
+                        try:self.timeline.notice(dict(packet,time=stamp))
+                        except Exception:pass
+                    try:self._notice_trigger(wire,packet,stamp)
+                    except Exception:self._status('consumer_error')
+            if packet.get('post_type')=='notice' and packet.get('notice_type')=='group_ban':
+                if (not wire.deadline and self._current is wire and self.moderator
+                        and str(packet.get('self_id'))==self.bot and str(packet.get('group_id')) in self.rooms
+                        and _event_time(packet.get('time'),wire.since,int(time.time())) is not None):
+                    try:self.moderator.notice(packet,self.generation)
+                    except Exception:self._status('notice_error')
+                continue
+            if packet.get('message_type')=='private':
+                if (self.inbox and not wire.deadline and self._current is wire and
+                        packet.get('post_type')=='message' and packet.get('sub_type') in ('friend','other')):
+                    stamp=_event_time(packet.get('time'),wire.since,int(time.time()))
+                    if stamp is not None:
+                        # An object-identity capability, never a field accepted from JSON.
+                        wire.direct_event=dict(packet,time=stamp)
+                        try:self._incoming_friend(wire,wire.direct_event)
+                        except Exception:self._status('consumer_error')
+                        finally:wire.direct_event=None
+                continue
+            if (packet.get('sub_type') not in (None, 'normal')
+                    or packet.get('anonymous') is not None
+                    or 'action' in packet or 'retcode' in packet
+                    or not _mid(packet.get('message_id'))):
+                continue
+            # A gateway may deliver a backlog after startup or reconnect.
+            # Missing/broken timestamps must never become fresh triggers.
+            stamp = _event_time(packet.get('time'),wire.since,int(time.time()))
+            if stamp is None:
+                continue
+            packet['time'] = stamp
+            event = bridge.normalize(packet,self.bot,self.rooms)
+            if not event:
+                continue
+            sender=packet.get('sender') or {}
+            display=sender.get('card') or sender.get('nickname')
+            if isinstance(display,str) and display.strip():
+                event['_display']=display[:80]
+            if wire.deadline:
+                if len(deferred) < bridge.MAX_PENDING:
+                    deferred.append(event)
+                else:
+                    self._status('overflow')
+            else:
+                self._incoming(event)
+
+    def run(self):
+        if not self._runner.acquire(False):
+            raise RuntimeError('already_running')
+        delay = 1
+        terminal = 'stopped'
+        self._status('starting')
+        try:
+            while not self.halt.is_set():
+                started = time.monotonic()
+                try:
+                    with socket.create_connection(('127.0.0.1',self.port),timeout=2) as sock:
+                        sock.settimeout(.4)
+                        wire = _Wire(sock,self.halt)
+                        try:
+                            self._read(wire)
+                        finally:
+                            self._current = None
+                            wire.drop()
+                except bridge.BridgeError as error:
+                    code = str(error)
+                    if code in ('unauthorized','invalid_handshake','identity_mismatch','identity_unverified'):
+                        terminal = code
+                        break
+                    if code == 'overflow':
+                        self._status(code)
+                except (OSError, EOFError):
+                    pass
+                if self.halt.is_set():
+                    break
+                if time.monotonic()-started >= 30:
+                    delay = 1
+                self._status('reconnecting')
+                self.halt.wait(delay)
+                delay = min(30,delay*2)
+        finally:
+            self._status(terminal)
+            self._runner.release()

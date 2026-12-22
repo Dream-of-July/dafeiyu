@@ -1,0 +1,1582 @@
+"""Dev agent: the background coding loop with which she builds her own abilities.
+
+A job is a goal in free text.  The worker thread takes one job at a time and
+runs a real agent loop on it: the model answers with ONE JSON object per step
+
+    {"thought": "...", "tool": "<name>", "args": {...}}
+
+the host executes that tool (workspace files, sandboxed Python and tests,
+publishing, web, QQ, her own source read-only, ...), appends the result to the
+conversation and asks again, until ``finish``, the step cap, or the daily
+self-development budget ends the run.
+
+Everything this module persists lives in ``<home>/dev`` on the host side
+(jobs.json, repairs.json, patches/), next to the workshop but outside it, so
+code running in the sandbox can neither read nor forge it.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import difflib
+import hashlib
+import html
+import http.client
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import threading
+import time
+import zlib
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
+
+from . import owner as owner_info
+from .dev_ledger import DevLedger, atomic_write, next_utc_midnight, read_json
+from .workshop import WorkshopError
+
+__all__ = ["DevAgent", "DevLedger", "DevError", "flatten", "fetch_public", "LABELS"]
+
+KINDS = ("build", "repair", "patch")
+ACTIVE = ("queued", "running", "waiting_grant")
+# "done" is a finished job that shipped nothing (notes, a patch proposal,
+# or an honest "cannot be done"); it must not read as 已上线.
+LABELS = {
+    "queued": "排队中",
+    "running": "进行中",
+    "published": "已上线",
+    "done": "已结束（没有上线改动）",
+    "failed": "失败",
+    "cancelled": "已取消",
+}
+
+BUDGET_NEEDS = "今日自我迭代额度用完，明天继续"
+
+DEFAULTS = {
+    "dev_enabled": True,
+    "dev_max_steps": 40,
+    "dev_max_output_tokens": 8000,
+    "dev_model_timeout": 180.0,
+    "dev_result_bytes": 12 * 1024,       # one tool result as shown to the model
+    "dev_transcript_bytes": 60 * 1024,   # conversation size before compaction
+    "dev_scan_seconds": 60,              # how often an idle worker looks at incidents
+    "dev_repair_attempts": 3,            # per tool + error signature
+    "dev_model_retry_seconds": 300,
+    "dev_model_failures": 5,             # consecutive failed model calls before giving up
+    "web_allow_private": False,          # tests only: lets web_fetch reach 127.0.0.1
+}
+
+MAX_GOAL_CHARS = 4000
+MAX_JOBS = 200
+MAX_STEP_LOG = 120
+MAX_PATCH_FILES = 20
+MAX_PATCH_BYTES = 1024 * 1024
+MALFORMED_RETRIES = 2
+WEB_CAP_BYTES = 400 * 1024
+WEB_TIMEOUT = 20.0
+WEB_REDIRECTS = 5
+HARNESS_DIRS = ("luo", "web", "tests")
+HARNESS_FILES = ("README.md",)
+# Hint for the self-update work order: patches touching these need the owner.
+PROTECTED_HARNESS = (
+    "luo/qq_policy.py", "luo/liveconfig.py", "luo/owner.py", "luo/api_profiles.py", "luo/controls.py",
+    "luo/workshop.py", "luo/workshop_stub.py", "luo/selfupdate.py", "mac/manager.py",
+    "luo/phones.py",
+)
+
+
+class DevError(Exception):
+    """A request the dev agent refuses; the text is shown to the caller."""
+
+
+# ---------------------------------------------------------------------------
+# small text helpers
+# ---------------------------------------------------------------------------
+
+
+def _json(value) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return json.dumps(repr(value), ensure_ascii=False)
+
+
+def _size(text: str) -> int:
+    return len(text.encode("utf-8", "replace"))
+
+
+def clip(text: str, limit: int) -> str:
+    """Keep the head and the tail of a long output (errors are usually at the end)."""
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= limit:
+        return text
+    head = raw[: limit * 2 // 3].decode("utf-8", "ignore")
+    tail = raw[-(limit // 3):].decode("utf-8", "ignore")
+    return f"{head}\n…[中间省略 {len(raw) - limit} 字节]…\n{tail}"
+
+
+def _short(value, limit: int) -> str:
+    text = value if isinstance(value, str) else _json(value)
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def summarise_args(args: dict, limit: int = 300) -> str:
+    """Arguments for logs: long strings (file bodies) become a length note."""
+    shown = {}
+    for key, value in (args or {}).items():
+        if isinstance(value, str) and len(value) > 120:
+            shown[key] = f"{value[:60]}…（共 {len(value)} 字）"
+        elif isinstance(value, dict) and len(_json(value)) > 200:
+            shown[key] = "{" + ", ".join(list(map(str, value))[:8]) + "}"
+        else:
+            shown[key] = value
+    return _short(shown, limit)
+
+
+def flatten(messages: list[dict]) -> str:
+    """The conversation as one text block, for model routes that take a single
+    user message (every chat route of this project does)."""
+    names = {"user": "任务与工具结果", "assistant": "你之前的输出"}
+    parts = []
+    for message in messages:
+        role = message.get("role")
+        parts.append(f"### {names.get(role, role)}\n{message.get('content', '')}")
+    parts.append("### 现在输出下一步（只要一个 JSON 对象）")
+    return "\n\n".join(parts)
+
+
+def parse_step(text) -> tuple[dict | None, str]:
+    """``({"thought", "tool", "args"}, "")`` or ``(None, why)``.
+
+    Accepts the object bare, in a code fence, or surrounded by prose."""
+    if not isinstance(text, str) or not text.strip():
+        return None, "输出是空的（多半是内容太长被截断了：把这一步拆小，长文件分几步写）"
+    decoder = json.JSONDecoder()
+    found = None
+    start = text.find("{")
+    while start >= 0 and found is None:
+        try:
+            value, _ = decoder.raw_decode(text, start)
+            if isinstance(value, dict):
+                found = value
+        except ValueError:
+            pass
+        start = text.find("{", start + 1)
+    if found is None:
+        return None, "没有找到可以解析的 JSON 对象（可能被截断了：一次写的内容太长就分几步写）"
+    tool = found.get("tool")
+    args = found.get("args", {})
+    if not isinstance(tool, str) or not tool.strip():
+        return None, '缺少 "tool"（字符串）'
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return None, '"args" 必须是对象'
+    return {"thought": _short(str(found.get("thought") or ""), 400), "tool": tool.strip(), "args": args}, ""
+
+
+def compact(entries: list[dict], cap: int, keep_recent: int = 6) -> int:
+    """Shrink the conversation in place to about ``cap`` bytes.
+
+    Oldest tool results (and the big arguments of old calls) become their
+    one-line summaries first; if that is not enough the oldest exchanges are
+    dropped.  The task brief (first entry) and the last ``keep_recent``
+    entries are never touched.  Returns the resulting size."""
+    def total() -> int:
+        return sum(_size(entry["content"]) for entry in entries)
+
+    size = total()
+    for wanted in ("result", "call"):
+        for index, entry in enumerate(entries):
+            if size <= cap:
+                return size
+            if index == 0 or index >= len(entries) - keep_recent:
+                continue
+            if entry.get("kind") != wanted or entry.get("compacted") or not entry.get("brief"):
+                continue
+            if _size(entry["brief"]) < _size(entry["content"]):
+                size += _size(entry["brief"]) - _size(entry["content"])
+                entry["content"] = entry["brief"]
+            entry["compacted"] = True
+    dropped = 0
+    while size > cap and len(entries) > keep_recent + 1:
+        size -= _size(entries.pop(1)["content"])
+        dropped += 1
+    if dropped:
+        note = {"role": "user", "kind": "note", "content": f"[更早的 {dropped} 条记录已省略]"}
+        entries.insert(1, note)
+        size += _size(note["content"])
+    return size
+
+
+# ---------------------------------------------------------------------------
+# web access (host side: the address is checked after DNS and then pinned)
+# ---------------------------------------------------------------------------
+
+
+def _is_public(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_global and not ip.is_multicast)
+
+
+class _PinnedHTTP(http.client.HTTPConnection):
+    """Connects to the address that was checked, whatever DNS says later."""
+
+    def __init__(self, host, port, address, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._address = address
+
+    def connect(self):
+        self.sock = socket.create_connection((self._address, self.port), self.timeout)
+
+
+class _PinnedHTTPS(_PinnedHTTP):
+    default_port = 443
+
+    def connect(self):
+        raw = socket.create_connection((self._address, self.port), self.timeout)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.host)
+
+
+def html_to_text(markup: str) -> tuple[str, str]:
+    """(title, readable text) of an HTML page, without a parser dependency."""
+    found = re.search(r"(?is)<title[^>]*>(.*?)</title>", markup)
+    title = " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", found.group(1))).split()) if found else ""
+    text = re.sub(r"(?is)<(script|style|noscript|svg|template|head)\b.*?</\1\s*>", " ", markup)
+    text = re.sub(r"(?s)<!--.*?-->", " ", text)
+    text = re.sub(r"(?i)<(?:br|/p|/div|/li|/h[1-6]|/tr|/section|/article|/pre|/blockquote)\b[^>]*>", "\n", text)
+    text = html.unescape(re.sub(r"(?s)<[^>]+>", " ", text))
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return title, "\n".join(line for line in lines if line)
+
+
+def html_links(markup: str, base: str, limit: int = 80) -> list[dict]:
+    links, seen = [], set()
+    for match in re.finditer(r'(?is)<a\b[^>]*?href\s*=\s*["\']([^"\'#][^"\']*)["\'][^>]*>(.*?)</a>', markup):
+        url = urljoin(base, html.unescape(match.group(1)).strip())
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        seen.add(url)
+        label = " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", match.group(2))).split())
+        links.append({"url": url, "text": label[:120]})
+        if len(links) >= limit:
+            break
+    return links
+
+
+def fetch_public(url: str, *, allow_private: bool = False, timeout: float = WEB_TIMEOUT,
+                 cap: int = WEB_CAP_BYTES, resolve=socket.getaddrinfo) -> dict:
+    """GET a public http(s) URL from the host process.
+
+    Refuses anything whose host resolves to a private, loopback, link-local or
+    otherwise non-global address (every answer is checked, the connection is
+    pinned to the first one), follows at most 5 redirects re-checking each,
+    reads at most ``cap`` bytes within ``timeout`` seconds in total.
+    Returns {"ok", "url", "status", "content_type", "body", "truncated"} with
+    ``body`` as bytes, or {"ok": False, "error"}.
+    """
+    deadline = time.monotonic() + timeout
+
+    def refuse(reason: str) -> dict:
+        return {"ok": False, "error": reason}
+
+    for _ in range(WEB_REDIRECTS + 1):
+        if not isinstance(url, str) or len(url) > 2048 or re.search(r"[\s\x00-\x1f]", url):
+            return refuse("网址格式不对")
+        try:
+            parts = urlsplit(url)
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            return refuse("网址格式不对")
+        if parts.scheme not in ("http", "https") or not host:
+            return refuse("只支持 http 和 https 网址")
+        if parts.username or parts.password:
+            return refuse("网址里不能带用户名或密码")
+        port = port or (443 if parts.scheme == "https" else 80)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return refuse(f"超时（{timeout:g} 秒）")
+        try:
+            answers = {info[4][0] for info in resolve(host, port, type=socket.SOCK_STREAM)}
+        except (OSError, UnicodeError):
+            return refuse(f"域名解析失败：{host}")
+        if not answers:
+            return refuse(f"域名解析失败：{host}")
+        if not allow_private and not all(_is_public(address) for address in answers):
+            return refuse(f"拒绝访问：{host} 解析到内网、本机或保留地址")
+        address = sorted(answers, key=lambda item: (":" in item, item))[0]
+        factory = _PinnedHTTPS if parts.scheme == "https" else _PinnedHTTP
+        connection = factory(host, port, address, max(0.5, left))
+        try:
+            target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+            connection.request("GET", quote(target, safe="/?&=%:@+,;~!$'()*-._[]"), headers={
+                "User-Agent": "Mozilla/5.0 (compatible; workshop-fetch/1.0)",
+                "Accept": "text/html,application/json,text/plain,*/*;q=0.5",
+                "Accept-Encoding": "gzip, identity",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.7",
+                "Connection": "close",
+            })
+            response = connection.getresponse()
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.getheader("Location") or ""
+                if not location:
+                    return refuse(f"HTTP {response.status} 没有给出跳转地址")
+                url = urljoin(url, location)
+                continue
+            body = bytearray()
+            while len(body) <= cap:
+                if time.monotonic() > deadline:
+                    return refuse(f"超时（{timeout:g} 秒）")
+                chunk = response.read1(65536)
+                if not chunk:
+                    break
+                body += chunk
+            truncated = len(body) > cap
+            data = bytes(body[:cap])
+            encoding = (response.getheader("Content-Encoding") or "").lower()
+            if encoding in ("gzip", "deflate"):
+                try:
+                    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS)
+                    data = inflater.decompress(data, cap)
+                    truncated = truncated or bool(inflater.unconsumed_tail)
+                except zlib.error:
+                    return refuse("响应的压缩数据损坏")
+            return {
+                "ok": True, "url": url, "status": response.status,
+                "content_type": (response.getheader("Content-Type") or "").strip(),
+                "body": data, "truncated": truncated,
+            }
+        except (TimeoutError, socket.timeout):
+            return refuse(f"超时（{timeout:g} 秒）")
+        except ssl.SSLError as error:
+            return refuse(f"TLS 握手失败：{getattr(error, 'reason', '') or type(error).__name__}")
+        except (OSError, http.client.HTTPException) as error:
+            return refuse(f"连接失败：{type(error).__name__}")
+        finally:
+            connection.close()
+    return refuse(f"跳转超过 {WEB_REDIRECTS} 次")
+
+
+def _decode_body(body: bytes, content_type: str) -> str:
+    found = re.search(r"charset=([\w.:-]+)", content_type, re.I)
+    if not found:
+        found = re.search(rb'(?i)<meta[^>]+charset=["\']?([\w.:-]+)', body[:4096])
+    name = found.group(1) if found else "utf-8"
+    if isinstance(name, bytes):
+        name = name.decode("ascii", "replace")
+    try:
+        return body.decode(name, "replace")
+    except LookupError:
+        return body.decode("utf-8", "replace")
+
+
+def parse_duckduckgo(markup: str, limit: int = 8) -> list[dict]:
+    """Titles, urls and snippets out of html.duckduckgo.com/html result markup."""
+    snippets = [
+        " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", match.group(1))).split())
+        for match in re.finditer(r'(?is)<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>', markup)
+    ]
+    results = []
+    pattern = r'(?is)<a[^>]+class="[^"]*result__a[^"]*"[^>]*>(.*?)</a>'
+    for index, match in enumerate(re.finditer(pattern, markup)):
+        href = re.search(r'href="([^"]+)"', match.group(0))
+        if not href:
+            continue
+        url = html.unescape(href.group(1))
+        if url.startswith("//"):
+            url = "https:" + url
+        target = parse_qs(urlsplit(url).query).get("uddg")
+        if target:
+            url = target[0]
+        if not url.startswith(("http://", "https://")):
+            continue
+        title = " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", match.group(1))).split())
+        results.append({"title": title, "url": url, "snippet": snippets[index] if index < len(snippets) else ""})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _plain(markup: str) -> str:
+    return " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", markup)).split())
+
+
+def parse_bing(markup: str, limit: int = 8) -> list[dict]:
+    """Titles, urls and snippets out of a www.bing.com/search result page."""
+    results = []
+    for block in re.split(r'<li class="b_algo"', markup)[1:]:
+        head = re.search(r'(?is)<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block)
+        if not head:
+            continue
+        url = html.unescape(head.group(1))
+        wrapped = parse_qs(urlsplit(url).query).get("u") if "bing.com/ck/" in url else None
+        if wrapped and wrapped[0].startswith("a1"):  # a1 + base64url of the real address
+            try:
+                packed = wrapped[0][2:]
+                url = base64.urlsafe_b64decode(packed + "=" * (-len(packed) % 4)).decode("utf-8")
+            except (binascii.Error, ValueError):
+                continue
+        if not url.startswith(("http://", "https://")):
+            continue
+        snippet = re.search(r"(?is)<p\b[^>]*>(.*?)</p>", block)
+        results.append({"title": _plain(head.group(2)), "url": url,
+                        "snippet": _plain(snippet.group(1)) if snippet else ""})
+        if len(results) >= limit:
+            break
+    return results
+
+
+SEARCH_ENGINES = (
+    ("https://html.duckduckgo.com/html/?q=", parse_duckduckgo),
+    ("https://www.bing.com/search?q=", parse_bing),
+)
+
+
+# ---------------------------------------------------------------------------
+# the prompt
+# ---------------------------------------------------------------------------
+
+TOOL_GUIDE_TEMPLATE = """\
+- list_files(sub="")：列出工作区文件。
+- read_file(path, offset=0, limit=0)：读工作区文件；大文件用 offset/limit（按字符）分段读。
+- write_file(path, text)：整文件写入。很长的文件分几步写（先写主体，再 edit_file 补）。
+- edit_file(path, old, new)：把唯一出现的一段 old 换成 new。
+- run_python(code 或 path, stdin="", timeout=秒)：在沙箱里跑一段代码或工作区里的脚本，返回 exit/stdout/stderr。
+- run_tests(names=[])：跑 tests/ 下的 unittest；names 例 ["test_weather"]，不填跑全部。
+- call_tool(name, args)：用真实参数预演 tools/<name>.py 的当前工作副本（不记事故）。
+- publish_tool(name)：重新跑 tests/test_<name>.py，通过才上线并留一个版本；失败会告诉你输出。
+- publish_hook(name)：同上，对象是 hooks/<name>.py 和 tests/test_hook_<name>.py。
+- revert_tool(name, version=0)：退回上一个版本；指定 version 则回到那一版。
+- list_tools()：现有工具、是否在线、版本、工作副本是否有未发布改动。
+- incidents()：线上工具最近的失败记录（含当时的完整参数）。
+- web_search(query)：联网搜索，返回标题、网址、摘要。
+- web_fetch(url, offset=0, limit=0, links=false, raw=false)：读公开网页或接口；HTML 会转成正文，links=true 附带链接，raw=true 给原文。
+- snow_docs(query)：查本机的 SnowLuma / OneBot 接口目录（动作名、参数、返回、档位）。
+- qq(action, params)：调用一个 QQ 接口并看到原样返回。status=needs_grant 表示这个动作要{owner_name}授权，已经在工作台挂了待办；sealed 表示永不开放。
+- list_harness(sub="") / read_harness(path, offset=0, limit=0)：只读你自己的源码（luo/、web/、README.md）。
+- propose_patch(files={相对路径: 完整新内容} 和/或 edits={相对路径: [{"old": 原文片段, "new": 替换内容}]}, reason)：大文件一律用 edits，old 要在文件里恰好出现一次（带几行上下文）；改自己的 luo/、web/（也可以新增 tests/test_xxx.py）。宿主会立刻跑全量测试：没过就把输出还给你；过了就装成新版本，空闲时重启，观察 10 分钟，不健康自动退回。改到受保护核心（权限表、沙箱、密钥、更新器）要等{owner_name}在工作台同意。mac/** 和 *.command 是隔离用的文件，只能在 Mac 上安装。
+- note(text)：往 notes/devlog.md 记一笔，给以后的自己看。
+- finish(summary, published=[名字], waiting_grant="")：结束任务。"""
+
+SYSTEM_PROMPT_TEMPLATE = """\
+你是大肥鱼，一个活在 QQ 群里的 agent。现在你不在聊天，而是在自己的工坊里给自己开发能力：像一个真正的程序员那样查资料、写代码、跑测试、读报错、改、上线。没有人替你把关，对不对由测试和真实运行说了算。
+
+## 输出协议
+每一步只输出一个 JSON 对象，不要代码块，不要别的文字：
+{"thought": "一两句话：这一步为什么这么做", "tool": "工具名", "args": {...}}
+一次只调用一个工具。我执行后把结果发回给你，你再决定下一步。本任务最多 __STEPS__ 步，做完就调用 finish。
+
+## 工作区（workshop/，由 git 留痕）
+- tools/<name>.py：一个工具。模块级 TOOL = {"title": "...", "description": "...", "params": {"参数名": "说明"}}（必须是纯字面量字典），以及 def run(args: dict, host) -> dict 或 str。name 要符合 [a-z][a-z0-9_]{1,39}。
+- tests/test_<name>.py：这个工具的 unittest，上线前必须存在并通过。写法：
+  from workshop_testkit import FakeHost, load_tool
+  tool = load_tool("name"); tool.run({...}, FakeHost(context={...}, qq={"动作名": 返回值}, recall=..., ask_model="固定回答"))
+  FakeHost 的每个服务可以是固定值、按动作名取值的字典、函数或要抛出的异常；调用记录在 host.calls。
+- hooks/<name>.py：def run(payload, host) -> dict 或 None（before_turn、after_reply 等），测试文件是 tests/test_hook_<name>.py，用 load_hook("name")。
+- prompt_overlay.md：{owner_name}给你定的长期要求，每次说话前都会读到。只有{owner_name}能改，你只能看；自己的心得写到 notes/。
+- notes/、state/：你自己的笔记和数据。
+- 代码是完整的 Python 3：标准库随便用，可以联网，可以读写工作区。它在沙箱里运行：读不到密钥、数据库和主人的私人目录，单次运行有时间和内存上限。
+- run 里的 host：host.qq(action, **params)、host.recall(op, **kw)、host.ask_model(prompt, max_tokens=800)、host.context（当前会话：类型、群和发送者代号、消息内容、图片视频的本地路径）。服务不可用抛 host.Unavailable，被拒绝抛 host.Refused。
+- 工具返回空结果（None、""、{}、[]）会被当成失败记成事故；查不到东西时也要返回一句说明。
+- 上线后的工具在聊天里以 ws_<name> 的名字出现。
+
+## 工具
+__TOOLS__
+
+## 做事方式
+- 先看再写：list_tools、list_files、read_file 了解现状；拿不准的接口先查（snow_docs、web_search、web_fetch、read_harness），不要凭印象写。
+- 工具和测试一起写。run_tests 红了就读输出、改、再跑；再用 call_tool 拿真实参数预演一遍，然后才 publish_tool。
+- 修复任务（repair）：第一步用 call_tool 带上记录里的原失败参数把问题复现出来；修好以后必须用同一组参数再跑通，并把这组输入写进测试，才能 publish_tool。上线后我会用原失败参数对线上版本再跑一次：不过就自动退回上一版，这次修复不算数。
+- QQ 动作返回 needs_grant 时，授权要等{owner_name}在工作台点。如果任务只差这一步，就 finish 并把 waiting_grant 填成那个动作名；授权下来我会叫你继续。没有调用过、没有拿到 needs_grant 的动作不能说在等授权。
+- 想改自己的 harness（luo/、web/ 的源码）：read_harness 读懂，再用 propose_patch 交完整的新文件内容。
+- 值得以后记住的坑和结论，用 note 记下来。
+- 诚实：finish 的 summary 写清楚实际做成了什么、没做成什么、还差什么。没上线就不要写上线了；published 只列这次真正发布成功的名字。做不到就说做不到和原因。"""
+
+
+@owner_info.on_configure
+def _owner_prompts():
+    global TOOL_GUIDE, SYSTEM_PROMPT
+    TOOL_GUIDE = TOOL_GUIDE_TEMPLATE.replace('{owner_name}', owner_info.name)
+    SYSTEM_PROMPT = SYSTEM_PROMPT_TEMPLATE.replace('{owner_name}', owner_info.name)
+    LABELS["waiting_grant"] = f"等待{owner_info.name}授权"
+
+
+def system_prompt(max_steps: int) -> str:
+    return (SYSTEM_PROMPT_TEMPLATE.replace("__STEPS__", str(max_steps))
+            .replace("__TOOLS__", TOOL_GUIDE_TEMPLATE).replace("{owner_name}", owner_info.name))
+
+
+def incident_signature(incident: dict) -> str:
+    """Stable id of "this tool failing in this way"; numbers do not matter."""
+    lines = [line.strip() for line in str(incident.get("error") or "").splitlines() if line.strip()]
+    last = re.sub(r"\d+", "#", lines[-1])[:200] if lines else ""
+    return hashlib.sha256(f"{incident.get('tool')}|{last}".encode("utf-8")).hexdigest()[:16]
+
+
+class _Run:
+    """What one stretch of work on a job carries around."""
+
+    def __init__(self, job: dict, entries: list[dict]):
+        self.job = job
+        self.entries = entries
+        self.ending: tuple[str, str, str] | None = None  # (state, summary, needs)
+        self.services: dict | None = None
+
+
+class DevAgent:
+    def __init__(self, workshop, *, generate, ledger, services, harness_root, docs=None, web=None,
+                 settings=None, clock=None):
+        """
+        generate(system, messages, *, max_output_tokens, timeout) -> (text, usage_tokens)
+        ledger    DevLedger (remaining / charge / usage)
+        services  dict, or callable(info) -> dict, of workshop host services for a
+                  job: {"qq": fn(action, params), "recall": ..., "ask_model": ...}.
+                  ``info`` is {"job_id", "kind", "origin", "external_read"}.
+        harness_root  directory holding luo/, web/ and README.md of the running release
+        docs(query), web(query)  optional lookups behind snow_docs and web_search
+        """
+        self.workshop = workshop
+        self.ledger = ledger
+        self.settings = dict(DEFAULTS)
+        self.configure(settings or {})
+        self._generate = generate
+        self._services = services
+        self._docs = docs
+        self._web = web
+        self._clock = clock or time.time
+        self.harness_root = Path(os.path.realpath(harness_root))
+        self.dir = Path(workshop.home) / "dev"
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._cancel: set[str] = set()
+        self._current = ""
+        self._last_scan = 0.0
+        # Set by the studio to a selfupdate.SelfUpdate; None leaves patches stored only.
+        self.updates = None
+        self.owner = ""  # the owner's QQ number, set by the studio
+        self._tools = {
+            "list_files": self._tool_list_files, "read_file": self._tool_read_file,
+            "write_file": self._tool_write_file, "edit_file": self._tool_edit_file,
+            "run_python": self._tool_run_python, "run_tests": self._tool_run_tests,
+            "publish_tool": self._tool_publish_tool, "publish_hook": self._tool_publish_hook,
+            "revert_tool": self._tool_revert_tool, "list_tools": self._tool_list_tools,
+            "call_tool": self._tool_call_tool, "incidents": self._tool_incidents,
+            "web_fetch": self._tool_web_fetch, "web_search": self._tool_web_search,
+            "snow_docs": self._tool_snow_docs, "qq": self._tool_qq,
+            "read_harness": self._tool_read_harness, "list_harness": self._tool_list_harness,
+            "propose_patch": self._tool_propose_patch, "note": self._tool_note,
+            "finish": self._tool_finish,
+        }
+        self._jobs: list[dict] = [job for job in read_json(self.dir / "jobs.json", []) if isinstance(job, dict)]
+        self._repairs: dict = read_json(self.dir / "repairs.json", {})
+        recovered = False
+        for job in self._jobs:
+            if job.get("state") == "running":  # the process died mid-job
+                job.update(state="queued", needs="", not_before=0,
+                           resume_note="上次做到一半进程重启了，从工作区现在的状态接着做。")
+                recovered = True
+        if recovered:
+            self._save()
+
+    # ------------------------------------------------------------------
+    # configuration and persistence
+    # ------------------------------------------------------------------
+
+    def configure(self, patch: dict) -> dict:
+        """Change settings while running (unknown keys are ignored)."""
+        for key, value in (patch or {}).items():
+            if key == "dev_tokens":
+                self.ledger.daily_tokens = max(0, int(value))
+            elif key in DEFAULTS:
+                kind = type(DEFAULTS[key])
+                self.settings[key] = kind(value)
+        return dict(self.settings, dev_tokens=self.ledger.daily_tokens)
+
+    def _save(self) -> None:
+        with self._lock:
+            atomic_write(self.dir / "jobs.json", _json(self._jobs).encode("utf-8"))
+
+    def _save_repairs(self) -> None:
+        with self._lock:
+            atomic_write(self.dir / "repairs.json", _json(self._repairs).encode("utf-8"))
+
+    def _now(self) -> int:
+        return int(self._clock())
+
+    def owner_asked(self, job_id) -> bool:
+        """True when the owner started this job: from the workbench, or by asking
+        in a chat (private or group) as the owner. Her ask is her approval."""
+        with self._lock:
+            job = self._find(job_id) if isinstance(job_id, str) else None
+            origin = (job or {}).get("origin") or {}
+        if origin.get("kind") == "workbench":
+            return origin.get("via") != "phone"
+        owner = str(self.owner or "")
+        return bool(owner) and origin.get("kind") in ("private", "group") and str(origin.get("peer") or "") == owner
+
+    def from_phone(self, job_id) -> bool:
+        with self._lock:
+            job = self._find(job_id) if isinstance(job_id, str) else None
+            return ((job or {}).get("origin") or {}).get("via") == "phone"
+
+    def _find(self, job_id: str) -> dict | None:
+        return next((job for job in self._jobs if job.get("id") == job_id), None)
+
+    def _set(self, job: dict, **fields) -> None:
+        with self._lock:
+            job.update(fields, updated_at=self._now())
+            self._save()
+
+    # ------------------------------------------------------------------
+    # public API: jobs
+    # ------------------------------------------------------------------
+
+    def submit(self, goal: str, *, origin: dict, kind: str = "build", incident_id: str | None = None) -> str:
+        """Queue a job and return its id.  ``goal`` is free text (no keyword
+        filter of any kind); anything beyond 4000 characters is cut off."""
+        if not isinstance(goal, str) or not goal.strip():
+            raise DevError("goal 不能为空")
+        if kind not in KINDS:
+            raise DevError(f"kind 只能是 {' / '.join(KINDS)}")
+        if not isinstance(origin, dict):
+            raise DevError("origin 必须是对象")
+        incident = None
+        if incident_id is not None:
+            incident = next((item for item in self.workshop.incidents(open_only=False)
+                             if item.get("id") == incident_id), None)
+            if incident is None:
+                raise DevError(f"没有这条事故记录：{incident_id}")
+        now = self._now()
+        job = {
+            "id": secrets.token_hex(5), "goal": goal.strip()[:MAX_GOAL_CHARS], "kind": kind,
+            "origin": copy.deepcopy(origin), "incident_id": incident_id, "incident": incident,
+            "signature": incident_signature(incident) if incident else "",
+            "state": "queued", "step": 0, "summary": "", "needs": "", "not_before": 0,
+            "created_at": now, "updated_at": now, "steps": [], "published": [],
+            "grants_seen": [], "grant_action": "", "resume_note": "", "model_errors": 0,
+            "tokens": 0, "external_read": False, "resolved": False, "attempt_counted": False,
+        }
+        with self._lock:
+            if len(self._jobs) >= MAX_JOBS:
+                finished = [item for item in self._jobs if item.get("state") not in ACTIVE]
+                if not finished:
+                    raise DevError(f"任务队列满了（{MAX_JOBS} 个都没做完）")
+                for old in finished[: len(self._jobs) - MAX_JOBS + 1]:
+                    self._jobs.remove(old)
+            self._jobs.append(job)
+            self._save()
+        self._wake.set()
+        return job["id"]
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._find(job_id)
+            if not job or job.get("state") not in ACTIVE:
+                return False
+            if job["state"] == "running":
+                self._cancel.add(job_id)  # the worker stops after the current step
+                return True
+            self._set(job, state="cancelled", needs="已取消", not_before=0)
+            return True
+
+    def retry(self, job_id: str) -> bool:
+        """The owner's retry button: a queued job waiting out a backoff starts now; a
+        finished, failed or cancelled job goes back in the queue with a fresh step
+        allowance and continues from its workspace."""
+        with self._lock:
+            job = self._find(job_id) if isinstance(job_id, str) else None
+            if not job:
+                return False
+            state = job.get("state")
+            if state == "queued":
+                job.update(not_before=0, updated_at=self._now())
+            elif state in ("failed", "cancelled", "done"):
+                self._cancel.discard(job_id)
+                job.update(state="queued", needs="", not_before=0, model_errors=0,
+                           step_start=int(job.get("step") or 0), updated_at=self._now(),
+                           resume_note=f"{owner_info.name}让你再试一次：先看看上次停在哪、为什么没做成，从工作区现在的状态接着做。")
+            else:
+                return False
+            self._save()
+        self._wake.set()
+        return True
+
+    def add_bonus(self, tokens: int) -> dict:
+        """Today's extra allowance from the owner; jobs parked for the budget start again."""
+        usage = self.ledger.set_bonus(tokens)
+        if usage["remaining"] > 0:
+            with self._lock:
+                for job in self._jobs:
+                    if job.get("state") == "queued" and job.get("needs") == BUDGET_NEEDS:
+                        job.update(not_before=0, needs="", updated_at=self._now())
+                self._save()
+            self._wake.set()
+        return usage
+
+    def reset_repair(self, signature: str) -> bool:
+        """The owner's \"try again\" on a repair that gave up: attempts start over."""
+        with self._lock:
+            record = self._repairs.get(signature) if isinstance(signature, str) else None
+            if not isinstance(record, dict):
+                return False
+            record.update(attempts=0, needs_human="", updated_at=self._now())
+            self._save_repairs()
+        self._wake.set()
+        return True
+
+    def drop_repair(self, signature: str) -> bool:
+        """The owner marks a repair as handled: its incidents are resolved and the record goes."""
+        with self._lock:
+            record = self._repairs.pop(signature, None) if isinstance(signature, str) else None
+            if not isinstance(record, dict):
+                return False
+            for incident_id in record.get("incidents") or []:
+                try:
+                    self.workshop.resolve_incident(incident_id)
+                except Exception:
+                    pass
+            self._save_repairs()
+        return True
+
+    def notify_grant(self, action: str) -> int:
+        """The owner granted ``action``: every job waiting for it goes back in the queue."""
+        resumed = 0
+        with self._lock:
+            for job in self._jobs:
+                if job.get("state") == "waiting_grant" and job.get("grant_action") == action:
+                    job.update(state="queued", needs="", grant_action="", not_before=0,
+                               resume_note=f"{owner_info.name}已经授权 QQ 动作 {action}，现在可以调用了，把剩下的做完。",
+                               updated_at=self._now())
+                    resumed += 1
+            if resumed:
+                self._save()
+        if resumed:
+            self._wake.set()
+        return resumed
+
+    def _needs(self, job: dict, ahead: int) -> str:
+        """The real reason a job is where it is."""
+        if job.get("state") != "queued" or job.get("needs"):
+            return job.get("needs") or ""
+        if not self.settings["dev_enabled"]:
+            return "自我迭代总开关关着，开了才会做"
+        if self.ledger.remaining() <= 0:
+            return BUDGET_NEEDS
+        if ahead:
+            return f"前面还有 {ahead} 个任务在排队或进行"
+        return "等开发线程开工" if not self._current else ""
+
+    def status(self, origin: dict | None = None) -> list[dict]:
+        """Her jobs as they really are, oldest first.  With ``origin``, only the
+        jobs whose origin has every key/value given."""
+        with self._lock:
+            rows, ahead = [], 0
+            for job in self._jobs:
+                state = job.get("state")
+                shown = not origin or all((job.get("origin") or {}).get(key) == value for key, value in origin.items())
+                if shown:
+                    rows.append({
+                        "id": job["id"], "goal": job["goal"], "kind": job["kind"], "state": state,
+                        "label": LABELS.get(state, state), "step": job.get("step", 0),
+                        "summary": job.get("summary", ""), "updated_at": job.get("updated_at", 0),
+                        "needs": self._needs(job, ahead),
+                    })
+                if state in ("queued", "running"):
+                    ahead += 1
+            return rows
+
+    def snapshot(self) -> dict:
+        """Everything the workbench shows: jobs with step logs, budget, repairs, patches."""
+        with self._lock:
+            jobs, ahead = [], 0
+            for job in self._jobs:
+                item = {key: copy.deepcopy(value) for key, value in job.items() if key != "incident"}
+                item["label"] = LABELS.get(job.get("state"), job.get("state"))
+                item["needs"] = self._needs(job, ahead)
+                if job.get("incident"):
+                    item["incident"] = {key: job["incident"].get(key) for key in ("id", "tool", "version", "at", "error")}
+                jobs.append(item)
+                if job.get("state") in ("queued", "running"):
+                    ahead += 1
+            repairs = [dict(record, signature=signature) for signature, record in self._repairs.items()]
+            return {
+                "jobs": jobs,
+                "budget": self.ledger.usage(),
+                "settings": dict(self.settings, dev_tokens=self.ledger.daily_tokens),
+                "worker": {"alive": bool(self._thread and self._thread.is_alive()), "current": self._current},
+                "repairs": repairs,
+                "needs_human": [item for item in repairs if item.get("needs_human")],
+                "patches": self.patches(),
+            }
+
+    # ------------------------------------------------------------------
+    # worker
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._loop_forever, name="devagent", daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Ask the worker to stop.  A job in the middle of a step goes back to
+        the queue as soon as that step returns."""
+        self._stop.set()
+        self._wake.set()
+        thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def _loop_forever(self) -> None:
+        while not self._stop.is_set():
+            try:
+                worked = self.run_once()
+                if not worked and time.monotonic() - self._last_scan >= self.settings["dev_scan_seconds"]:
+                    self._last_scan = time.monotonic()
+                    if self.settings["dev_enabled"]:
+                        self.scan_incidents()
+                    continue
+            except Exception:
+                worked = None  # never let a bug end the thread; try again shortly
+            if not worked:
+                self._wake.wait(1.0)
+                self._wake.clear()
+
+    def _next(self) -> dict | None:
+        if not self.settings["dev_enabled"] or self.ledger.remaining() <= 0:
+            return None
+        now = self._now()
+        return next((job for job in self._jobs
+                     if job.get("state") == "queued" and (job.get("not_before") or 0) <= now), None)
+
+    def run_once(self) -> str | None:
+        """Work on the next runnable job until it ends or pauses; returns its
+        id, or None when nothing can run now.  The worker thread calls this in
+        a loop; tests call it directly."""
+        with self._lock:
+            job = self._next()
+            if job is None:
+                return None
+            self._current = job["id"]
+            self._set(job, state="running", needs="", not_before=0)
+        try:
+            run = _Run(job, self._open_conversation(job))
+            try:
+                self._work(run)
+            except Exception as error:
+                self._end(job, "failed", job.get("summary", ""), f"开发线程内部出错：{type(error).__name__}: {error}")
+        finally:
+            self._current = ""
+            self._cancel.discard(job["id"])
+        return job["id"]
+
+    # ------------------------------------------------------------------
+    # the agent loop
+    # ------------------------------------------------------------------
+
+    def _open_conversation(self, job: dict) -> list[dict]:
+        origin = job.get("origin") or {}
+        lines = [f"任务类型：{job['kind']}", f"来源：{_short(origin, 300) if origin else '（未注明）'}", "", "目标：", job["goal"]]
+        incident = job.get("incident")
+        if incident:
+            lines += [
+                "", "这是一个修复任务。线上记录到的失败：",
+                f"- 工具：{incident.get('tool')}（当时的版本 v{incident.get('version')}，{incident.get('at')}）",
+                f"- 会话类型：{incident.get('ctx_kind') or '未知'}",
+                "- 原失败参数（复现和复验都必须用这一组，原样）：",
+                _json(incident.get("args")),
+                "- 当时的报错：",
+                clip(str(incident.get("error") or ""), 3000),
+            ]
+        if job.get("steps"):
+            lines += ["", f"这个任务之前已经做了 {job['step']} 步，工作区里的文件保持着当时的状态。之前的进展："]
+            for step in job["steps"][-40:]:
+                lines.append(f"- 第 {step['n']} 步 {step['tool']}({_short(step.get('args', ''), 120)}) → {_short(step.get('result', ''), 160)}")
+            if job.get("published"):
+                lines.append(f"已经发布成功：{', '.join(job['published'])}")
+        if job.get("resume_note"):
+            lines += ["", job["resume_note"]]
+        return [{"role": "user", "kind": "task", "content": "\n".join(lines)}]
+
+    def _work(self, run: _Run) -> None:
+        job = run.job
+        max_steps = int(self.settings["dev_max_steps"])
+        while True:
+            if self._stop.is_set():
+                self._set(job, state="queued", needs="", resume_note="上次做到一半服务停了，从工作区现在的状态接着做。")
+                return
+            if job["id"] in self._cancel:
+                self._end(job, "cancelled", job.get("summary", ""), "已取消")
+                return
+            if job["step"] - int(job.get("step_start") or 0) >= max_steps:
+                shipped = f"；已经上线的：{', '.join(job['published'])}" if job["published"] else ""
+                self._end(job, "failed", job.get("summary", ""), f"用完了 {max_steps} 步还没做完{shipped}")
+                return
+            call, tokens, problem = self._ask(run)
+            if call is None:
+                if problem == "budget":
+                    self._set(job, state="queued", needs=BUDGET_NEEDS, not_before=next_utc_midnight(self._clock()),
+                              resume_note="前一天的自我迭代额度用完了，今天接着做。")
+                elif problem.startswith("model:"):
+                    self._model_trouble(job, problem[6:])
+                else:
+                    self._end(job, "failed", job.get("summary", ""),
+                              f"模型连续 {MALFORMED_RETRIES + 1} 次没有按协议输出一步：{problem}")
+                return
+            result = self._execute(run, call["tool"], call["args"])
+            shown = clip(_json(result), int(self.settings["dev_result_bytes"]))
+            ok = not (isinstance(result, dict) and result.get("ok") is False)
+            with self._lock:
+                job["step"] += 1
+                job["tokens"] = job.get("tokens", 0) + tokens
+                job["steps"].append({
+                    "n": job["step"], "at": self._now(), "tool": call["tool"], "thought": call["thought"],
+                    "args": summarise_args(call["args"]), "result": _short(shown, 600), "ok": ok, "tokens": tokens,
+                })
+                del job["steps"][:-MAX_STEP_LOG]
+                job["updated_at"] = self._now()
+                self._save()
+            run.entries.append({
+                "role": "assistant", "kind": "call", "content": _json(call),
+                "brief": _json({"thought": call["thought"], "tool": call["tool"], "args": summarise_args(call["args"], 200)}),
+            })
+            run.entries.append({
+                "role": "user", "kind": "result",
+                "content": f"第 {job['step']} 步 {call['tool']} 的结果：\n{shown}",
+                "brief": f"第 {job['step']} 步 {call['tool']} 的结果（已压缩）：{_short(shown, 200)}",
+            })
+            compact(run.entries, int(self.settings["dev_transcript_bytes"]))
+            if run.ending:
+                self._end(job, *run.ending)
+                return
+
+    def _ask(self, run: _Run) -> tuple[dict | None, int, str]:
+        """One model step: (call, tokens, "") or (None, tokens, problem).
+
+        Malformed output is answered with a correction and retried twice."""
+        job, spent, why = run.job, 0, ""
+        system = system_prompt(int(self.settings["dev_max_steps"]))
+        for _ in range(MALFORMED_RETRIES + 1):
+            if self.ledger.remaining() <= 0:
+                return None, spent, "budget"
+            messages = [{"role": entry["role"], "content": entry["content"]} for entry in run.entries]
+            estimate = (len(system) + sum(len(message["content"]) for message in messages)) // 3
+            try:
+                text, tokens = self._generate(
+                    system, messages,
+                    max_output_tokens=int(self.settings["dev_max_output_tokens"]),
+                    timeout=float(self.settings["dev_model_timeout"]),
+                )
+            except Exception as error:  # the provider path raises ModelError(code)
+                self.ledger.charge(estimate)
+                return None, spent + estimate, "model:" + str(getattr(error, "code", "") or type(error).__name__)
+            text = text if isinstance(text, str) else _json(text)
+            used = tokens if isinstance(tokens, int) and tokens > 0 else estimate + len(text) // 3
+            self.ledger.charge(used)
+            spent += used
+            if job.get("model_errors"):
+                job["model_errors"] = 0
+            call, why = parse_step(text)
+            if call:
+                return call, spent, ""
+            run.entries.append({"role": "assistant", "kind": "bad", "content": clip(text, 2000)})
+            run.entries.append({
+                "role": "user", "kind": "fix",
+                "content": f"上一条输出没法执行：{why}。只输出一个 JSON 对象："
+                           '{"thought": "...", "tool": "工具名", "args": {...}}，不要代码块和别的文字。',
+            })
+        return None, spent, why
+
+    def _model_trouble(self, job: dict, code: str) -> None:
+        failures = int(job.get("model_errors") or 0) + 1
+        limit = int(self.settings["dev_model_failures"])
+        if failures >= limit:
+            job["model_errors"] = failures
+            self._end(job, "failed", job.get("summary", ""), f"模型线路连续 {failures} 次调用失败（{code}）", infra=True)
+            return
+        wait = int(self.settings["dev_model_retry_seconds"])
+        self._set(job, state="queued", model_errors=failures, not_before=self._now() + wait,
+                  needs=f"模型调用失败（{code}），约 {max(1, wait // 60)} 分钟后自动重试（第 {failures}/{limit} 次）",
+                  resume_note="上次因为模型线路出错停下了，从工作区现在的状态接着做。")
+
+    def _end(self, job: dict, state: str, summary: str, needs: str, *, infra: bool = False) -> None:
+        """Close a stretch of work.  A repair job that fails without having
+        fixed its incident counts as one attempt, unless the failure was the
+        model line being down (``infra``), which says nothing about the bug."""
+        with self._lock:
+            if job.get("kind") == "repair" and state == "failed" and not job.get("resolved") and not infra:
+                if not job.get("attempt_counted"):
+                    job["attempt_counted"] = True
+                    self._count_attempt(job, needs or summary)
+            job.update(state=state, summary=summary or job.get("summary", ""), needs=needs,
+                       not_before=0, updated_at=self._now())
+            if state != "waiting_grant":
+                job["grant_action"] = ""
+            self._save()
+
+    def _execute(self, run: _Run, tool: str, args: dict):
+        handler = self._tools.get(tool)
+        if handler is None:
+            return {"ok": False, "error": f"没有 {tool} 这个工具。可用：{', '.join(self._tools)}"}
+        try:
+            return handler(run, args)
+        except (WorkshopError, DevError) as error:
+            return {"ok": False, "error": str(error)}
+        except Exception as error:  # a broken tool call must not end the job
+            return {"ok": False, "error": f"{type(error).__name__}: {error}"}
+
+    # ------------------------------------------------------------------
+    # services handed to her code (and to the qq tool)
+    # ------------------------------------------------------------------
+
+    def _job_services(self, run: _Run) -> dict:
+        job = run.job
+        info = {"job_id": job["id"], "kind": job["kind"], "origin": copy.deepcopy(job.get("origin") or {}),
+                "external_read": bool(job.get("external_read"))}
+        base = self._services(info) if callable(self._services) else self._services
+        services = dict(base or {})
+        qq = services.get("qq")
+        if callable(qq):
+            def recorded(action, params, _qq=qq):
+                result = _qq(action, params)
+                if isinstance(result, dict) and result.get("status") == "needs_grant":
+                    with self._lock:
+                        if action not in job["grants_seen"]:
+                            job["grants_seen"].append(action)
+                return result
+            services["qq"] = recorded
+        services.setdefault("ask_model", self.ask_model)
+        return services
+
+    def ask_model(self, prompt: str, max_tokens: int = 800) -> str:
+        """host.ask_model for workshop code: one short answer, charged to the dev ledger."""
+        if self.ledger.remaining() <= 0:
+            raise DevError(BUDGET_NEEDS)
+        system = '按要求回答下面的内容。只输出一个 JSON 对象：{"text": "你的回答"}。'
+        text, tokens = self._generate(system, [{"role": "user", "content": str(prompt)[:20000]}],
+                                      max_output_tokens=max(64, min(int(max_tokens), 4000)),
+                                      timeout=float(self.settings["dev_model_timeout"]))
+        self.ledger.charge(tokens if isinstance(tokens, int) and tokens > 0 else (len(str(prompt)) + len(str(text))) // 3)
+        try:
+            value = json.loads(text)
+            if isinstance(value, dict) and isinstance(value.get("text"), str):
+                return value["text"]
+        except (TypeError, ValueError):
+            pass
+        return str(text)
+
+    @staticmethod
+    def _context(job: dict) -> dict:
+        origin = job.get("origin") or {}
+        incident = job.get("incident") or {}
+        return {"kind": str(incident.get("ctx_kind") or origin.get("kind") or "dev")}
+
+    # ------------------------------------------------------------------
+    # dev tools: workspace
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _slice(text: str, args: dict) -> dict:
+        offset = max(0, int(args.get("offset") or 0))
+        limit = max(0, int(args.get("limit") or 0))
+        piece = text[offset: offset + limit] if limit else text[offset:]
+        return {"text": piece, "chars": len(text), "offset": offset, "more": offset + len(piece) < len(text)}
+
+    def _tool_list_files(self, run, args):
+        files = self.workshop.list_files(str(args.get("sub") or ""))
+        return {"count": len(files), "files": files[:400]}
+
+    def _tool_read_file(self, run, args):
+        return self._slice(self.workshop.read_file(str(args.get("path") or "")), args)
+
+    def _tool_write_file(self, run, args):
+        return self.workshop.write_file(str(args.get("path") or ""), args.get("text"))
+
+    def _tool_edit_file(self, run, args):
+        return self.workshop.edit_file(str(args.get("path") or ""), args.get("old"), args.get("new"))
+
+    def _tool_run_python(self, run, args):
+        timeout = args.get("timeout")
+        timeout = min(float(timeout), 600.0) if isinstance(timeout, (int, float)) and timeout > 0 else None
+        path = args.get("path")
+        return self.workshop.run_python(
+            code=None if path else args.get("code"), path=str(path) if path else None,
+            timeout=timeout, stdin=str(args.get("stdin") or ""),
+        )
+
+    def _tool_run_tests(self, run, args):
+        names = args.get("names")
+        if isinstance(names, str):
+            names = [names]
+        return self.workshop.run_tests(list(names) if names else None)
+
+    def _tool_list_tools(self, run, args):
+        return {"tools": self.workshop.list_tools()}
+
+    def _tool_call_tool(self, run, args):
+        params = args.get("args")
+        return self.workshop.call(
+            str(args.get("name") or ""), params if isinstance(params, dict) else {},
+            self._context(run.job), self._job_services(run), preview=True,
+        )
+
+    def _tool_incidents(self, run, args):
+        items = self.workshop.incidents()[-30:]
+        return {"open": len(items), "incidents": [dict(item, error=clip(str(item.get("error") or ""), 1500)) for item in items]}
+
+    def _tool_note(self, run, args):
+        text = str(args.get("text") or "").strip()
+        if not text:
+            raise DevError("text 不能为空")
+        try:
+            old = self.workshop.read_file("notes/devlog.md")
+        except WorkshopError:
+            old = ""
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime(self._clock()))
+        new = (old + f"\n## {stamp} UTC · 任务 {run.job['id']}\n{text[:4000]}\n")[-200_000:]
+        self.workshop.write_file("notes/devlog.md", new)
+        return {"ok": True, "path": "notes/devlog.md"}
+
+    # ------------------------------------------------------------------
+    # dev tools: publishing and repair verification
+    # ------------------------------------------------------------------
+
+    def _tool_publish_tool(self, run, args):
+        return self._publish(run, str(args.get("name") or ""), hook=False)
+
+    def _tool_publish_hook(self, run, args):
+        return self._publish(run, str(args.get("name") or ""), hook=True)
+
+    def _tool_revert_tool(self, run, args):
+        name = str(args.get("name") or "")
+        version = args.get("version")
+        result = self.workshop.revert(name, int(version) if isinstance(version, int) and version > 0 else None)
+        if result.get("ok") and name in run.job["published"]:
+            run.job["published"].remove(name)
+        return result
+
+    def _publish(self, run: _Run, name: str, *, hook: bool) -> dict:
+        job = run.job
+        history = self.workshop.hook_history(name) if hook else self.workshop.history(name)
+        live_before = next((item["version"] for item in history if item.get("active")), 0)
+        result = self.workshop.publish_hook(name) if hook else self.workshop.publish(name)
+        result["output"] = clip(str(result.get("output") or ""), 6000)
+        if not result.get("ok"):
+            return result
+        label = f"hook:{name}" if hook else name
+        incident = job.get("incident") or {}
+        if job["kind"] == "repair" and incident.get("tool") == label and not job.get("resolved"):
+            verdict = self._verify_repair(run, name, hook)
+            result["verify"] = verdict
+            if not verdict["ok"]:
+                # Back to exactly what was live before (0 takes it down), not to an earlier failed fix.
+                reverted = (self.workshop.revert_hook if hook else self.workshop.revert)(name, live_before)
+                attempts = self._count_attempt(job, verdict["error"])
+                job["attempt_counted"] = True
+                limit = int(self.settings["dev_repair_attempts"])
+                result.update(
+                    ok=False, reverted_to=reverted.get("version", 0),
+                    error=f"上线后用原失败参数复验没有通过，已经退回上一版（第 {attempts}/{limit} 次修复没成）。"
+                          "原失败参数必须真的跑通才算修好。",
+                )
+                if attempts >= limit:
+                    run.ending = ("failed", job.get("summary", ""),
+                                  f"修了 {attempts} 次，原失败输入还是过不了，需要{owner_info.name}看一下：{_short(verdict['error'], 300)}")
+                return result
+            job["resolved"] = True
+        if label not in job["published"]:
+            job["published"].append(label)
+        return result
+
+    def _verify_repair(self, run: _Run, name: str, hook: bool) -> dict:
+        """Re-run the LIVE version with the recorded failing input."""
+        job = run.job
+        incident = job["incident"]
+        services = self._job_services(run)
+
+        def attempt(item: dict) -> tuple[bool, str]:
+            known = {entry.get("id") for entry in self.workshop.incidents(open_only=False)}
+            if hook:
+                self.workshop.run_hook(name, item.get("args"), services=services)
+                outcome = {"ok": True, "error": ""}
+            else:
+                outcome = self.workshop.call(name, item.get("args"), {"kind": str(item.get("ctx_kind") or "repair")},
+                                             services, preview=False)
+            fresh = [entry for entry in self.workshop.incidents(open_only=False) if entry.get("id") not in known]
+            for entry in fresh:  # failures of this check are not new live failures
+                self.workshop.resolve_incident(entry["id"])
+            if fresh or not outcome.get("ok"):
+                return False, str(outcome.get("error") or (fresh[0].get("error") if fresh else "") or "failed")
+            return True, ""
+
+        ok, error = attempt(incident)
+        if not ok:
+            return {"ok": False, "error": clip(error, 2000)}
+        resolved = [incident["id"]] if self.workshop.resolve_incident(incident["id"]) else []
+        # Other open incidents of the same failure: resolve those the fix covers too.
+        siblings = [item for item in self.workshop.incidents()
+                    if item.get("tool") == incident.get("tool") and incident_signature(item) == job.get("signature")]
+        for item in siblings[:5]:
+            if attempt(item)[0] and self.workshop.resolve_incident(item["id"]):
+                resolved.append(item["id"])
+        return {"ok": True, "error": "", "resolved": resolved}
+
+    def _count_attempt(self, job: dict, reason: str) -> int:
+        signature = job.get("signature") or ""
+        if not signature:
+            return 0
+        with self._lock:
+            record = self._repair_record(signature, job.get("incident") or {})
+            record["attempts"] = int(record.get("attempts") or 0) + 1
+            record["last_error"] = _short(reason, 400)
+            record["updated_at"] = self._now()
+            limit = int(self.settings["dev_repair_attempts"])
+            if record["attempts"] >= limit:
+                record["needs_human"] = f"自动修了 {record['attempts']} 次都没过原失败输入，需要{owner_info.name}看：{record['last_error']}"
+            self._save_repairs()
+            return record["attempts"]
+
+    def _repair_record(self, signature: str, incident: dict) -> dict:
+        record = self._repairs.get(signature)
+        if not isinstance(record, dict):
+            record = self._repairs[signature] = {
+                "tool": incident.get("tool"), "error": _short(str(incident.get("error") or ""), 300),
+                "attempts": 0, "needs_human": "", "incidents": [], "last_error": "", "updated_at": self._now(),
+            }
+        return record
+
+    def scan_incidents(self) -> list[str]:
+        """Queue a repair job for every open incident that has none yet.
+
+        One job per tool + error signature at a time, at most
+        ``dev_repair_attempts`` attempts per signature; after that the record
+        is marked needs_human (visible in snapshot()) and left alone."""
+        created = []
+        limit = int(self.settings["dev_repair_attempts"])
+        with self._lock:
+            changed = False
+            for incident in self.workshop.incidents():
+                if not incident.get("id") or not incident.get("tool"):
+                    continue
+                signature = incident_signature(incident)
+                record = self._repair_record(signature, incident)
+                if incident["id"] not in record["incidents"]:
+                    record["incidents"] = (record["incidents"] + [incident["id"]])[-20:]
+                    changed = True
+                if record.get("needs_human"):
+                    continue
+                if any(job.get("kind") == "repair" and job.get("signature") == signature and job.get("state") in ACTIVE
+                       for job in self._jobs):
+                    continue
+                if int(record.get("attempts") or 0) >= limit:
+                    record["needs_human"] = f"自动修了 {record['attempts']} 次都没修好，需要{owner_info.name}看：{record.get('last_error', '')}"
+                    changed = True
+                    continue
+                goal = (f"修复线上工具 {incident['tool']}：它在一次真实调用里失败了。"
+                        "先用原失败参数复现，找到原因修好，把这组输入补进测试，再发布。")
+                try:
+                    created.append(self.submit(goal, origin={"kind": "incident", "tool": incident["tool"]},
+                                               kind="repair", incident_id=incident["id"]))
+                except DevError:
+                    break
+            if changed or created:
+                self._save_repairs()
+        return created
+
+    # ------------------------------------------------------------------
+    # dev tools: the outside world
+    # ------------------------------------------------------------------
+
+    def _tool_web_fetch(self, run, args):
+        run.job["external_read"] = True
+        fetched = fetch_public(str(args.get("url") or ""), allow_private=bool(self.settings["web_allow_private"]))
+        if not fetched["ok"]:
+            return fetched
+        kind = fetched["content_type"].lower()
+        body = fetched.pop("body")
+        textual = (not kind or kind.startswith("text/")
+                   or any(mark in kind for mark in ("json", "xml", "javascript", "x-www-form-urlencoded")))
+        if not textual:
+            return dict(fetched, ok=False, error=f"不是文本内容（{kind}，{len(body)} 字节）；要处理二进制请在工具代码里自己下载")
+        text = _decode_body(body, kind)
+        result = dict(fetched, bytes=len(body))
+        if ("html" in kind or re.match(r"\s*<(?:!doctype|html)", text[:200], re.I)) and not args.get("raw"):
+            title, readable = html_to_text(text)
+            result["title"] = title
+            if args.get("links"):
+                result["links"] = html_links(text, fetched["url"])
+            text = readable
+        result.update(self._slice(text, args))
+        return result
+
+    def _tool_web_search(self, run, args):
+        query = " ".join(str(args.get("query") or "").split())[:300]
+        if not query:
+            raise DevError("query 不能为空")
+        run.job["external_read"] = True
+        if self._web is not None:
+            return {"ok": True, "query": query, "results": self._web(query)}
+        problems = []
+        for address, parse in SEARCH_ENGINES:  # no API key: plain result pages, first one that answers
+            fetched = fetch_public(address + quote(query, safe=""),
+                                   allow_private=bool(self.settings["web_allow_private"]))
+            if not fetched["ok"]:
+                problems.append(fetched["error"])
+                continue
+            results = parse(_decode_body(fetched["body"], fetched["content_type"]))
+            if results:
+                return {"ok": True, "query": query, "results": results}
+            problems.append(f"{urlsplit(address).hostname} 返回 HTTP {fetched['status']}，没有可解析的结果")
+        return {"ok": False, "error": "搜索没有拿到结果（" + "；".join(problems) + "）。换个说法，或直接 web_fetch 已知的网址"}
+
+    def _tool_snow_docs(self, run, args):
+        if self._docs is None:
+            return {"ok": False, "error": "本机接口目录没有接上"}
+        return self._docs(" ".join(str(args.get("query") or "").split())[:60])
+
+    def _tool_qq(self, run, args):
+        action = str(args.get("action") or "").strip()
+        if not action:
+            raise DevError("action 不能为空")
+        params = args.get("params")
+        handler = self._job_services(run).get("qq")
+        if not callable(handler):
+            return {"status": "unavailable", "message": "QQ 通道没有接到开发任务上"}
+        return handler(action, params if isinstance(params, dict) else {})
+
+    # ------------------------------------------------------------------
+    # dev tools: her own source, read-only, and patch proposals
+    # ------------------------------------------------------------------
+
+    def _harness_path(self, rel) -> tuple[Path, str]:
+        """Real path and clean relative name of something under luo/, web/ or
+        README.md of the release; everything else is refused."""
+        if not isinstance(rel, str) or not rel or "\x00" in rel or rel.startswith(("/", "~")):
+            raise DevError("路径必须是相对 harness 根目录的，例如 luo/engine.py")
+        parts = [part for part in rel.split("/") if part not in ("", ".")]
+        if not parts or ".." in parts:
+            raise DevError("路径不能离开 harness 目录")
+        if any(part.startswith(".") or part.endswith(".secret") or part == "__pycache__" for part in parts):
+            raise DevError("这个文件不开放")
+        clean = "/".join(parts)
+        if parts[0] not in HARNESS_DIRS and clean not in HARNESS_FILES:
+            raise DevError("只能读 luo/、web/ 和 README.md")
+        real = os.path.realpath(self.harness_root.joinpath(*parts))
+        allowed = os.path.realpath(self.harness_root / parts[0])
+        if real != allowed and not real.startswith(allowed.rstrip("/") + "/"):
+            raise DevError("路径不能离开 harness 目录")
+        if real.endswith(".secret"):
+            raise DevError("这个文件不开放")
+        return Path(real), clean
+
+    def _tool_list_harness(self, run, args):
+        sub = str(args.get("sub") or "").strip("/")
+        roots = [sub] if sub else list(HARNESS_DIRS) + list(HARNESS_FILES)
+        files = []
+        for root in roots:
+            real, clean = self._harness_path(root)
+            if real.is_file():
+                files.append({"path": clean, "size": real.stat().st_size})
+                continue
+            if not real.is_dir():
+                continue
+            for folder, dirnames, filenames in os.walk(real):
+                dirnames[:] = sorted(name for name in dirnames if not name.startswith(".") and name != "__pycache__")
+                for name in sorted(filenames):
+                    if name.startswith(".") or name.endswith((".secret", ".pyc")):
+                        continue
+                    path = Path(folder) / name
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    files.append({"path": clean + "/" + str(path.relative_to(real)), "size": path.stat().st_size})
+        return {"count": len(files), "files": files[:600]}
+
+    def _tool_read_harness(self, run, args):
+        real, clean = self._harness_path(args.get("path"))
+        if not real.is_file():
+            raise DevError(f"没有这个文件：{clean}")
+        if real.stat().st_size > 2 * 1024 * 1024:
+            raise DevError("文件太大")
+        return dict(self._slice(real.read_bytes().decode("utf-8", "replace"), args), path=clean)
+
+    def _apply_edits(self, rel, changes):
+        """Turn [{old, new}, ...] into the whole new text of one existing harness file."""
+        if not isinstance(changes, list) or not changes or len(changes) > 40:
+            raise DevError(f"{rel} 的 edits 要是 1-40 个 {{old, new}}")
+        real, clean = self._harness_path(rel)
+        if not real.is_file():
+            raise DevError(f"{clean} 不存在；新文件请用 files 给完整内容")
+        text = real.read_bytes().decode("utf-8", "replace")
+        for number, change in enumerate(changes, 1):
+            if not isinstance(change, dict) or not isinstance(change.get("old"), str) \
+                    or not isinstance(change.get("new"), str) or not change["old"]:
+                raise DevError(f"{clean} 第 {number} 处 edit 要有字符串 old（非空）和 new")
+            count = text.count(change["old"])
+            if count != 1:
+                raise DevError(f"{clean} 第 {number} 处 old 在文件里出现 {count} 次，必须恰好 1 次；多带几行上下文")
+            text = text.replace(change["old"], change["new"], 1)
+        return text
+
+    def _tool_propose_patch(self, run, args):
+        files = args.get("files") or {}
+        edits = args.get("edits") or {}
+        reason = str(args.get("reason") or "").strip()
+        if not isinstance(files, dict) or not isinstance(edits, dict) or not (files or edits):
+            raise DevError("给 files={相对路径: 完整新内容}，或 edits={相对路径: [{old, new}, ...]}（大文件用 edits）")
+        files = dict(files)
+        for rel, changes in edits.items():
+            if rel in files:
+                raise DevError(f"{rel} 不能同时出现在 files 和 edits 里")
+            files[rel] = self._apply_edits(rel, changes)
+        if not reason:
+            raise DevError("reason 不能为空：说明为什么改、改了会怎样")
+        if len(files) > MAX_PATCH_FILES:
+            raise DevError(f"一次最多改 {MAX_PATCH_FILES} 个文件")
+        if sum(len(str(text).encode("utf-8")) for text in files.values()) > MAX_PATCH_BYTES:
+            raise DevError("补丁太大")
+        diff, listed, contents = [], [], {}
+        for rel, new in sorted(files.items()):
+            if not isinstance(new, str):
+                raise DevError(f"{rel} 的内容必须是字符串")
+            real, clean = self._harness_path(rel)
+            if clean in HARNESS_FILES:
+                raise DevError("补丁只能改 luo/ 和 web/ 下的文件")
+            old = real.read_bytes().decode("utf-8", "replace") if real.is_file() else None
+            if old == new:
+                continue
+            diff += difflib.unified_diff(
+                (old or "").splitlines(keepends=True), new.splitlines(keepends=True),
+                fromfile="a/" + clean if old is not None else "/dev/null", tofile="b/" + clean,
+            )
+            if diff and not diff[-1].endswith("\n"):
+                diff[-1] += "\n\\ No newline at end of file\n"
+            listed.append({
+                "path": clean, "new": old is None,
+                "base_sha256": hashlib.sha256(old.encode("utf-8")).hexdigest() if old is not None else "",
+                "sha256": hashlib.sha256(new.encode("utf-8")).hexdigest(),
+                "protected": clean in PROTECTED_HARNESS,
+            })
+            contents[clean] = new
+        if not listed:
+            raise DevError("这些内容和现在的文件完全一样，没有改动")
+        patch_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime(self._clock())) + "-" + secrets.token_hex(3)
+        folder = self.dir / "patches" / patch_id
+        for clean, new in contents.items():
+            atomic_write(folder / "files" / clean, new.encode("utf-8"))
+        text = "".join(diff)
+        atomic_write(folder / "patch.diff", text.encode("utf-8"))
+        meta = {"id": patch_id, "job_id": run.job["id"], "reason": reason[:2000], "at": self._now(),
+                "status": "proposed", "files": listed, "diff_bytes": len(text.encode("utf-8")),
+                "needs_owner": any(item["protected"] for item in listed)}
+        atomic_write(folder / "meta.json", _json(meta).encode("utf-8"))
+        result = {"ok": True, "id": patch_id, "files": [item["path"] for item in listed],
+                  "needs_owner": meta["needs_owner"], "diff": clip(text, 4000),
+                  "note": "补丁已存下，等更新流程测试和安装；现在线上还是旧代码。"}
+        return self._run_update(patch_id, result, run.job.get("id"))
+
+    def _run_update(self, patch_id, result, job_id=None):
+        """Test and, when allowed, install a stored patch in this job's thread."""
+        updates = self.updates
+        if updates is None:
+            return result
+        try:
+            # From a phone she may be asked for anything, but her own code changes with a yes on the Mac.
+            record = updates.request(patch_id, **({"ask": True} if self.from_phone(job_id) else {}))
+            if record.get("state") == "waiting_owner" and hasattr(updates, "approve") and self.owner_asked(job_id):
+                record = updates.approve(patch_id, True, by="owner_request")
+        except Exception as exc:  # the update flow must never kill the job
+            return dict(result, ok=False, state="error", note=f"更新流程出错：{exc}")
+        state = record.get("state")
+        result = dict(result, state=state)
+        if state == "tests_failed":
+            tail = (record.get("test") or {}).get("output_tail", "")
+            return dict(result, ok=False, tests=clip(tail, 6000),
+                        note="全量测试没过，线上没变。读输出、改好再 propose_patch 一次。")
+        if state == "refused":
+            return dict(result, ok=False, note="这个补丁不能应用：" + str(record.get("reason") or ""))
+        if state == "waiting_owner" and self.from_phone(job_id):
+            return dict(result, note=f"这个任务是{owner_info.name}从手机上交代的。改自己的代码要等{owner_info.name}在 Mac 的工作台上同意，同意后才跑测试，现在线上没变。")
+        if state == "waiting_owner":
+            return dict(result, note=f"它改到了受保护的文件（已有测试或启动文件），这个任务不是{owner_info.name}发起的，所以测试要等{owner_info.name}在工作台同意后才跑，现在线上没变。")
+        if state == "ready":
+            try:
+                deployed = updates.deploy(patch_id)
+            except Exception as exc:
+                return dict(result, ok=False, note=f"测试通过但安装失败：{exc}")
+            if deployed.get("busy"):
+                return dict(result, state="ready", note="测试通过；上一次更新还在观察期，结束后再装。")
+            return dict(result, state=deployed.get("state", "restarting"),
+                        note="测试全部通过，已装成新版本，空闲时重启进入观察期 10 分钟；不健康会自动退回旧版本。")
+        return result
+
+    def patches(self) -> list[dict]:
+        """Stored patch proposals, oldest first (meta only; see patch())."""
+        folder = self.dir / "patches"
+        found = []
+        if folder.is_dir():
+            for name in sorted(os.listdir(folder)):
+                meta = read_json(folder / name / "meta.json", {})
+                if meta.get("id") == name:
+                    found.append(meta)
+        return found
+
+    def patch(self, patch_id: str) -> dict:
+        """One proposal with its unified diff and the full new file contents."""
+        if not isinstance(patch_id, str) or not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", patch_id):
+            raise DevError("没有这个补丁")
+        folder = self.dir / "patches" / patch_id
+        meta = read_json(folder / "meta.json", {})
+        if meta.get("id") != patch_id:
+            raise DevError("没有这个补丁")
+        files = {item["path"]: (folder / "files" / item["path"]).read_text("utf-8") for item in meta.get("files", [])}
+        return dict(meta, diff=(folder / "patch.diff").read_text("utf-8"), contents=files)
+
+    # ------------------------------------------------------------------
+    # finish
+    # ------------------------------------------------------------------
+
+    def _tool_finish(self, run, args):
+        job = run.job
+        summary = str(args.get("summary") or "").strip()[:2000]
+        if not summary:
+            raise DevError("summary 不能为空：写清楚做成了什么、没做成什么")
+        claimed = args.get("published")
+        claimed = [str(name) for name in claimed] if isinstance(claimed, list) else []
+        actual = list(job["published"])
+        wrong = [name for name in claimed if name not in actual and "hook:" + name not in actual]
+        if wrong:
+            summary += f"（核对：{', '.join(wrong)} 并没有在这个任务里发布成功。）"
+        waiting = str(args.get("waiting_grant") or "").strip()
+        if waiting:
+            if waiting not in job["grants_seen"]:
+                raise DevError(f"这个任务里没有为 {waiting} 申请过授权：先用 qq 调用它，拿到 needs_grant 才算挂上了待办。"
+                               "没有在等授权就不要这么写。")
+            job["grant_action"] = waiting
+            run.ending = ("waiting_grant", summary, f"等待{owner_info.name}在工作台授权 QQ 动作：{waiting}")
+        elif job["kind"] == "repair" and not job.get("resolved"):
+            run.ending = ("failed", summary, "没有修好：原失败输入还没有在线上版本复验通过")
+        elif actual:
+            run.ending = ("published", summary, "")
+        else:
+            run.ending = ("done", summary, "")
+        return {"ok": True, "state": run.ending[0], "published": actual}

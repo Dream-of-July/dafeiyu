@@ -1,0 +1,79 @@
+/* Pages about her: 性格 作息 记忆 表情 兴趣 */
+.open .prose { padding: 16px 0; font-size: 15px; }
+.open .group > header { align-items: center; }
+.open .group > header .btn { height: 30px; padding: 0 14px; color: #fff; background: rgb(10 30 96/.44); box-shadow: inset 0 1px 0 rgb(255 255 255/.5), inset 0 0 0 .5px rgb(255 255 255/.25); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.open .group > header .btn:hover { background: rgb(10 30 96/.6); }
+.open .group > header h2 { flex: 1; font-size: 19px; text-shadow: 0 1px 10px rgb(8 22 64/.5); }
+.count { margin-top: 7px; font-size: 12px; text-align: right; color: var(--label2); }
+
+/* Directory pages on a phone */
+.dir .card + .card { margin-top: 16px; }
+.dir .row { min-height: 76px; gap: 14px; }
+.dir .row + .row { border-top: 0; }
+.dir .row + .row .main::before { content: ""; position: absolute; top: 0; right: 0; left: var(--from, 66px); height: 1px; background: var(--line); }
+.dir .row > .ic:first-child { width: 26px; height: 26px; stroke-width: 1.4; color: var(--link); }
+.dir .row:has(> .ic:first-child) { --from: 40px; min-height: 66px; }
+.dir .pic .ic { width: 28px; height: 28px; }
+.dir .id { padding: 2px 0 20px; } .dir .id b { font-size: 22px; font-weight: 700; margin-top: 10px; }
+.line { display: flex; align-items: center; gap: 8px; }
+.line > b { flex: 1; } .line time { flex: none; font-size: 12.5px; font-weight: 400; color: var(--label2); }
+.line em { flex: none; padding: 0 9px; border-radius: 10px; background: var(--fill); font: 500 12px/20px var(--font); color: var(--label2); }
+.pair { position: relative; flex: none; width: 52px; height: 52px; }
+.pair .pic { position: absolute; right: 0; bottom: 0; box-shadow: 0 0 0 2px light-dark(#eef4fb, #202a3d); } .pair .pic:last-child:not(:first-child) { right: auto; bottom: auto; left: 0; top: 0; z-index: 1; } .pair .pic:only-child { inset: 0; margin: auto; }
+
+/* 私聊: the list of people, and a conversation without names over every bubble */
+.list-head { display: flex; align-items: center; gap: 8px; height: 62px; margin-right: -1px; }
+.list-head :is(h1, h2) { flex: 1; padding-left: 10px; font-size: 22px; font-weight: 700; line-height: 28px; } .list-head a { display: none; }
+.list-note { margin: 10px 12px 2px; font-size: 12.5px; line-height: 19px; color: var(--orange-text); } .folks .list-note { color: var(--label2); }
+.folks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin-top: 10px; }
+.item .line time { font-size: 12px; }
+.dm .who-name { display: none; } .dm .run { margin-top: 12px; }
+.look.warn { color: var(--orange-text); } .look.bad { color: var(--red-text); }
+.mine .look { justify-self: end; }
+.aside-text { padding: 2px 18px 10px; line-height: 21px; } .aside-text.sub { padding-top: 12px; font-size: 12.5px; line-height: 19px; color: var(--label2); }
+.said-lines { display: grid; justify-items: start; gap: 4px; }
+.boot .ic.big { width: 44px; height: 44px; stroke-width: 1; color: var(--label3); }
+
+/* 记忆: a small notebook, one day per spread. Everything on a page sits on 32 px rules. */
+.mem { --page: 800px; }
+.mem .group > header { align-items: center; }
+.book { --paper: light-dark(#fdfdfb, #26376b); --rule: light-dark(rgb(64 104 178/.17), rgb(178 206 255/.15)); --ink: light-dark(#26345a, #e8eefc); --fold: light-dark(rgb(20 40 90/.2), rgb(4 10 38/.62)); --hand: "HanziPen SC", "Kaiti SC", KaiTi, var(--font); }
+.book-days { display: flex; gap: 4px; padding: 0 22px; }
+.book-days button { display: grid; justify-items: center; min-width: 58px; padding: 6px 10px 5px; border: 0; border-radius: 14px 14px 0 0; background: light-dark(rgb(255 255 255/.36), rgb(255 255 255/.06)); color: var(--label2); transition: background .2s; }
+.book-days button:hover { background: light-dark(rgb(255 255 255/.66), rgb(255 255 255/.12)); }
+.book-days [aria-selected=true], .book-days [aria-selected=true]:hover { background: var(--paper); color: var(--label); }
+.book-days small { font-size: 11px; line-height: 14px; } .book-days b { font-size: 17px; line-height: 21px; }
+.book-open { position: relative; display: grid; grid-template-columns: 1fr 1fr; border-radius: 20px; background: var(--paper); color: var(--ink);
+  box-shadow: 0 4px 0 -1px color-mix(in srgb, var(--paper) 84%, #5d79b4), 0 8px 0 -3px color-mix(in srgb, var(--paper) 70%, #5d79b4), 0 20px 44px rgb(8 20 56/.17), inset 0 1px 0 light-dark(#fff, rgb(255 255 255/.2)); }
+.book-open::before { content: ""; position: absolute; inset: 0 calc(50% - 26px); background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--fold) 55%, transparent) 49%, var(--fold) 50%, color-mix(in srgb, var(--fold) 35%, transparent) 52%, transparent); pointer-events: none; }
+.leaf { min-height: 316px; margin: 0 26px 26px; padding-top: 30px; line-height: 32px; background: repeating-linear-gradient(transparent 0 31px, var(--rule) 31px 32px) 0 30px / 100% calc(100% - 30px) no-repeat; animation: leaf .3s ease-out; }
+@keyframes leaf { from { opacity: 0; } }
+.leaf header { display: flex; align-items: center; gap: 10px; height: 64px; background: linear-gradient(var(--paper), var(--paper)) 0 0 / 100% 62px no-repeat; }
+.leaf header b { font-size: 46px; font-weight: 300; line-height: 64px; letter-spacing: -.03em; }
+.leaf header span { flex: 1; font-size: 12.5px; line-height: 18px; opacity: .8; }
+.leaf header em { font: 400 22px/32px var(--hand); align-self: flex-end; } .leaf header em small { margin-right: 7px; font: 400 12px var(--font); opacity: .85; }
+.leaf h3 { font-size: 12px; font-weight: 600; line-height: 32px; opacity: .78; }
+.leaf header + h3 { margin-top: 0; } .leaf ul + h3 { margin-top: 32px; }
+.leaf li, .leaf p { font: 400 19px/32px var(--hand); overflow-wrap: anywhere; }
+.leaf li { padding-left: 15px; text-indent: -15px; } .leaf li::before { content: "·"; display: inline-block; width: 15px; text-indent: 0; font-weight: 700; opacity: .5; }
+.book + footer { margin-top: 10px; }
+
+.known .card { padding: 8px; }
+.people { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; }
+.people .item { align-items: flex-start; min-width: 0; } .people .item:disabled { opacity: .55; }
+.people .from { opacity: .75; }
+.people-more { padding: 8px 10px 6px; }
+.known header .find { width: 200px; }
+.fold > div > .row:first-child { padding-top: 0; }
+
+@media (max-width: 799px) {
+  .open .group > header .btn { height: 44px; padding: 0 18px; }
+  .list-head { height: calc(60px + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); } .list-head a { display: inline-flex; } .list-head :is(h1, h2) { padding-left: 4px; font-size: 26px; line-height: 32px; }
+  .folks .item { padding: 12px 10px; } .dir .main small { font-size: 14px; }
+  .mem .group > header { flex-wrap: wrap; } .mem .group > header .text { min-width: 44px; min-height: 44px; margin-right: -6px; text-align: center; } .mem .group > header .pick { max-width: 46%; }
+  .known header .find { width: 100%; } .people { grid-template-columns: minmax(0, 1fr); }
+  .book-days { padding: 0 14px; } .book-days button { flex: 1; min-width: 0; max-width: 76px; padding-inline: 2px; }
+  .book-open { display: block; padding-bottom: 22px; } .book-open::before { display: none; }
+  .leaf { min-height: 0; margin: 0 20px; padding-top: 22px; background-position: 0 22px; background-size: 100% calc(100% - 22px); } .leaf + .leaf { padding-top: 32px; background-position: 0 0; background-size: 100%; } .leaf + .leaf:empty { display: none; }
+}
+@media (min-width: 800px) and (max-width: 980px) { .leaf { margin-inline: 18px; } .people { grid-template-columns: minmax(0, 1fr); } }

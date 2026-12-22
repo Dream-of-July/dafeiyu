@@ -1,0 +1,747 @@
+"""One private mate turn, on the inbox's existing single-consumer thread."""
+from concurrent.futures import Future
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime
+import json
+import queue
+import random
+import re
+import sqlite3
+import threading
+from types import SimpleNamespace
+
+from . import owner as owner_info
+from . import bili_card, extensions, limits, mate, model, names, onebot, pacing, rhythm, scene, timeline, turns, voice
+from . import private_inbox as base
+from .quote import request_quote
+
+_QUERIES = threading.BoundedSemaphore(2)
+
+
+def _drain(box, waiting):
+    while True:
+        try:
+            waiting.append(box._q.get_nowait())
+        except queue.Empty:
+            return
+
+
+def _due(first, last):
+    fragment = len(last.text) <= 3 or last.text.endswith(('，', '、', '：', ',', ':', '…', '...'))
+    delay = 2 if last.notice else 6 if fragment else 3
+    return min(first.queued + 12, last.queued + delay)
+
+
+def init(box):
+    with box._sql, box.db:
+        box.db.execute("""CREATE TABLE IF NOT EXISTS inbox_receipts(
+            uid TEXT,mid TEXT,receipt TEXT,PRIMARY KEY(uid,receipt))""")
+        box.db.execute('CREATE INDEX IF NOT EXISTS inbox_receipts_mid ON inbox_receipts(uid,mid)')
+        box.db.execute("""DELETE FROM inbox_receipts AS r WHERE NOT EXISTS
+            (SELECT 1 FROM inbox i WHERE i.uid=r.uid AND i.mid=r.mid AND i.ts>=?)""",
+            (base._now()-14*86400,))
+        box._receipts_ready = True
+
+
+def _receipts(box, uid, mid, db=None):
+    with box._sql:
+        return [r[0] for r in (db or box.db).execute(
+            'SELECT receipt FROM inbox_receipts WHERE uid=? AND mid=? ORDER BY rowid', (uid, mid))]
+
+
+def _bubbles(box, uid, mid, receipt, answer, db=None):
+    if not receipt or not answer:
+        return []
+    ids = _receipts(box, uid, mid, db)
+    parts = answer.split('\n') if ids else [answer]
+    return [(rid, text) for rid, text in zip(ids or [receipt], parts) if not box._recalled(uid, rid)]
+
+
+def visible(box, uid, mid, receipt, answer, *, db=None):
+    bubbles = _bubbles(box, uid, mid, receipt, answer, db)
+    return (bubbles[0][0] if bubbles else receipt, '\n'.join(text for _, text in bubbles))
+
+
+def quoted(box, j, matches):
+    # Legacy rows have only inbox.receipt. Reject ambiguous incoming/outgoing ids.
+    with box._sql:
+        row = box.db.execute("""SELECT i.mid,i.receipt,i.answer FROM inbox_receipts r
+            JOIN inbox i USING(uid,mid) WHERE r.uid=? AND r.receipt=? AND i.mid<>?
+            AND i.ts BETWEEN ? AND ? AND i.sent_at<=?""",
+            (j.uid, j.quoted, j.mid, j.ts-14*86400, j.ts, j.ts)).fetchone()
+    if row is None:
+        return matches
+    mid, first, answer = row
+    if any(m[0] == j.quoted or m[0] != mid for m in matches):
+        return []
+    bubble = dict(_bubbles(box, j.uid, mid, first, answer)).get(j.quoted)
+    return [(mid, j.quoted, '', bubble)] if bubble else []
+
+
+def _clean(text):
+    return scene._IMAGE.sub('[图]', scene._clean(text)).replace('[图片]', '[图]')
+
+
+def _middle(text, size):
+    if len(text) <= size:
+        return text
+    marker = '……（中间省略）……'
+    keep = size - len(marker)
+    return text[:keep-keep//2] + marker + text[-(keep//2):]
+
+
+def _links(box, uid, lines):
+    log = getattr(box.studio, 'timeline', None)
+    if not hasattr(log, 'rows'):
+        return {}
+    scope = timeline.channel(None, uid)
+    refs = {timeline.key(scope, line.mid): line.mid for line in lines}
+    with log.lock:
+        return {mid: refs[part['ref']] for ref, mid in refs.items()
+                for part in log.rows.get(ref, {}).get('parts', ())
+                if part.get('kind') == 'reply' and part.get('ref') in refs}
+
+
+def _scene(box, burst, name, pictures, now):
+    uid = burst[-1].uid
+    current = {j.mid: j for j in burst}
+    with box._sql:
+        rows = box.db.execute("""SELECT rowid,mid,ts,text,answer,sent_at,receipt,status
+            FROM inbox WHERE uid=? AND ts BETWEEN ? AND ? ORDER BY ts,rowid""",
+            (uid, now-86400, now+15)).fetchall()
+    lines, own, photos = [], [], []
+    for seq, mid, ts, text, answer, sent, receipt, status in rows:
+        job = current.get(mid)
+        if not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
+            body = _clean(job.text if job else text)
+            if job:
+                for i in range(max(len(job.images), len(pictures.get(mid, {})))):
+                    if i in pictures.get(mid, {}):
+                        label = chr(65+len(photos))
+                        photos.append((label, mid, i+1))
+                        body += f'[图{label}]'
+                    else:
+                        body += '[图]'
+            lines.append(scene.Line(0, seq*8, mid, 'p1', name, ts, body, (), None, '', bool(job)))
+        for i, (rid, bubble) in enumerate(_bubbles(box, uid, mid, receipt, answer), 1):
+            lines.append(scene.Line(0, seq*8+i, rid, 'self', '你', sent, _clean(bubble), (), None, '', False))
+            if sent >= now-7200 and len(bubble) > 4 and not re.fullmatch(r'[哈啊呵嘿嘻笑]+', turns.norm(bubble)):
+                own.append(bubble)
+
+    lines.sort(key=lambda line: (line.ts, line.seq))
+    targets = {line.mid: line for line in lines}
+    links = _links(box, uid, lines[-30:])
+    hints = {}
+    for j in burst:
+        if j.quoted:
+            quote = box._quoted(j)
+            if quote:
+                j.used_quote = links[j.mid] = j.quoted
+                hints[j.mid] = ('你' if quote['side']=='self' else name) + '：' + _clean(quote['text'])[:24]
+    lines = [line for line in lines[:-30] if line.new] + lines[-30:]
+    while len(lines) > 30:
+        lines.pop(next(i for i, line in enumerate(lines) if not line.new))
+    numbers = scene._numbers([vars(line) for line in lines])
+    size = 3000
+    while True:
+        rendered = []
+        for i, line in enumerate(lines):
+            target = links.get(line.mid)
+            hint = ''
+            if target and target not in numbers:
+                old = targets.get(target)
+                hint = f'{old.name}：{old.text[:24]}' if old else hints.get(line.mid, '')
+            rendered.append(replace(line, n=numbers[line.mid], reply=numbers.get(target),
+                                    reply_hint=hint, text=_middle(line.text, size) if line.new else
+                                    scene._short(line.text, 600 if i>=len(lines)-3 else 160)))
+        text = scene._render(rendered)
+        if len(text) <= 3500:
+            break
+        old = next((i for i, line in enumerate(lines) if not line.new), None)
+        if old is not None:
+            numbers.pop(lines.pop(old).mid, None)
+        else:
+            # Share the remaining budget among long new lines, keeping short ones intact.
+            lengths = sorted(len(line.text) for line in rendered)
+            budget = 3500 - len(text) + sum(lengths)
+            for i, length in enumerate(lengths):
+                size = budget // (len(lengths)-i)
+                if length > size:
+                    break
+                budget -= length
+    photos = tuple((tag, mid, idx) for tag, mid, idx in photos
+                   if any(line.mid == mid and f'[图{tag}]' in line.text for line in rendered))
+    last = next((line for line in reversed(rendered) if line.who=='self'), None)
+    return scene.Scene('', tuple(rendered), text, {'p1': name}, photos, last), own
+
+
+def _person(box, uid, name, relationship, now):
+    if uid == str(box.studio.july):
+        relation = owner_info.verified() + relationship
+    else:
+        familiar = box._closeness(uid, now) or 0
+        relation = '很熟，随便损' if familiar >= rhythm.CLOSE else '常聊' if familiar >= rhythm.KNOWN else ''
+    prefs = box._preferences(uid)
+    address = '要你叫他'+prefs['address'][0] if 'address' in prefs else ''
+    style = {'简短':'要你说短点', '不调侃':'别开他玩笑'}.get(prefs.get('style', ('',))[0], '')
+    details = '，'.join(filter(None, (relation, address, style)))
+    return name+'：'+details if details else name
+
+
+def _jobs(dev, uid, now):
+    if dev is None:
+        return
+    try:
+        snapshot = dev.snapshot()
+        jobs = snapshot['jobs']
+        proposals = {p['job_id']: p['id'] for p in snapshot.get('patches', ()) if p.get('job_id')}
+    except (AttributeError, OSError, KeyError, TypeError):
+        return
+    for job in reversed(jobs):
+        origin = job.get('origin') or {}
+        if (origin.get('kind') != 'private' or str(origin.get('peer')) != uid or
+                not now-7*86400 <= job.get('created_at', 0) <= now):
+            continue
+        state = job.get('state')
+        label = {'queued':'排队中','running':'在写','published':'已上线','waiting_grant':f'等{owner_info.name}授权',
+                 'cancelled':'已取消','done':'已结束','ready':f'写好了，等{owner_info.name}装'}.get(state)
+        updates = getattr(dev, 'updates', None)
+        if state == 'done' and updates and job.get('id') in proposals:
+            try:
+                patch = updates.status(proposals[job['id']])
+                label = {'ready':f'写好了，等{owner_info.name}装','kept':'已上线','waiting_owner':f'等{owner_info.name}授权',
+                         'tests_failed':'没写成：测试没通过','rolled_back':'已回滚'}.get(patch.get('state'), label)
+            except (OSError, ValueError):
+                pass
+        if state == 'failed':
+            reason = timeline.safe(job.get('summary'), 28)
+            label = '没写成'+('：'+reason if reason else '')
+        goal = timeline.safe(job.get('goal'), 24)
+        if label and goal:
+            yield goal+'：'+label
+
+
+def _diary(box, first, now):
+    with box._sql:
+        rows = box.db.execute("""SELECT i.mid,i.status,i.answer,i.ts,t.summary FROM inbox i
+            LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.rowid<
+            (SELECT rowid FROM inbox WHERE uid=? AND mid=?) ORDER BY i.rowid DESC""",
+            (first.uid, first.uid, first.mid)).fetchall()
+    result, silent, tool = [], False, ''
+    previous = True
+    for mid, status, answer, ts, summary in rows:
+        if box._recalled(first.uid, mid):
+            continue
+        trace = json.loads(summary or '[]')
+        if previous:
+            previous = False
+            silent = status == 'silent'
+            reason = ''
+            if '已应声，等待查询结果' in trace:
+                result.append('刚才说去查，没查完')
+            elif not answer and status != 'unknown':
+                if status == 'skipped':
+                    reason = '中途断了'
+                elif status == 'limit' or '模型失败：budget' in trace:
+                    reason = '额度用完了'
+                elif '模型失败：asleep' in trace or '模型失败：sleep' in trace:
+                    reason = '你在睡觉'
+                elif status == 'failed' and any(s.startswith('模型失败：') for s in trace):
+                    reason = '模型没连上'
+            if reason:
+                result.append('刚才那条没回上：'+reason)
+        if now-3600 <= ts <= now:
+            tool = next((s for s in trace if s.startswith('刚才用了')), '')
+        if tool or ts < now-3600:
+            break
+    if tool:
+        result.append(tool)
+    for job in _jobs(getattr(box.studio, 'dev', None), first.uid, now):
+        result.append(job)
+        if len(result) == 4:
+            break
+    return '\n'.join(result), silent
+
+
+_MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现在|怎么|心里有数|输出)|下面是你没看过的|'
+                     r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
+                     r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
+_QUESTION = re.compile(r'[?？]|怎么|什么|谁|哪|为啥|几时|几点|多少|能不能|有没有|是不是|[吗呢嘛][。！! ]*$')
+_ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
+               text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
+               repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
+               unsupported='别编没试过的理由。', empty='直接告诉对方结果，没查到也说一声。')
+_FACE = {'赞':'76','爱心':'66','笑哭':'182','吃瓜':'271','捂脸':'264','问号':'32',
+         '流泪':'5','惊讶':'0','嘿哈':'129'}
+
+
+class Turn:
+    def __init__(self, box, jobs, waiting):
+        self.box, self.app = box, box.studio
+        self.jobs, self.waiting = jobs, waiting
+        self.uid = jobs[0].uid
+        self.name = (owner_info.name if self.uid == str(self.app.july) else
+                     names.clean(box.contacts[self.uid].get('name')) or '对方')
+        self.burst, self.sent, self.trace = [], [], []
+        self.pictures = {}
+        self.session = self.request = None
+        self.refreshed = False
+        self.lookup = None
+
+    @property
+    def last(self):
+        return self.burst[-1]
+
+    def _current(self):
+        # Once she has gone to look something up, the wait no longer expires the answer.
+        waited = self.lookup is not None
+        return (self.app.controls.get('mate') and self.box._allowed(self.last, ignore_age=waited)
+                and all(not self.box._recalled(self.uid, getattr(j, 'used_quote', ''))
+                        for j in self.burst[:-1]))
+
+    def _allowed(self):
+        return self._current() and self.box._under_limit(self.uid)
+
+    def _saved_answer(self, mid, parts):
+        ids = _receipts(self.box, self.uid, mid)
+        return '\n'.join('' if self.box._recalled(self.uid, rid) else text for rid, text in zip(ids, parts))
+
+    def _move(self, old, new, status):
+        # Receipts belong to the last surviving message, even after an acknowledgement.
+        box = self.box
+        with box._sql, box.db:
+            box.db.execute("""UPDATE inbox SET status=?,answer='',receipt=NULL,sent_at=0
+                WHERE uid=? AND mid=?""", (status, self.uid, old.mid))
+            if self.sent:
+                box.db.execute("""UPDATE inbox SET status='sending',answer=?,receipt=?,sent_at=?
+                    WHERE uid=? AND mid=?""", (self._saved_answer(old.mid, self.sent), self.first_id, self.sent_at, self.uid, new.mid))
+                box.db.execute('UPDATE inbox_receipts SET mid=? WHERE uid=? AND mid=?',
+                               (new.mid, self.uid, old.mid))
+            elif status == 'skipped':
+                box.db.execute("UPDATE inbox SET status='thinking' WHERE uid=? AND mid=?", (self.uid, new.mid))
+
+    def _prune(self):
+        remaining = [j for j in self.burst if not self.box._recalled(self.uid, j.mid)]
+        if not remaining or len(remaining) == len(self.burst):
+            return False  # The regular guard blocks an entirely withdrawn burst.
+        if remaining[-1] is not self.last:
+            self._move(self.last, remaining[-1], 'skipped')
+        self.burst = remaining
+        self.pictures = {j.mid: self.pictures[j.mid] for j in remaining if j.mid in self.pictures}
+        return not self.sent
+
+    def guard(self):
+        if not self._allowed():
+            return False
+        if self.lookup is not None:
+            if self.app.controls.get('lookup','off') != self.lookup:
+                return False
+            check = getattr(self.session, 'allowed', None)
+            if check and not check():
+                return False
+        return True
+
+    def _add(self, jobs):
+        box = self.box
+        for j in jobs:
+            j.raw = getattr(j, 'packet', None)  # _admit hands it to the timeline and drops it
+            rows = box._admit(j)
+            if rows is None:
+                if (not j.stop and box._key(j.uid) not in box._refusals
+                        and (base._now()-j.ts > box._age() or base.time.monotonic()-j.queued > box._age())
+                        and box._allowed(j, ignore_age=True)):
+                    with box._sql, box.db:
+                        if box._recalled(j.uid, j.mid):
+                            continue
+                        box.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
+                            VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,j.text+'[图片]'*len(j.images)))
+                continue
+            if self.burst:
+                self._move(self.last, j, 'silent')
+            self.burst.append(j)
+            j.rows = rows
+            request = box._remember_pacing(j)
+            if request is not None:
+                self.request = request
+
+    def _take_new(self, started):
+        _drain(self.box, self.waiting)
+        more = [j for j in self.waiting if j.uid == self.uid and j.epoch == self.last.epoch and not j.stop]
+        if not more or more[0].queued < started:
+            return False
+        self.jobs.extend(more)
+        self.waiting[:] = [j for j in self.waiting if j not in more]
+        count = len(self.burst)
+        self._add(more)
+        return len(self.burst) > count
+
+    def _images(self):
+        jobs = [j for j in self.burst if j.images]
+        if not jobs and not self.pictures:
+            jobs = [self.last]
+        for j in jobs:
+            if j.mid in self.pictures:
+                continue
+            capacity = 3-sum(map(len, self.pictures.values()))
+            if capacity <= 0:
+                break
+            loaded = []
+            result = self.box._pictures(j, j.rows, self.trace, loaded=loaded, capacity=capacity)
+            if result is None:
+                return
+            imgs, _, _, _, prior, _ = result
+            if imgs:
+                self.pictures[j.mid] = dict(enumerate(imgs) if prior else zip(loaded, imgs))
+
+    def _parse(self, raw, view, own, sources, allow, question, retry):
+        if not allow and isinstance(raw, dict) and str(raw.get('need') or '').strip():
+            return None, 'need'
+        options = dict(sources=f'{sources} {self.rules}', allow_need=allow, max_chars=limits.get(self.app.home, 'reply_chars'))
+        reply, reason = mate.parse(raw, view, own=own, **options)
+        if reply and not reply.say and not reply.need and own:
+            original, _ = mate.parse(raw, view, **options)
+            if original.say:
+                if not (retry and question):
+                    return None, 'repeat'
+                reply = original
+        if reply:
+            if mate.leaks(reply, (), self.rules):
+                return None, 'note'
+            reply = mate.shape(reply, view, rng=random)
+            if any(_MARKER.search(s) for s in reply.say):
+                return None, 'marker'
+        return reply, reason
+
+    def _fallback(self, facts, view, own, sources):
+        if not facts.startswith('没查成：'):
+            first = re.split(r'[。！？!?\n]|\.(?=\s|$)', facts, maxsplit=1)[0].strip()
+            text = first[:limits.get(self.app.home, 'reply_chars')]
+            reply, _ = self._parse(dict(say=[text]), view, own, sources, False, False, False)
+            if reply and reply.say:
+                return reply
+        return mate.Reply(('没查成',), None, False, '', '', False, '', '', '')
+
+    def _generate(self, facts='', sources=''):
+        extra = ''
+        failures = 0
+        while self.guard():
+            self._images()
+            now = base._now()
+            stamp = datetime.fromtimestamp(now, scene._SHANGHAI)
+            view, own = _scene(self.box, self.burst, self.name, self.pictures, now)
+            diary, silent = _diary(self.box, self.burst[0], now)
+            question = any(_QUESTION.search(j.text) for j in self.burst)
+            required = bool(facts or silent and question)
+            prompt = mate.user(view, private=True, clock=f'周{"一二三四五六日"[stamp.weekday()]} {stamp:%H:%M}',
+                why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
+                people=[_person(self.box, self.uid, self.name, self.relationship, now)], diary=diary, facts=facts, extra=extra)
+            images = [self.pictures[mid][idx-1] for _, mid, idx in view.images]
+            self.view = view
+            allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
+            if not self.guard():
+                return
+            started = base.time.monotonic()
+            error = ''
+            try:
+                system = mate.system('大肥鱼', self.persona, self.tastes, private=True, rules=self.rules,
+                                     poke=extensions.mate_poke(self.app, '', self.last.text))
+                raw = self.pool.generate(system, model.TextPayload(prompt, task='私聊'), images, now)
+            except model.ModelError as exc:
+                error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
+            elapsed = round((base.time.monotonic()-started)*1000)
+            self.trace.append(f'使用 {len(view.lines)} 行，模型 {elapsed} 毫秒')
+            if self._prune():
+                facts, sources = '', ''
+                continue
+            if not self.guard():
+                return
+            if not self.refreshed and self._take_new(started):
+                self.refreshed = True
+                if not error:
+                    continue
+            if error:
+                reason = error
+            else:
+                reply, reason = self._parse(raw, view, own, sources, allow, question, extra == _ERRORS['repeat'])
+                if reply:
+                    if required and not reply.say and not reply.need:
+                        reason = 'empty'
+                    else:
+                        return reply
+            failures += 1
+            self.trace.append(('模型失败：' if error else '回复无效：') + reason)
+            if failures >= 2:
+                if facts:
+                    return self._fallback(facts, view, own, sources)
+                return
+            extra = '上次没回成，请重新回答。' if error else _ERRORS[reason]
+            if error:
+                yield 3
+
+    def _social(self, reply):
+        if not (reply.react or reply.poke):
+            return
+        target = self.view.by_n(reply.to)
+        if target and target.who == 'self':
+            return
+        mid = target.mid if target else self.last.mid
+        ctx = dict(kind='private', room='', peer=self.uid, message=mid, bot=self.box.bot)
+        actions = []
+        if reply.react and not mid.startswith('notice.'):
+            actions.append(('set_msg_emoji_like', dict(message_id=mid, emoji_id=_FACE[reply.react], set=True)))
+        if reply.poke and extensions.mate_poke(self.app, '', self.last.text, trace=self.trace):
+            actions.append(('friend_poke', dict(user_id=self.uid)))
+        for action, params in actions:
+            try:
+                if self.guard() and not self.box._recalled(self.uid, mid):
+                    guard = self.guard
+                    if action == 'friend_poke':
+                        guard = lambda: self.guard() and extensions.mate_poke(self.app, '', self.last.text)
+                    self.app._broker().execute(action, params, ctx, guard=guard)
+            except Exception:
+                pass
+
+    def _quote(self, reply):
+        if self.sent or self.last.notice:
+            return ''
+        explicit = request_quote(self.last.text)
+        if explicit is not None:
+            return self.last.mid if explicit else ''
+        target = self.view.by_n(reply.to)
+        if target and target.who != 'self' and target.mid != self.last.mid and not target.mid.startswith('notice.'):
+            return target.mid
+        return ''
+
+    def _confirmed(self, message, rid):
+        # A native card can have a separately receipted text prefix. Persist
+        # each acknowledgement before the next send, including across crashes.
+        if not isinstance(message, str):
+            message = self.card_url
+        if not self.sent:
+            self.first_id = rid
+        self.sent_at = base._now()
+        with self.box._sql, self.box.db:
+            self.box.db.execute('INSERT INTO inbox_receipts VALUES(?,?,?)', (self.uid, self.last.mid, rid))
+            self.box.db.execute("""UPDATE inbox SET answer=?,sent_at=?,receipt=? WHERE uid=? AND mid=?""",
+                                (self._saved_answer(self.last.mid, self.sent+[message]), self.sent_at, self.first_id, self.uid, self.last.mid))
+        self.sent.append(message)
+
+    def _send(self, reply):
+        box = self.box
+        timing = box._timing(self.uid)
+        for text in reply.say[:1] if reply.need else reply.say:
+            onebot._segments(text, self.uid)
+            if timing or self.request == 0:
+                delay = pacing.resolve(text, {}, preference=timing[0] if timing else 0)/1000
+            else:
+                delay = mate.pause_seconds(text, random)
+                if not self.sent:
+                    delay -= base.time.monotonic()-self.burst[0].queued
+            if delay > 0:
+                yield delay
+            if self._prune():
+                return 'refresh'
+            j = self.last
+            quote = self._quote(reply)
+            def guard():
+                return self.guard() and not box._recalled(self.uid, quote)
+            if not guard():
+                return 'skipped'
+            with box._sql, box.db:
+                box.db.execute("UPDATE inbox SET status='sending',sent_at=? WHERE uid=? AND mid=?",
+                               (base._now(), self.uid, j.mid))
+            target = SimpleNamespace(uid=self.uid, mid=quote, wire=j.wire) if quote else j
+            self.card_url = (bili_card.video_link(text) or (text,))[0]
+            status, rid, quoted_id, note = box._deliver(target, text, guard, bool(quote),
+                                                        self.session, self._confirmed)
+            if note:
+                self.trace.append(note)
+            if status != 'sent' or not onebot._mid(rid):
+                return 'failed' if status == 'failed' and not rid else 'unknown'
+            if not reply.need and '已应声，等待查询结果' in self.trace:
+                self.trace.remove('已应声，等待查询结果')
+            if quote:
+                try:
+                    self.app.timeline.quoted(None, self.uid, str(quoted_id), quote)
+                except Exception:
+                    pass
+
+    def _search(self, j, q):
+        path = self.app.home / ('private-'+self.box.bot+'.sqlite')
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            return self.box._search(j, q, db=db)
+
+    def _collect(self, need):
+        from . import mate_tools
+        j = self.last
+        recent = tuple(dict(who=line.name, said=line.text) for line in self.view.lines if not line.new)
+        # 「查查这个」 often points at a shared card, a picture or a quoted line.
+        raw = next((job.raw for job in reversed(self.burst) if job.raw), None)
+        quote = next((q for job in reversed(self.burst) if job.quoted and (q := self.box._quoted(job))), None)
+        if quote:
+            quote = dict(who='你' if quote['side'] == 'self' else self.name, said=quote['text'])
+        images = tuple(self.pictures[mid][idx-1] for _, mid, idx in self.view.images)
+        ask = mate_tools.Ask(room='', uid=self.uid, mid=j.mid, name=self.name, speaker='',
+            text='\n'.join(job.text for job in self.burst), need=need, recent=recent, quote=quote,
+            images=images, raw=raw, private=lambda q: self._search(j, q))
+        self.lookup = self.app.controls.get('lookup','off')
+        if self.lookup == 'off':
+            return '没查成：查询已关闭', ''
+        result = Future()
+        cancelled = threading.Event()
+        requested = tuple(self.burst)
+
+        def current():
+            return (not cancelled.is_set() and self._current()
+                    and (result.done() or not any(self.box._recalled(self.uid, job.mid) for job in requested))
+                    and self.lookup == self.app.controls.get('lookup','off'))
+
+        def query():
+            try:
+                found = mate_tools.collect(self.app, None, self.pool, ask, now=base._now(), guard=current)
+                recheck = getattr(found.session, 'recheck', None)
+                result.set_result(found if not recheck or recheck() else None)
+            except Exception as exc:
+                result.set_exception(exc)
+            finally:
+                _QUERIES.release()
+
+        self.pool.guard = current
+        started = False
+        while True:
+            self._prune()
+            if not self.guard():
+                cancelled.set()
+                return
+            if len(self.burst) != len(requested):
+                cancelled.set()
+                return ('没查成：中断了', '') if self.sent else ('', '')
+            if result.done():
+                break
+            if not started and _QUERIES.acquire(blocking=False):
+                try:
+                    threading.Thread(target=query, name='private-lookup', daemon=True).start()
+                except RuntimeError:
+                    _QUERIES.release()
+                    raise
+                started = True
+            yield .2
+        found = result.result()
+        if found is None:
+            return
+        self.session = found.session
+        # Keep host operation names and outcomes, never the queries or result text.
+        titles = []
+        for entry in found.trace:
+            title, _, detail = entry.partition(' · ')
+            if re.fullmatch(r'[一-龥a-zA-Z_]{1,16}', title) and detail:
+                titles.append(title)
+                self.trace.append(title+' · '+(detail if detail in ('已核对','暂时无法核验','失败','成功') else '已调用'))
+        self.trace.insert(0, '刚才用了'+(titles[-1] if titles else '工具')+('，没查成' if found.error else ''))
+        return ('没查成：'+found.error if found.error else found.text or '没查成：没有结果',
+                found.urls if isinstance(found.urls, str) else '\n'.join(found.urls))
+
+    def run(self):
+        self._add(self.jobs)
+        if not self.burst:
+            return
+        if not self.box._under_limit(self.uid):
+            return self.box._update(self.last, 'limit')
+        settings = self.app.settings
+        self.persona = voice.visible_persona(settings.get('persona') or voice.CHARACTER)
+        self.tastes = settings.get('tastes', ())
+        self.relationship = settings.get('relationship') or ''
+        self.rules = mate.overlay(self.app)
+        self.pool = self.box.pool()
+        self.pool.guard = self.guard
+        reply = yield from self._generate()
+        while True:
+            if not self.guard():
+                return self.finish('skipped')
+            if reply is None:
+                return self.finish('failed')
+            self._social(reply)
+            status = yield from self._send(reply)
+            if status == 'refresh':
+                reply = yield from self._generate()
+                continue
+            if status:
+                return self.finish(status)
+            if not reply.need:
+                return self.finish('sent' if self.sent else 'silent')
+            if self.sent:
+                self.trace.insert(0, '已应声，等待查询结果')
+                self.box._trace(self.last, self.trace)
+            if not self.guard():
+                return self.finish('skipped')
+            started = base.time.monotonic()
+            try:
+                outcome = yield from self._collect(reply.need)
+                if outcome is None:
+                    return self.finish('skipped')
+                facts, sources = outcome
+            except (ImportError, model.ModelError, OSError):
+                facts, sources = '没查成：工具暂时不可用', ''
+                self.trace.append('工具暂时不可用')
+            if not self.guard():
+                return self.finish('skipped')
+            self._take_new(started)
+            self.pool.guard = self.guard
+            reply = yield from self._generate(facts, sources)
+
+    def finish(self, status):
+        if self.sent and status != 'sent':
+            self.trace.append('后续消息中止：'+status)
+            status = 'sent'
+        self.box._update(self.last, status)
+        trace = self.trace if len(self.trace)<=13 else self.trace[:6]+self.trace[-7:]
+        self.box._trace(self.last, [f'已发 {len(self.sent)} 条']+trace)
+
+
+def process(box, first):
+    """Cooperate on waits only. Claims, model calls and database writes stay on the inbox thread."""
+    waiting, active = [first], {}
+    while waiting or active:
+        _drain(box, waiting)
+        enabled = box.studio.controls.get('mate')
+        now = base.time.monotonic()
+        groups = {}
+        for j in waiting:
+            if j.uid in active:
+                continue
+            group = groups.setdefault(j.uid, [])
+            if not group or (enabled and not j.stop and not group[0].stop
+                             and j.epoch == group[0].epoch and j.queued <= _due(group[0], group[-1])):
+                group.append(j)
+        due = {uid: entry[0] for uid, entry in active.items()}
+        for uid, group in groups.items():
+            due[uid] = 0 if group[0].stop else _due(group[0], group[-1])
+        for uid in due:
+            first_job = active[uid][1][0] if uid in active else groups[uid][0]
+            if not enabled or box._halt() or box._epoch[uid] != first_job.epoch:
+                due[uid] = 0
+        uid = min(due, key=due.get)
+        if due[uid] > now:
+            base.time.sleep(min(.1, due[uid]-now))
+            continue
+        if uid in active:
+            _, jobs, work = active.pop(uid)
+        else:
+            jobs, work = groups[uid], None
+            waiting[:] = [j for j in waiting if j not in jobs]
+        try:
+            if work is None:
+                if not enabled:
+                    box._process(jobs[0])
+                    continue
+                init(box)
+                work = Turn(box, jobs, waiting).run()
+            delay = next(work, None)
+            if delay is not None:
+                active[uid] = (base.time.monotonic()+delay, jobs, work)
+        except Exception:
+            box._failed(jobs)
+        finally:
+            if uid not in active:
+                box._done(jobs)

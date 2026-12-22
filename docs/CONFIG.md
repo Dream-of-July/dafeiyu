@@ -1,0 +1,90 @@
+# 配置说明
+
+多数人用不到这一页：`Setup.command` 会问完所有必填项，其余的都在工作台里改。
+
+## 文件放在哪
+
+```
+~/Library/Application Support/ALuo/
+├── data-live/          她的数据：聊天、记忆、设置
+│   ├── live.json       连接设置，由向导生成
+│   ├── model.secret    模型密钥（也可能没有）
+│   └── snowluma.secret OneBot 口令（也可能没有）
+├── fence.json          可选，放行本机端口
+├── releases/           装过的各个版本
+└── install.log         安装记录
+```
+
+文件夹权限是 0700，设置文件是 0600。改成别的权限，她会拒绝读取。
+
+## 接 QQ
+
+在 OneBot 11 程序里打开**正向 WebSocket**，监听 `127.0.0.1`，设一个口令，然后把地址和口令填进向导。常见的地址是 `ws://127.0.0.1:3001/`。
+
+- 地址末尾不要带 `/api` 或 `/event`，她要的是两者合一的那个。
+- 只接受这台 Mac 上的地址。程序跑在 Docker 或虚拟机里的话，把端口映射到 `127.0.0.1`。
+
+## `live.json`
+
+想改 QQ 号、群或地址，最省事的是先双击 `Stop.command`，再跑一次 `Setup.command`。它会先备份再覆盖。手动改也可以：
+
+```json
+{
+  "enabled": true,
+  "send": true,
+  "old_sender_stopped": true,
+  "bot": "10001",
+  "owner": "10002",
+  "owner_name": "机主",
+  "owner_pronoun": "TA",
+  "rooms": ["20001", "20002"],
+  "aliases": {"20001": "朋友群"},
+  "url": "ws://127.0.0.1:3001/",
+  "access": {"file": "snowluma.secret"},
+  "provider": {
+    "lane": "local",
+    "base": "http://127.0.0.1:18766/v1",
+    "model": "gpt-6.1-terra",
+    "consent": true,
+    "key": {"file": "model.secret"}
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `bot`、`owner` | 她的 QQ 号，和你的 QQ 号。她只按号码认你，改昵称冒充没用 |
+| `owner_name`、`owner_pronoun` | 她怎么称呼你。代词填她、他或 TA |
+| `rooms`、`aliases` | 她能去的群，和你给群起的名字 |
+| `old_sender_stopped` | 同一个 QQ 号上没有别的机器人在跑。不是 `true` 时她只等着，不说话，免得一条消息回两遍 |
+| `provider` | 模型线路。`18766` 是自带的网关，用 ChatGPT 订阅时填它 |
+
+检查有没有写对：
+
+```sh
+./Setup.command --check
+```
+
+输出 `ready` 说明设置能用。它不会真的去连 QQ 和模型。
+
+## 换模型
+
+工作台 → 设置 → 模型。可以登录 ChatGPT 订阅，也可以添加 API 接口。用订阅需要 Node.js 22 以上。
+
+## 放行本机端口
+
+她在沙盒里，默认连不到这台 Mac 上的其他服务。要让她用本机的模型或工具，在 `ALuo` 文件夹里建一个 `fence.json`，权限 0600，然后重启工作台：
+
+```json
+{"ports": [11434]}
+```
+
+最多 8 个端口，范围 1024 到 65535，不能用 18765 到 18768。向导里填过的 QQ 和模型端口已经放行，不用再写。
+
+## 手机访问
+
+工作台 → 设置 → 手机。打开后用手机扫码配对。手机要和 Mac 在同一个 WiFi 里。
+
+## 卸载
+
+双击 `Stop.command`，再删掉 `~/Library/Application Support/ALuo/`。聊天和记忆会一起删掉，不能恢复。

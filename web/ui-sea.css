@@ -1,0 +1,37 @@
+/* One scene, four lights. The left side stays deep so white words on clear glass keep their contrast. */
+.sea { --sky1: #2566b4; --sky2: #9fd0f2; --orb: #fffdf0; --far: #5aa3da; --mid: #2f7fc9; --near: #1d5da6; --isle-far: #7fa9cc; --isle: #4f82b3; --tower: #f4f0ea; --tower-band: #e07565; --lamp: #fff2b8; --star: 0; --orb-y: 9%; --glint: .5; --air1: rgb(255 255 255/.5); --air2: rgb(120 226 255/.42); --air3: rgb(98 132 255/.4); --crest: rgb(255 255 255/.5);
+  position: absolute; inset: 0; overflow: hidden; }
+.sea::before { content: ""; position: absolute; inset: 0; background: radial-gradient(46% 30% at 22% 26%, var(--air2), transparent), radial-gradient(38% 26% at 62% 13%, var(--air3), transparent), radial-gradient(52% 20% at 46% 58%, var(--air1), transparent), linear-gradient(var(--sky1), var(--sky2) 74%); }
+.sea[data-light=dawn] { --sky1: #3d5aa2; --sky2: #ffc9b3; --orb: #fff3d6; --far: #a79fd2; --mid: #6279c4; --near: #3553a0; --isle-far: #a99cc0; --isle: #6f6da6; --orb-y: 44%; --glint: 1; --air1: rgb(255 226 188/.7); --air2: rgb(255 158 176/.5); --air3: rgb(158 140 255/.5); }
+.sea[data-light=dusk] { --sky1: #2c3a7c; --sky2: #ff9f83; --orb: #ffe3b0; --far: #ab7fb0; --mid: #5a5cab; --near: #2c3679; --isle-far: #8a7299; --isle: #4c4982; --star: .4; --orb-y: 46%; --glint: 1; --air1: rgb(255 196 120/.55); --air2: rgb(236 94 150/.5); --air3: rgb(116 92 236/.55); --crest: rgb(255 214 190/.5); }
+.sea[data-light=night] { --sky1: #0c1740; --sky2: #3a62ab; --orb: #f6f3dd; --far: #35609f; --mid: #21427f; --near: #13285a; --isle-far: #2f4a80; --isle: #1b3063; --tower: #c3c9dd; --tower-band: #96586a; --star: 1; --orb-y: 9%; --glint: .7; --air1: rgb(66 214 226/.3); --air2: rgb(92 92 255/.5); --air3: rgb(38 190 208/.34); --crest: rgb(150 200 255/.45); }
+.sea::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgb(8 22 70/.6), rgb(8 22 70/.4) 40%, transparent 68%); }
+.sea[data-mood=paused] > :not(.sea-her), .sea[data-mood=paused]::before { filter: saturate(.3) brightness(.82); } /* the colour drains from the sea, never from her */
+.sea > * { position: absolute; }
+.sea-stars { inset: 0; width: 100%; height: 72%; fill: #fff; opacity: var(--star); transition: opacity .8s; }
+.sea-orb { right: 7%; top: var(--orb-y); width: 64px; height: 64px; border-radius: 50%; background: var(--orb); box-shadow: 0 0 110px 34px color-mix(in srgb, var(--orb) 40%, transparent); }
+.sea-isles { right: 30%; bottom: 25%; width: 330px; height: 168px; }
+.sea-wave { left: -3%; width: 106%; }
+.sea-wave.far { bottom: 0; height: 34%; fill: var(--far); } .sea-wave.mid { bottom: 0; height: 20%; fill: var(--mid); } .sea-wave.near { bottom: -2%; height: 14%; fill: var(--near); }
+.sea-wave path { stroke: var(--crest); stroke-width: 1.6; vector-effect: non-scaling-stroke; }
+.sea-glint { right: 4%; bottom: 20%; width: 150px; height: 11%; background: repeating-linear-gradient(var(--orb) 0 2px, transparent 2px 11px); opacity: calc(var(--glint) * .55); mask: linear-gradient(90deg, transparent, #000 50%, transparent); -webkit-mask: linear-gradient(90deg, transparent, #000 50%, transparent); }
+
+/* She wades in up to her shoes. Asleep she lies on her whale at the surface. */
+.sea-her { right: 3%; bottom: 7%; height: min(58vh, 41vw, var(--room)); aspect-ratio: 696/720; transition: translate 1.1s var(--smooth); }
+.sea-her img { position: absolute; inset: 0; width: 100%; height: 100%; animation: appear .5s; filter: drop-shadow(0 14px 26px rgb(6 18 56/.28)); }
+@keyframes appear { from { opacity: 0; } }
+.sea[data-mood=asleep] .sea-her { translate: 0 -5%; }
+.sea-ripple { right: 3%; bottom: 10.5%; width: min(56vh, 40vw, var(--room)); fill: none; stroke: color-mix(in srgb, var(--sky2) 60%, #fff); stroke-width: 1.8; stroke-linecap: round; opacity: .55; }
+@media (prefers-reduced-motion: no-preference) { .near .sea-her { animation: bob 6s ease-in-out infinite alternate; } @keyframes bob { from { transform: translateY(-1%); } to { transform: translateY(1.2%); } } }
+.sea[data-mood=paused] .sea-her { animation: none; }
+/* Away from the home page only the water stays, and nothing moves behind the frosted panes. */
+#scene:not(.near) :is(.sea-her, .sea-ripple, .sea-isles) { display: none; }
+@media (max-width: 999px) {
+  .sea { --mid-x: calc(50% - var(--lane) / 2); }
+  .sea::after { background: linear-gradient(transparent 34%, rgb(10 26 74/.5) 66%); }
+  .sea-her { right: var(--mid-x); translate: 50% 0; bottom: 49%; height: 39vh; } .sea[data-mood=asleep] .sea-her { translate: 50% 0; }
+  .sea-ripple { right: var(--mid-x); translate: 50% 0; bottom: 51%; width: 39vh; }
+  .sea-isles { right: -6%; bottom: 56%; width: 210px; height: 107px; } .sea-glint { bottom: 50%; }
+  .sea-wave { left: -40%; width: 230%; } .sea-wave.far { height: 64%; } .sea-wave.mid { height: 58%; } .sea-wave.near { height: 49%; }
+  .sea-orb { width: 48px; height: 48px; top: calc(var(--orb-y) * .6); }
+}

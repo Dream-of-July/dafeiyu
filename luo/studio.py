@@ -1,0 +1,1652 @@
+"""Dafeiyu 1.0. Local QQ operator console, one verified account per process."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import hmac
+import fcntl
+import stat
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import re
+import pwd
+import secrets
+import signal
+import sqlite3
+import threading
+import time
+import webbrowser
+from zoneinfo import ZoneInfo, available_timezones
+
+from . import owner as owner_info
+from .loopback import ThreadingHTTPServer
+from . import outside
+from . import forge, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
+from .anthropic import ClaudeModel
+from .engine import Config, Engine
+from . import api_profiles, card_page, card_worker, cards, mate_live, writer
+from .harness import Harness
+from .model import DEV_MAX_OUTPUT, Model, ModelError, complete as model_complete
+
+ROOT=Path(__file__).resolve().parents[1]
+VERSION='1.0'
+DEFAULTS=dict(name='大肥鱼',timezone='Asia/Shanghai',persona=voice.CHARACTER,
+              relationship=voice.RELATIONSHIP,followSeconds=Config.follow_seconds,
+              privatePerPersonDaily=private_inbox._LIMIT,replyLength=Config.reply_length,writerSeconds=writer.TIMEOUT,voiceLines=[],tastes=[],
+              shareDaily=Config.public_daily,moderation=moderation.DEFAULTS,searchDaily=80,searchModel='',
+              daily=120,tokens=250000,privateDailyLimit=True,join=12,bridge=22,curiosity=True,auto=True,share=False,
+              sources=[],schedule=[list(x) for x in rhythm._DEFAULT])
+@owner_info.on_configure
+def _owner_defaults():
+    DEFAULTS['relationship'] = voice.RELATIONSHIP
+
+
+SCHEDULE={k:v[0] for k,v in rhythm._PHASES.items()}
+ZONES=sorted(available_timezones())
+
+def fenced():
+    try:
+        # Probe the account directory without enumerating its contents.
+        try:
+            home = pwd.getpwuid(os.getuid()).pw_dir
+        except (KeyError, OSError):
+            home = Path.home()  # supervisor supplies the account home
+        with os.scandir(home):
+            return False
+    except PermissionError:
+        return True
+    except (OSError, KeyError):
+        return False
+
+
+def raw(obj):
+    return json.dumps(obj,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+
+
+class Problem(Exception):
+    def __init__(self,reason,code=400):
+        self.reason,self.code=reason,code
+
+
+def check(valid,reason='请检查填写的内容',code=400):
+    if not valid:
+        raise Problem(reason,code)
+
+
+def string(x,n,*,empty=False):
+    check(type(x) is str and (empty or x.strip()) and len(x)<=n and '\x00' not in x)
+    return x.strip()
+
+
+def number(x,lo,hi):
+    check(type(x) is int and lo<=x<=hi,'数值超出范围')
+    return x
+
+
+def validate_settings(current,patch):
+    check(type(patch) is dict and not set(patch)-DEFAULTS.keys())
+    s={**DEFAULTS,**current,**patch}
+    check(type(s['timezone']) is str,'不支持的时区')
+    try:
+        ZoneInfo(s['timezone'])
+    except (KeyError,ValueError,OSError):
+        raise Problem('不支持的时区') from None
+    relationship=s['relationship']
+    check(type(relationship) is str and len(relationship)<=600 and
+          not re.search(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]',relationship),
+          '关系设定不超过 600 字，不能包含控制字符')
+    s['relationship']=relationship.strip() or voice.RELATIONSHIP
+    number(s['followSeconds'],60,1800)
+    number(s['privatePerPersonDaily'],1,500)
+    number(s['shareDaily'],0,20)
+    number(s['searchDaily'],0,500)
+    s['searchModel']=string(s['searchModel'],160,empty=True)
+    check(not s['searchModel'] or api_profiles.model_id(s['searchModel']),'请检查搜索模型 ID。')
+    number(s['writerSeconds'],5,40)
+    if s['replyLength']!='auto':number(s['replyLength'],6,60)
+    check(type(s['tastes']) is list and len(s['tastes'])<=60,'口味最多 60 条')
+    tastes=[]
+    for item in s['tastes']:
+        check(type(item) is dict and set(item)=={'topic','stance'})
+        check(all(type(value) is str and value.isprintable() for value in item.values()))
+        topic,stance=string(item['topic'],20),string(item['stance'],80)
+        check(topic.strip(' /、'))
+        tastes.append(dict(topic=topic,stance=stance))
+    s['tastes']=tastes
+    try:
+        s['voiceLines']=voice_lines.validate(s['voiceLines'])
+    except ValueError:
+        raise Problem('说法样本最多 80 条，每条为 1 到 40 个可打印字符') from None
+    limits=patch.get('moderation',{})
+    check(type(limits) is dict and limits.keys()<=moderation.DEFAULTS.keys())
+    s['moderation']={**moderation.DEFAULTS,**current.get('moderation',{}),**limits}
+    for key,cap in moderation.DEFAULTS.items():
+        number(s['moderation'][key],1,cap)
+    check(re.fullmatch(r'[\w·-]{1,12}',string(s['name'],12)),'昵称应为 1 到 12 个汉字、字母或数字')
+    check(s['name']=='大肥鱼','正式版昵称固定为大肥鱼')
+    s['persona']=string(s['persona'],900)
+    check(s['persona']==voice.CHARACTER or owner_info.name not in s['persona'],f'请将与{owner_info.name}的关系保留在独立设定里')
+    number(s['daily'],0,2000)
+    number(s['tokens'],0,8000000)
+    for attr in ('join','bridge'):
+        number(s[attr],0,100)
+    for attr in ('curiosity','auto','share','privateDailyLimit'):
+        check(type(s[attr]) is bool)
+    try:
+        s['sources']=discovery.validate(s['sources'])
+        # Operators can use the checked built-in sources without typing RSS addresses.
+        day=s['schedule']
+        check(type(day) is list and 1<=len(day)<=16)
+        with closing(sqlite3.connect(':memory:')) as db:
+            rhythm.set_schedule(db,day)
+        s['schedule']=sorted(day)
+    except (TypeError,ValueError):
+        raise Problem('请检查作息时间和公开源。源地址须为不含查询参数的 HTTPS 网址。')
+    return s
+
+
+class TerraModel(Model):
+    def _request(self,system,payload,images):
+        endpoint,body,reserve=super()._request(system,payload,images)
+        fields=json.loads(body)
+        fields['max_completion_tokens']=fields.pop('max_tokens')
+        fields['reasoning_effort']='medium'
+        return endpoint,raw(fields),reserve
+
+
+class Pool:
+    """A shared cost ledger, separate from user data and chat transaction rollbacks."""
+    def __init__(self,studio):
+        self.studio=studio
+        self.model=studio.session.get('model','')
+        self.key=studio.session.get('key','')
+        self.lane=studio.session['lane']
+        opts=studio.settings
+        options={'LUO_DAILY_CALLS':str(opts['daily']),'LUO_DAILY_TOKENS':str(opts['tokens']),
+                 'LUO_MAX_OUTPUT':'1536','LUO_TIMEOUT':'45'}
+        cls=Model
+        if self.lane=='claude':
+            cls=ClaudeModel
+            options.update(LUO_CLAUDE_MODEL=self.model,LUO_ALLOW_REMOTE='1',ANTHROPIC_API_KEY=self.key,LUO_INLINE_IMAGES='1')
+        elif self.lane=='terra':
+            cls=TerraModel
+            options.update(LUO_ALLOW_REMOTE='1',LUO_BASE_URL='https://api.openai.com/v1',
+                           LUO_MODEL=self.model,LUO_API_KEY=self.key)
+        elif self.lane=='local':
+            options.update(LUO_BASE_URL=studio.session['base'],LUO_MODEL=self.model,LUO_API_KEY=self.key)
+        self.reported=None
+        self.billed=0
+        self.guard=None
+        if getattr(studio, 'without_node', False):
+            options['LUO_API_KEY']=''
+            self.key=''
+            self.client=api_profiles.PaidModel(studio, options)
+        else:
+            self.client=cls(studio.meter,env=options)
+
+    def usage(self,now):
+        return self.client.usage(now)
+
+    def generate(self,system,payload,images,now):
+        if self.lane=='offline':
+            raise ModelError('not_configured')
+        writing=isinstance(payload,writer.Payload)
+        gate=self.studio.meter_gate
+        with writer.limited(self.client,gate,getattr(payload,'seconds',writer.TIMEOUT)) if writing else gate:
+            if self.studio.stop.is_set():
+                raise ModelError('interrupted')
+            if getattr(self,'guard',None) and not self.guard():
+                raise ModelError('interrupted')
+            # Budget changes take effect even for already queued messages.
+            self.client.daily_calls=self.studio.settings['daily']
+            self.client.daily_tokens=self.studio.settings['tokens']
+            prepared=[preview_image.model_image(uri) for uri in images]
+            if prepared and (self.studio.stop.is_set() or self.studio.halt.is_set() or (self.guard and not self.guard())):
+                raise ModelError('interrupted')
+            start=time.monotonic()
+            try:
+                return self._invoke(system,payload,prepared)
+            except ModelError as exc:
+                # Only the bundled gateway can reserve 424 for a confirmed pre-output error.
+                if (writing or exc.code!='http_424' or self.lane!='local' or not self.studio.links
+                        or self.studio.session.get('base')!='http://127.0.0.1:18766/v1'
+                        or time.monotonic()-start>10):
+                    raise
+                route=self.studio.links.status()
+                if not route.get('available') or route.get('subscription') is not False:
+                    raise
+            if (self.studio.stop.is_set() or self.studio.halt.is_set()
+                    or (self.guard and not self.guard())):
+                raise ModelError('interrupted')
+            self.client.daily_calls=self.studio.settings['daily']
+            self.client.daily_tokens=self.studio.settings['tokens']
+            return self._invoke(system,payload,prepared)
+
+    # --- W2 self-development -------------------------------------------------
+    def develop(self,system,messages,*,max_output_tokens=8000,timeout=180.0):
+        """One long-form call for the dev agent; returns (text, tokens).
+
+        Same route as chat (subscription / API / saved profile, including the
+        one retry after the gateway reports the subscription is used up), but
+        with the larger output cap and timeout, outside the chat budget (the
+        dev ledger meters it) and without holding meter_gate, so chat turns
+        never wait behind a three-minute coding step."""
+        from .devagent import flatten
+        if self.lane=='offline':
+            raise ModelError('not_configured')
+        text=flatten(messages)
+        cap=int(max_output_tokens)
+        if self.lane=='local' and self.studio.session.get('base')=='http://127.0.0.1:18766/v1':
+            # The bundled gateway tells a long call from a chat turn by this exact size and
+            # answers 502 to any other. A smaller cap only matters to other providers.
+            cap=DEV_MAX_OUTPUT
+        for retry in (False,True):
+            if self.studio.stop.is_set() or self.studio.halt.is_set():
+                raise ModelError('interrupted')
+            start=time.monotonic()
+            try:
+                return model_complete(self.client,system,text,max_output=cap,timeout=float(timeout))
+            except ModelError as exc:
+                # Mirrors generate(): 424 is the bundled gateway saying "nothing was produced, the backup key may be used".
+                if (retry or exc.code!='http_424' or self.lane!='local' or not self.studio.links
+                        or self.studio.session.get('base')!='http://127.0.0.1:18766/v1'
+                        or time.monotonic()-start>10):
+                    raise
+                route=self.studio.links.status()
+                if not route.get('available') or route.get('subscription') is not False:
+                    raise
+    # --- end W2 ----------------------------------------------------------------
+
+    def _invoke(self,system,payload,images):
+        actual=int(time.time())
+        db=self.studio.meter
+        if getattr(self,'before_attempt',None):self.before_attempt()
+        before=self.usage(actual)
+        outcome='ok'
+        try:
+            return self.client.generate(system,payload,images,actual)
+        except ModelError as e:
+            outcome=e.code
+            raise
+        finally:
+            after=self.usage(actual)
+            if after['metered_calls']>before['metered_calls']:
+                self.reported=after['actual_tokens']-before['actual_tokens']
+            if after['calls']>before['calls']:
+                self.billed+=1
+                db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
+                           (actual,self.lane,'群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion'),outcome,
+                            after['prompt_tokens']-before['prompt_tokens'],
+                            after['completion_tokens']-before['completion_tokens'],
+                            after['charged_tokens']-before['charged_tokens']))
+            elif getattr(self,'no_charge',None):
+                self.no_charge()
+            db.commit()
+
+
+def _conn(path):
+    check(not path.is_symlink(),'数据路径无效')
+    # The client meter is used from the UI and the model worker. Do not
+    # share cached cursors across those threads while network calls are active.
+    db=sqlite3.connect(path,check_same_thread=False,cached_statements=0)
+    os.chmod(path,0o600)
+    db.execute('PRAGMA busy_timeout=4000')
+    return db
+
+
+def atomic(path,data):
+    tmp=path.with_name('.'+path.name+secrets.token_hex(5))
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:
+            f.write(data)
+        os.replace(tmp,path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+class Studio:
+    def __init__(self,home):
+        self.phones=None
+        self.links=self.directory=self.inbox=self.browse=self.moderator=None
+        self.workshop=self.dev=None  # W2: her workshop and dev agent, set by _open_dev()
+        self.home=Path(home).absolute()
+        self.home.mkdir(parents=True,exist_ok=True,mode=0o700)
+        meta=self.home.lstat()
+        check(stat.S_ISDIR(meta.st_mode) and meta.st_uid==os.getuid() and not meta.st_mode&0o022,
+              '请使用本账户独享的数据目录')
+        lock=self.home/'runtime.lock'
+        self.fd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        self.mutex=threading.RLock()
+        self.meter_gate=threading.Lock()
+        self.csrf=secrets.token_urlsafe(32)
+        self.stop=threading.Event()
+        self.halt=threading.Event()
+        self.transport=self.live=self.meter=self.album=None
+        self.threads=[]
+        self.wsstate='stopped'
+        self.feed_state={}
+        self.alarm=''
+        try:
+            info=os.fstat(self.fd)
+            check(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_uid==os.getuid())
+            fcntl.flock(self.fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            self._open()
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def _open(self):
+        display={}
+        self.wiring,self.plan=liveconfig.load(self.home,display=display)
+        p=self.plan or {}
+        display=self.plan or display
+        owner_info.configure(display.get('owner_name', owner_info.DEFAULT_NAME),
+                             display.get('owner_pronoun', owner_info.DEFAULT_PRONOUN))
+        self.catalog,self.catalogUntil={},0
+        self.controls=controls.load(self.home)
+        self.moderator=None
+        self._load_manual()
+        self.config=self.home/'preferences.json'
+        check(not self.config.is_symlink())
+        self._preferences=self.config.read_bytes() if self.config.exists() else None
+        saved=json.loads(self._preferences.decode('utf8')) if self._preferences is not None else {}
+        if isinstance(saved,dict) and voice.is_stock_relationship(saved.get('relationship')):
+            saved.pop('relationship')
+        self.settings=validate_settings(DEFAULTS,saved)
+        self.settings['voiceLines']=voice_lines.seed(self.home)
+        self.meter=_conn(self.home/'meter.sqlite')
+        self.meter.isolation_level=None
+        self.meter.execute('''CREATE TABLE IF NOT EXISTS ops(
+              ts INTEGER,lane TEXT,task TEXT,outcome TEXT,prompt INTEGER,completion INTEGER,charged INTEGER)''')
+        self.bot=p.get('bot','')
+        self.rooms=p.get('rooms',[])
+        self.aliases=p.get('aliases',{})
+        self.july=p.get('owner','')
+        self.session=p.get('provider',{'lane':'offline'})
+        self.switchpath=self.home/('switches-'+(self.bot or 'offline')+'.json')
+        try:
+            seen=json.loads((self.home/'failures-seen.json').read_text(encoding='utf8'))
+        except (OSError,ValueError):
+            seen={}
+        self.failures_seen={str(k):int(v) for k,v in seen.items() if type(v) is int} if isinstance(seen,dict) else {}
+        check(not self.switchpath.is_symlink())
+        switches=json.loads(self.switchpath.read_text('utf8')) if self.switchpath.exists() else {'paused':False,'modes':{}}
+        check(type(switches.get('paused')) is bool and type(switches.get('modes')) is dict)
+        check(all(x in ('auto','direct','mute') for x in switches['modes'].values()))
+        self.paused=switches['paused']
+        self.modes=switches['modes']
+        directory=self.home/'stickers'
+        if self.plan and (self.home/'emoji-library'/'catalog.json').exists():
+            try:
+                self.album=emoji_library.Library(self.home,self.bot,self.rooms)
+            except (ValueError,KeyError,TypeError,OSError,AttributeError):
+                self.alarm='album'
+        elif (directory/'manifest.json').exists():
+            try:
+                check(not directory.is_symlink())
+                self.album=stickers.Album(directory)
+            except (Problem,ValueError,OSError,TypeError):
+                self.alarm='album'
+        # Initialise metering even if the console has no QQ binding yet.
+        Pool(self)
+        from . import macos_link as platform
+        if self.plan and (outside.enabled() or self.home.name == 'data-live'):
+            self.links=platform.for_binding(self.home,self.session)
+            if self.links:
+                self.links.ensure(True)
+                if self.links.key is not None and not platform.NODE:
+                    # Do not send gateway credentials to a different listener on its port.
+                    self.without_node=True
+        self.forge=forge.Forge(self,lambda:Pool(self))
+        if not self.plan:
+            return
+        self.path=self.home/('chat-'+self.bot+'.sqlite')
+        for suffix in ('','-wal','-shm','-journal'):
+            check(not Path(str(self.path)+suffix).is_symlink())
+        with closing(_conn(self.path)) as db:
+            with db:
+                memory.init(db,self.bot)
+                presentation.init(db)
+                biography.init(db)
+                evolution.init(db)
+                if self.settings['auto'] and self.controls['recipes']:
+                    for room in self.rooms:evolution.scan(db,room,int(time.time()))
+                rhythm.set_schedule(db,self.settings['schedule'])
+                events._init(db)
+                discovery.status(db,int(time.time()),[])
+            carry_closeness.run(db,self.home,self.bot,self.july,self.rooms,int(time.time()))
+        self.directory=presentation.Directory(self.home,self.bot,self.rooms,self.july)
+        from .timeline import Timeline
+        self.timeline=Timeline(self)
+        self.live=live.Live(self,self.bot,self.rooms,self.path)
+        from . import qq_faces
+        qq_faces.configure(self.home/'qq-faces.json')
+        qq_faces.load()
+        self.transport=onebot.OneBot(p['url'],p['access'],self.bot,self.rooms,
+                                      self.live.submit,self.halt,self._status)
+        self.live.transport=self.transport
+        self.transport.timeline=self.timeline
+        self.moderator=moderation.Moderator(self)
+        self.review=recall.Review(self,lambda:Pool(self))
+        self.transport.moderator=self.moderator
+        self.browse=public_feed.Feed(self)
+        relations=self.directory.relations
+        contacts={uid:dict(name=label,avatar=self.directory.avatar(self.rooms[0],'u:'+uid))
+                  for uid,label in relations.roster.items()}
+        self.inbox=private_inbox.Inbox(self,contacts,lambda:Pool(self))
+        self.transport.inbox=self.inbox
+        self.inbox.start()
+        self.live.start()
+        self._open_dev()
+        for target in (self.transport.run,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run):
+            t=threading.Thread(target=target,daemon=True)
+            t.start()
+            self.threads.append(t)
+
+    # --- W2 self-development -------------------------------------------------
+    def _open_dev(self):
+        """Create the workshop and start the dev agent for a live binding.
+
+        Later work orders wire chat tools (build, dev_status, ws_<name>), the
+        workbench page and the settings form to studio.workshop / studio.dev;
+        until then the defaults in luo/devagent.py apply."""
+        from . import devagent, workshop
+        def generate(system,messages,*,max_output_tokens,timeout):
+            return Pool(self).develop(system,messages,max_output_tokens=max_output_tokens,timeout=timeout)
+        def services(info):
+            # --- W6b: the dev agent's QQ calls go through the broker with a development context.
+            return {'qq':lambda action,params:self._dev_qq(action,params,info)}
+        try:
+            self.workshop=workshop.Workshop(self.home)
+            self.dev=devagent.DevAgent(self.workshop,generate=generate,
+                ledger=devagent.DevLedger(self.home/'dev'/'ledger.json'),services=services,
+                harness_root=ROOT,docs=lambda q:self.forge.docs(q,8))
+            self._open_workshop_page()  # --- W6b
+            self.dev.start()
+        except Exception:
+            # The chat side must come up even if the workshop cannot (no git, odd directory state).
+            self.workshop=self.dev=None
+            self.alarm=self.alarm or 'workshop'
+    # --- end W2 ----------------------------------------------------------------
+
+    # --- W6b workshop page -----------------------------------------------------
+    WS_DEV_RANGES={'dev_tokens':(0,20_000_000),'dev_max_steps':(5,200)}
+    WS_TEXT_CAP=512*1024
+
+    def _open_workshop_page(self):
+        """Owner dev settings saved from the workbench, and the self-update flow."""
+        try:
+            saved=self._ws_dev_saved()
+            if saved:self.dev.configure(saved)
+        except Exception:
+            pass
+        self.updates=None
+        try:
+            from . import selfupdate
+            self.updates=selfupdate.SelfUpdate(self.home,ROOT,idle=self._ws_idle,health=self.health)
+            if hasattr(self.dev,'updates'):self.dev.updates=self.updates
+            if hasattr(self.dev,'owner'):self.dev.owner=str(getattr(self,'july','') or '')
+        except Exception:
+            self.updates=None
+            return
+        self._ws_collect()
+        t=threading.Thread(target=self._ws_update_loop,daemon=True,name='ws-update-loop')
+        t.start()
+        self.threads.append(t)
+
+    def _ws_idle(self):
+        """True when no chat turn is queued or running (group and private)."""
+        try:
+            for part in (self.live,self.inbox):
+                if part is None:continue
+                if hasattr(part,'busy'):
+                    if part.busy():return False
+                elif getattr(part,'_pending',None) or getattr(part,'_queues',None):return False
+            return True
+        except Exception:
+            return True
+
+    def _ws_collect(self):
+        """Pick up the supervisor's verdict; a rolled-back update becomes a dev job."""
+        u=getattr(self,'updates',None)
+        if u is None:return None
+        try:
+            entry=u.collect_result()
+        except Exception:
+            return None
+        manual = entry and '手动回滚' in str(entry.get('reason') or '')
+        if entry and entry.get('outcome')=='rolled_back' and not manual and self.dev:
+            try:
+                self.dev.submit('上次自我更新被自动回滚：'+(entry.get('reason') or entry.get('outcome') or '原因未记录')
+                                +'。查清原因，修好后重新 propose_patch。',
+                                origin={'kind':'selfupdate','patch':str(entry.get('patch_id') or '')},kind='build')
+            except Exception:
+                pass
+        return entry
+
+    def _ws_update_loop(self):
+        while not self.halt.wait(30):
+            try:
+                self.updates.tick()
+            except Exception:
+                pass
+            self._ws_collect()
+            try:
+                self.updates.advance(getattr(self.dev,'owner_asked',None))
+            except Exception:
+                pass
+
+    def _broker(self):
+        return getattr(getattr(self,'forge',None),'qq',None)
+
+    def _dev_qq(self,action,params,info):
+        """Bind reads to the job initiator. A background job has no active write target."""
+        broker=self._broker()
+        if broker is None:
+            return {'status':'unavailable','message':'QQ 通道尚未启动'}
+        ctx={'kind':'private','room':'','peer':'','message':'','bot':str(getattr(self,'bot','') or '')}
+        from . import qq_policy
+        if type(action) is str and qq_policy.is_read(action):
+            origin=(info or {}).get('origin') or {}
+            if origin.get('kind') in ('group','private'):
+                ctx['peer']=str(origin.get('peer') or '')
+                if origin.get('kind')=='group':
+                    ctx['kind']='group'
+            elif origin.get('kind')=='workbench' and origin.get('via')!='phone':
+                ctx['peer']=str(getattr(self,'july','') or '')
+        alive=lambda:not self.stop.is_set() and not self.halt.is_set()
+        return broker.execute(action,params,ctx,guard=alive,external_read=bool((info or {}).get('external_read')))
+
+    def _ws_dev_path(self):
+        return self.home/'dev'/'dev-settings.json'
+
+    def _ws_dev_clean(self,patch,strict=True):
+        check(type(patch) is dict and patch and not set(patch)-{'dev_enabled','dev_tokens','dev_max_steps'})
+        clean={}
+        for key,value in patch.items():
+            if key=='dev_enabled':
+                ok=type(value) is bool
+            else:
+                lo,hi=self.WS_DEV_RANGES[key]
+                ok=type(value) is int and lo<=value<=hi
+            if ok:clean[key]=value
+            elif strict:
+                raise Problem('总开关须为开或关' if key=='dev_enabled' else
+                              '每日额度须为 0 到 2000 万' if key=='dev_tokens' else '每个任务步数须为 5 到 200')
+        return clean
+
+    def _ws_dev_saved(self):
+        path=self._ws_dev_path()
+        if not path.is_file() or path.is_symlink():
+            return {}
+        try:
+            data=json.loads(path.read_text('utf8'))
+            return self._ws_dev_clean(data,strict=False) if type(data) is dict and data else {}
+        except (ValueError,OSError,Problem):
+            return {}
+
+    def _ws_confirm(self,request_id,allow,scope=None):
+        broker=self._broker()
+        check(broker is not None,'QQ 通道尚未启动',409)
+        check(type(request_id) is str and type(allow) is bool and scope in (None,'all'))
+        row=next((r for r in broker.snapshot().get('requests',[]) if r.get('id')==request_id),None)
+        check(row and broker.confirm(request_id,allow,scope),'这条待办已处理或已失效',409)
+        if allow and self.dev:
+            self.dev.notify_grant(row['action'])
+
+    def _ws_revoke(self,action,scope):
+        broker=self._broker()
+        check(broker is not None,'QQ 通道尚未启动',409)
+        check(type(action) is str and type(scope) is str and len(action)<=80 and len(scope)<=28)
+        check(broker.revoke(action,scope),'这项授权已不存在',409)
+
+    def _ws_hooks(self,ws):
+        names=set()
+        try:
+            active=ws._load_active().get('hooks',{})
+        except Exception:
+            active={}
+        names.update(active)
+        try:
+            for item in ws.list_files('hooks'):
+                parts=item['path'].split('/')
+                if len(parts)==2 and parts[1].endswith('.py') and re.fullmatch(r'[a-z][a-z0-9_]{1,39}',parts[1][:-3]):
+                    names.add(parts[1][:-3])
+        except Exception:
+            pass
+        hooks=[]
+        for name in sorted(names):
+            entry=active.get(name)
+            try:history=ws.hook_history(name)
+            except Exception:history=[]
+            hooks.append(dict(name=name,path='hooks/'+name+'.py',active=bool(entry),
+                              version=int(entry.get('version') or 0) if entry else 0,history=history))
+        return hooks
+
+    def _ws_updates(self):
+        u=getattr(self,'updates',None)
+        busy=dict(getattr(self,'_ws_busy',{}))
+        notes=dict(getattr(self,'_ws_notes',{}))
+        patches=[]
+        for meta in (self.dev.patches() if self.dev else [])[-40:]:
+            item={k:meta.get(k) for k in ('id','reason','files','needs_owner','at','created_at')}
+            item['job']=meta.get('job_id') or meta.get('job')
+            if u is not None:
+                try:
+                    record=u.status(meta.get('id'))
+                except Exception:
+                    record={}
+                test=record.get('test') or {}
+                item.update(state=record.get('state',''),state_reason=str(record.get('reason') or '')[:600],
+                            release=record.get('release',''),
+                            test={k:test.get(k) for k in ('passed','failed')} if test else None)
+            item['busy']=busy.get(meta.get('id'),'')
+            item['note']=notes.get(meta.get('id'),'')
+            patches.append(item)
+        if u is None:
+            return dict(available=False,patches=patches)
+        try:
+            pending=[dict(x,diff=str(x.get('diff',''))[:200_000]) for x in u.pending()]
+            history=list(u.history())[-40:]
+        except Exception:
+            return dict(available=False,patches=patches)
+        restart=self._restart_info()
+        return dict(available=True,pending=pending,history=history,patches=patches,restart=restart)
+
+    def _ws_limits(self):
+        try:
+            from . import limits
+        except ImportError:
+            return dict(available=False)
+        try:
+            return dict(available=True,values=limits.of(self.home),ranges=limits.describe())
+        except Exception:
+            return dict(available=False)
+
+    def _ws_state(self,opened=()):
+        ws,dev=self.workshop,self.dev
+        broker=self._broker()
+        out=dict(available=bool(ws and dev),now=int(time.time()),qq=broker.snapshot() if broker else None,
+                 limits=self._ws_limits(),overlay_default='')
+        if not out['available']:
+            out['reason']=('还没有完成 QQ 接入，工坊会在接入后启动。' if not getattr(self,'plan',None)
+                           else '工坊没有启动成功，请检查数据目录和 git。')
+            out['updates']=dict(available=False,patches=[])
+            return out
+        snap=dev.snapshot()
+        jobs=[]
+        for job in snap.get('jobs',[])[-60:]:
+            steps=job.get('steps') or []
+            jobs.append(dict(job,steps_total=len(steps),steps=steps if job.get('id') in opened else []))
+        tools=[]
+        for tool in ws.list_tools():
+            tool=dict(tool,path='tools/'+tool['name']+'.py')
+            try:tool['history']=ws.history(tool['name'])
+            except Exception:tool['history']=[]
+            tools.append(tool)
+        incidents=[]
+        for item in ws.incidents()[-50:]:
+            args=json.dumps(item.get('args'),ensure_ascii=False,default=str)
+            incidents.append(dict({k:item.get(k) for k in ('id','at','tool','version','ctx_kind','resolved')},
+                                  error=str(item.get('error') or '')[:2000],args=args[:1200]))
+        try:files=ws.list_files()[:600]
+        except Exception:files=[]
+        out.update(jobs=jobs,budget=snap.get('budget'),settings=snap.get('settings'),worker=snap.get('worker'),
+                   repairs=snap.get('repairs',[]),needs_human=snap.get('needs_human',[]),
+                   tools=tools,hooks=self._ws_hooks(ws),incidents=incidents,files=files,
+                   overlay=ws.overlay(),overlay_cap=6000,updates=self._ws_updates())
+        return out
+
+    def _ws_background(self,patch_id,label,work):
+        """Approving runs the full test suite and deploying installs a release: neither may hold the page lock."""
+        busy=self.__dict__.setdefault('_ws_busy',{})
+        notes=self.__dict__.setdefault('_ws_notes',{})
+        check(patch_id not in busy,'这个补丁正在处理，请稍等',409)
+        busy[patch_id]=label
+        notes.pop(patch_id,None)
+        def run():
+            try:work()
+            except Exception as exc:notes[patch_id]=(str(exc) or type(exc).__name__)[:300]
+            finally:busy.pop(patch_id,None)
+        t=threading.Thread(target=run,daemon=True,name='ws-update')
+        self.__dict__.setdefault('_ws_threads',[]).append(t)
+        t.start()
+
+    def _ws_approve_and_deploy(self,patch_id):
+        record=self.updates.approve(patch_id,True)
+        if (record or {}).get('state')=='ready':
+            self.updates.deploy(patch_id)
+
+    def _workshop_action(self,route,p):
+        from .devagent import DevError
+        from .workshop import WorkshopError
+        opened=p.get('open') or []
+        check(type(opened) is list and len(opened)<=5 and all(type(x) is str and len(x)<=40 for x in opened))
+        if route=='ws-state':
+            return self._ws_state(set(opened))
+        ws,dev=self.workshop,self.dev
+        if route in ('ws-grant','ws-revoke'):
+            if route=='ws-grant':
+                self._ws_confirm(p.get('request_id'),p.get('allow'),p.get('scope'))
+                message='已授权，直到你撤销为止' if p.get('allow') else '已拒绝'
+            else:
+                self._ws_revoke(p.get('action'),p.get('scope'))
+                message='已撤销授权'
+            return dict(self._ws_state(set(opened)),message=message)
+        if route=='ws-limits':
+            try:from . import limits
+            except ImportError:raise Problem('回合上限设置还没有就绪',409) from None
+            check(type(p.get('patch')) is dict and p['patch'])
+            try:limits.save(self.home,p['patch'])
+            except ValueError as err:raise Problem('上限超出范围：'+str(err)[:120]) from None
+            return dict(self._ws_state(set(opened)),message='已保存，下一轮对话起生效')
+        check(ws and dev,'工坊没有启动',409)
+        try:
+            if route=='ws-file':
+                path=string(p.get('path'),300)
+                text=ws.read_file(path)
+                return dict(path=path,text=text[:self.WS_TEXT_CAP],clipped=len(text)>self.WS_TEXT_CAP)
+            if route=='ws-patch':
+                found=dev.patch(p.get('id'))
+                diff=str(found.get('diff',''))
+                return dict(id=found['id'],reason=found.get('reason',''),files=found.get('files',[]),
+                            diff=diff[:self.WS_TEXT_CAP],clipped=len(diff)>self.WS_TEXT_CAP)
+            if route=='ws-submit':
+                job=dev.submit(string(p.get('goal'),4000),origin=dict(kind='workbench',**({'via':'phone'} if p.get('viewer')=='phone' else {})))
+                message='已交给她，任务 '+job
+            elif route=='ws-bonus':
+                tokens=p.get('tokens')
+                check(type(tokens) is int and 0<=tokens<=20_000_000,'临时加额应在 0 到 2000 万 token 之间')
+                dev.add_bonus(tokens)
+                message='今天的自我迭代额度已临时加 %s token，明天恢复常规上限' % format(tokens,',') if tokens else '已撤销今天的临时加额'
+            elif route=='ws-retry':
+                check(type(p.get('id')) is str and dev.retry(p['id']),'这个任务正在进行或不存在',409)
+                message='已重新排队，马上开始'
+            elif route=='ws-repair':
+                sig,op=p.get('signature'),p.get('op')
+                check(type(sig) is str and len(sig)<=200 and op in ('retry','resolve'))
+                if op=='retry':
+                    check(dev.reset_repair(sig),'没有这条修复记录',409)
+                    dev.scan_incidents()
+                    message='已重置次数，她会再修一次'
+                else:
+                    check(dev.drop_repair(sig),'没有这条修复记录',409)
+                    message='已标为处理完，不再自动修'
+            elif route=='ws-incident':
+                iid=p.get('id')
+                check(type(iid) is str and len(iid)<=80 and ws.resolve_incident(iid),'这条故障已处理或不存在',409)
+                message='已标为处理完'
+            elif route=='ws-rollback':
+                u=getattr(self,'updates',None)
+                check(u is not None,'回退控制还没有就绪',409)
+                try:
+                    out=u.rollback_now()
+                except ValueError as err:
+                    raise Problem(str(err),409) from None
+                message=('看门狗正在退回 '+out['to']+'，约半分钟后恢复' if out['mode']=='probation'
+                         else '正在退回上一版 '+out['to']+'，约一分钟后恢复；页面会短暂打不开')
+            elif route=='ws-cancel':
+                check(type(p.get('id')) is str and dev.cancel(p['id']),'这个任务已经结束或不存在',409)
+                message='已取消；正在进行的一步做完就停'
+            elif route=='ws-revert':
+                name,version,kind=p.get('name'),p.get('version'),p.get('kind','tool')
+                check(type(name) is str and kind in ('tool','hook') and (version is None or type(version) is int and 0<=version<=100000))
+                result=(ws.revert if kind=='tool' else ws.revert_hook)(name,version)
+                check(result.get('ok'),str(result.get('output') or '没有回退')[:200],409)
+                message='已下架' if result.get('version')==0 else '已回退到 v'+str(result['version'])
+            elif route=='ws-overlay':
+                text=p.get('text')
+                check(type(text) is str and len(text)<=6000 and '\x00' not in text,'补充准则最多 6000 字')
+                ws.set_overlay(text)
+                message='已保存，她下一轮就按新的准则来'
+            elif route=='ws-dev-config':
+                clean=self._ws_dev_clean({k:v for k,v in p.items() if k not in ('room','open')})
+                path=self._ws_dev_path()
+                path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+                check(not path.is_symlink(),'数据路径无效')
+                atomic(path,raw({**self._ws_dev_saved(),**clean}))
+                dev.configure(clean)
+                message='已保存'
+            elif route=='ws-restart':
+                u=getattr(self,'updates',None)
+                check(u is not None,'重启控制还没有就绪',409)
+                waiting=(u.restart_info() or {}).get('waiting')
+                u.restart_now()
+                message=('正在重启进入新版本，约半分钟后恢复；看门狗会观察 10 分钟' if waiting
+                         else '正在重启，约半分钟后恢复')+('；正在想的回复这次会放弃' if not self._ws_idle() else '')
+            elif route in ('ws-update-request','ws-update-approve','ws-update-deploy'):
+                u=getattr(self,'updates',None)
+                check(u is not None,'改自己的更新流程还没有就绪',409)
+                patch_id=p.get('patch_id')
+                check(type(patch_id) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}',patch_id))
+                state=u.status(patch_id).get('state')
+                if route=='ws-update-approve':
+                    allow=p.get('allow')
+                    check(type(allow) is bool)
+                    check(state=='waiting_owner','这个补丁已不在等你决定',409)
+                    if allow:
+                        self._ws_background(patch_id,'testing',lambda:self._ws_approve_and_deploy(patch_id))
+                        message='已同意，正在跑全量测试；通过后自动安装，空闲时重启'
+                    else:
+                        u.approve(patch_id,False)
+                        message='已拒绝，线上不变'
+                elif route=='ws-update-request':
+                    check(state in ('','tests_failed','install_failed','aborted',None),'这个补丁已经在流程里',409)
+                    self._ws_background(patch_id,'testing',lambda:u.request(patch_id))
+                    message='已提交测试'
+                else:
+                    check(state=='ready','只有测试通过的补丁才能安装',409)
+                    self._ws_background(patch_id,'deploying',lambda:u.deploy(patch_id))
+                    message='正在安装；空闲时重启，看门狗观察 10 分钟，不过就自动回滚'
+            else:
+                raise Problem('无此操作',404)
+        except (DevError,WorkshopError) as err:
+            raise Problem(str(err)[:300] or '操作没有完成',409) from None
+        return dict(self._ws_state(set(opened)),message=message)
+    # --- end W6b ---------------------------------------------------------------
+
+    def _load_manual(self):
+        path=self.home/'manual-controls.json'
+        self.manual=dict(bioStopped=False,mediaPaused=False,onlineUntil=0)
+        if not path.is_symlink():
+            try:
+                saved=json.loads(path.read_text('utf8'))
+            except (OSError,ValueError):
+                saved={}
+            if isinstance(saved,dict):
+                for key,default in self.manual.items():
+                    value=saved.get(key)
+                    if type(value) is type(default) and (key!='onlineUntil' or 0<=value<=253402300799):
+                        self.manual[key]=value
+        self.bio_state={'state':'stopped' if self.manual['bioStopped'] else 'idle'}
+        self._bio_wake=threading.Event()
+
+    def _save_manual(self,**patch):
+        data=dict(self.manual,**patch)
+        atomic(self.home/'manual-controls.json',raw(data))
+        self.manual=data
+
+    @property
+    def online_until(self):
+        return self.manual['onlineUntil']
+
+    def _background(self):
+        while not self.halt.is_set():
+            with self.mutex:
+                self._bio_wake.clear()
+                run=(not self.halt.is_set() and self.controls['background']
+                     and self.bio_state['state'] in ('idle','skipped'))
+                if run:self.bio_state={'state':'working'}
+            if run:
+                result=biography.replay(self.path,self.directory.base/'search.sqlite',self.bot,self.rooms,
+                    lambda:self.halt.is_set() or self.manual['bioStopped'] or not self.controls['background'])
+                with self.mutex:
+                    if self.manual['bioStopped']:
+                        result=dict(result,state='stopped')
+                    elif result['state']=='stopped':
+                        result=dict(result,state='idle')
+                    self.bio_state=result
+            if self.halt.is_set():return
+            self._bio_wake.wait(15)
+
+    def moderation_state(self,room,uid):
+        if room not in self.rooms or not self.live_allowed(room):return {}
+        with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            return rhythm.state(db,room,uid,int(time.time()),self.settings['timezone'],self.online_until)
+
+    def _status(self,state):
+        self.wsstate=state
+
+    def _watch(self):
+        checks=0
+        while not self.halt.wait(1):
+            checks+=1
+            if self.links and checks%8==0 and liveconfig.exists_unchanged(self.home,self.plan):
+                try:
+                    self.links.ensure(True)
+                except Exception:
+                    pass
+            if not liveconfig.exists_unchanged(self.home,self.plan) or (self.links and not self.links.handover_valid()):
+                self.halt.set()
+                self._bio_wake.set()
+                self.live.revoke()
+                self.wiring='changed'
+                return
+
+    def _reviews(self):
+        if not isinstance(self.album,emoji_library.Library):return
+        cursor=0
+        while not self.halt.wait(12):
+            if self.manual['mediaPaused']:continue
+            try:cursor=emoji_library.recognize_one(self,Pool,cursor)
+            except (OSError,ValueError,KeyError,ModelError,sqlite3.Error):continue
+
+    def _discover(self):
+        while not self.halt.wait(15):
+            sources=self.settings['sources']
+            if not sources or self.paused or not self.transport.connected:
+                continue
+            try:
+                with closing(sqlite3.connect(self.path,timeout=2)) as db, db:
+                    self.feed_state=discovery.tick(db,int(time.time()),sources)
+            except (sqlite3.Error,ValueError,OSError):
+                self.feed_state={'state':'failed'}
+
+    def live_allowed(self,room):
+        return bool(self.plan and not self.stop.is_set() and not self.halt.is_set() and
+                    not self.paused and room in self.rooms and self.modes.get(room)!='mute'
+                    and (not self.links or self.links.handover_valid())
+                    and liveconfig.exists_unchanged(self.home,self.plan))
+
+    def private_ready(self):
+        return bool(self.plan and self.directory and not self.paused and self.transport.connected
+                    and not self.stop.is_set() and not self.halt.is_set()
+                    and self.inbox and self.inbox.binding_current() and liveconfig.exists_unchanged(self.home,self.plan)
+                    and (not self.links or self.links.handover_valid()))
+
+    def private_allowed(self,uid):
+        return bool(self.private_ready() and self.inbox.contact_allowed(uid))
+
+    def shared_topics(self,uid):
+        return self.directory.relations.shared(uid) if self.private_allowed(uid) else []
+
+    def share_allowed(self,room):
+        return bool(self.live_allowed(room) and self.modes.get(room,'auto')=='auto'
+                    and self.settings['share'] and self.settings['shareDaily']
+                    and (self.settings['sources'] or self.browse.active))
+
+    def engine(self,room,db):
+        s=self.settings
+        with db:
+            rhythm.set_schedule(db,s['schedule'])
+        cfg=Config(self.bot,frozenset({room}),name='大肥鱼',timezone=s['timezone'],
+                   persona=s['persona'],bridge_rate=s['bridge']/100,join_rate=s['join']/100,
+                   relationship=s['relationship'],reply_length=s['replyLength'],tastes=s['tastes'],
+                   follow_seconds=s['followSeconds'],public_daily=s['shareDaily'],
+                   curiosity=s['curiosity'],adapt=s['auto'],july=self.july,
+                   direct_only=self.modes.get(room)=='direct')
+        result=Engine(db,cfg,Harness(db,room,Pool(self)),album=self.album,
+                      resolve_image=self.transport.resolve_image,
+                      resolve_quote=lambda r,mid:presentation.quoted(db,r,mid) if r==room else b'')
+        result.controls=controls.visible(self.controls)
+        result.moderator=self.moderator
+        result.studio=self
+        result.online_until=self.online_until
+        result.local_media=True
+        result.relations=self.directory.relations
+        result.public=self.browse
+        return result
+
+    def health(self):
+        code=self.wiring
+        if self.plan and not liveconfig.exists_unchanged(self.home,self.plan):
+            code='changed'
+        connected=bool(self.transport and self.transport.connected and code=='ready')
+        return dict(app='ALuo',version=VERSION,fenced=fenced(),wiring=code,connected=connected,
+                    connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
+                    enabled=sum(self.modes.get(r)!='mute' for r in self.rooms))
+
+    def state(self,room):
+        now=int(time.time())
+        rooms=[]
+        current=None
+        recent=[]
+        feeling=dict(kind='',mood='')
+        if self.live:
+            db=self.live.reader
+            for r in self.rooms:
+                info=self.live.summary(r)
+                last=memory.first(db,'SELECT substr(body,1,88) AS body,side,ts,mid FROM lines WHERE room=? ORDER BY ts DESC,seq DESC LIMIT 1',r)
+                if last and getattr(self,'timeline',None) and self.timeline.withdrawn(r,None,last['mid']):
+                    last['body']='消息已撤回'
+                rooms.append(dict(info,**self.directory.group(r,self.aliases.get(r,'')),
+                                  mode=self.modes.get(r,'auto'),preview=last.get('body',''),
+                                  latest=last.get('ts',0),side=last.get('side','')))
+            rooms.sort(key=lambda x:x['last'] or x['latest'],reverse=True)
+            selected=room if room in self.rooms else rooms[0]['room']
+            current=self.live.snapshot(selected)
+            self.directory.enrich(db,selected,current)
+            if getattr(self,'timeline',None):
+                self.timeline.group(selected,current,db)
+                for item in rooms:
+                    if item['room']==selected and current['lines']:
+                        last=current['lines'][-1]
+                        if last.get('recalled') or last.get('parts') and not last.get('body'):
+                            item['preview']=last['parts'][0]['label']
+                            item['latest']=last['ts']
+            current['moderation']=self.moderator.status(selected)
+            try:
+                current['cooldowns']=[dict(kind=r['kind'],until=r['until_ts']) for r in memory.rows(db,
+                    "SELECT kind,until_ts FROM idle WHERE room=? AND until_ts>? ORDER BY kind",selected,now)]
+            except sqlite3.Error:
+                current['cooldowns']=[]
+            current['evolution']=evolution.status(db,selected,now)
+            bio=self.bio_state['state']
+            stopping=self.manual['bioStopped']
+            current['backgroundStats']=dict(self.bio_state,state='stopped' if stopping else bio,
+                canRun=not self.halt.is_set() and self.controls['background'] and bio!='working',
+                canStop=not self.halt.is_set() and not stopping and bio in ('idle','skipped','working'))
+            current['backgroundStats'].update(dict(zip(('members','facts'),db.execute("""SELECT count(DISTINCT uid),count(*) FROM biography
+                 WHERE room=? AND hidden=0 AND summary<>'' AND ts<=? AND expires>?""",(selected,now,now)).fetchone())))
+            current['digest']=room_context.digest(db,selected,now,self.settings['timezone'])
+            current['notes']=card_page.overview(db,selected,now,self.controls['mate'])
+            recent=self.live.recent(now)
+            feeling=rhythm.feeling(db,self.rooms,now)
+        usage=Pool(self).usage(now)
+        usage.update(resets_at=(now//86400+1)*86400,quiet=mate_live.quiet(usage))
+        ops=memory.rows(self.meter,'SELECT ts,lane,task,outcome,prompt,completion,charged FROM ops ORDER BY rowid DESC LIMIT 20')
+        until=self.online_until if self.online_until>now else 0
+        model_link=self.links.status() if self.links else None
+        if getattr(self,'without_node',False):
+            paid=api_profiles.paid_route(self.home,self.controls)
+            if paid:
+                model_link.update(available=True,selected='api',activeModel=paid[0]['model'])
+        return dict(self.health(),owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,
+                    forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
+                    providers=controls.configured(self.home,self.controls),apiProfiles=controls.public_profiles(self.home,self.controls),
+                    controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
+                    session=dict(lane=self.session['lane'],model=self.session.get('model','')),
+                    mediaPaused=self.manual['mediaPaused'],onlineOverride=dict(until=until),
+                    schedulePhase=rhythm.effective_phase(self.settings['schedule'],now,self.settings['timezone'],until),
+                    usage=usage,recent=recent,feeling=feeling,operations=ops,feed=self.feed_state,alarm=self.alarm,
+                    stickers=len(self.album._items) if self.album else 0,restart=self._restart_info(),
+                    phones=self.phones.summary() if getattr(self,'phones',None) else dict(on=False,state='off',count=0))
+
+    def _usage_history(self,count):
+        end=(int(time.time())//86400+1)*86400
+        start=end-count*86400
+        days=[dict(day=datetime.fromtimestamp(ts,timezone.utc).date().isoformat(),
+                   calls=0,tokens=0,chat=0,notes=0,other=0) for ts in range(start,end,86400)]
+        for day,task,calls,charged in self.meter.execute("""
+                SELECT (ts-?)/86400 AS idx,task,count(*),sum(charged)
+                FROM ops WHERE ts>=? AND ts<? GROUP BY idx,task""",(start,start,end)):
+            row=days[day]
+            category=('chat' if task in ('群聊','群聊写稿','私聊') else
+                      'notes' if task==card_worker.TASK else 'other')
+            row['calls']+=calls
+            row['tokens']+=charged
+            row[category]+=charged
+        return dict(days=days,resets_hour_utc=0)
+
+    def _restart_info(self):
+        u=getattr(self,'updates',None)
+        if u is None:return None
+        try:
+            return dict(u.restart_info(),busy=not self._ws_idle())
+        except Exception:
+            return None
+
+    def _save_settings(self,patch):
+        s=validate_settings(self.settings,patch)
+        seed_path=self.home/'voice-lines.json'
+        save_seed='voiceLines' in patch
+        save_prefs=bool(patch.keys()-{'voiceLines'})
+        if save_seed:check(not seed_path.is_symlink(),'说法样本路径无效')
+        if save_prefs:
+            check(not self.config.is_symlink(),'偏好设置路径无效')
+            data=raw({k:v for k,v in s.items() if k!='voiceLines'
+                      and not (k=='relationship' and v==voice.RELATIONSHIP)})
+            atomic(self.config,data)
+        if save_seed:
+            try:
+                emoji_library._write(seed_path,raw(dict(v=1,lines=s['voiceLines'])))
+            except (OSError,ValueError):
+                # Restore the last accepted preferences without reopening a replaced path.
+                if save_prefs:
+                    if self._preferences is None:self.config.unlink()
+                    else:atomic(self.config,self._preferences)
+                raise Problem('无法保存说法样本，请检查数据目录权限',500) from None
+            # A turn still using the previous dict cannot repopulate this one.
+            self._voice_lines_cache={}
+        if save_prefs:self._preferences=data
+        self.settings=s
+
+    def action(self,route,p):
+        check(type(p) is dict and not self.stop.is_set(),'服务已关闭',409)
+        room=p.get('room','')
+        check(type(room) is str)
+        if route.startswith('forge-'):
+            try:
+                f=self.forge
+                if route=='forge-qq':return dict(qq=f.qq.snapshot())
+                if route=='forge-detail':return f.detail(p.get('id'))
+                if route=='forge-docs':
+                    q=p.get('q','')
+                    check(type(q) is str and len(q)<=60)
+                    return f.docs(q,len(snow_tools.ACTIONS))
+                if route=='forge-run':
+                    return dict(output=f.invoke(p.get('key'),p.get('version'),p.get('text'),preview=True))
+                if route=='forge-config':
+                    f.configure(p.get('enabled'),p.get('limit'))
+                elif route=='forge-qq-confirm':
+                    self._ws_confirm(p.get('id'),p.get('allow'),p.get('scope'))  # --- W6b: also wakes waiting dev jobs
+                elif route=='forge-qq-revoke':  # --- W6b
+                    self._ws_revoke(p.get('action'),p.get('scope'))
+                elif route=='forge-search':f.set_search(p.get('enabled'))
+                elif route=='forge-mend':f.mend(p.get('id'))
+                elif route=='forge-retest':f.retest(p.get('id'))
+                elif route=='forge-cancel':f.cancel_job(p.get('id'))
+                elif route=='forge-now':f.run_now(p.get('id'))
+                elif route=='forge-discover':f.discover()
+                elif route=='forge-extend':f.from_studio(p)
+                elif route=='forge-compile':f.from_studio(p,local=True)
+                elif route=='forge-bonus':f.set_bonus(p.get('ceiling'))
+                elif route=='forge-example':f.example(p)
+                elif route=='forge-design':f.design(p)
+                elif route=='forge-grant' and p.get('parent'):f.grant_driver(p.get('parent'),p.get('action'),p.get('enabled'),p.get('receipt',''),p.get('target',''))
+                elif route=='forge-grant':f.grant(p.get('action'),p.get('enabled'),p.get('receipt',''))
+                elif route=='forge-poke-mode':f.mode(p.get('mode'))
+                elif route=='forge-revert':f.revert(p.get('key'),p.get('version'))
+                elif route=='forge-request':f.request(p.get('key'),p.get('title'),p.get('spec'),p.get('examples'))
+                else:raise Problem('无此操作',404)
+                return self.state(room)
+            except forge.Refused as err:
+                raise Problem(str(err),409) from None
+        if route.startswith('ws-'):  # --- W6b workshop page
+            return self._workshop_action(route,p)
+        if route=='lookup-check':
+            check(self.inbox and self.controls['lookup']=='adaptive','请先启用按对话关系自动检索',409)
+            uid=self.inbox.ids.get(p.get('contact')) if p.get('contact') else self.july
+            check(uid in self.inbox.contacts and self.private_allowed(uid) and self.inbox._accepting,'私聊尚未启用或授权发生变化',409)
+            valid=lambda:self.inbox._accepting and self.private_allowed(uid)
+            tool=research.Tools(self,uid,int(time.time()),'',valid)
+            rooms=tool.catalog()
+            result=tool.run([dict(op='recent',scope=0,hours=2)])
+            check(tool.allowed(),'连接或授权已改变，请重查',409)
+            return dict(verified=len(rooms),enabled=sum(self.live_allowed(r) for r in self.rooms),
+                        hits=sum(len(step['result']) for step in result),
+                        recent=sum(x['近一小时发言'] for x in rooms))
+        if route in ('controls','model-options','api-profile','profile-models','profile-test','amend','forget','card','diary-clear','govern','release-mute','retire'):
+            check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'请先检查接入',409)
+            if route=='profile-models':
+                check(self.links and type(p.get('id')) is str,'请先保存配置',409)
+                with self.mutex:
+                    check(p.get('version')==controls.version(self.controls) and
+                          any(x['id']==p['id'] for x in self.controls['apiProfiles']),'设置已被更新，请刷新后再改。',409)
+                    ident=p['id']
+                    slot=next(x['slot'] for x in self.controls['apiProfiles'] if x['id']==ident)
+                    import hashlib
+                    receipt=hashlib.sha256(slot.encode()).hexdigest()[:24]
+                try:
+                    if getattr(self,'without_node',False):
+                        return api_profiles.profile_models(self.home,ident,receipt)
+                    response=self.links.rpc('profile-models/'+ident+'/'+receipt)
+                    ids=[x for x in response['models'] if controls.api_profiles.model_id(x)]
+                    return dict(models=ids[:250])
+                except Exception:raise Problem('无法读取该接口的模型目录，可手填模型 ID。',503) from None
+            if route=='profile-test':
+                check(self.links and type(p.get('id')) is str,'请先保存配置',409)
+                with self.mutex:
+                    check(p.get('version')==controls.version(self.controls) and
+                          any(x['id']==p['id'] for x in self.controls['apiProfiles']),'设置已被更新，请刷新后再改。',409)
+                    slot=next(x['slot'] for x in self.controls['apiProfiles'] if x['id']==p['id'])
+                    import hashlib
+                    receipt=hashlib.sha256(slot.encode()).hexdigest()[:24]
+                # One tiny request outside the chat ledger; the active profile is never switched.
+                direct = self.home if getattr(self,'without_node',False) else None
+                result=controls.api_profiles.run_test(self.links,p['id'],receipt,direct_home=direct)
+                try:
+                    self.meter.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',(int(time.time()),'test','连接测试',
+                        'ok' if result['ok'] else result['category'] or 'failed',0,0,0))
+                except sqlite3.Error:pass
+                return result
+            if route=='model-options':
+                check(self.links,'请先检查本机模型连接',409)
+                try:return controls.options(self)
+                except Exception:raise Problem('没有取到模型列表，请检查授权和连接。',503)
+            if route in ('controls','api-profile'):
+                check(p['version']==controls.version(self.controls),'设置已被更新，请刷新后再改。',409)
+                before=self.controls
+                if route=='controls':check(type(p.get('controls')) is dict)
+                gated=route=='api-profile' or controls.client_change(before,p['controls'],p.get('credentials'))
+                if gated:check(self.meter_gate.acquire(blocking=False),'模型正在使用，稍后再保存。',409)
+                saved=None
+                try:
+                    if route=='api-profile':
+                        saved=controls.edit_profile(self,p)
+                        if self.controls['route']=='subscription' or saved['id']!=self.controls['apiProfile']:
+                            return saved
+                    else:controls.save(self,p['controls'],p['version'],p.get('credentials'),p.get('manual',False))
+                except controls.api_profiles.Error as err:raise Problem(str(err),409) from None
+                except LookupError:raise Problem('请先填写所选 API 的密钥。',409) from None
+                except ValueError:raise Problem('请检查供应商、密钥格式和模型名。',400) from None
+                else:
+                    # Invalidate pending work before a queued request can see the new recipient.
+                    if gated or any(before[k]!=self.controls[k] for k in controls.REVOKE_KEYS):
+                        self.moderator.revoke()
+                        self.live.revoke()
+                        if self.inbox:self.inbox.revoke()
+                        self.forge.invalidate()
+                    return saved or dict(saved=True,version=controls.version(self.controls))
+                finally:
+                    if gated:self.meter_gate.release()
+            check(room in self.rooms,'群不可用',403)
+            if route=='govern':
+                check(type(p.get('enabled')) is bool)
+                self.moderator.toggle(p['enabled'])
+                self.live.revoke()
+            elif route=='release-mute':
+                check(self.moderator.release(room,string(p['id'],80)),'归属或权限已改变，未提交解除。',409)
+            else:
+                with closing(_conn(self.path)) as db,db:
+                    if route=='diary-clear':cards.clear_diary(db,room)
+                    elif route=='card':
+                        speaker=string(p['speaker'],48)
+                        uid=self.directory.uid(db,room,speaker)
+                        check(uid,'这位群友的资料已变化，请重新打开',409)
+                        problem=card_page.change(db,room,uid,p.get('op'),p,int(time.time()))
+                        check(not problem,problem or '',409)
+                    elif route in ('forget','amend'):
+                        db.execute("BEGIN IMMEDIATE")
+                        speaker=string(p['speaker'],48)
+                        _,mapping,_=self.directory._people(db,room)
+                        uid=next((u for u,k in mapping.items() if k==speaker and u!=self.bot),None)
+                        if route=='forget':check(uid and biography.forget(db,room,uid,string(p['id'],48)),'记忆已过期或已变更',409)
+                        else:check(uid and biography.amend(db,room,uid,p['value'],int(time.time()),p['previous']),'备注已变化或含不适合保存的字段，请核对后再试',409)
+                    else:
+                        check(evolution.retire(db,room,string(p['id'],48),int(time.time())),'调整已变化',409)
+                self.live.revoke(room)
+                if route in ('forget','amend','card'):return self.directory.member(self.live.reader,room,speaker)
+            return self.state(room)
+        if route in ('inbox','private','private-switch','browse','browse-refresh','browse-toggle'):
+            check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'授权已变化',403)
+            if route.startswith('browse'):
+                if route=='browse-toggle':
+                    check(p['id'] in self.browse.channels and type(p['enabled']) is bool)
+                    self.browse.toggle(p['id'],p['enabled'])
+                if route=='browse-refresh':self.browse.refresh()
+                return self.browse.status()
+            if not self.inbox and route=='inbox':return dict(enabled=False,limit=60,contacts=[])
+            check(self.inbox and self.inbox.binding_current(),'私聊配置已变更',403)
+            if route=='private-switch':
+                check(type(p.get('enabled')) is bool)
+                self.inbox.toggle(p['enabled'])
+                if not p['enabled']:self.forge.invalidate(private=True)
+                return self.inbox.summary()
+            return self.inbox.summary() if route=='inbox' else self.inbox.detail(string(p['id'],48))
+        if route=='usage-history':
+            return self._usage_history(number(p.get('days'),1,30))
+        if route=='people':
+            term=string(p.get('q',''),20,empty=True)
+            if not self.rooms:return []
+            check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'该群不可用',403)
+            return self.directory.people(self.live.reader,self.rooms,term)
+        if route in ('member','member-prefs','search-history','album','review-sticker'):
+            check(self.live and room in self.rooms and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'该群不可用',403)
+            if route=='search-history':
+                return self.directory.search(self.live.reader,room,string(p.get('speaker',''),48,empty=True),
+                      string(p.get('q',''),120,empty=True),number(p.get('offset',0),0,200000))
+            if route=='member-prefs':
+                profile=self.directory.set_preferences(self.live.reader,room,string(p['speaker'],48),
+                         string(p['address'],16,empty=True),string(p['style'],12))
+                self.live.revoke(room)
+                return profile
+            if route=='member':
+                return self.directory.member(self.live.reader,room,string(p['speaker'],48))
+            check(isinstance(self.album,emoji_library.Library),'表情库未接入，请检查本机目录',409)
+            state=string(p.get('state','all'),16)
+            if route=='album':
+                page=self.album.page(room,state,number(p.get('offset',0),0,10000))
+                for item in page['items']:
+                    item['url']=self.directory.link(room,'album',item['id'])
+                page['protected']=room in self.album.protected
+                return page
+            item=self.album.review(room,string(p['key'],48),state,string(p.get('intent',''),24,empty=True))
+            self.live.revoke(room)
+            return item
+        if route in ('authorize','reconnect'):
+            check(self.links and self.wiring=='ready' and not self.halt.is_set(),'请检查工作台的连接配置',409)
+            try:
+                self.links.ensure(True)
+                if route=='authorize':
+                    return self.links.rpc('authorize')
+                return self.state(room)
+            except Exception:
+                raise Problem('连接暂不可用，请检查本机模型服务或 SnowLuma。',503) from None
+        if route=='state':
+            check(not room or room in self.rooms,'该群已不在授权范围内，请重新打开工作台',409)
+            return self.state(room)
+        if route=='settings':
+            before=self.settings
+            self._save_settings(p['patch'])
+            stopped=before['auto'] and not self.settings['auto']
+            if stopped:self.forge.invalidate()
+            if (stopped or any(before[k]!=self.settings[k] for k in ('moderation','privateDailyLimit'))
+                    or any(self.settings[k]<before[k] for k in ('privatePerPersonDaily','daily','tokens'))):
+                if self.inbox:self.inbox.revoke()
+                if self.live:
+                    self.moderator.revoke()
+                    self.live.revoke()
+        elif route in ('pause','mode'):
+            check(self.live,'请先完成本机接入',409)
+            paused,modes=self.paused,self.modes.copy()
+            if route=='pause':
+                check(type(p['paused']) is bool)
+                paused=p['paused']
+            else:
+                check(room in self.rooms and p['mode'] in ('auto','direct','mute'))
+                modes[room]=p['mode']
+            atomic(self.switchpath,raw(dict(paused=paused,modes=modes)))
+            self.paused,self.modes=paused,modes
+            if paused:self.forge.invalidate()
+            elif route=='mode':self.forge.invalidate(room)
+            if self.inbox:self.inbox.revoke()
+            self.moderator.revoke(room if route=='mode' else None)
+            self.live.revoke(room if route=='mode' else None)
+        elif route=='cooldown-clear':
+            check(self.live,'请先完成本机接入',409)
+            check(room in self.rooms)
+            check(self.live.control(room,'cooldown'),'稍后重试',409)
+        elif route=='failures-seen':
+            check(self.live,'请先完成本机接入',409)
+            targets=[room] if room else list(self.rooms)
+            check(all(r in self.rooms for r in targets))
+            now=int(time.time())
+            seen=dict(self.failures_seen,**{r:now for r in targets})
+            atomic(self.home/'failures-seen.json',raw(seen))
+            self.failures_seen=seen
+        elif route in ('bio-run','bio-stop'):
+            check(set(p)<= {'room'})
+            check(self.live and not self.halt.is_set(),'传记回放暂不可用',409)
+            with self.mutex:
+                bio=self.bio_state['state']
+                if route=='bio-run':
+                    check(bio!='working','请等当前回放结束',409)
+                    check(self.controls['background'],'请先开启后台整理',409)
+                    self._save_manual(bioStopped=False)
+                    self.bio_state={'state':'idle'}
+                    self._bio_wake.set()
+                else:
+                    check(not self.manual['bioStopped'] and bio in ('idle','skipped','working'),'没有可停止的回放',409)
+                    self._save_manual(bioStopped=True)
+                    if bio!='working':self.bio_state={'state':'stopped'}
+        elif route=='media-pause':
+            paused=p.get('paused')
+            check(type(paused) is bool)
+            check(self.live and not self.halt.is_set(),'表情后台暂不可用',409)
+            self._save_manual(mediaPaused=paused)
+        elif route=='online-override':
+            hours=p.get('hours')
+            check((type(hours) is int and hours in (0,1,3)) or hours=='next')
+            now=int(time.time())
+            if hours=='next':
+                until=rhythm.next_boundary(self.settings['schedule'],now,self.settings['timezone'])
+            else:
+                until=now+hours*3600 if hours else 0
+            self._save_manual(onlineUntil=until)
+        elif route=='learn':
+            check(self.live and room in self.rooms and self.settings['auto'],'自动学习未开启',409)
+            mode=p['mode']
+            check(mode in ('auto','off','frozen','rollback'))
+            if mode=='rollback':
+                check(self.live.snapshot(room)['learning'].get('canRollback'),'没有可撤销的改变')
+            check(self.live.control(room,mode),'稍后重试',409)
+            if mode!='auto':self.forge.invalidate(room)
+            self.live.revoke(room)
+        else:
+            raise Problem('无此操作',404)
+        return self.state(room)
+
+    def shutdown(self):
+        if getattr(self,'phones',None):
+            self.phones.close()
+        with self.mutex:
+            if self.stop.is_set():
+                return
+            if self.moderator:self.moderator.revoke()
+            if self.dev:self.dev.stop(.5)  # W2: a job in mid-step is queued again on the next start
+            f=getattr(self,'forge',None)
+            with f.lock if f else self.mutex:
+                self.stop.set()
+                self.halt.set()
+                if hasattr(self,'_bio_wake'):self._bio_wake.set()
+                if f:f.invalidate()
+            if self.live:
+                self.live.stop()
+        if self.links:
+            self.links.close()
+        for thread in self.threads:
+            thread.join(.35)
+        idle=not self.live or self.live.join(timeout=1.5)
+        if self.inbox:idle=self.inbox.join(timeout=1.5) and idle
+        if idle and self.meter and not any(t.is_alive() for t in self.threads):
+            self.meter.close()
+        # On shutdown with outstanding network I/O the process owns the lock
+        # until exit. A late result cannot re-enter the sending path.
+        if idle and not any(t.is_alive() for t in self.threads):
+            os.close(self.fd)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version='Dafeiyu/1.0'
+    viewer='mac'
+    sensitive=('Origin','X-ALuo','Sec-Fetch-Site','Authorization','Content-Type')
+
+    def log_message(self,*args):
+        pass
+
+    def _host(self):
+        return '127.0.0.1:'+str(self.server.server_port)
+
+    def _csrf(self):
+        return self.server.studio.csrf
+
+    def _origin(self,web=False):
+        host=self._host()
+        check(self.headers.get_all('Host')==[host],'非法来源',403)
+        for k in self.sensitive:
+            check(len(self.headers.get_all(k,[]))<=1,'请求头重复',403)
+        origin=self.headers.get('Origin')
+        check(not origin or origin=='http://'+host,'非法来源',403)
+        check(self.headers.get('Sec-Fetch-Site','none') in ('same-origin','none'),'非法来源',403)
+        if web:
+            check(origin=='http://'+host and hmac.compare_digest(
+                self._csrf().encode(),self.headers.get('X-ALuo','').encode()),'请重新打开工作台',403)
+
+    def send(self,data,kind='application/json',code=200):
+        if kind=='application/json':
+            data=raw(data)
+        self.send_response(code)
+        self.send_header('Content-Type',kind if kind.startswith('image/') else kind+'; charset=utf-8')
+        self.send_header('Cross-Origin-Resource-Policy','same-origin')
+        self.send_header('Content-Length',str(len(data)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Referrer-Policy','no-referrer')
+        self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _asset(self,name,kind):
+        try:
+            fd=os.open(ROOT/'web'/name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            with os.fdopen(fd,'rb') as source:
+                check(stat.S_ISREG(os.fstat(fd).st_mode),'没有这个页面',404)
+                body=source.read()
+        except OSError:raise Problem('没有这个页面',404) from None
+        return self.send(body,kind)
+
+    def handle_route(self,post):
+        a=self.server.studio
+        if a is None:
+            # Still constructing Studio: answer liveness only, nothing else.
+            check(not post and self.path=='/health','正在启动，请稍候',503)
+            return self.send({'starting':True,'wiring':'starting','connected':False})
+        if not post:
+            if self.path=='/subscription-return' and self.headers.get_all('Host')==['127.0.0.1:18765']:
+                return self.send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=/#connection"><p><a href="/#connection">返回大肥鱼工作台</a></p>'.encode(),'text/html')
+            self._origin()
+            if self.path=='/health':
+                # Inventory reads can outlast the supervisor's 600 ms probe.
+                if self.headers.get('X-ALuo-Probe')=='readiness':
+                    return self.send(a.health())
+                try:
+                    workshop_tools=sum(1 for tool in a.workshop.list_tools() if tool.get('active'))
+                except Exception:
+                    workshop_tools=0
+                return self.send(dict(a.health(),workshop_tools=workshop_tools))
+            if re.fullmatch('/clip/[a-f0-9]{64}',self.path):
+                from .qq_clips import byte_range
+                store=getattr(a,'timeline',None)
+                allowed=lambda:store and not a.halt.is_set() and not a.paused and liveconfig.exists_unchanged(a.home,a.plan) and store.can_play(self.path)
+                check(allowed(),'媒体不可用',403)
+                media=store.clips.get(self.path)
+                check(media and allowed(),'媒体已过期或不支持预览',404)
+                blob,mime=media
+                try:span=byte_range(self.headers.get('Range'),len(blob))
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header('Content-Range','bytes */'+str(len(blob)))
+                    self.send_header('Content-Length','0')
+                    self.end_headers()
+                    return
+                self.send_response(206 if span else 200)
+                if span:
+                    start,end=span
+                    self.send_header('Content-Range',f'bytes {start}-{end}/{len(blob)}')
+                    blob=memoryview(blob)[start:end+1]
+                self.send_header('Content-Type',mime)
+                self.send_header('Accept-Ranges','bytes')
+                self.send_header('Content-Length',str(len(blob)))
+                self.send_header('Cache-Control','no-store')
+                self.send_header('X-Content-Type-Options','nosniff')
+                self.send_header('Cross-Origin-Resource-Policy','same-origin')
+                self.send_header('Referrer-Policy','no-referrer')
+                self.end_headers()
+                return self.wfile.write(blob)
+            if re.fullmatch('/media/[a-f0-9]{64}',self.path):
+                with a.mutex:
+                    check(a.live and not a.halt.is_set() and liveconfig.exists_unchanged(a.home,a.plan),'不可用',403)
+                    try:
+                        data,kind=a.directory.media(a.live.reader,a.album,self.path[7:])
+                    except (KeyError,ValueError,AttributeError,OSError):
+                        raise Problem('图片已失效',404)
+                return self.send(data,kind)
+            files={'/':('index.html','text/html'),'/app.js':('app.js','text/javascript'),'/style.css':('style.css','text/css')}
+            if re.fullmatch(r'/ui-[a-z0-9-]+\.(mjs|css|webp|png)',self.path):
+                name=self.path[1:]
+                return self._asset(name,dict(mjs='text/javascript',css='text/css',webp='image/webp',png='image/png')[name.rsplit('.',1)[1]])
+            check(self.path in files,'没有这个页面',404)
+            name,kind=files[self.path]
+            body=(ROOT/'web'/name).read_bytes()
+            if name=='index.html':
+                body=body.replace(b'__CSRF__',self._csrf().encode()).replace(b'__VIEWER__',self.viewer.encode())
+                body=body.replace(b'<!--SEA-->',(ROOT/'web/sea.svg').read_bytes())
+            return self.send(body,kind)
+        check(self.path.startswith('/api/'),'无此操作',404)
+        self._origin(web=True)
+        return self.send(self._action(self.path[5:],self._json()))
+
+    def _json(self,limit=32768,**options):
+        check(self.headers.get_content_type()=='application/json','请使用 JSON',415)
+        check(not self.headers.get('Transfer-Encoding') and len(self.headers.get_all('Content-Length',[]))==1,'需要明确的长度')
+        size=int(self.headers['Content-Length'])
+        check(0<size<=limit,'数据过大',413)
+        body=self.rfile.read(size)
+        if self.viewer=='phone':
+            check(len(body)==size,'请求不完整')
+        p=json.loads(body.decode('utf8'),**options)
+        raw(p)
+        return p
+
+    def _action(self,route,p):
+        a=self.server.studio
+        if route in ('phone-state','phone-switch','phone-pair','phone-remove'):
+            check(getattr(a,'phones',None),'手机访问暂时不可用',409)
+            return a.phones.mac(route,p)
+        if route in ('model-options','profile-models','profile-test','lookup-check'):
+            # A slow catalog request must not delay live state or pause actions.
+            return a.action(route,p)
+        with a.mutex:
+            self._still()
+            return a.action(route,p)
+
+    def _still(self):
+        pass
+
+    def serve(self,post):
+        self.connection.settimeout(12)
+        try:
+            self.handle_route(post)
+        except Problem as e:
+            self.send({'error':e.reason},code=e.code)
+        except ModelError as e:
+            self.send({'error':e.code},code=409)
+        except (TypeError,KeyError,ValueError,RecursionError,IndexError):
+            self.send({'error':'请检查参数格式'},code=400)
+        except (BrokenPipeError,ConnectionResetError,TimeoutError):
+            pass
+        except Exception:
+            self.send({'error':'本机服务暂时遇到问题，请检查数据目录和配置'},code=500)
+
+    def do_GET(self):
+        self.serve(False)
+
+    def do_POST(self):
+        self.serve(True)
+
+
+def start(home,port):
+    srv=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+    srv.studio=None
+    # Answer /health while Studio is being built, so a slow start is not
+    # mistaken for a dead release by the supervisor's health probe.
+    early=threading.Thread(target=srv.serve_forever,kwargs=dict(poll_interval=.2),daemon=True)
+    early.start()
+    try:
+        studio=Studio(home)
+    except BaseException:
+        srv.shutdown()
+        early.join(5)
+        srv.server_close()
+        raise
+    try:
+        from .phones import Phones
+        studio.phones=Phones(home,port+3 if port else 0)
+        studio.phones.start(studio)
+    except Exception:
+        # LAN access is optional. The local console and readiness probe stay up.
+        studio.phones=None
+    srv.studio=studio
+    srv.shutdown()
+    early.join(5)
+    return srv
+
+
+def main():
+    parser=argparse.ArgumentParser(description='大肥鱼本机工作台')
+    parser.add_argument('--home',type=Path,default=Path.home()/'Library/Application Support/ALuo/data-live')
+    parser.add_argument('--port',type=int,default=18765)
+    parser.add_argument('--open',action='store_true')
+    args=parser.parse_args()
+    os.umask(0o077)
+    if not 1024<=args.port<=65535:
+        parser.error('请使用 1024 到 65535 的端口')
+    try:
+        srv=start(args.home,args.port)
+    except (OSError,ValueError,sqlite3.Error,Problem):
+        parser.error('启动失败，请检查端口、目录权限和配置')
+    with srv:
+        url='http://127.0.0.1:'+str(srv.server_port)+'/'
+        print('大肥鱼本机工作台　'+url,flush=True)
+        if args.open:
+            threading.Timer(.5,lambda:webbrowser.open(url)).start()
+        signal.signal(signal.SIGTERM,signal.default_int_handler)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.studio.shutdown()
+
+
+if __name__=='__main__':
+    # phones extends this Handler and must catch the same Problem under python -m.
+    import sys
+    sys.modules[__spec__.name]=sys.modules[__name__]
+    main()

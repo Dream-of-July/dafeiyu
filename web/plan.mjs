@@ -1,0 +1,564 @@
+import fs from 'node:fs';
+import {createHash,createPublicKey,randomBytes,randomUUID,timingSafeEqual,verify} from 'node:crypto';
+import {fileURLToPath} from 'node:url';
+import path from 'node:path';
+import http from 'node:http';
+import * as profiles from './profile_gateway.mjs';
+
+process.umask(0o077);
+const folder=path.dirname(fileURLToPath(import.meta.url)), data=path.resolve(process.argv[3]||path.resolve(folder,'../../..','data-live'));
+const api='https://api.openai.com/v1', auth='https://auth.openai.com', model='gpt-6.1-terra';
+const nonce=()=>randomBytes(32).toString('base64url');
+const now=()=>Math.floor(Date.now()/1000);
+function requireOK(value){if(!value) throw Error('unavailable')}
+function same(a,b){return typeof a==='string'&&typeof b==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b))}
+function read(file) {
+  const fd=fs.openSync(path.join(data,file),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try{
+    const s=fs.fstatSync(fd);
+    requireOK(s.isFile()&&s.nlink===1&&s.uid===process.getuid()&&(s.mode&0o777)===0o600&&s.size<=131072);
+    return fs.readFileSync(fd,'utf8').trim();
+  }finally{fs.closeSync(fd)}
+}
+function save(file,obj){
+  const p=path.join(data,file),temp=p+'.'+nonce();
+  fs.writeFileSync(temp,JSON.stringify(obj),{mode:0o600,flag:'wx',flush:true});
+  fs.renameSync(temp,p);
+}
+const record='subscription.json', hostID='subscription-host.json';
+const stored=()=>fs.existsSync(path.join(data,record))?JSON.parse(read(record)):null;
+async function request(url,opts={},timeout=8000){
+  return await fetch(url,{...opts,signal:AbortSignal.timeout(timeout),redirect:'error'});
+}
+async function json(url,opts){
+  const r=await request(url,opts);
+  requireOK(r.ok);return r.json()
+}
+async function exchange(args){
+  return json(auth+'/api/accounts/oauth/token',{method:'POST',body:new URLSearchParams({...args,resource:api})});
+}
+async function claims(token,id,n){
+  const parts=token.split('.');
+  requireOK(parts.length===3);
+  const decode=part=>JSON.parse(Buffer.from(part,'base64url').toString());
+  const h=decode(parts[0]);requireOK(h.alg==='RS256'&&typeof h.kid==='string');
+  const keys=(await json(auth+'/.well-known/jwks.json')).keys;
+  const key=keys.find(k=>k.kid===h.kid&&k.kty==='RSA'&&(!k.use||k.use==='sig')&&(!k.alg||k.alg==='RS256'));
+  requireOK(key&&verify('RSA-SHA256',Buffer.from(parts[0]+'.'+parts[1]),createPublicKey({key,format:'jwk'}),Buffer.from(parts[2],'base64url')));
+  const c=decode(parts[1]);
+  requireOK(c.iss===auth&&c.sub&&typeof c.exp==='number'&&c.exp>now()&&(!c.nbf||c.nbf<=now()+30)&&(!c.iat||c.iat<=now()+60));
+  requireOK(c.aud===id||(Array.isArray(c.aud)&&c.aud.includes(id)&&(c.aud.length===1||c.azp===id)));
+  requireOK(!c.azp||c.azp===id);
+  if(n)requireOK(same(c.nonce,n));
+  return c.sub
+}
+function scopeOK(t){return typeof t.scope==='string'&&['resource.invoke','chatgpt.tokens.use.direct'].every(s=>t.scope.split(' ').includes(s))}
+async function available(key){
+  const catalog=await json(api+'/models',{headers:{Authorization:'Bearer '+key}});
+  return catalog.models?.some(x=>x.slug===model&&x.visibility==='list')===true
+}
+const anthropic='https://api.anthropic.com/v1';
+const claudeHeaders=key=>({'x-api-key':key,'anthropic-version':'2026-10-21'});
+const claudeID=id=>typeof id==='string'&&/^claude-[a-z0-9][a-z0-9.-]{1,69}$/.test(id)&&!/-(sk|token|key|secret)-/.test(id);
+const openID=id=>modelID(id)||(typeof id==='string'&&/^(?:o[1-9][0-9]?(?:-mini)?|gpt-[4-9](?:o|\.[0-9]{1,2})?(?:-(?:mini|nano|astra|luna|sol|terra|chat|latest)){0,2})(?:-\d{4}-\d{2}-\d{2})?$/.test(id));
+const defaults=Object.freeze({apiProvider:'openai',apiStyle:'chat',claudeModel:'claude-sonnet-5-5',openaiSlot:'',anthropicSlot:'',route:'auto',retry:true,cooldown:600,channelModel:model,apiModel:model});
+function modelID(id){
+  // Keep in sync with luo.controls.CHAT. An unknown suffix never becomes selectable.
+  return typeof id==='string'&&id.length<=48&&
+    /^gpt-(?:4o(?:-mini)?|4\.1(?:-mini|-nano)?|[56](?:\.[0-9]{1,2})?(?:-(?:mini|nano|astra|luna|sol|terra))?)(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$/.test(id)
+}
+function publicID(id){
+  // Only public family names. Never relay fine-tune identifiers, provider labels or arbitrary metadata.
+  return typeof id==='string'&&id.length<=80&&!/(?:^|-)(?:sk|token|secret|key)-/i.test(id)&&
+    /^(?:gpt-|chatgpt-|o[1-9][0-9]*(?:-|$)|tts-|whisper-|dall-e-|sora-|omni-|text-|codex-|computer-use-|babbage-|davinci-|imagegen-)[a-z0-9._-]*$/.test(id)
+}
+function controls(){
+  let raw;
+  try{raw=JSON.parse(read('controls.json'))}catch(err){
+    if(err.code==='ENOENT')return defaults;
+    throw err
+  }
+  requireOK(raw&&typeof raw==='object'&&!Array.isArray(raw));
+  const c={...defaults,...raw};
+  requireOK(['auto','subscription','api'].includes(c.route)&&typeof c.retry==='boolean'&&
+    [60,300,600,1800,3600].includes(c.cooldown)&&modelID(c.channelModel)&&openID(c.apiModel)&&
+    ['openai','anthropic'].includes(c.apiProvider)&&['chat','responses'].includes(c.apiStyle)&&claudeID(c.claudeModel)&&
+    [c.openaiSlot,c.anthropicSlot].every(s=>typeof s==='string'&&/^(?:[a-f0-9]{32})?$/.test(s)));
+  profiles.profile(c);
+  return c
+}
+function apiKey(c,provider){
+  if(!provider){
+    const selected=profiles.profile(c);
+    if(selected)return profiles.keyFor(selected,read);
+    provider=c.apiProvider
+  }
+  if(!['openai','anthropic'].includes(provider))return '';
+  const slot=c[provider+'Slot'];
+  try{
+    const token=read(provider+(slot?'-'+slot:'')+'.secret');
+    if(token.length>4096||token.startsWith('sk-')&&token.startsWith('sk-ant-')!==(provider==='anthropic'))return '';
+    return token
+  }catch{return ''}
+}
+function paidModel(c){return profiles.profile(c)?.model??(c.apiProvider==='anthropic'?c.claudeModel:c.apiModel)}
+async function claudeCatalog(key){
+  if(!key)return [];
+  try{
+    const out=new Set(),until=Date.now()+7800;
+    let cursor='';
+    for(let i=0;i<3;i++){
+      if(Date.now()>=until)break;
+      const response=await request(anthropic+'/models?limit=100'+(cursor?'&after_id='+encodeURIComponent(cursor):''),{headers:claudeHeaders(key)},Math.max(1,until-Date.now())).catch(()=>null);
+      if(!response?.ok)break;
+      const result=await response.json();
+      for(const row of result.data)if(claudeID(row?.id))out.add(row.id);
+      if(!result.has_more||!claudeID(result.last_id)||result.last_id===cursor)break;
+      cursor=result.last_id;
+    }
+    return [...out].slice(0,200)
+  }catch{return []}
+}
+// Self-development calls ask for this larger output cap; they get their own slot and time limit in serve().
+const chatOutput=1536,devOutput=8000;
+function claudeRequest(plan,model,cap=chatOutput){
+  const content=plan.input[0].content.map(p=>{
+    if(p.type==='input_text')return {type:'text',text:p.text};
+    const [,media_type,data]=/^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(p.image_url)||[];
+    requireOK(data);
+    return {type:'image',source:{type:'base64',media_type,data}}
+  });
+  return {model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false}
+}
+async function parseClaude(stream){
+  const chunks=[];let size=0;
+  for await(const part of stream){size+=part.length;requireOK(size<=524288);chunks.push(Buffer.from(part))}
+  const obj=JSON.parse(Buffer.concat(chunks).toString());
+  requireOK(obj.type==='message'&&obj.role==='assistant'&&Array.isArray(obj.content));
+  const u=obj.usage||{},inputs=[u.input_tokens,u.cache_read_input_tokens??0,u.cache_creation_input_tokens??0];
+  const usage={};
+  if([...inputs,u.output_tokens].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1e10)){
+    usage.prompt_tokens=inputs.reduce((a,b)=>a+b);
+    usage.completion_tokens=u.output_tokens;
+    usage.total_tokens=usage.prompt_tokens+u.output_tokens
+  }
+  const ok=obj.stop_reason==='end_turn'&&obj.content.every(b=>['thinking','redacted_thinking'].includes(b?.type)||(b?.type==='text'&&typeof b.text==='string'));
+  let content=ok?obj.content.filter(b=>b.type==='text').map(b=>b.text).join('').trim():'';
+  content=content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
+  return {choices:[{finish_reason:ok?'stop':'length',message:{role:'assistant',content}}],usage}
+}
+function ready(p){
+  return Boolean(p?.eligible&&scopeOK(p)&&p.access_token&&!(p.blockedUntil>now())&&
+    (p.expires>now()+90||(p.refresh_token&&!(p.earliest_refresh_at>now()))))
+}
+function selection(c,subscription){
+  if(!c)return {route:'auto',selected:'blocked',activeModel:model};
+  const route=c.route;
+  const selected=route!=='api'&&subscription?'subscription':
+     route!=='subscription'&&apiKey(c)?'api':'blocked';
+  const activeModel=selected==='api'||route==='api'?paidModel(c):c.channelModel;
+  // Name the lane after the saved custom profile (public metadata only) when one is in use.
+  let lane={};
+  if(selected==='api'||route==='api'){
+    try{
+      const custom=profiles.profile(c);
+      if(custom)lane={lane:'custom',profile:{name:custom.name,model:custom.model}}
+    }catch{}
+  }
+  return {route,selected,activeModel,...lane}
+}
+async function catalog(key,subscription){
+  const failed={ids:[model],confirmed:-1,catalogued:-1,other:[],baseListed:false};
+  if(!key)return failed;
+  try{
+    const result=await json(api+'/models',{headers:{Authorization:'Bearer '+key}});
+    const entries=subscription?result.models:result.data;
+    if(!Array.isArray(entries))return failed;
+    const listed=new Set();
+    for(const entry of entries){
+      if(!entry||(subscription||Object.hasOwn(entry,'visibility'))&&entry.visibility!=='list')continue;
+      if(!subscription&&entry.owned_by&&!['openai','openai-internal','system','openai-public'].includes(entry.owned_by))continue;
+      const id=subscription?entry.slug:entry.id;
+      if(publicID(id))listed.add(id);
+    }
+    const compatible=[...listed].filter(modelID);
+    const other=subscription?[]:[...listed].filter(id=>!modelID(id));
+    // Always retain the local default for recovery. Count only actual directory entries.
+    return {ids:[...new Set([model,...compatible])],confirmed:compatible.length,
+      catalogued:listed.size,other,baseListed:listed.has(model)};
+  }catch{return failed}
+}
+async function modelOptions(){
+  // Settings view only. No generation, OAuth refresh, or credentials from the caller.
+  let p;try{p=stored()}catch{}
+  const key=p?.eligible&&scopeOK(p)&&p.expires>now()+5?p.access_token:'';
+  const c=controls();
+  const [subscription,paid,anthropic]=await Promise.all([catalog(key,true),catalog(apiKey(c,'openai'),false),claudeCatalog(apiKey(c,'anthropic'))]);
+  return {subscription:subscription.ids,api:paid.ids,anthropic,
+    confirmed:{subscription:subscription.confirmed,api:paid.confirmed},
+    catalogued:{subscription:subscription.catalogued,api:paid.catalogued},
+    baseListed:{subscription:subscription.baseListed,api:paid.baseListed},apiOther:paid.other}
+}
+function readStatus(file){
+  try{
+    const value=JSON.parse(read(file));
+    if(!value||!['subscription','api'].includes(value.route))return null;
+    if(!openID(value.model)&&!claudeID(value.model)&&!(value.custom===true&&profiles.customModel(value.model)))delete value.model;
+    const safe={route:value.route};
+    if(value.model)safe.model=value.model;
+    for(const k of ['at','http'])if(Number.isSafeInteger(value[k]))safe[k]=value[k];
+    for(const k of ['parsed','started','custom'])if(typeof value[k]==='boolean')safe[k]=value[k];
+    for(const k of ['category','reason','field','stage','format','provider'])
+      if(typeof value[k]==='string'&&/^[a-z_]{1,78}$/.test(value[k])&&!/secret|token|cookie/.test(value[k]))safe[k]=value[k];
+    return safe
+  }catch{return null}
+}
+// Chat and self-development requests can overlap; they must share one token refresh.
+let activating=null;
+function active(){return activating??=activeOnce().finally(()=>{activating=null})}
+async function activeOnce(){
+  let p=stored();
+  if(!ready(p))return null;
+  if(!(p.expires>now()+90)){
+    if(!p.refresh_token||p.earliest_refresh_at>now())return null;
+    const fresh=await exchange({grant_type:'refresh_token',client_id:p.client_id,refresh_token:p.refresh_token});
+    requireOK(fresh.access_token&&fresh.expires_in>90);
+    if(fresh.id_token)requireOK((await claims(fresh.id_token,p.client_id))===p.sub);
+    requireOK(stored()?.access_token===p.access_token);
+    p={...p,...fresh,sub:p.sub,client_id:p.client_id,expires:now()+Number(fresh.expires_in)};
+    save(record,p);
+    if(!scopeOK(p))return null
+  }
+  return p
+}
+let attempt=null, verdict='';
+function authorize(){
+  if(!fs.existsSync(path.join(data,hostID)))save(hostID,'urn:uuid:'+randomUUID());
+  const host=JSON.parse(read(hostID)),prev=stored();
+  const state=nonce(), n=nonce(), v=nonce(),redirect='http://127.0.0.1:18766/auth/callback';
+  const params=new URLSearchParams({client_id:prev?.client_id||'dynamic_agent_client',ext_agent_host_id:host,response_type:'code',redirect_uri:redirect,scope:'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct',resource:api,state,nonce:n,code_challenge_method:'S256',code_challenge:createHash('sha256').update(v).digest('base64url')});
+  if(!prev)params.set('agent_name_hint','Dafeiyu');
+  requireOK(!attempt?.running);
+  attempt={state,n,v,redirect,prev,until:now()+600};
+  verdict='pending';
+  return {url:auth+'/api/accounts/authorize?'+params}
+}
+async function callback(req,res){
+  const q=new URL(req.url,'http://127.0.0.1:18766').searchParams;
+  const a=attempt;
+  if(!a||a.running||a.until<=now()||!same(q.get('state'),a.state)||q.getAll('state').length!==1){
+    res.writeHead(400,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'});res.end('登录已过期。请回到大肥鱼工作台重新登录。');return
+  }
+  a.running=true;
+  const {prev,n,v,redirect}=a;
+  try{
+    const id=q.get('client_id')||prev?.client_id;
+    requireOK(!q.has('error')&&q.getAll('code').length===1&&q.getAll('client_id').length<=1&&id&&id!=='dynamic_agent_client'&&(!prev||id===prev.client_id));
+    const tokens=await exchange({grant_type:'authorization_code',client_id:id,code:q.get('code'),code_verifier:v,redirect_uri:redirect});
+    const sub=await claims(tokens.id_token,id,n);
+    requireOK(!prev||prev.sub===sub);
+    requireOK(tokens.access_token&&tokens.expires_in>90);
+    const eligible=scopeOK(tokens)&&await available(tokens.access_token);
+    save(record,{...tokens,client_id:id,sub,eligible,expires:now()+Number(tokens.expires_in)});
+    verdict=eligible?'approved':'unsupported'
+  }catch{verdict=q.has('error')?'denied':'failed'}
+  finally{attempt=null}
+  res.writeHead(303,{Location:'http://127.0.0.1:18765/subscription-return','Cache-Control':'no-store','Referrer-Policy':'no-referrer'});
+  res.end()
+}
+function convert(body){
+  requireOK(body.model===model&&body.stream===false&&body.messages.length===2&&[chatOutput,devOutput].includes(body.max_tokens)&&body.response_format?.type==='json_object');
+  const [sys,user]=body.messages;
+  requireOK(sys.role==='system'&&typeof sys.content==='string'&&user.role==='user');
+  const parts=typeof user.content==='string'?[{type:'text',text:user.content}]:user.content;
+  requireOK(Array.isArray(parts)&&parts.length>=1&&parts.length<=5);
+  const content=parts.map(p=>{
+    if(p.type==='text'&&typeof p.text==='string')return {type:'input_text',text:p.text};
+    requireOK(p.type==='image_url'&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
+    return {type:'input_image',image_url:p.image_url.url}
+  });
+  content.unshift({type:'input_text',text:'请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。'});
+  return {model,instructions:sys.content,input:[{role:'user',content}],store:false,stream:true}
+}
+const planIssues=['subscription_sharing_usage_limit_exceeded','subscription_sharing_usage_unavailable',
+  'subscription_sharing_user_unavailable','subscription_sharing_user_not_eligible',
+  'subscription_sharing_unsupported_capability','subscription_sharing_route_not_supported',
+  'subscription_sharing_invalid_user','chatpass_v2_scope_not_authorized','chatpass_v2_invalid_authorization_context'];
+function allowBackup(diag){
+  return diag.reason==='provider_error' && ['error','failed'].includes(diag.stage) && !diag.started &&
+    ['server_error','insufficient_quota','rate_limit_exceeded','usage_limit_reached','model_overloaded',
+      'subscription_sharing_usage_limit_exceeded','subscription_sharing_usage_unavailable','subscription_sharing_user_unavailable'].includes(diag.category)
+}
+function cooldown(p,seconds){
+  try{
+    if(!p||stored()?.access_token!==p.access_token)return false;
+    save(record,{...p,blockedUntil:now()+seconds});
+    return true
+  }catch{return false}
+}
+async function parseStream(stream,diag={}){
+  const decoder=new TextDecoder();
+  let size=0,raw='';
+  for await(const chunk of stream){
+    size+=chunk.length;requireOK(size<=2097152);
+    raw+=decoder.decode(chunk,{stream:true});
+    if(/(?:^|\n)data:.*"type"\s*:\s*"response\.(?:completed|failed|incomplete)"[^\n]*\r?\n\r?\n/.test(raw))break;
+  }
+  raw+=decoder.decode();
+  raw=raw.replace(/^\uFEFF/,'').trim().replace(/\r\n?/g,'\n');
+  let completed=null,items=[],deltas=[],texts=[],usage=null;
+  const parse=e=>{
+    requireOK(e&&typeof e==='object');
+    if(/^response\.(?:output|content|reasoning|refusal|completed)/.test(e.type)||e.response?.output?.length||e.response?.usage?.output_tokens||e.output?.length||e.usage?.output_tokens||e.output_text||e.response?.output_text||[e.status,e.response?.status].includes('completed'))diag.started=true;
+    if(['error','response.failed','response.incomplete'].includes(e.type)||e.error){
+      const issue=e.response?.error||e.error||e;
+      diag.reason='provider_error';
+      diag.stage=e.type==='response.incomplete'||[e.status,e.response?.status].includes('incomplete')?'incomplete':e.type==='response.failed'?'failed':'error';
+      const category=String(issue.code||issue.type||'');
+      const known=[...planIssues,'server_error','invalid_request_error','invalid_prompt','invalid_value','insufficient_quota','rate_limit_exceeded','usage_limit_reached','unsupported_parameter','invalid_image','model_not_found','context_length_exceeded','invalid_json','invalid_api_key','unsupported_value','content_policy_violation','model_overloaded'];
+      diag.category=known.includes(category)?category:'other';
+      const field=String(issue.param||'').split(/[.\[]/)[0];
+      if(['model','input','text','instructions','reasoning','store','stream'].includes(field))diag.field=field;
+      throw Error('failed')
+    }
+    if(e.type==='response.output_text.delta'&&typeof e.delta==='string')deltas.push(e.delta);
+    if(e.type==='response.output_text.done'&&typeof e.text==='string')texts.push(e.text);
+    if(e.type==='response.output_item.done'&&e.item)items.push(e.item);
+    if(e.usage)usage=e.usage;
+    if(e.type==='response.completed'||e.status==='completed')completed=e.response||e;
+  };
+  if(raw.startsWith('{')){
+    diag.format='json';
+    parse(JSON.parse(raw));
+  }else{
+    diag.format='sse';
+    for(const frame of raw.split(/\n\n+/)){
+      const lines=frame.split('\n');
+      const event=lines.find(l=>l.startsWith('event:'))?.slice(6).trim();
+      const entries=lines.filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trimStart()).filter(s=>s&&s!=='[DONE]');
+      if(!entries.length)continue;
+      let body;
+      try{body=JSON.parse(entries.join('\n'))}catch{
+        for(const value of entries)parse(JSON.parse(value));
+        continue
+      }
+      if(!body.type&&event)body.type=event;
+      parse(body);
+    }
+  }
+  if(!completed){diag.reason='no_completion';throw Error('no completion')}
+  requireOK(!completed.error&&(!completed.status||completed.status==='completed'));
+  const output=completed.output?.length?completed.output:items;
+  const chunks=output.filter(x=>x.type==='message'&&(!x.role||x.role==='assistant')).flatMap(x=>x.content||[]);
+  requireOK(!chunks.some(x=>x.type==='refusal'));
+  const value=chunks.filter(x=>x.type==='output_text').map(x=>x.text).join('')||completed.output_text||texts.join('')||deltas.join('');
+  if(typeof value!=='string'||!value.trim()){diag.reason='empty_text';throw Error('missing text')}
+  const u=completed.usage||usage||{};
+  return {choices:[{finish_reason:'stop',message:{role:'assistant',content:value}}],usage:{prompt_tokens:u.input_tokens,completion_tokens:u.output_tokens,total_tokens:u.total_tokens}}
+}
+async function dispatch(body,signal){
+  const planBody=convert(body);
+  const cap=body.max_tokens,dev=cap===devOutput;
+  let c;
+  try{c=controls()}catch{return [503,null]}
+  let p=null;
+  if(c.route!=='api'){
+    try{p=await active()}catch{}
+    if(!p&&c.route==='subscription')return [503,null]
+  }
+  const selected=p?'subscription':'api',upstream=p?c.channelModel:paidModel(c);
+  const custom=p?null:profiles.profile(c);
+  const claude=!p&&(custom?.format??c.apiProvider)==='anthropic',responses=!p&&!claude&&(custom?.style??c.apiStyle)==='responses';
+  const provider=claude?'anthropic':'openai';
+  const token=p?p.access_token:apiKey(c);
+  if(!token)return [503,null];
+  const requestBody=p?{...planBody,model:upstream}:claude?claudeRequest(planBody,upstream,cap):
+    responses?{...planBody,model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
+    custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
+      ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{})}:
+    {model:upstream,messages:body.messages,response_format:{type:'json_object'},max_completion_tokens:cap,
+      ...(upstream===model?{reasoning_effort:'medium'}:{}),stream:false,store:false};
+  const headers={'Content-Type':'application/json',...(claude?claudeHeaders(token):{Authorization:'Bearer '+token})};
+  function backoff(){
+    // 424 is internal. Only the host may reserve another metered generation.
+    const saved=cooldown(p,c.cooldown);
+    return saved&&c.route==='auto'&&c.retry&&Boolean(apiKey(c))
+  }
+  signal.throwIfAborted();
+  let result;
+  try{
+    result=custom?await profiles.generate(custom,token,requestBody,signal):await fetch(claude?anthropic+'/messages':api+(p||responses?'/responses':'/chat/completions'),{method:'POST',body:JSON.stringify(requestBody),headers,signal,redirect:'error'});
+  }catch(err){
+    const summary={at:now(),route:selected,provider,custom:Boolean(custom),model:upstream,http:0,parsed:false,reason:'transport'};
+    try{save('route-status.json',summary);if(p)save('plan-issue.json',summary)}catch{}
+    throw err
+  }
+  let parsed=false;
+  const diag={};
+  try{
+    if(!result.ok){
+      if(p){
+        try{
+          let buf='';
+          for await(const part of result.body){
+            if(buf.length+part.length>65536)break;
+            buf+=Buffer.from(part).toString('utf8')
+          }
+          const code=JSON.parse(buf)?.error?.code;
+          if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
+        }catch{}
+        const quota=result.status===429&&(!diag.category||diag.category==='subscription_sharing_usage_limit_exceeded');
+        if((quota||(result.status===503&&allowBackup(diag)))&&backoff())return [424,null];
+      }
+      return [result.status===424?503:result.status,null]
+    }
+    let response;
+    try{response=claude?await parseClaude(result.body):(p||responses)?await parseStream(result.body,diag):custom?profiles.chatReply(result.json()):await result.json()}catch(err){
+      if(p&&allowBackup(diag)&&backoff())return [424,null];
+      if(diag.reason==='provider_error')return [503,null];
+      throw err
+    }
+    if(custom){
+      // Check the decoded content too, including escapes and split text blocks.
+      let content=response.choices?.[0]?.message?.content;
+      requireOK(typeof content==='string'&&!content.includes(token));
+      // Third-party models wrap JSON in prose or fences; recover it before the host parses strictly.
+      if(content){
+        content=profiles.tolerant(content,!dev&&profiles.wantsMove(body.messages));
+        requireOK(!content.includes(token));
+        response.choices[0].message.content=content
+      }
+      const usage={};
+      for(const name of ['prompt_tokens','completion_tokens','total_tokens']){
+        const n=response.usage?.[name];
+        if(Number.isSafeInteger(n)&&n>=0&&n<=1e10)usage[name]=n
+      }
+      response.usage=usage
+    }
+    parsed=Boolean(response.choices?.[0]?.message?.content);
+    return [200,response]
+  }finally{
+    if(p&&!parsed&&result.ok){
+      diag.reason??='format_error';
+    }
+    try{
+      const summary={at:now(),route:selected,provider,custom:Boolean(custom),model:upstream,http:result.status,parsed,...diag};
+      save('route-status.json',summary);
+      if(p&&!parsed)save('plan-issue.json',summary)
+    }catch{}
+  }
+}
+function serve(){
+  const busy={chat:false,dev:false};
+  let listing=false,probing=false;
+  const key='Bearer '+read('model.secret');
+  const server=http.createServer(async(req,res)=>{
+    function respond(status,body={}){
+      const payload=JSON.stringify(body);
+      res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','connection':'close'});res.end(payload)
+    }
+    if(req.headers.host==='127.0.0.1:18766'&&req.method==='GET'&&req.url.startsWith('/auth/callback?'))return callback(req,res).catch(()=>res.destroy());
+    if(req.headers.host!=='127.0.0.1:18766'||req.headers.origin||!same(req.headers.authorization,key))return respond(403);
+    if(req.method==='POST'&&req.url==='/authorize'){
+      try{return respond(200,authorize())}catch{return respond(409)}
+    }
+    const testingProfile=/^\/profile-test\/([a-f0-9]{32})\/([a-f0-9]{24})$/.exec(req.url);
+    if(req.method==='POST'&&testingProfile){
+      if(req.headers['transfer-encoding']!==undefined||!['0',undefined].includes(req.headers['content-length']))return respond(400);
+      if(probing)return respond(409);
+      probing=true;
+      try{return respond(200,await profiles.probe(controls(),testingProfile[1],testingProfile[2],read))}catch{return respond(503)}finally{probing=false}
+    }
+    const listingProfile=/^\/profile-models\/([a-f0-9]{32})\/([a-f0-9]{24})$/.exec(req.url);
+    if(req.method==='POST'&&(req.url==='/model-options'||listingProfile)){
+      if(req.headers['transfer-encoding']!==undefined||!['0',undefined].includes(req.headers['content-length']))return respond(400);
+      if(listing)return respond(409);
+      listing=true;
+      try{return respond(200,listingProfile?await profiles.catalog(controls(),listingProfile[1],listingProfile[2],read):await modelOptions())}catch{return respond(503)}finally{listing=false}
+    }
+    if(req.method==='GET'&&req.url==='/health'){
+      let plan,c;try{plan=stored()}catch{}
+      try{c=controls()}catch{}
+      const subscription=ready(plan);
+      const last=readStatus('route-status.json'),issue=readStatus('plan-issue.json');
+      if(attempt&&!attempt.running&&attempt.until<=now()){attempt=null;verdict='expired'}
+      const status=verdict||(plan&&!plan.eligible?'unsupported':'');
+      return respond(200,{service:'DafeiyuModel',subscription,model,busy:busy.chat,devBusy:busy.dev,status,authorized:Boolean(plan),last,issue,...selection(c,subscription)})
+    }
+    if(req.method!=='POST'||req.url!=='/v1/chat/completions'||req.headers['content-type']!=='application/json'||!(Number(req.headers['content-length'])<=12582912))return respond(400);
+    const controller=new AbortController();
+    res.once('close',()=>controller.abort());
+    let lane='';
+    try{
+      const parts=[];let size=0;
+      for await(const x of req){size+=x.length;requireOK(size<=12582912);parts.push(x)}
+      const body=JSON.parse(Buffer.concat(parts).toString());
+      // One request at a time per lane: a long self-development call never makes chat wait or fail.
+      const wanted=body?.max_tokens===devOutput?'dev':'chat';
+      if(busy[wanted])return respond(503);
+      busy[lane=wanted]=true;
+      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(lane==='dev'?175500:40500)]);
+      const [status,out]=await dispatch(body,signal);
+      respond(status,out||{})
+    }catch{if(!res.destroyed)respond(502)}finally{if(lane)busy[lane]=false}
+  });
+  server.requestTimeout=12000;
+  server.headersTimeout=8000;
+  server.listen(18766,'127.0.0.1')
+}
+async function main(){
+  for(const dir of [folder,data]){
+    const sd=fs.lstatSync(dir);requireOK(sd.isDirectory()&&sd.uid===process.getuid()&&!(sd.mode&0o077))
+  }
+  if(process.argv[2]==='serve')serve();
+  else if(process.argv[2]==='metadata'){
+    const info=await json(api+'/models/'+model,{headers:{Authorization:'Bearer '+read('openai.secret')}});
+    requireOK(info.id===model);
+    const doc=await json(auth+'/.well-known/openid-configuration');
+    requireOK(doc.issuer===auth&&doc.jwks_uri===auth+'/.well-known/jwks.json');
+    console.log('Terra metadata and OAuth issuer verified')
+  }else if(process.argv[2]==='check'){
+    const one={model,messages:[{role:'system',content:''},{role:'user',content:''}],stream:false,max_tokens:1536,response_format:{type:'json_object'}};
+    requireOK(convert(one).store===false&&convert(one).stream&&!convert(one).text&&convert(one).input[0].content[0].text.includes('JSON'));
+    for(const mod of [{model:'other'},{max_tokens:9000},{stream:true},{messages:[]}]){
+      let rejected=false;try{convert({...one,...mod})}catch{rejected=true}requireOK(rejected)
+    }
+    requireOK(!scopeOK({scope:'openid profile email'}));
+    const event={type:'response.completed',response:{status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'{}'}]}],usage:{input_tokens:1,output_tokens:2,total_tokens:3}}};
+    const wire=Buffer.from('data: '+JSON.stringify(event)+'\n\n');
+    const parsed=await parseStream([wire.slice(0,16),wire.slice(16)]);
+    requireOK(parsed.usage.total_tokens===3&&parsed.choices[0].message.content==='{}');
+    const cases=[
+      JSON.stringify(event.response),
+      'data: '+JSON.stringify({type:'response.output_text.delta',delta:'{}'})+'\n\ndata: '+JSON.stringify({type:'response.completed',response:{status:'completed',usage:{input_tokens:1,output_tokens:2}}})+'\n\n',
+      'data: '+JSON.stringify({type:'response.completed',response:{output:[{type:'message',role:'assistant',content:[{type:'output_text',text:'{}'}]}]}}),
+      'event: response.completed\r\ndata: '+JSON.stringify(event.response)+'\r\n\r\n',
+      'data: '+JSON.stringify({type:'response.output_text.done',text:'{}'})+'\n\ndata: '+JSON.stringify({type:'response.completed',response:{status:'completed'}})+'\n\n'
+    ];
+    let count=0;
+    for(const entry of cases){
+      const bytes=Buffer.from(entry);
+      try{const x=await parseStream([bytes.slice(0,3),bytes.slice(3)]);if(x.choices[0].message.content==='{}')count++}catch{}
+    }
+    console.log('complete envelope variants',count,'/',cases.length);
+    requireOK(count===cases.length);
+    for(const invalid of ['data: {"type":"response.failed"}\n\n','data: {"type":"response.output_text.delta","delta":"{}"}\n\n','data: {"type":"response.completed","response":{"status":"incomplete","output_text":"{}"}}\n\n','data: [DONE]\n\n']){
+      let rejected=false;
+      try{await parseStream([Buffer.from(invalid)])}catch{rejected=true}
+      requireOK(rejected)
+    }
+    for(const [code,stage,partial,allowed] of [['server_error','failed',false,true],['subscription_sharing_usage_limit_exceeded','failed',false,true],['subscription_sharing_usage_unavailable','failed',false,true],['subscription_sharing_usage_limit_exceeded','failed',true,false],['subscription_sharing_unsupported_capability','failed',false,false],['chatpass_v2_scope_not_authorized','failed',false,false],['subscription_sharing_invalid_user','failed',false,false],['rate_limit_exceeded','failed',false,true],['content_policy_violation','failed',false,false],['invalid_prompt','failed',false,false],['unknown','failed',false,false],['server_error','incomplete',false,false],['server_error','failed',true,false]]){
+      const diag={},head=partial?'data: {"type":"response.output_item.added"}\n\n':'';
+      const event={type:'response.'+stage,response:{error:{code}}};
+      try{await parseStream([Buffer.from(head+'data: '+JSON.stringify(event)+'\n\n')],diag)}catch{}
+      requireOK(diag.reason==='provider_error'&&allowBackup(diag)===allowed)
+    }
+    for(const example of [{status:'incomplete'},{status:'completed'},{output_text:'text'},{response:{output_text:'text'}},{response:{status:'incomplete'}}]){
+      const diag={};
+      try{await parseStream([Buffer.from(JSON.stringify({...example,error:{code:'server_error'}}))],diag)}catch{}
+      requireOK(diag.reason==='provider_error'&&!allowBackup(diag))
+    }
+    console.log('offline parsing, backup classification and limits OK')
+  }else process.exit(1)
+}
+main().catch(()=>{console.error('本地模型服务检查未完成。未记录请求内容。');process.exitCode=1})
