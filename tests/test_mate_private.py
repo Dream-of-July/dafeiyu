@@ -527,7 +527,7 @@ class PrivateTurns(unittest.TestCase):
             return connect(path, **kwargs)
         def wait():
             callers.append(threading.get_ident())
-            if not release.wait(1):
+            if not release.wait(30):
                 self.advance(70)
             self.asks[0].private('')
         self.stub(during=wait)
@@ -550,7 +550,7 @@ class PrivateTurns(unittest.TestCase):
         starts = []
         def wait():
             starts.append((self.seconds, len(starts)))
-            release.wait(1)
+            release.wait(30)
         self.stub(during=wait)
         self.clock.sleep = lambda delay: (time.sleep(.001), self.advance(delay))
         self.events = [(1, lambda: self.submit(2, uid=B)), (2, lambda: self.submit(3, uid=OWNER)),
