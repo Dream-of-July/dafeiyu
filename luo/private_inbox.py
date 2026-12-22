@@ -126,6 +126,7 @@ def _image(data):
 
 class Inbox:
     def __init__(self, studio, contacts, pool_factory):
+        from .chats import PrivateChoices
         self.studio, self.pool = studio, pool_factory
         self.bot = bridge._account(studio.bot)
         self.contacts = {bridge._account(uid):dict(info) for uid, info in contacts.items()
@@ -134,6 +135,7 @@ class Inbox:
         self._epoch = dict.fromkeys(self.contacts,0)
         self._admission = 0
         self._lock, self._sql = threading.RLock(), threading.RLock()
+        self.choices = PrivateChoices(self)
         self._q = queue.Queue(32)
         self._pending = set()
         self._visual = {}
@@ -181,7 +183,8 @@ class Inbox:
             self._refusals={row[0] for row in self.db.execute('SELECT peer FROM inbox_refusals')}
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             for uid,name in self.db.execute('SELECT uid,name FROM inbox_people'):
-                if uid!=self.bot and self._key(uid) not in self._legacy and bridge._account(uid)==uid:
+                if (uid!=self.bot and bridge._account(uid)==uid and
+                        (self._key(uid) not in self._legacy or self.choices.allowed(uid,explicit=True))):
                     self._add(uid,name)
             self.db.execute('DELETE FROM inbox_tools WHERE ts<?',(_now()-14*86400,))
             self.db.execute('CREATE INDEX IF NOT EXISTS inbox_time ON inbox(uid,ts DESC)')
@@ -202,7 +205,7 @@ class Inbox:
         if uid in self.contacts:return
         label=_label(name,'私聊用户')
         if uid!=str(self.studio.july) and names.resembles_owner(label):label='私聊用户'
-        self._epoch[uid]=0
+        self._epoch.setdefault(uid,0)
         # Other workers may be enumerating a prior snapshot.
         self.contacts={**self.contacts,uid:dict(name=label)}
         self.ids={**self.ids,secrets.token_hex(16):uid}
@@ -216,9 +219,12 @@ class Inbox:
         except (OSError,AttributeError):
             return False
 
+    def legacy_refused(self,uid):
+        return self._key(uid) in self._legacy and not self.studio.directory.relations.allowed(uid)
+
     def contact_allowed(self,uid):
         if uid not in self.contacts or uid==self.bot or not self.binding_current():return False
-        return self._key(uid) not in self._legacy or self.studio.directory.relations.allowed(uid)
+        return self.choices.allowed(uid,explicit=self.legacy_refused(uid))
 
     def claim_reply(self,uid,text,guard):
         """Consume once. Return True for plain text or this turn's verified mid."""
@@ -346,10 +352,11 @@ class Inbox:
             elif uid not in self.contacts or self._key(uid) not in self._legacy:
                 return False
             with self._lock:
-                if not self._accepting or ts<self._since:
+                if not self._accepting or ts<self._since or not self.choices.allowed(uid):
                     return False
                 epoch=self._epoch.get(uid,0)
                 admission=self._admission
+                others_epoch=self.choices.others_epoch
             body = packet.get('message',packet.get('raw_message'))
             if len(bridge._encode(body))>bridge.LIMIT:
                 return False
@@ -370,12 +377,15 @@ class Inbox:
             display_only=not images and not spoken and not other and not (member and not text)
             boundary=_boundary(spoken)
             with self._lock:
-                if (self._admission!=admission or not self._accepting or self._halt() or ts<self._since
+                if (self._admission!=admission or self._epoch.get(uid,0)!=epoch
+                        or not self._accepting or not self.choices.allowed(uid,explicit=self.choices.others_epoch!=others_epoch)
+                        or self._halt() or ts<self._since
                         or self._closed or transport is not self.studio.transport
                         or not transport.connected or transport.generation!=generation):
                     return False
                 if uid not in self.contacts:
-                    if (not live or self._key(uid) in self._legacy or not self.binding_current()
+                    if (not live or not self.binding_current()
+                            or self._key(uid) in self._legacy and not self.choices.allowed(uid,explicit=True)
                             or self._q.full() or transport._current is not connection):
                         return False
                     self._add(uid,packet['sender'].get('nickname'))
@@ -543,13 +553,18 @@ class Inbox:
         if mid==receipt:return None
         return dict(side='human',text=text[:400]) if j.quoted==mid else dict(side='self',text=answer[:400])
 
+    def _can_store(self,j):
+        # A choice can be revoked while the worker is waiting for SQLite.
+        return (self.choices.allowed(j.uid) and self._epoch[j.uid]==j.epoch
+                and not self._recalled(j.uid,j.mid))
+
     def _admit(self,j):
         if not self._allowed(j):
             return
         peer=self._key(j.uid)
         if peer in self._refusals and j.boundary!='resume':return
-        with self._sql,self.db:
-            if self._recalled(j.uid,j.mid):return
+        with self._sql,self._lock,self.db:
+            if not self._can_store(j):return
             saved = j.text + '[图片]'*len(j.images)
             if not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                  VALUES(?,?,?,?,'thinking')""",(j.uid,j.mid,j.ts,saved)).rowcount:
@@ -557,7 +572,7 @@ class Inbox:
             self.db.execute('DELETE FROM inbox WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
-            if peer not in self._legacy:
+            if peer not in self._legacy or (j.uid!=str(self.studio.july) and self.choices.allowed(j.uid,explicit=True)):
                 self.db.execute('INSERT OR REPLACE INTO inbox_people VALUES(?,?,?)',
                                 (j.uid,self.contacts[j.uid]['name'],j.ts))
             if j.boundary=='stop':
@@ -570,7 +585,7 @@ class Inbox:
                        AND status IN ('sent','silent') AND ts>=? ORDER BY rowid DESC LIMIT 6""",
                        (j.uid,j.mid,j.ts-86400)).fetchall()
         timeline=getattr(self.studio,'timeline',None)
-        if timeline is not None and j.packet is not None:
+        if timeline is not None and j.packet is not None and self._can_store(j):
             try:timeline.capture(j.packet,uid=j.uid)
             except Exception:pass
             finally:j.packet=None
@@ -845,7 +860,8 @@ class Inbox:
         enabled=bool(self._accepting and self._thread.is_alive() and not self._halt() and
                      (ready() if ready else any(self.studio.private_allowed(uid) for uid in self.contacts)))
         return dict(accepting=self._accepting,enabled=enabled,limit=self.studio.settings.get('privatePerPersonDaily',_LIMIT),
-                    limitEnabled=controls.private_limit_enabled(self.studio.settings),contacts=people)
+                    limitEnabled=controls.private_limit_enabled(self.studio.settings),contacts=people,
+                    choices=self.choices.summary())
 
     def detail(self, id):
         if not isinstance(id,str) or id not in self.ids:

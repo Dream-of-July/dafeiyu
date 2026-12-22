@@ -1,5 +1,5 @@
 // Requests to the local service. Errors carry words the owner can act on, never a code.
-const SLOW = {'model-options': 12000, 'browse-refresh': 45000, browse: 12000, reconnect: 20000, authorize: 20000,
+const SLOW = {'model-options': 12000, 'browse-refresh': 45000, browse: 12000, 'chat-choices': 20000, 'chat-groups': 20000, 'chat-friend': 20000, reconnect: 20000, authorize: 20000,
   'profile-test': 26000, 'profile-models': 26000, 'lookup-check': 26000, 'forge-qq': 3500, 'phone-pair': 25000};
 const CODES = {budget: '今天的额度用完了。', timeout: '模型没有及时回应，请再试一次。', transport: '没连上模型服务。', not_configured: '还没有接好模型。'};
 

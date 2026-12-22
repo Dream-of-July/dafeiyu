@@ -1,7 +1,7 @@
 // Addresses. Every page is one click away in the sidebar; old addresses keep working.
 export const HER = [['persona', '性格'], ['voice', '说话'], ['rhythm', '作息'], ['memory', '记忆'], ['emoji', '表情'], ['interests', '兴趣']];
-export const SETTINGS = [['usage', '用量'], ['model', '模型'], ['groups', '群管理'], ['phone', '手机'], ['system', '维护']];
-export const ICONS = {persona: 'face', voice: 'voice', rhythm: 'clock', memory: 'book', emoji: 'picture', interests: 'star', usage: 'gauge', model: 'chip', groups: 'shield', phone: 'phone', system: 'gear'};
+export const SETTINGS = [['usage', '用量'], ['model', '模型'], ['chats', '和谁聊'], ['groups', '群管理'], ['phone', '手机'], ['system', '维护']];
+export const ICONS = {chats: 'people', persona: 'face', voice: 'voice', rhythm: 'clock', memory: 'book', emoji: 'picture', interests: 'star', usage: 'gauge', model: 'chip', groups: 'shield', phone: 'phone', system: 'gear'};
 const SKILLS = ['active', 'known', 'grants', 'history'];
 
 const OLD = {
@@ -22,7 +22,7 @@ export function resolve(hash) {
   const ok = {
     home: !part, chat: /^\d{0,20}$/.test(part) && !/[^\w.:-]/.test(rest), private: !/[^\w.:-]/.test(part) && !rest,
     her: !part || HER.some(([id]) => id === part), skills: !part || SKILLS.includes(part) && !rest,
-    settings: !part || SETTINGS.some(([id]) => id === part) && !rest,
+    settings: !part || SETTINGS.some(([id]) => id === part) && (!rest || part === 'chats' && rest === 'friends'),
   };
   return Object.hasOwn(ok, page) && ok[page] ? {page, part, rest, hash: text} : {page: 'home', part: '', rest: '', hash: 'home'};
 }

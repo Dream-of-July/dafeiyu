@@ -26,6 +26,7 @@ const FACTS = {
   },
   emoji: S => S.controls.stickers === 'off' ? '现在不发表情' : `收着 ${S.stickers || 0} 张`,
   interests: S => S.settings.share ? '刷到有意思的会分享到群里' : '只自己看，不往群里分享',
+  chats: S => S.rooms.length ? `${S.rooms.length} 个群` : '还没有选群',
   usage: S => {
     const u = S.usage || {}, share = Math.max(u.daily_calls ? u.calls / u.daily_calls : 0, u.daily_tokens ? u.charged_tokens / u.daily_tokens : 0);
     return u.daily_calls === 0 || u.daily_tokens === 0 ? '每日额度是 0，她不会说话' : `今天用了 ${Math.min(100, Math.round(share * 100))}%`;

@@ -130,9 +130,17 @@ function run() {
 """
 
 
-class CoreImage(unittest.TestCase):
-    def test_decodes_generated_modules(self):
-        text = 'http://192.168.10.6:12345/pair#' + 'fixture_' * 5
+class Code(unittest.TestCase):
+    def test_drawn_without_any_other_program(self):
+        with patch.object(subprocess, 'run', side_effect=AssertionError):
+            self.assertEqual([len(phones.qr('x'*n)) for n in (0, 14, 15, 26, 42, 62, 84, 106, 107)], [21, 21, 25, 25, 29, 33, 37, 41, 0])
+
+    def test_macos_reads_every_size(self):
+        for n in (14, 26, 42, 62, 84, 106):
+            with self.subTest(length=n):
+                self.read_back(('http://192.168.10.6:12345/pair#' + 'fixture_' * 12)[:n])
+
+    def read_back(self, text):
         matrix = phones.qr(text)
         n = len(matrix)
         self.assertGreaterEqual(n, 21)
@@ -142,7 +150,7 @@ class CoreImage(unittest.TestCase):
         white = '0' * (n+8)
         rows = [white]*4 + ['0000'+row+'0000' for row in matrix] + [white]*4
         pixels = b''.join(b''.join((b'\0' if bit == '1' else b'\xff')*8 for bit in row)*8 for row in rows)
-        decoded = phones._run('/usr/bin/osascript', '-l', 'JavaScript', '-e', _DECODE, data=pixels)
+        decoded = phones._run('/usr/bin/osascript', '-l', 'JavaScript', '-e', _DECODE, data=pixels, seconds=20)
         self.assertEqual(decoded.strip(), text)
 
 LAN = ('127.0.0.1', 8, 'a'*32)
@@ -226,17 +234,12 @@ class Network(unittest.TestCase):
         for exc in (OSError(), subprocess.TimeoutExpired('fixture', 3)):
             with patch.object(subprocess, 'run', side_effect=exc):
                 self.assertIsNone(phones.network())
-                self.assertEqual(phones.qr('fixture'), [])
         with patch.object(phones, '_run', return_value='  No such key\n') as run:
             self.assertIsNone(phones.network())
             self.assertEqual(run.call_count, 1)
         with patch.object(phones, '_run', return_value='  subKey [0] = State:/Network/Service/A/IPv4\n') as run:
             self.assertIsNone(phones.network(cancelled=Mock(side_effect=[False, True])))
             self.assertEqual(run.call_count, 1)
-        with patch.object(subprocess, 'run', return_value=NS(stdout=b'not an image')) as run:
-            self.assertEqual(phones.qr('fixture'), [])
-            self.assertEqual(run.call_args.kwargs['input'], b'fixture')
-            self.assertTrue(all('fixture' not in x for x in run.call_args.args[0]))
 
 
 class Forbidden:

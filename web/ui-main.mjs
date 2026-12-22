@@ -47,7 +47,7 @@ function tabs(app) {
 export async function start() {
   const preview = Boolean(window.localView);
   // Words that are not saved yet: an open sheet, a wish for her, a field someone is typing in.
-  const held = () => Boolean(app.wish.trim() || document.querySelector('dialog[open]') || [...document.querySelectorAll('#app input')].some(unsaved));
+  const held = () => Boolean(app.wish.trim() || page?.unsaved?.(app) || document.querySelector('dialog[open]') || [...document.querySelectorAll('#app input')].some(unsaved));
   const phone = preview ? window.localView.viewer === 'phone' : $('meta[name=viewer]').content === 'phone';
   const api = preview ? (await import('/ui-preview.mjs')).createApi(window.localView) : transport($('meta[name=token]').content, {held, phone});
   const app = createApp({api, phone}), pages = new Map(), sheet = sheets(app, $('#sheet'), $('#ask'));

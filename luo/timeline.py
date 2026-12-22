@@ -153,13 +153,17 @@ class Timeline:
         if t=='notify':t=p.get('sub_type')
         who=peer(p.get('user_id') or p.get('sender_id'));other=peer(p.get('target_id'))
         group=peer(p.get('group_id'))
+        shown=True
         if group:
             if group not in self.app.rooms or not self.app.live_allowed(group) or t=='friend_recall':return
             scope=channel(group,None)
         else:
             if t not in ('friend_recall','poke','friend_add') or p.get('group_id') not in (None,'',0,'0'):return
             uid=other if who==self.app.bot else who
-            if not uid or uid==self.app.bot or not self.app.private_allowed(uid):return
+            if not uid or uid==self.app.bot:return
+            shown=self.app.private_allowed(uid)
+            # What somebody takes back goes, also after the owner switched them off.
+            if not shown and (t!='friend_recall' or uid not in getattr(self.app.inbox,'contacts',())):return
             if t=='poke' and self.app.bot not in (other,who):return
             scope=channel(None,uid)
         mid=identity(p.get('message_id'))
@@ -177,7 +181,7 @@ class Timeline:
         elif t in SYSTEM:row=dict(kind='other',actor=key(scope,who),detail=SYSTEM[t])
         else:return
         try:
-            self.put(scope,key(t,mid,who,other,ts),[row],ts,True)
+            if shown:self.put(scope,key(t,mid,who,other,ts),[row],ts,True)
         finally:
             # Never wait for SQLite while holding the timeline lock.
             if t=='group_recall':

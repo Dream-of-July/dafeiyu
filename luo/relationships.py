@@ -16,7 +16,7 @@ class Relationships:
         self.guard=None
         try:
             doc=emoji_library._load(self.path)
-            if doc['bot']!=bot or doc['owner']!=owner or set(doc['rooms'])!=self.rooms or doc['private_daily']!=60:
+            if doc['bot']!=bot or doc['owner']!=owner or doc['private_daily']!=60:
                 return
             roster={uid:name for uid,name in doc['contacts'].items() if
                 uid!=bot and re.fullmatch('[1-9][0-9]{0,19}',uid) and isinstance(name,str) and name.strip()}

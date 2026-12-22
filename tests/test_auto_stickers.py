@@ -30,8 +30,13 @@ class Auto(unittest.TestCase):
         self.assertFalse(self.gallery.resolve(key,'30'))
         self.assertFalse(self.fx.observe('30',data=fixture.png(1),reviewer=fixture.good))
         self.assertTrue(self.fx.observe('30',data=fixture.png(2),reviewer=fixture.good))
-        with self.assertRaises(ValueError):
-            lib.Library(self.fx.home,self.fx.bot,['10']).enable_auto_collection()
+        subset=lib.Library(self.fx.home,self.fx.bot,['10'])
+        subset.enable_auto_collection()
+        self.assertEqual(subset.enabled,{'10'})
+        self.assertFalse(subset.resolve(key,'20'))
+        self.fx.reload()
+        self.assertEqual(self.fx.gallery.enabled,set(self.fx.rooms))
+        self.assertTrue(self.fx.gallery.resolve(key,'20'))
 
     def test_legacy_scope_and_single_model_call(self):
         key,=self.fx.observe()

@@ -56,6 +56,7 @@ export function createApi(data) {
     ...settingsRoutes(data, w, state),
     ...toolRoutes(data, w, state),
     ...phoneRoutes(data),
+    ...chatRoutes(data, reply),
   };
   return async (route, body = {}) => {
     (window.sent ||= []).push([route, structuredClone(body)]);
@@ -66,6 +67,22 @@ export function createApi(data) {
     const out = structuredClone(make(body));
     if (route === 'state') await wait(0);
     return out;
+  };
+}
+
+/** 和谁聊. Eleven groups and fourteen friends, all made up. A new choice of groups is there at once. */
+function chatRoutes(data, reply) {
+  const extra = '周末桌游局 夜跑小分队 猫片交流 胶片摄影 旧书交换 拼图互助会 阳台种菜 城市散步'.split(' ');
+  const groups = [...data.rooms.map((r, i) => ({id: r.room, name: r.alias, members: 42 + i * 37, on: true, gone: false, avatar: r.avatar})),
+    ...extra.map((name, i) => ({id: String(90100 + i), name, members: 12 + i * 61, on: false, gone: false, avatar: ''}))];
+  if (data.rooms.length > 2) groups[2].gone = true;
+  const names = '小满 蓝莓大王 半糖 山风 阿树 纸飞机 薄荷 海盐 星期八 豆包 晚风 栗子 云朵 青提'.split(' ');
+  const friends = names.map((name, i) => ({id: 'f' + i, name, nick: i % 3 === 1 ? '昵称' + i : '', tail: String(1000 + i * 617), on: i !== 5, owner: i === 0, avatar: ''}));
+  const p = {others: true, partial: false, ...data.chatAccess};
+  return {
+    'chat-choices': ({kind}) => { if (data.connected === false) throw Error('QQ 没连上，读不到名单'); return kind === 'groups' ? {groups, max: 128} : {friends, others: p.others, partial: p.partial, accepting: reply.inbox?.accepting !== false}; },
+    'chat-groups': ({chosen}) => { const was = groups.filter(g => g.on).map(g => g.id); groups.forEach(g => { g.on = chosen.includes(g.id); }); return {restarting: was.join() !== groups.filter(g => g.on).map(g => g.id).join()}; },
+    'chat-friend': ({id, on, others}) => { if (others !== undefined) p.others = others; else friends.find(f => f.id === id).on = on; return {friends, others: p.others, partial: false, accepting: reply.inbox?.accepting !== false}; },
   };
 }
 

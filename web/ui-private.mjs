@@ -1,7 +1,7 @@
 // Private chats: who has written to her on the left, one conversation on the right. A record is read only after it is opened.
 import {html, attr, clock, when} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {button, choose, empty, glass, group, picture, row, said, search, sideBar, tech, toggle, waiting} from './ui-kit.mjs';
+import {button, choose, empty, glass, group, link, picture, row, said, search, sideBar, tech, toggle, waiting} from './ui-kit.mjs';
 import {content, ending, local, marking, thread, typing} from './ui-bubbles.mjs';
 import {basis, prepare} from './ui-private-why.mjs';
 
@@ -78,6 +78,7 @@ function settingsSide(app, box) {
   const S = app.S, stuck = hindered(app, box), on = box.accepting === true, now = S.settings.privatePerPersonDaily, limits = [...LIMITS, ...(LIMITS.includes(now) ? [] : [now])].sort((a, b) => a - b);
   return html`${sideBar('私聊设置')}
     ${typeof box.accepting === 'boolean' ? group('', html`<label class="row"><span class="main">回私聊<small>${on ? '有人来找她才会回，她不会自己去找人。' : '谁来找她都不回，重新打开后也不会补回。'}</small></span>${said(app, 'dm-switch')}<input class="switch" type="checkbox" role="switch" data-change="switch" aria-label="回私聊"${attr('checked', on)}${attr('disabled', app.note('dm-switch').busy)}></label>
+      ${link('settings/chats/friends', '选谁能找她', !box.choices ? '' : !box.choices.others ? '只回选中的人' : box.choices.off ? `关了 ${box.choices.off} 人` : '都可以')}
       ${stuck ? row(html`<span class="warn">开着，但现在不会回</span>`, S.paused ? html`${said(app, 'pause')}${button('恢复发言', 'pause')}` : '', {sub: stuck, key: 'stuck'}) : ''}`) : group('', html`<div class="pad">私聊还没有接上。<span class="sub">接入 QQ 后，才能在这里打开或关掉。</span></div>`)}
     ${typeof S.settings.privateDailyLimit !== 'boolean' ? '' : group('每个人每天', html`${toggle(app, 'settings.privateDailyLimit', '限制回多少次')}
       ${S.settings.privateDailyLimit ? choose(app, 'settings.privatePerPersonDaily', '最多', limits.map(n => [n, n + ' 次']), {kind: 'number'}) : ''}`,

@@ -1,0 +1,430 @@
+"""Disposable Studio homes, synthetic identities and in-memory OneBot frames only."""
+from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
+from io import BytesIO
+import json
+import os
+import time
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+from luo import emoji_library, liveconfig, moderation, onebot, phones, qq_faces, selfupdate, studio
+from test_private_media import frame
+
+BOT, OWNER, PEER, EXTRA = ('99000000000000000' + str(i) for i in range(4))
+OLD, KEPT, NEW = '81001', '81002', '81003'
+
+
+def save(path, data):
+    emoji_library._write(path, json.dumps(data).encode())
+
+
+class Home(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(studio.owner_info.configure, studio.owner_info.name, studio.owner_info.pronoun)
+        for attr in ('_path', '_cache'):
+            self.enterContext(patch.object(qq_faces, attr, getattr(qq_faces, attr)))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.choices = self.home / 'private-choices.json'
+        self.live = self.home / 'live.json'
+        self.binding = dict(enabled=True, send=True, old_sender_stopped=True, bot=BOT, owner=OWNER,
+                            rooms=[OLD, KEPT], aliases={OLD:'旧群', KEPT:'保留别名'},
+                            url='ws://127.0.0.1:1234', provider=dict(lane='local', consent=True,
+                            base='http://127.0.0.1:1234/v1', model='fixture'))
+        save(self.live, self.binding)
+        directory = self.home / 'directory'
+        directory.mkdir(mode=0o700)
+        self.roster = directory / 'relationships.json'
+        self.policy = self.home / 'moderation-policy.json'
+        bound = dict(version=1, bot=BOT, owner=OWNER, rooms=[OLD, KEPT])
+        save(self.roster, dict(bound, private_daily=60, contacts={OWNER:'本人', PEER:'联系人'}))
+        save(self.policy, dict(bound, enabled=True, protected=[PEER], limits=moderation._CAP))
+        self.catalog = self.home / 'emoji-library' / 'catalog.json'
+        self.catalog.parent.mkdir(mode=0o700)
+        save(self.catalog, dict(version=1, bot=BOT, rooms=[OLD, KEPT], collect=[OLD, KEPT],
+                                autoRooms=[OLD, KEPT], protected=[], blocked=[], entries={}))
+        self.app = None
+        self.addCleanup(self.close)
+        self.open()
+
+    def close(self):
+        if self.app:
+            self.app.shutdown()
+            self.app = None
+
+    def open(self):
+        # Build the real stores and gates. Only the private queue runs, with a fake model and socket.
+        start = threading.Thread.start
+        def local(thread):
+            if thread.name == 'friend-inbox':
+                start(thread)
+        with patch.object(studio.Studio, '_open_dev'), patch.object(threading.Thread, 'start', local):
+            self.app = app = studio.Studio(self.home)
+        app.threads.clear()  # no background workers were started
+        self.assertTrue(app.plan)
+        app.updates = Mock()
+        app.updates.on_probation.return_value = None
+        app.updates.restart_now = app.updates.restart
+        app.controls.update(mate=False, lookup='off')
+        self.model = Mock(return_value=dict(move='pass'))
+        app.inbox.pool = lambda: NS(generate=self.model)
+        self.socket = Mock()
+        self.wire = app.transport._current = onebot._Wire(self.socket, app.halt)
+        self.wire.deadline = 0
+        app.transport.generation = 1
+        self.qq = app.transport._admin_call = Mock(return_value=[])
+        return app
+
+    def post(self, route, **payload):
+        request = studio.Handler.__new__(studio.Handler)
+        request.server = NS(studio=self.app, server_port=18765)
+        request.path = '/api/' + route
+        request.headers = Message()
+        request.headers['Host'] = request._host()
+        request.headers['Origin'] = 'http://' + request._host()
+        request.headers['X-ALuo'] = self.app.csrf
+        request.headers['Content-Type'] = 'application/json'
+        data = studio.raw(payload)
+        request.headers['Content-Length'] = str(len(data))
+        request.rfile = BytesIO(data)
+        request.send = Mock()
+        request.handle_route(True)
+        return request.send.call_args.args[0]
+
+    def error(self, code, route, payload, reason=None):
+        with self.assertRaises(studio.Problem) as exc:
+            self.post(route, **payload)
+        self.assertEqual(exc.exception.code, code)
+        if reason:
+            self.assertEqual(exc.exception.reason, reason)
+
+    def incoming(self, uid=PEER, mid='1', body='示例', wait=True):
+        event = dict(post_type='message', message_type='private', sub_type='friend', time=int(time.time()),
+                     self_id=BOT, user_id=uid, sender=dict(user_id=uid, nickname='临时联系人'),
+                     message_id=mid, message=body)
+        self.wire.direct_event = event
+        accepted = self.app.transport._incoming_friend(self.wire, event)
+        if wait:
+            self.app.inbox._q.join()
+        return accepted
+
+    def read_friends(self):
+        return self.post('chat-choices', kind='friends')
+
+    def identify(self, uid):
+        return next(x for x in self.read_friends()['friends'] if x['tail'] == uid[-4:])['id']
+
+
+class Bindings(Home):
+    def change(self):
+        self.close()
+        save(self.live, dict(self.binding, rooms=[KEPT, NEW], aliases={KEPT:'保留别名'}))
+        return self.open()
+
+    def test_contacts_survive(self):
+        self.assertTrue(self.app.private_allowed(PEER))
+        app = self.change()
+        self.assertTrue(app.inbox.binding_current())
+        self.assertTrue(app.private_allowed(PEER))
+
+    def test_moderation_survives(self):
+        self.assertTrue(self.app.moderator._intact())
+        app = self.change()
+        self.assertTrue(app.moderator._intact())
+        self.assertTrue(app.moderator._base(NEW))
+        self.assertFalse(app.moderator._base(OLD))
+        self.assertIn(PEER, app.moderator._protected)
+
+    def test_collection_survives(self):
+        self.assertEqual(self.app.album.enabled, {OLD, KEPT})
+        app = self.change()
+        self.assertEqual(app.album.enabled, {KEPT, NEW})
+        self.assertEqual(app.album.collect, {KEPT, NEW})
+        app.album.enable_auto_collection()
+        for key in ('rooms', 'autoRooms', 'collect'):
+            self.assertCountEqual(json.loads(self.catalog.read_text())[key], [OLD, KEPT, NEW])
+        self.close()
+        save(self.live, self.binding)
+        self.assertEqual(self.open().album.enabled, {OLD, KEPT})
+
+    def test_account_and_policy_guards_still_bind(self):
+        for key in ('owner', 'bot'):
+            for path in (self.roster, self.policy):
+                data = json.loads(path.read_text())
+                data[key] = EXTRA
+                save(path, data)
+            app = self.change()
+            self.assertFalse(app.inbox.binding_current())
+            self.assertFalse(app.moderator._intact())
+            for path in (self.roster, self.policy):
+                data = json.loads(path.read_text())
+                data[key] = self.binding[key]
+                save(path, data)
+        app = self.change()
+        save(self.policy, json.loads(self.policy.read_text()))
+        save(self.roster, json.loads(self.roster.read_text()))
+        self.assertFalse(app.moderator._intact())
+        self.assertFalse(app.inbox.binding_current())
+
+    def test_partial_and_empty_album_do_not_opt_in(self):
+        initial = json.loads(self.catalog.read_text())
+        for previous in ([OLD, KEPT], []):
+            opt = previous[:1]
+            save(self.catalog, dict(initial, rooms=previous, collect=opt, autoRooms=opt))
+            album = self.change().album
+            self.assertNotIn(NEW, album.collect)
+            self.assertNotIn(NEW, album.enabled)
+            saved = json.loads(self.catalog.read_text())
+            self.assertIn(NEW, saved['rooms'])
+            self.assertEqual(saved['autoRooms'], opt)
+            self.assertEqual(saved['collect'], opt)
+
+
+class Transport(unittest.TestCase):
+    def setUp(self):
+        self.bot = onebot.OneBot('ws://127.0.0.1:1234', '', BOT, [OLD], Mock(), threading.Event(), Mock())
+        self.socket = Mock()
+        self.wire = self.bot._current = onebot._Wire(self.socket, self.bot.halt)
+        self.wire.deadline = 0
+
+    def test_exact_frames_and_scope(self):
+        sent = []
+        def send(data):
+            packet = frame(data)
+            sent.append((packet['action'], packet['params']))
+            req = self.wire.admin
+            req.result = ([],)
+            req.ready.set()
+        self.socket.sendall.side_effect = send
+        for kind in ('groups', 'friends'):
+            self.assertEqual(self.bot.directory(kind, lambda: True), [])
+        for kind in ('get_group_list', 'get_friend_list', 'send_private_msg', '', None, [], {}):
+            self.assertRaises(ValueError, self.bot.directory, kind, lambda: True)
+        self.assertRaises(ValueError, self.bot.directory, 'groups', lambda: False)
+        self.assertRaises(ValueError, self.bot._admin_call, 'get_group_list', NEW, {}, lambda: True)
+        self.assertEqual(sent, [('get_group_list', {}), ('get_friend_list', {})])
+
+    def test_sanitized_bounded_lists(self):
+        self.bot._admin_call = Mock()
+        answer = self.bot._admin_call
+        for kind in ('groups', 'friends'):
+            for invalid in (None, {}, 'error'):
+                answer.return_value = invalid
+                self.assertRaises(ValueError, self.bot.directory, kind, lambda: True)
+        hostile = ' \x00\x85\u061c\u200e甲\u202e\u2069乙\n '
+        answer.return_value = [None, {}, dict(group_id=True), dict(group_id='01'), dict(group_id=1, group_name=[]),
+                               dict(group_id=1, member_count=-2), dict(group_id=1, member_count=True),
+                               dict(group_id=int(OLD), group_name=hostile, member_count=6, extra='ignore')]
+        self.assertEqual(self.bot.directory('groups', lambda: True), [dict(id=OLD, name='甲乙', members=6)])
+        answer.return_value = [0, {}, dict(user_id=None), dict(user_id=1, remark={}), dict(user_id=PEER, nickname=hostile,
+                               remark='长'*100, phone=EXTRA)]
+        self.assertEqual(self.bot.directory('friends', lambda: True),
+                         [dict(id=PEER, nickname='甲乙', remark='长'*48)])
+        answer.return_value = [dict(group_id=1, group_name=None, member_count=None, user_id=1, nickname='甲', remark=None)]
+        self.assertEqual(self.bot.directory('groups', lambda: True), [dict(id='1', name='', members=0)])
+        self.assertEqual(self.bot.directory('friends', lambda: True), [dict(id='1', nickname='甲', remark='')])
+        answer.return_value = [dict(group_id=i, user_id=i) for i in range(1, 5002)]
+        for kind in ('groups', 'friends'):
+            rows = self.bot.directory(kind, lambda: True)
+            self.assertEqual(len(rows), 5000)
+            self.assertEqual(rows[-1]['id'], '5000')
+
+
+class Groups(Home):
+    def read(self):
+        self.qq.return_value = [dict(group_id=int(OLD), group_name='B', member_count=3),
+                                dict(group_id=NEW, group_name='A'), dict(group_id='81004', group_name='\n')]
+        return self.post('chat-choices', kind='groups')
+
+    def test_read_save_reopen_and_preserve_references(self):
+        self.close()
+        self.binding.update(access=dict(file='snowluma.secret'), owner_pronoun='TA', owner_name='示例')
+        self.binding['provider']['key'] = dict(file='model.secret')
+        # Empty placeholders for file stamps. The secret resolver is never invoked.
+        for name in ('model.secret', 'snowluma.secret'):
+            (self.home/name).touch(mode=0o600)
+        save(self.live, self.binding)
+        with patch.object(liveconfig.private, '_secret', return_value=''):
+            app = self.open()
+        data = self.read()
+        self.assertEqual(data['max'], 128)
+        self.assertEqual([r['id'] for r in data['groups'][:2]], [OLD, KEPT])
+        self.assertEqual(data['groups'][0], dict(id=OLD, name='B', members=3, on=True, gone=False, avatar=''))
+        self.assertEqual(data['groups'][1], dict(id=KEPT, name='保留别名', members=0, on=True, gone=True, avatar=''))
+        self.assertFalse(any(x['on'] or x['gone'] for x in data['groups'][2:]))
+        epoch = app.inbox._epoch[PEER], app.live._epoch[OLD], app.moderator._epoch[OLD]
+        def restart():
+            self.assertFalse(app.private_allowed(PEER))
+            self.assertFalse(app.live_allowed(OLD))
+            self.assertTrue(all(x>y for x,y in zip((app.inbox._epoch[PEER], app.live._epoch[OLD],
+                                                    app.moderator._epoch[OLD]), epoch)))
+        app.updates.restart.side_effect = restart
+        with patch.object(liveconfig.private, '_secret', side_effect=AssertionError):
+            self.assertEqual(self.post('chat-groups', chosen=[NEW, KEPT, '81004']), dict(restarting=True))
+        app.updates.restart.assert_called_once_with()
+        expected = dict(self.binding, rooms=[KEPT, NEW, '81004'], aliases={KEPT:'保留别名', NEW:'A'})
+        self.assertEqual(json.loads(self.live.read_text()), expected)
+        self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
+        self.close()
+        with patch.object(liveconfig.private, '_secret', return_value=''):
+            app = self.open()
+        self.assertTrue(app.private_allowed(PEER))
+        self.assertTrue(app.moderator._base(NEW))
+        self.assertIn(NEW, app.album.enabled)
+
+    def test_validate_noop_cache_and_expiry(self):
+        before = self.live.stat()
+        self.error(400, 'chat-groups', dict(chosen=[]), '至少要留一个群')
+        for bad in (NEW, [OLD]*2, [1], [True], ['01'], ['-1'], [{}], [''], [str(i+1) for i in range(129)]):
+            self.error(400, 'chat-groups', dict(chosen=bad))
+        for p in ({}, dict(kind='all'), dict(kind='friends', action='other')):
+            self.error(400, 'chat-choices', p)
+        self.error(409, 'chat-groups', dict(chosen=[NEW]), '名单过期了，请重新打开再选')
+        self.assertEqual(self.post('chat-groups', chosen=[KEPT, OLD]), dict(restarting=False))
+        self.read()
+        self.qq.return_value = []
+        self.post('chat-choices', kind='groups')
+        self.error(409, 'chat-groups', dict(chosen=[NEW]))
+        self.read()
+        with patch.object(time, 'monotonic', return_value=time.monotonic()+601):
+            self.error(409, 'chat-groups', dict(chosen=[NEW]), '名单过期了，请重新打开再选')
+        self.app.updates.restart.assert_not_called()
+        self.assertTrue(os.path.samestat(self.live.stat(), before))
+        self.assertEqual(self.post('chat-groups', chosen=[KEPT]), dict(restarting=True))
+
+    def test_full_capacity_keeps_order_and_writes_real_restart_request(self):
+        added = [str(82000+i) for i in range(126)]
+        self.qq.return_value = [dict(group_id=r, group_name='新群') for r in reversed(added)]
+        with patch.object(self.app.directory, 'avatar', return_value='/media/'+'a'*64):
+            result = self.post('chat-choices', kind='groups')
+        self.assertTrue(all(not r['avatar'] for r in result['groups'] if not r['on']))
+        self.app.updates = selfupdate.SelfUpdate(self.home, self.home, manager=NS(ROOT=self.home))
+        with patch.object(selfupdate.outside, 'enabled', return_value=False):
+            # An installed update that waits for a quiet moment comes along, once.
+            self.app.updates._write(self.app.updates.path, dict(self.app.updates._load(), patches=dict(u1=dict(state='restarting', updated=time.time()))))
+            self.assertEqual(self.post('chat-groups', chosen=added+[KEPT, OLD]), dict(restarting=True))
+            self.assertTrue(self.app.updates._load()['patches']['u1'].get('asked'))
+        self.assertTrue((self.home/'restart.request').is_file())
+        result = json.loads(self.live.read_text())
+        self.assertEqual(result['rooms'], [OLD, KEPT]+added)
+        self.assertEqual(result['aliases'], {**self.binding['aliases'], **dict.fromkeys(added, '新群')})
+
+    def test_external_change_during_staging_wins(self):
+        self.read()
+        external = dict(self.binding, send=False)
+        with patch.object(os, 'fsync', side_effect=lambda _: self.live.write_bytes(studio.raw(external))):
+            self.error(409, 'chat-groups', dict(chosen=[NEW]))
+        self.assertEqual(json.loads(self.live.read_text()), external)
+        self.app.updates.restart.assert_not_called()
+
+    def test_preflight_failure_and_interrupted_write(self):
+        self.read()
+        before = self.live.read_bytes()
+        restart = self.app.updates
+        for missing in (None, NS(), NS(restart=None)):
+            self.app.updates = missing
+            self.error(409, 'chat-groups', dict(chosen=[NEW]))
+        self.app.updates = restart
+        for failure in (patch.object(os, 'replace', side_effect=OSError),
+                        patch.object(os, 'fsync', side_effect=OSError),
+                        patch.object(liveconfig, '_validate', side_effect=ValueError)):
+            with failure:
+                self.error(409, 'chat-groups', dict(chosen=[NEW]))
+            self.assertEqual(self.live.read_bytes(), before)
+            self.assertTrue(liveconfig.exists_unchanged(self.home, self.app.plan))
+            self.assertFalse(list(self.home.glob('.live.json.*')))
+        restart.restart.assert_not_called()
+        restart.restart.side_effect = OSError
+        self.error(409, 'chat-groups', dict(chosen=[NEW]), '群聊名单已保存，请手动重启')
+        self.assertFalse(self.app.live_allowed(OLD))
+
+    def test_not_while_a_new_release_is_watched(self):
+        self.read()
+        before = self.live.read_bytes()
+        self.app.updates.on_probation.return_value = dict(patch_id='u1')
+        self.error(409, 'chat-groups', dict(chosen=[NEW]), '她刚换上新版本，还在观察，过 10 分钟再来换群')
+        self.assertEqual(self.live.read_bytes(), before)
+        self.assertTrue(self.app.live_allowed(OLD))
+        self.app.updates.restart.assert_not_called()
+
+    def test_an_older_release_still_accepts_the_new_groups(self):
+        self.read()
+        old = [json.loads(p.read_text()) for p in (self.roster, self.policy)]
+        self.post('chat-groups', chosen=[KEPT, NEW])
+        new = [json.loads(p.read_text()) for p in (self.roster, self.policy)]
+        self.assertEqual(new, [dict(doc, rooms=[KEPT, NEW]) for doc in old])
+        self.assertEqual({p.stat().st_mode & 0o777 for p in (self.roster, self.policy)}, {0o600})
+
+    def test_two_reads_and_a_busy_line_take_turns(self):
+        asked, inside = [], threading.Event()
+        def reply(action, *_):
+            self.assertFalse(inside.is_set())
+            inside.set()
+            time.sleep(.05)
+            inside.clear()
+            asked.append(action)
+            return []
+        self.qq.side_effect = reply
+        self.wire.admin = object()
+        free = threading.Timer(.2, lambda: setattr(self.wire, 'admin', None))
+        free.start()
+        self.addCleanup(free.join)
+        with ThreadPoolExecutor(2) as pool:
+            groups, friends = pool.map(lambda kind: self.app.action('chat-choices', dict(kind=kind)), ('groups', 'friends'))
+        self.assertCountEqual(asked, ['get_group_list', 'get_friend_list'])
+        self.assertFalse(friends['partial'])
+        self.assertIsNone(self.wire.admin)
+
+    def test_serialized_requests(self):
+        self.read()
+        barrier = threading.Barrier(2)
+        def apply(room):
+            barrier.wait(2)
+            try:
+                return self.app.action('chat-groups', dict(chosen=[room]))['restarting']
+            except studio.Problem as exc:
+                return exc.code
+        with ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(pool.map(apply, [KEPT, NEW]), [True, 409])
+        self.app.updates.restart.assert_called_once()
+        self.assertIn(json.loads(self.live.read_text())['rooms'], ([KEPT], [NEW]))
+
+    def test_reread_guard_and_mutex(self):
+        def reply(action, room, params, guard):
+            self.assertFalse(self.app.mutex._is_owned())
+            self.assertTrue(guard())
+            return []
+        self.qq.side_effect = reply
+        for kind in ('friends','groups'):
+            self.post('chat-choices', kind=kind)
+        def replaced(*args):
+            save(self.live, self.binding)
+            return []
+        self.qq.side_effect = replaced
+        self.error(409, 'chat-choices', dict(kind='groups'))
+        self.error(409, 'chat-friend', dict(others=False))
+        self.error(409, 'chat-groups', dict(chosen=[KEPT]))
+        self.assertFalse(self.choices.exists())
+        self.app.updates.restart.assert_not_called()
+
+    def test_unavailable_and_partial(self):
+        self.wire.closed = True
+        for kind in ('groups','friends'):
+            self.error(409, 'chat-choices', dict(kind=kind), 'QQ 没连上，读不到名单')
+        self.qq.assert_not_called()
+        self.wire.closed = False
+        self.qq.side_effect = TimeoutError()
+        self.error(409, 'chat-choices', dict(kind='groups'), '没读到群列表，请稍后再试')
+        result = self.read_friends()
+        self.assertTrue(result['partial'])
+        self.assertEqual(len(result['friends']), 2)
+        self.assertTrue(self.post('chat-friend', others=False)['partial'])
+        with patch.object(self.app.inbox, 'contacts', {}):
+            self.error(409, 'chat-choices', dict(kind='friends'))
+        self.assertTrue({'chat-choices','chat-groups','chat-friend'} <= phones.ALLOWED)

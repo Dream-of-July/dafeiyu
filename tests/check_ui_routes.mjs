@@ -249,6 +249,34 @@ async function actions() {
     await page.getByText('手机访问关着').waitFor();
     assert.deepEqual((await sent()).filter(([route]) => route !== 'phone-state'), [['phone-remove', {id: 'p0'}], ['phone-switch', {on: false}]]);
   });
+  await step('choose groups together and people one by one', 'settings/chats', async () => {
+    const save = page.getByRole('button', {name: '保存', exact: true}), run = page.getByRole('switch', {name: '在「夜跑小分队」里聊'});
+    await page.getByText('QQ 没连上，读不到名单').waitFor();
+    await page.evaluate(() => { window.localView.connected = true; });
+    await page.getByRole('button', {name: '再试一次'}).click();
+    const calls = async () => (await sent()).filter(([route]) => route === 'chat-groups' || route === 'chat-friend');
+    await run.click();
+    await save.click();
+    await ask.getByRole('button', {name: '取消'}).click();
+    assert.deepEqual(await calls(), [], 'nothing is saved before a yes');
+    await page.getByRole('radio', {name: '私聊'}).check({force: true});
+    const melon = page.getByRole('switch', {name: '回 蓝莓大王 的私聊'});
+    await melon.focus();
+    await page.keyboard.press('Space');
+    await page.locator('.chats .said').filter({hasText: '已保存'}).waitFor();
+    assert(!await melon.isChecked());
+    assert(await melon.evaluate(el => el === document.activeElement), 'the keyboard stays on the switch');
+    assert(await page.getByRole('switch', {name: '回 小满 的私聊'}).isDisabled(), 'the owner always gets an answer');
+    assert.deepEqual(await calls(), [['chat-friend', {id: 'f1', on: false}]]);
+    await page.getByRole('radio', {name: '群聊'}).check({force: true});
+    assert(await run.isChecked(), 'the choice waits while looking at people');
+    await save.click();
+    await ask.getByRole('button', {name: '保存并重启'}).click();
+    await page.getByText('正在重启').waitFor();
+    const [[route, {chosen}]] = await calls();
+    assert.equal(route, 'chat-groups'); assert(chosen.includes('90101'));
+    await page.evaluate(() => { window.localView.connected = false; });
+  });
   await step('change the line only after a yes', 'settings/model', async () => {
     const now = await page.locator('input[name="route"]:checked').inputValue(), next = now === 'subscription' ? 'auto' : 'subscription';
     const radio = page.locator(`input[name="route"][value="${next}"]`);

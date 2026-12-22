@@ -777,6 +777,79 @@ await check('the code is drawn dark on white with room around it', async () => {
   has(svg, 'viewBox="0 0 11 11"', '<path fill="#fff" d="M0 0h11v11H0z"/>', '<path d="M4 4h1v1h-1zM6 4h1v1h-1zM5 5h1v1h-1zM4 6h3v1h-3z"/>');
   assert.deepEqual([300, 65.2, 59.4, 0.2, -3].map(remaining), ['5 分 00 秒', '1 分 06 秒', '1 分 00 秒', '1 秒', '0 秒']);
 });
+await check('和谁聊: groups wait for 保存, people change at once', async () => {
+  const {default: page, changes} = await import(new URL('../web/ui-chats.mjs', import.meta.url));
+  const answers = {groups: {max: 3, groups: [{id: '1', name: '甲<群>', members: 9, on: true}, {id: '2', name: '乙群', members: 0, on: true, gone: true}, {id: '3', name: '丙群', members: 5, on: false}]},
+    friends: {others: true, partial: false, friends: [{id: 'a', name: '我', on: true, owner: true, tail: '0001'}, {id: 'b', name: '<b>坏</b>', nick: '原名', on: true, tail: '1234'}, {id: 'c', name: '丁', on: false, tail: '5678'}]}};
+  const sent = [];
+  let broken = '';
+  const {app} = store(async (route, body) => {
+    sent.push([route, body]);
+    if (broken) throw Error(broken);
+    if (route === 'chat-choices') return structuredClone(answers[body.kind]);
+    if (route === 'chat-groups') return {restarting: true};
+    if (route === 'chat-friend') { const out = structuredClone(answers.friends); if ('others' in body) out.others = body.others; else out.friends.find(f => f.id === body.id).on = body.on; return {...out, friends: out.friends.reverse()}; }
+  }, calm());
+  const body = () => String(page.view(app).body), tools = () => String(page.view(app).tools);
+  app.ui = {}; app.confirm = async () => true;
+  await page.enter(app);
+  has(body(), '在 2 个群里聊', '甲&lt;群&gt;', '她已经不在这个群了');
+  assert.equal(tools(), '', 'nothing to save yet');
+  const flip = (name, arg, checked) => page.actions[name](app, {checked, dataset: {arg}});
+  flip('chats-group', '3', true); flip('chats-group', '2', false);
+  assert.deepEqual([changes(app.ui).added, changes(app.ui).removed].map(l => l.map(g => g.id)), [['3'], ['2']]);
+  assert.equal(sent.length, 1, 'ticking saves nothing');
+  has(tools(), 'chats-save');
+  app.confirm = async () => false;
+  await page.actions['chats-save'](app);
+  assert.equal(sent.length, 1, '取消 saves nothing');
+  app.confirm = async () => true;
+  broken = '名单过期了，请重新打开再选';
+  await page.actions['chats-save'](app);
+  has(tools(), broken); assert(app.ui.pick.has('3'), 'the choice is still there after an error');
+  broken = '';
+  const later = globalThis.setTimeout; globalThis.setTimeout = (f, ms) => ms > 40000 ? 0 : later(f, ms);
+  try { await page.actions['chats-save'](app); } finally { globalThis.setTimeout = later; }
+  assert.deepEqual(sent.at(-1), ['chat-groups', {chosen: ['1', '3']}]);
+  has(body(), '正在重启'); assert.equal(tools(), '');
+  // The last group cannot go.
+  app.ui = {}; await page.enter(app); flip('chats-group', '1', false); flip('chats-group', '2', false);
+  const before = sent.length;
+  await page.actions['chats-save'](app);
+  has(tools(), '至少留一个群'); assert.equal(sent.length, before);
+
+  app.ui = {}; await page.actions['chats-kind'](app, {value: 'friends'});
+  has(body(), '这是你自己', '&lt;b&gt;坏&lt;/b&gt;', '原名，尾号 1234');
+  await flip('chats-friend', 'b', false);
+  assert.deepEqual(sent.at(-1), ['chat-friend', {id: 'b', on: false}]);
+  assert.deepEqual(app.ui.friends.friends.map(f => [f.id, f.on]), [['a', true], ['b', false], ['c', false]], 'nobody jumps');
+  await flip('chats-others', undefined, false);
+  has(body(), '只回下面打开的人');
+  // While one is being saved it shows the new state and keeps the keyboard; a second press waits.
+  const slow = flip('chats-friend', 'c', true), row = () => body().split('data-arg="c"')[1].split('>')[0], asked = sent.length;
+  has(row(), 'checked'); assert(!row().includes('disabled'));
+  await flip('chats-friend', 'c', false);
+  await slow;
+  assert(asked <= sent.length); assert.deepEqual(sent.at(-1), ['chat-friend', {id: 'c', on: true}]);
+  answers.friends.accepting = false; await page.actions['chats-again'](app);
+  has(body(), '私聊总开关关着');
+  // A search that is still on keeps its field, however short the list became.
+  page.actions['chats-find'](app, {value: '没有这个人'});
+  has(body(), 'chats-find', '没有找到这个名字');
+  app.ui = {}; app.route = {rest: 'friends'}; await page.enter(app);
+  has(body(), '这是你自己'); app.route = {rest: ''};
+  // A group that left the list leaves the choice too.
+  app.ui = {}; await page.enter(app); flip('chats-group', '3', true);
+  assert(page.unsaved(app));
+  const all = answers.groups.groups; answers.groups.groups = all.slice(0, 2); await page.actions['chats-again'](app);
+  assert.deepEqual([...app.ui.pick], ['1', '2']); assert(!page.unsaved(app)); answers.groups.groups = all;
+  // An older answer never replaces a newer one.
+  app.ui = {}; const first = page.enter(app); answers.groups.groups = all.slice(0, 1); await page.enter(app); await first;
+  assert.equal(app.ui.groups.groups.length, 1); answers.groups.groups = all;
+  broken = 'QQ 没连上，读不到名单';
+  app.ui = {}; await page.enter(app);
+  has(body(), '名单没读到', broken, '再试一次');
+});
 await check('手机: every state has its own words, and a phone sees only itself', async () => {
   const {default: page} = await import(new URL('../web/ui-phone.mjs', import.meta.url));
   const show = (phone, more = {}) => { const {app} = store(undefined, calm()); app.ui = {phone, ...more}; return String(page.view(app).body); };

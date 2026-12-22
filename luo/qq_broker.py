@@ -54,6 +54,11 @@ def _same_conversation(params, ctx):
     return 'group_id' not in params and str(params.get('user_id')) == ctx.peer
 
 
+# Writes that end up in a private chat, always or when no group is named.
+_INTO_PRIVATE = {*policy._PRIVATE_SEND, 'friend_poke', 'upload_private_file', 'set_input_status'}
+_EITHER = {'send_msg', 'send_forward_msg', 'send_poke'}
+
+
 class _Known:
     """当前会话的近期消息号：timeline 里有记录的，加上本轮从历史接口读到的。"""
     def __init__(self, history, room, uid):
@@ -190,6 +195,8 @@ class Broker:
     def _run(self, action, detail, ctx, guard, access, external_read):
         params = detail['params']
         write = policy.is_write(action)
+        if self._switched_off(action, params):
+            return dict(status='refused', message=f'{owner_info.name}关了和这个人的私聊，没有发出')
         wire = getattr(self.lab.app, 'transport', None)
         if not wire or not getattr(wire, 'connected', False):
             return dict(status='unavailable', message='QQ 连接不可用，未执行')
@@ -241,6 +248,14 @@ class Broker:
         if note:
             result['note'] = note
         return result
+
+    def _switched_off(self, action, params):
+        """Whether this would land in the private chat of somebody the owner switched off."""
+        if action not in _INTO_PRIVATE and not (action in _EITHER and not params.get('group_id')):
+            return False
+        choices = getattr(getattr(self.lab.app, 'inbox', None), 'choices', None)
+        uids = {str(params[k]) for k in policy._USER_KEYS if params.get(k) is not None}
+        return bool(choices and any(not choices.allowed(uid) for uid in uids))
 
     @staticmethod
     def _call(wire, action, ctx, params, guard):

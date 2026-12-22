@@ -93,3 +93,9 @@
   #sheet .foot .left .text { min-height: 44px; }
   .rare > summary { min-height: 44px; font-size: 21px; } .lead .track { font-size: 13px; }
 }
+
+/* 和谁聊 */
+.chats-kind { display: grid; margin-bottom: 18px; } .chats-kind .seg { justify-self: start; min-width: 240px; }
+.chats-find { margin: 18px 0 -12px; }
+.chats .name { display: block; }
+@media (max-width: 799px) { .chats-kind .seg { justify-self: stretch; } }

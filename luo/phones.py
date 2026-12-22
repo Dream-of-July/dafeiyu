@@ -1,5 +1,4 @@
 """Opt-in IPv4 workbench access. Only the local console can trust a network."""
-import base64
 import hashlib
 import hmac
 import io
@@ -16,6 +15,7 @@ import subprocess
 import threading
 import time
 
+from .qr_code import matrix as qr
 from .studio import Handler, Problem, atomic, check, raw
 
 _ENV = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'}
@@ -78,47 +78,6 @@ def network(*, cancelled=lambda: False, rank=lambda ip, identity: ()):
         return min(found)[3:] if found else None
     except Exception:
         return None
-
-
-_QR = r"""
-ObjC.import('CoreImage'); ObjC.import('CoreGraphics');
-function run() {
-    const f = $.CIFilter.filterWithName('CIQRCodeGenerator');
-    f.setValueForKey($.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile, 'inputMessage');
-    f.setValueForKey('M', 'inputCorrectionLevel');
-    const image = f.outputImage, n = image.extent.size.width;
-    const ctx = $.CIContext.contextWithOptions($({software_renderer:true}));
-    const data = $.NSMutableData.dataWithLength(n*n);
-    ctx.renderToBitmapRowBytesBoundsFormatColorSpace(image, data.mutableBytes, n,
-        image.extent, $.kCIFormatL8, $.CGColorSpaceCreateDeviceGray());
-    return ObjC.unwrap(data.base64EncodedStringWithOptions(0));
-}
-"""
-
-
-def qr(text):
-    try:
-        pixels = base64.b64decode(_run('/usr/bin/osascript', '-l', 'JavaScript', '-e', _QR,
-                                       data=text.encode('utf8'), seconds=20).strip(), validate=True)
-        n = int(len(pixels)**.5)
-        if n*n != len(pixels) or not 21 <= n <= 200:
-            return []
-        bits = pixels.translate(b'1'*128 + b'0'*128).decode('ascii')
-        # CoreImage includes a white border. Find it before sending modules to the UI.
-        pad = bits.index('1') // n
-        width = n - 2*pad
-        if not 21 <= width <= 177 or (width-21) % 4:
-            return []
-        rows = [bits[y*n+pad:(y+1)*n-pad] for y in range(pad, n-pad)]
-        finder = ['1111111', '1000001', '1011101', '1011101', '1011101', '1000001', '1111111']
-        if [r[-7:] for r in rows[:7]] != finder:
-            rows.reverse()
-        if ([r[:7] for r in rows[:7]] == [r[:7] for r in rows[-7:]]
-                == [r[-7:] for r in rows[:7]] == finder):
-            return rows
-    except Exception:
-        pass
-    return []
 
 
 def _unique(items):
@@ -334,7 +293,6 @@ class Phones:
                                            expires=int(self.clock())+300, misses=0, qr=[])
             if route != 'phone-pair':
                 return self._mac_state()
-        # CoreImage can be slow. No subprocess runs with either application lock held.
         matrix = qr(url)
         with self.lock:
             if self.pairing is pair:
@@ -401,6 +359,7 @@ class Phones:
 # Deliberately exhaustive. New Studio actions remain Mac-only until reviewed.
 ALLOWED = frozenset("""
     album amend bio-run bio-stop browse browse-refresh browse-toggle card controls
+    chat-choices chat-groups chat-friend
     cooldown-clear diary-clear failures-seen forget govern inbox learn lookup-check
     media-pause member member-prefs mode model-options online-override pause people
     private private-switch reconnect release-mute retire review-sticker search-history

@@ -27,6 +27,12 @@ _FAILED = ('failed', '')
 _UNKNOWN = ('unknown', '')
 
 
+def _directory_name(value):
+    if type(value) is not str:
+        return ''
+    return ''.join(c for c in value if c.isprintable()).strip()[:48].rstrip()
+
+
 def _frame(data, opcode=1):
     """Client frames, including control frames, must be masked."""
     n = len(data)
@@ -491,6 +497,34 @@ class OneBot:
             with wire.lock:
                 if getattr(wire,slot,None) is req:setattr(wire,slot,None)
 
+    def directory(self,kind,guard):
+        if kind=='groups':action,field,names='get_group_list','group_id',('group_name',)
+        elif kind=='friends':action,field,names='get_friend_list','user_id',('nickname','remark')
+        else:raise ValueError('directory')
+        # Something else may be asking just now. That is not the same as getting no answer.
+        until=time.monotonic()+3
+        while getattr(self._current,'admin',None) and time.monotonic()<until:time.sleep(.05)
+        # Keep the existing admin scope check. The list requests have no wire parameters.
+        rows=self._admin_call(action,next(iter(self.rooms)),{},guard)
+        if type(rows) is not list:raise ValueError('directory')
+        result=[]
+        for row in rows[:5000]:
+            if type(row) is not dict:continue
+            row={k:v for k,v in row.items() if v is not None}  # Null is the same as absent.
+            if any(type(row.get(k,'')) is not str for k in names):continue
+            try:
+                uid=bridge._account(row.get(field))
+            except ValueError:
+                continue
+            if kind=='groups':
+                count=row.get('member_count',0)
+                if type(count) is not int or count<0:continue
+                result.append(dict(id=uid,name=_directory_name(row.get('group_name')),members=count))
+            else:
+                result.append(dict(id=uid,nickname=_directory_name(row.get('nickname')),
+                                   remark=_directory_name(row.get('remark'))))
+        return result
+
     def moderation(self,action,params,guard):
         keys={'get_group_member_info':{'group_id','user_id','no_cache'},
               'get_group_shut_list':{'group_id'},'set_group_ban':{'group_id','user_id','duration'}}
@@ -575,10 +609,13 @@ class OneBot:
                 or _event_time(event.get('time'),wire.since,int(time.time())) is None):
             return False
         body=event.get('message')
-        grants=[]
-        # Only structured image segments from the verified OneBot event may
-        # issue a get_image lookup. Never interpret user-entered CQ text here.
-        if type(body) is list and len(body)<=32:
+        if type(body) is not list or len(body)>32:
+            return self.inbox.submit(event,gen)
+        # Admit before reading image references. The consumer waits on this gate
+        # for its grant, never on the websocket write lock.
+        with wire.friend_gate:
+            if self.inbox.submit(event,gen) is not True:return False
+            grants=[]
             for part in body:
                 if type(part) is not dict or part.get('type') not in ('image','mface','sticker','market_face'):
                     continue
@@ -586,12 +623,7 @@ class OneBot:
                 source=_friend_file(data)
                 if source:
                     grants.append(((gen,uid,mid,source),hashlib.sha256(bridge._encode(data)).digest()))
-        if not grants:
-            return self.inbox.submit(event,gen)
-        # Prevent a consumer racing the submit decision. Never hold the
-        # websocket write lock around inbox admission or image decoding.
-        with wire.friend_gate:
-            if self.inbox.submit(event,gen) is not True:return False
+            if not grants:return True
             now=time.monotonic()
             wire.friend_files={k:v for k,v in wire.friend_files.items() if v[0]>now}
             for slot,digest in grants[:2]:
@@ -734,10 +766,10 @@ class OneBot:
         slot = room, actor, label
         if slot in seen or len(seen) >= 256:
             return False
-        seen[slot] = now
         mid = 'notice.'+label+'.'+hashlib.sha256('\0'.join((room,actor,label,str(ref))).encode()).hexdigest()[:20]
         body = [{'type':'text','data':{'text':text}}]
         if room:
+            seen[slot] = now
             event = bridge.normalize(dict(post_type='message',message_type='group',self_id=packet.get('self_id'),
                 group_id=room,user_id=actor,message_id=mid,time=stamp,message=body,sender={'user_id':actor}),self.bot,self.rooms)
             if not event or wire.deadline or not self.connected:
@@ -751,7 +783,9 @@ class OneBot:
                      user_id=int(actor),message_id=mid,time=stamp,message=body,sender={'user_id':int(actor)},_notice=label)
         wire.direct_event = event
         try:
-            return bool(self._incoming_friend(wire,event))
+            if not self._incoming_friend(wire,event):return False
+            seen[slot] = now
+            return True
         finally:
             wire.direct_event = None
 

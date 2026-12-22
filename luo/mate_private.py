@@ -351,8 +351,8 @@ class Turn:
                 if (not j.stop and box._key(j.uid) not in box._refusals
                         and (base._now()-j.ts > box._age() or base.time.monotonic()-j.queued > box._age())
                         and box._allowed(j, ignore_age=True)):
-                    with box._sql, box.db:
-                        if box._recalled(j.uid, j.mid):
+                    with box._sql, box._lock, box.db:
+                        if not box._can_store(j):
                             continue
                         box.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                             VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,j.text+'[图片]'*len(j.images)))

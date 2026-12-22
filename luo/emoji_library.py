@@ -155,10 +155,8 @@ class Library:
                        blocked=[],entries={})
         _require(doc['version']==1 and doc['bot']==self.bot)
         self.doc = doc
-        self.collect = set(doc['collect']) & set(doc['rooms']) & self.rooms
         self.protected = set(doc['protected'])
         self.blocked = set(doc['blocked'])
-        self.enabled = set(doc.get('autoRooms',())) & self.collect
         for digest, rec in doc['entries'].items():
             _require(_HASH.fullmatch(digest) and rec['source'] in ('legacy','learned'))
             _require(rec['file'] in {digest+'.'+s for s in _SUFFIX.values()})
@@ -169,14 +167,27 @@ class Library:
                 _require(g['state'] in _STATES and g['intent'] in ('',*_INTENTS))
                 _require(g['state']!='approved' or g['intent'] in _INTENTS)
         self._reindex()
+        previous = set(doc['rooms'])
+        added = self.rooms - previous
+        collect, auto = set(doc['collect']), set(doc.get('autoRooms', ()))
+        if added:
+            doc['rooms'] = sorted(previous | added)
+            if previous and previous <= auto:
+                collect.update(added)
+                auto.update(added)
+                doc.update(collect=sorted(collect), autoRooms=sorted(auto))
+            self._save()
+        self.collect = collect & self.rooms
+        self.enabled = auto & self.collect
 
     def enable_auto_collection(self):
         """Explicit opt-in during a quiescent upgrade. Never remove earlier per-image restrictions."""
         with self._lock:
-            _require(self.rooms and self.rooms==set(self.doc['rooms']) and not self._working)
+            _require(self.rooms and self.rooms<=set(self.doc['rooms']) and not self._working)
             previous=self.doc
             self.doc=deepcopy(previous)
-            self.doc.update(collect=sorted(self.rooms),autoRooms=sorted(self.rooms))
+            self.doc.update(collect=sorted(self.rooms | set(previous['collect'])),
+                            autoRooms=sorted(self.rooms | set(previous.get('autoRooms',()))))
             count=0
             for h,rec in self.doc['entries'].items():
                 if h in self.blocked:continue

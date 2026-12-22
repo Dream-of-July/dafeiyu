@@ -101,9 +101,7 @@ def _web(ports=()):
             f'(remote tcp "*:443")(remote tcp "*:80"){extra})\n')
 
 
-# The last one is the graphics of a virtual Mac.
-_GRAPHICS = ('(allow iokit-open-user-client (iokit-user-client-class '
-             '"IOSurfaceRootUserClient" "AGXDeviceUserClient" "AppleParavirtDeviceUserClient"))\n')
+_GRAPHICS = '(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient" "AGXDeviceUserClient"))\n'
 
 
 def _node(node):

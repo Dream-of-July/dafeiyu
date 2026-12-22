@@ -111,7 +111,7 @@ class Moderator:
             stamp=_stamp(self._policy)
             p=emoji_library._load(self._policy)
             _check(stamp==_stamp(self._policy) and p['version']==1 and p['bot']==self.bot
-                   and p['owner']==self.owner and set(p['rooms'])==self.rooms and p['enabled'] is True)
+                   and p['owner']==self.owner and p['enabled'] is True)
             self._protected.update(_id(x) for x in p['protected'])
             limits=p['limits']
             _check(all(type(limits[k]) is int and 0<limits[k]<=v for k,v in _CAP.items()))

@@ -75,7 +75,7 @@ function places(app, on) {
     const key = 'mode-' + r.room, [words, tone] = standing(app, r, on) || [];
     return html`<div class="row place-row" data-key="${r.room}">${picture(local(r.avatar), r.alias, 38)}<span class="main"><b class="cut">${r.alias}</b>${words ? html`<small class="${tone}">${words}</small>` : ''}${said(app, key)}</span>
       <span class="seg" role="radiogroup" aria-label="她在「${r.alias}」怎么说话">${MODES.map(([v, name]) => html`<label><input type="radio" name="${key}" value="${v}" data-change="mode" data-arg="${r.room}"${attr('checked', r.mode === v)}><span>${name}</span></label>`)}</span></div>`;
-  }), {key: 'places', note: html`自然参与是她自己看着聊，想说才说。点名回复是叫到她或回复她才说。暂停是不说话，也不看新消息。`});
+  }), {key: 'places', note: html`自然参与是她自己看着聊，想说才说。点名回复是叫到她或回复她才说。暂停是不说话，也不看新消息。`, aside: html`<a class="text" href="#settings/chats">选群</a>`});
 }
 
 const PAST = {mute: x => `禁言 ${x.seconds ? Math.round(x.seconds / 60) + ' 分钟' : ''}`.trim(), recall: () => '撤回一条消息', release: () => '解除禁言'};
@@ -95,7 +95,7 @@ export default {
   tick(app, beat) { if (beat % 6 === 0) scan(app); },
   view(app) {
     const S = app.S, on = !!S.current?.moderation?.enabled;
-    if (!S.rooms.length) return {body: html`<div class="page">${S.connected ? empty('还没有群', '把她的 QQ 号加进群里，有人说话以后就会出现在这里。') : empty('还没有群', 'QQ 没连上，她看不到有哪些群。', html`<a class="btn" href="#settings/system">看看 QQ 的状态</a>`)}</div>`};
+    if (!S.rooms.length) return {body: html`<div class="page">${S.connected ? empty('还没有群', '先把她的 QQ 号拉进群，再选她去哪些群聊。', html`<a class="btn" href="#settings/chats">去选群</a>`) : empty('还没有群', 'QQ 没连上，她看不到有哪些群。', html`<a class="btn" href="#settings/system">看看 QQ 的状态</a>`)}</div>`};
     return {body: html`<div class="page keeping">
       ${S.paused ? html`<p class="halt">${icon('pause')}<span>她暂停着，每个群都不说话，也不管群。</span>${said(app, 'pause')}${text('恢复发言', 'pause')}</p>` : ''}
       ${warden(app, on)}
