@@ -5,6 +5,7 @@ import threading
 import time
 from unittest.mock import patch
 
+from catalog_mode import requires_sdk
 from luo import emoji_library, onebot, private_inbox
 from test_chats import BOT, EXTRA, OLD, OWNER, PEER, Home, save
 
@@ -266,6 +267,17 @@ class Friends(Home):
         self.assertEqual(rows(), '')
         self.assertTrue(self.app.inbox._recalled(PEER, '5'))
 
+    def test_writes_into_a_closed_private_chat_are_known(self):
+        off = lambda action, **params: self.app.forge.qq._switched_off(action, params)
+        self.assertFalse(off('send_private_msg', user_id=PEER))
+        self.post('chat-friend', id=self.identify(PEER), on=False)
+        self.assertTrue(off('send_private_msg', user_id=int(PEER)))
+        self.assertTrue(off('send_msg', user_id=PEER))
+        self.assertFalse(off('send_msg', user_id=PEER, group_id=OLD))
+        self.assertFalse(off('send_private_msg', user_id=OWNER))
+        self.assertFalse(off('get_stranger_info', user_id=PEER))
+
+    @requires_sdk
     def test_a_group_turn_cannot_reach_into_a_closed_private_chat(self):
         broker = self.app.forge.qq
         broker.limiter.admit = lambda *_: (True, 0)  # how often is not the question here
