@@ -21,13 +21,22 @@ jobs:
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
+        id: node
         with:
           node-version: "22"
       - name: Install IANA time zone data for conversation tests
         run: python -m pip install tzdata
       - name: Preview, text worker and offline conversation
-        run: python -B -m unittest test_ui_preview test_tool_runtime test_commands test_chat_style test_conversation_flow
+        run: |
+          python -B -m unittest test_ui_preview test_tool_runtime test_commands test_chat_style test_conversation_flow 2>&1 | Tee-Object -Variable output
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $message = ($output -join "`n").Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+            Write-Output "::error::$message"
+            exit $code
+          }
       - name: Workbench unit tests
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
           $tests = @(
             "tests/test_controls.mjs",
