@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -226,7 +227,7 @@ class NativeInstallation(unittest.TestCase):
                         or body['model'] != 'fixture-native'):
                     endpoint.send_error(400)
                     return
-                answer = json.dumps({'move': 'answer', 'text': '收到，安装测试'})
+                answer = json.dumps({'say': ['它刚好落在了窗边。']})
                 result = json.dumps({'choices': [{'message': {'content': answer}}]}).encode('utf-8')
                 endpoint.send_response(200)
                 endpoint.send_header('Content-Length', str(len(result)))
@@ -269,7 +270,8 @@ class NativeInstallation(unittest.TestCase):
                                                       data={'user_id': 900}))
                             websocket_send(peer, dict(
                                 post_type='message', message_type='group', self_id=900, group_id=10,
-                                user_id=101, message_id=55, time=int(time.time()), message='大肥鱼，安装测试',
+                                user_id=101, message_id=55, time=int(time.time()),
+                                message='大肥鱼，你看见纸飞机飞到哪里了吗？',
                             ))
                             while True:
                                 sent = websocket_read(stream)
@@ -277,9 +279,19 @@ class NativeInstallation(unittest.TestCase):
                                     break
                                 websocket_send(peer, dict(status='ok', retcode=0, echo=sent['echo'], data={}))
                             self.assertEqual(sent['params']['group_id'], 10)
-                            self.assertIn('收到，安装测试', [part['data'].get('text') for part in sent['params']['message']])
+                            self.assertIn('它刚好落在了窗边。', [part['data'].get('text') for part in sent['params']['message']])
                             websocket_send(peer, dict(status='ok', retcode=0, echo=sent['echo'],
                                                       data={'message_id': 56}))
+                            database = self.root / 'data-live' / 'chat-900.sqlite'
+                            deadline = time.monotonic() + 5
+                            with closing(sqlite3.connect(database, timeout=2)) as db:
+                                row = None
+                                while time.monotonic() < deadline:
+                                    row = db.execute("SELECT status,out_id FROM live_turns WHERE mid='55'").fetchone()
+                                    if row == ('sent', '56'):
+                                        break
+                                    time.sleep(.05)
+                                self.assertEqual(row, ('sent', '56'))
                             with closing(HTTPConnection('127.0.0.1', 8000, timeout=4)) as console:
                                 console.request('GET', '/health')
                                 state = json.loads(console.getresponse().read())

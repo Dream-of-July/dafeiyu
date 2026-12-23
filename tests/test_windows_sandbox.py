@@ -326,3 +326,52 @@ class NativeIsolation(unittest.TestCase):
             errors.seek(0)
             self.assertEqual(result, 0, errors.read().decode('utf-8', errors='replace'))
         self.assertEqual(immutable.read_text('ascii'), 'unchanged')
+
+    def test_supervisor_death_closes_the_service_job(self):
+        import ctypes as C
+        from ctypes import wintypes as W
+
+        executable = self._python()
+        script = (
+            'from pathlib import Path\n'
+            'import sys\n'
+            'from windows.sandbox import AppContainer\n'
+            'executable, work, profile = sys.argv[1:]\n'
+            'with AppContainer(profile) as service, service.start(Path(executable), '
+            '["-I", "-S", "-B", "-c", "import time; time.sleep(90)"], '
+            'directory=Path(work), service=True) as (pid, wait):\n'
+            '    print(pid, flush=True)\n'
+            '    wait(90)\n'
+        )
+        manager = subprocess.Popen(
+            [sys.executable, '-B', '-c', script, str(executable), str(self.work),
+             self.container.name.removeprefix('Dafeiyu.')],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                line = workers.submit(manager.stdout.readline)
+                try:
+                    pid = int(line.result(timeout=10))
+                except BaseException:
+                    manager.kill()
+                    raise
+            kernel = C.WinDLL('kernel32', use_last_error=True)
+            kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+            kernel.OpenProcess.restype = W.HANDLE
+            kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+            kernel.WaitForSingleObject.restype = W.DWORD
+            kernel.CloseHandle.argtypes = [W.HANDLE]
+            process = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            self.assertTrue(process)
+            try:
+                self.assertEqual(kernel.WaitForSingleObject(process, 0), 0x102)
+                manager.kill()
+                manager.wait(timeout=5)
+                self.assertEqual(kernel.WaitForSingleObject(process, 5000), 0)
+            finally:
+                kernel.CloseHandle(process)
+        finally:
+            if manager.poll() is None:
+                manager.kill()
+            manager.communicate(timeout=5)

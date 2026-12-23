@@ -304,6 +304,14 @@ def _parse_feed(xml: bytes, url: str, now: int, tags=()):
 def fetch_feed(url: str, now: int, *, tags=()) -> list[dict]:
     """Admin-configured endpoint only. Pin a validated address and verify TLS for the real host."""
     parsed = _url(url)
+    from platforms import native
+
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is not None:
+        status, _, xml = broker.fetch('page', url, 6)
+        if status != 200:
+            raise ValueError("Unsupported feed response")
+        return _parse_feed(xml, url, now, tags)
     host = parsed.hostname
     addrs = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     ips = [ipaddress.ip_address(addr[-1][0]) for addr in addrs]

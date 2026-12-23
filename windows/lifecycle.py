@@ -110,6 +110,9 @@ class Installation:
         plain(bootstrap, directory=True)
         generation = reference['manifest']
         destination = bootstrap / generation
+        if destination.exists() and not self._manager_matches(folder, destination):
+            generation += '-' + uuid.uuid4().hex[:12]
+            destination = bootstrap / generation
         if not destination.exists():
             with tempfile.TemporaryDirectory(prefix='.manager-', dir=bootstrap) as temporary:
                 stage = Path(temporary) / 'manager'
@@ -120,7 +123,6 @@ class Installation:
                     shutil.copyfile(folder / name, target)
                 (stage / 'run.py').write_bytes(ENTRY)
                 stage.rename(destination)
-        self._shortcuts()
         script = (
             '@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n'
             f'"%~dp0bootstrap/{generation}/python/python.exe" -I -S -B -X utf8 '
@@ -135,6 +137,26 @@ class Installation:
             'exit /b 0\r\n'
         )
         atomic_write(self.root / MANAGER, script.encode('ascii'))
+        self._shortcuts()
+
+    @staticmethod
+    def _manager_matches(folder, destination):
+        try:
+            plain(destination, directory=True)
+            entry = destination / 'run.py'
+            plain(entry, directory=False)
+            if entry.read_bytes() != ENTRY:
+                return False
+            paths = [(folder / name, destination / name) for name in bootstrap_files(folder)]
+            paths.extend((file, destination / 'python' / file.relative_to(folder / 'runtime'))
+                         for file in (folder / 'runtime').rglob('*') if file.is_file())
+            for expected, target in paths:
+                plain(target, directory=False)
+                if package.digest_file(target) != package.digest_file(expected):
+                    return False
+            return True
+        except (OSError, ValueError):
+            return False
 
     def _shortcuts(self):
         system = Path(os.environ['SystemRoot']) / 'System32'
@@ -145,9 +167,8 @@ class Installation:
             "foreach ($name in @('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')) { "
             "$action = if ($name -eq 'Dafeiyu.lnk') { 'start' } else { 'uninstall' }; "
             "$link = $shell.CreateShortcut((Join-Path $env:DAFEIYU_LINK_ROOT $name)); "
-            "$link.TargetPath = $env:DAFEIYU_LINK_CMD; "
-            "$quote = [string][char]34; "
-            "$link.Arguments = '/d /s /c ' + $quote + $quote + $env:DAFEIYU_LINK_MANAGER + $quote + ' ' + $action + $quote; "
+            "$link.TargetPath = $env:DAFEIYU_LINK_MANAGER; "
+            "$link.Arguments = $action; "
             "$link.WorkingDirectory = $env:DAFEIYU_LINK_ROOT; $link.Save() }"
         )
         for name in SHORTCUTS:
@@ -157,7 +178,7 @@ class Installation:
                 pass
         result = subprocess.run(
             [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-            env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root), 'DAFEIYU_LINK_CMD': str(system / 'cmd.exe'),
+            env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root),
                  'DAFEIYU_LINK_MANAGER': str(self.root / MANAGER)},
             capture_output=True, timeout=15,
         )
