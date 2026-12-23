@@ -68,31 +68,53 @@ jobs:
       - name: Shared Python suite
         if: ${{ !cancelled() }}
         run: |
-          $failed = $false
+          $excluded = @{
+            test_fence = 'Exercises the macOS Seatbelt profile and SCM_RIGHTS broker'
+            test_install_fallback = 'Uses POSIX fcntl and the macOS process supervisor'
+            test_links_config = 'Tests macOS links.json, process identity and Unix sockets'
+            test_manager_start = 'Starts the macOS manager under sandbox-exec'
+            test_orphan_gateway = 'Uses macOS process inspection, identities and signals'
+            test_setup = 'Runs the macOS setup wizard and Setup.command'
+          }
+          $failures = @()
           $tests = Get-ChildItem tests,windows/tests -Filter 'test_*.py' | Sort-Object BaseName -Unique
           foreach ($test in $tests) {
-            if ($test.BaseName -in @("test_windows_install", "test_windows_sandbox", "test_platform_files")) { continue }
-            python -B -m unittest $test.BaseName 2>&1 | Tee-Object -Variable output
+            $module = $test.BaseName
+            if ($module -in @("test_windows_install", "test_windows_sandbox", "test_platform_files")) { continue }
+            if ($excluded.ContainsKey($module)) {
+              Write-Output "::notice title=Windows skip::$module - $($excluded[$module])"
+              continue
+            }
+            python -B tests/windows_ci.py $module 2>&1 | Tee-Object -Variable output
             if ($LASTEXITCODE -ne 0) {
+              $failures += $module
               $message = ($output | Select-Object -Last 30) -join "`n"
               $escaped = $message.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
-              Write-Output "::error title=$($test.BaseName)::$escaped"
-              $failed = $true
+              Write-Output "::warning title=$module::$escaped"
             }
           }
-          if ($failed) { exit 1 }
+          if ($failures.Count) {
+            Write-Output "::error::Failed Python modules $($failures -join ', ')"
+            exit 1
+          }
       - name: Workbench unit tests
         if: ${{ !cancelled() }}
         run: |
-          $tests = @(
-            "tests/test_controls.mjs",
-            "tests/test_dm_controls.mjs",
-            "tests/test_forge.mjs",
-            "tests/test_timeline_ui.mjs",
-            "tests/test_ui_core.mjs",
-            "tests/test_workshop_ui.mjs"
-          )
-          foreach ($test in $tests) {
-            node $test
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $excluded = @{
+            'test_model_providers.mjs' = 'Starts plan.mjs with POSIX private credential files'
+            'test_plan_controls.mjs' = 'Starts plan.mjs with POSIX private credential files'
+            'test_profile_gateway.mjs' = 'Starts plan.mjs with POSIX private credential files'
+          }
+          $failures = @()
+          foreach ($test in (Get-ChildItem tests -Filter 'test_*.mjs')) {
+            if ($excluded.ContainsKey($test.Name)) {
+              Write-Output "::notice title=Windows skip::$($test.Name) - $($excluded[$test.Name])"
+              continue
+            }
+            node $test.FullName
+            if ($LASTEXITCODE -ne 0) { $failures += $test.Name }
+          }
+          if ($failures.Count) {
+            Write-Output "::error::Failed workbench modules $($failures -join ', ')"
+            exit 1
           }

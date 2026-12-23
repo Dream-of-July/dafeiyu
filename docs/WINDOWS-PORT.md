@@ -1,48 +1,38 @@
-# Windows 原生适配
+# Windows 1.1 原生适配
 
-当前工作分支为 `codex/windows-native-port`，从已有的 `windows` 分支继续开发。合并审阅时以 `windows` 为比较基线。
+Windows 适配在 `codex/windows-native-port`。共享平台层在 `platform-base`。两条分支分别提交指向 `main` 的草稿 PR。
 
-## 原生测试范围
+## 安装和首次设置
 
-`Windows native checks` 在 Windows 上启动无网络能力的 AppContainer，检查外部测试文件、环境变量和直接回环连接。后台只通过明确传入的管道移交已允许的套接字。测试覆盖合成 QQ WebSocket 的登录校验与发送回执、模型 HTTP 调用，以及工作台回环端口。Linux 上执行同一测试文件时会跳过 AppContainer 用例。
+Windows CI 的原生安装检查通过后会上传 `Dafeiyu-Windows-x64`。完整解压后运行 `Install-Dafeiyu.cmd`。安装包自带 x64 CPython 标准库和 IANA 时区数据，普通用户无需安装 Python、WSL2、Docker 或额外的 Python 包。构建机的 Python 来自 GitHub Actions 的 `actions/setup-python`，时区文件来自构建环境已有的 `tzdata`。CI 中的 Node.js 22 来自 `actions/setup-node`，用于工作台脚本测试。
 
-GitHub 托管检查使用 Windows Server。Windows 10 22H2 和 Windows 11 桌面验收需在实际设备上进行。
+默认安装在 `%LOCALAPPDATA%\Dafeiyu`。双击 `Dafeiyu.lnk` 后按提示填写主人 QQ 号、机器人 QQ 号、授权群、OneBot 11 的本机 WebSocket 地址，以及 OpenAI、Anthropic 或本机模型。确认已停止旧端发送后再开始。工作台使用 `http://127.0.0.1:8000/`。
 
-## 安装和维护工作台
+凭据输入不会显示在屏幕上。Windows 使用当前用户的 DPAPI 保存密文，运行时通过专用管道读取。更换连接配置时先停止工作台，再运行 `Manage-Dafeiyu.cmd setup`。
 
-Windows CI 通过后会生成 `Dafeiyu-Windows-workbench` 安装包。下载并解压后，安装了 Python 3.11 或更新版本的 Windows 可以双击 `Install-Dafeiyu.cmd` 安装。以后换新版包时运行新版的 `Upgrade-Dafeiyu.cmd`。两种安装入口都不需要 Git。
+Windows 工作台会标明暂不支持工具工坊、自我更新、手机访问、特殊图片格式、模型订阅登录和自定义云端接口。当前直接使用已获授权的模型连接。需要 Node 的订阅登录网关与 18766 回调仍待 Windows 适配。
 
-在 Windows PowerShell 中进入仓库，用 Python 3.11 或更新版本构建并安装工作台包。构建会输出 SHA-256。
+## 管理
 
-```powershell
-$sha = py -3 -B -m windows.package 1.0.0 dafeiyu-1.0.0.zip
-py -3 -B -m windows.lifecycle install dafeiyu-1.0.0.zip --sha256 $sha
-```
-
-默认安装在 `%LOCALAPPDATA%\Dafeiyu`，使用当前用户权限。双击 `Dafeiyu.lnk` 打开工作台，结束启动窗口可停止服务。用同目录的 `Manage-Dafeiyu.cmd` 管理已安装版本。安装外部提供的包时，使用发布方通过可信途径提供的 SHA-256。
+在 PowerShell 中可以执行以下命令。
 
 ```powershell
 $manager = "$env:LOCALAPPDATA\Dafeiyu\Manage-Dafeiyu.cmd"
 & $manager status
+& $manager stop
+& $manager restart
 & $manager smoke
-& $manager credential-set qq
-& $manager credential-set model
-& $manager credential-status model
-& $manager credential-delete model
-```
-
-凭据输入不回显，密文由当前 Windows 用户的 DPAPI 保护，保存在 `data\credentials`。状态命令只显示是否配置。工作台合成预览不会读取这些凭据。
-
-先停止正在运行的工作台，再构建并升级。候选包通过摘要检查和本机 HTTP 试启动后才会成为当前版本。`rollback` 会先检查并试启动上一版。下次启动时如果当前发布文件校验失败或工作台起不来，会尝试恢复上一版。
-
-```powershell
-$sha = py -3 -B -m windows.package 1.0.1 dafeiyu-1.0.1.zip
-& $manager upgrade dafeiyu-1.0.1.zip --sha256 $sha
 & $manager rollback
 ```
 
-双击 `Uninstall-Dafeiyu.lnk` 可移除程序、启动入口和版本目录。卸载保留 `data` 中的用户数据和凭据，重装到同一目录后可继续使用。
+`smoke` 用空白数据目录启动工作台，检查本机 HTTP 和 AppContainer 状态，无需登录 QQ 或接入模型。`startup.log` 和 `probe.log` 在安装目录中记录启动失败的位置。
 
-## 正式版验收
+升级前先停止工作台，完整解压候选版本并运行其中的 `Upgrade-Dafeiyu.cmd`。安装程序先核对文件摘要，再在临时数据目录里试运行。发生启动超时时会报告，保留当前选定版本。下载同一版本的原始安装包可尝试修复损坏的文件。CI 包使用 `1.0.<运行编号>`，正式版使用 `1.1.0`。
 
-安装包目前启动合成工作台。正式版还需要接入 Windows 实时后台，将凭据库接到授权的 OneBot 和模型连接，并在 Windows 10 22H2 上验收。
+先停止工作台，再双击 `Uninstall-Dafeiyu.lnk`。卸载保留聊天数据、接入配置和加密凭据，以便在同一目录重装。
+
+## 验收环境
+
+GitHub 托管检查用 Windows Server 2025。原生测试使用临时安装目录和合成账号，在真实工作台与假的 OneBot、假的模型之间测试往返，并检查安装、停止、重启、升级、回退和卸载。隔离用例检查 AppContainer 的文件、网络和进程边界，也检查工作台与工具各自的资源限制。实际通过情况以草稿 PR 对应提交的检查结果为准。
+
+Windows 10 22H2 x64 和 Windows 11 的桌面兼容性需在实际设备上验收。

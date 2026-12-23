@@ -1667,6 +1667,10 @@ def start(home,port,*,listener=None,native_runtime=None):
            else ThreadingHTTPServer.from_listener(listener, Handler))
     if listener is not None:
         port = srv.server_port
+    if native_runtime is not None:
+        # A readiness client can leave while startup is finishing. Its broken
+        # connection does not belong in the application crash log.
+        srv.handle_error = lambda *_: None
     srv.studio=None
     # Answer /health while Studio is being built, so a slow start is not
     # mistaken for a dead release by the supervisor's health probe.

@@ -250,6 +250,10 @@ def _private_attributes(is_dir, app_sid=None):
 
 def private_mkdir(path, *, parents=False, app_sid=None):
     path = Path(path)
+    if any(path == root for root, _ in _sandbox_roots):
+        if not private_directory(path):
+            raise PermissionError('sandbox data directory has an unexpected ACL')
+        return
     if parents and not path.parent.exists():
         private_mkdir(path.parent, parents=True)
     with _ancestors(path) as target, _private_attributes(True, app_sid) as attributes:
