@@ -8,6 +8,39 @@
 
 GitHub 托管环境为 Windows Server。接入 Windows 10 22H2 x64 自托管 runner 后，可使用 `windows-10` 标签，并设置仓库 Actions 变量 `DAFEIYU_WINDOWS_10_RUNNER=true`，让同一套检查在 Windows 10 工作站版 build 19045 执行。工作流会核对系统类型和构建号。
 
+## 安装和维护工作台
+
+在 Windows PowerShell 中进入仓库，用 Python 3.11 或更新版本构建并安装工作台包。构建会输出 SHA-256。
+
+```powershell
+$sha = py -3 -B -m windows.package 1.0.0 dafeiyu-1.0.0.zip
+py -3 -B -m windows.lifecycle install dafeiyu-1.0.0.zip --sha256 $sha
+```
+
+默认安装在 `%LOCALAPPDATA%\Dafeiyu`，使用当前用户权限。双击 `Dafeiyu.cmd` 打开工作台，结束启动窗口可停止服务。用同目录的 `Manage-Dafeiyu.cmd` 管理已安装版本。安装外部提供的包时，使用发布方通过可信途径提供的 SHA-256。
+
+```powershell
+$manager = "$env:LOCALAPPDATA\Dafeiyu\Manage-Dafeiyu.cmd"
+& $manager status
+& $manager smoke
+& $manager credential-set qq
+& $manager credential-set model
+& $manager credential-status model
+& $manager credential-delete model
+```
+
+凭据输入不回显，密文由当前 Windows 用户的 DPAPI 保护，保存在 `data\credentials`。状态命令只显示是否配置。工作台合成预览不会读取这些凭据。
+
+先停止正在运行的工作台，再构建并升级。候选包通过摘要检查和本机 HTTP 试启动后才会成为当前版本。`rollback` 会先检查并试启动上一版。下次启动时如果当前发布文件校验失败或工作台起不来，会尝试恢复上一版。
+
+```powershell
+$sha = py -3 -B -m windows.package 1.0.1 dafeiyu-1.0.1.zip
+& $manager upgrade dafeiyu-1.0.1.zip --sha256 $sha
+& $manager rollback
+```
+
+双击 `Uninstall-Dafeiyu.cmd` 可移除程序、启动入口和版本目录。卸载保留 `data` 中的用户数据和凭据，重装到同一目录后可继续使用。
+
 ## 正式版验收
 
-Windows 正式版还需要完成后台入口、私有配置与凭据存储、安装和卸载、升级和回滚，并在目标系统上用授权的 OneBot 和模型账户验收。工作台试玩仍可按 README 里的 Windows 命令启动。
+安装包目前启动合成工作台。正式版还需要接入 Windows 实时后台，将凭据库接到授权的 OneBot 和模型连接，并在 Windows 10 22H2 上验收。

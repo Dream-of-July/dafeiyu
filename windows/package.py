@@ -1,0 +1,194 @@
+"""Build and verify explicit, local Windows release packages."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import zipfile
+
+from .credentials import plain
+
+
+MANIFEST = 'release.json'
+MAX_MANIFEST = 1024 * 1024
+MAX_FILE = 64 * 1024 * 1024
+MAX_TOTAL = 256 * 1024 * 1024
+MAX_FILES = 4096
+REQUIRED = {'scripts/ui_preview.py', 'web/index.html', 'tests/fixtures/ui_state.json', 'LICENSE'}
+DIGEST = re.compile(r'[0-9a-f]{64}')
+VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})')
+RESERVED = re.compile(r'(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[0-9¹²³])')
+
+
+def version_parts(version):
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise ValueError('Expected a numeric version such as 1.0.0')
+    return tuple(map(int, version.split('.')))
+
+
+def included(name):
+    return (
+        name in {'LICENSE', 'NOTICE.md', 'scripts/ui_preview.py', 'windows/sandbox.py', 'windows/socket_broker.py'}
+        or name.startswith(('luo/', 'web/', 'tests/fixtures/'))
+    ) and name != 'luo/_sdk_local.json' and not name.lower().endswith(('.secret', '.dpapi', '.pyc'))
+
+
+def safe_name(name):
+    if not isinstance(name, str) or not included(name) or len(name) > 220:
+        raise ValueError('Unexpected release file')
+    parts = name.split('/')
+    if any(
+        not part or part.endswith((' ', '.')) or re.search(r'[<>:"\\|?*\x00-\x1f]', part)
+        or RESERVED.fullmatch(part.split('.')[0])
+        for part in parts
+    ):
+        raise ValueError('Invalid Windows release path')
+    return parts
+
+
+def source_file(root, name):
+    parts = safe_name(name)
+    current = root
+    for directory in parts[:-1]:
+        current /= directory
+        plain(current, directory=True)
+    path = current / parts[-1]
+    plain(path, directory=False)
+    return path
+
+
+def digest_file(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def build(source, version, output):
+    version_parts(version)
+    entries = subprocess.run(
+        ['git', '-C', str(source), 'ls-files', '-z'], capture_output=True, check=True,
+    ).stdout.decode('utf-8').split('\0')
+    files = {}
+    with zipfile.ZipFile(output, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in sorted(set(filter(included, entries))):
+            data = source_file(source, name).read_bytes()
+            files[name] = record(data)
+            archive.writestr(name, data)
+        manifest = {'version': version, 'files': files}
+        validate(manifest)
+        archive.writestr(MANIFEST, json.dumps(manifest, sort_keys=True).encode('utf-8'))
+    return digest_file(output)
+
+
+def record(data):
+    return {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+def validate(manifest):
+    if not isinstance(manifest, dict) or manifest.keys() != {'version', 'files'}:
+        raise ValueError('Invalid release manifest')
+    version_parts(manifest['version'])
+    files = manifest['files']
+    if not isinstance(files, dict) or len(files) > MAX_FILES or not REQUIRED <= files.keys():
+        raise ValueError('Missing or excessive release files')
+    seen = set()
+    total = 0
+    for name, entry in files.items():
+        safe_name(name)
+        folded = name.casefold()
+        if (folded in seen or not isinstance(entry, dict) or entry.keys() != {'size', 'sha256'}
+                or type(entry['size']) is not int or not 0 <= entry['size'] <= MAX_FILE
+                or not isinstance(entry['sha256'], str) or not DIGEST.fullmatch(entry['sha256'])):
+            raise ValueError('Invalid or duplicate release entry')
+        seen.add(folded)
+        total += entry['size']
+    if total > MAX_TOTAL:
+        raise ValueError('Release exceeds its size limit')
+
+
+def read_manifest(raw):
+    if not 0 < len(raw) <= MAX_MANIFEST:
+        raise ValueError('Invalid release manifest size')
+    manifest = json.loads(raw)
+    validate(manifest)
+    return manifest
+
+
+def extract(package, expected, destination):
+    if not DIGEST.fullmatch(expected):
+        raise ValueError('Expected the Windows package SHA-256')
+    with package.open('rb') as source:
+        if (package.stat().st_size > MAX_TOTAL
+                or hashlib.file_digest(source, 'sha256').hexdigest() != expected):
+            raise ValueError('Release package checksum mismatch')
+        source.seek(0)
+        with zipfile.ZipFile(source) as archive:
+            infos = archive.infolist()
+            names = {entry.filename: entry for entry in infos}
+            if (len(infos) != len(names) or len(infos) > MAX_FILES + 1 or MANIFEST not in names
+                    or names[MANIFEST].file_size > MAX_MANIFEST):
+                raise ValueError('Invalid release archive')
+            raw = archive.read(MANIFEST)
+            manifest = read_manifest(raw)
+            if names.keys() != manifest['files'].keys() | {MANIFEST}:
+                raise ValueError('Archive does not match its manifest')
+            for name, entry in manifest['files'].items():
+                info = names[name]
+                if (info.file_size != entry['size'] or stat.S_ISLNK(info.external_attr >> 16)
+                        or info.orig_filename != name):
+                    raise ValueError('Invalid archive member')
+                target = destination.joinpath(*safe_name(name))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(info) as read, target.open('xb') as write:
+                    shutil.copyfileobj(read, write)
+                if target.stat().st_size != entry['size'] or digest_file(target) != entry['sha256']:
+                    raise ValueError('Release file checksum mismatch')
+            (destination / MANIFEST).write_bytes(raw)
+    return {'version': manifest['version'], 'manifest': hashlib.sha256(raw).hexdigest()}
+
+
+def verify(folder, release):
+    plain(folder, directory=True)
+    manifest_path = folder / MANIFEST
+    plain(manifest_path, directory=False)
+    with manifest_path.open('rb') as stream:
+        raw = stream.read(MAX_MANIFEST + 1)
+    if hashlib.sha256(raw).hexdigest() != release['manifest']:
+        raise ValueError('Installed release manifest checksum mismatch')
+    manifest = read_manifest(raw)
+    if manifest['version'] != release['version']:
+        raise ValueError('Installed release version mismatch')
+    for name, entry in manifest['files'].items():
+        path = source_file(folder, name)
+        if path.stat().st_size != entry['size'] or digest_file(path) != entry['sha256']:
+            raise ValueError('Installed release file checksum mismatch')
+    # A new Python file can shadow a verified import even if it is not listed.
+    found = set()
+    for directory_name, dirs, files in os.walk(folder, onerror=walk_error):
+        directory = Path(directory_name)
+        for name in dirs:
+            plain(directory / name, directory=True)
+        for name in files:
+            found.add((directory / name).relative_to(folder).as_posix())
+    if found != manifest['files'].keys() | {MANIFEST}:
+        raise ValueError('Unexpected files in the installed release')
+
+
+def walk_error(error):
+    raise error
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Build a local Windows release and print its SHA-256')
+    parser.add_argument('version')
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1])
+    args = parser.parse_args()
+    print(build(args.source, args.version, args.output))
+
+
+if __name__ == '__main__':
+    main()
