@@ -126,3 +126,5 @@ jobs:
             Write-Output "::error::Failed workbench modules $($failures -join ', ')"
             exit 1
           }
+          node web/plan.mjs check
+          exit $LASTEXITCODE

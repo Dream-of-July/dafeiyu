@@ -5,7 +5,8 @@ import path from 'node:path';
 import http from 'node:http';
 import * as profiles from './profile_gateway.mjs';
 
-process.umask(0o077);
+const windows=process.platform==='win32';
+if(!windows)process.umask(0o077);
 const folder=path.dirname(fileURLToPath(import.meta.url)), data=path.resolve(process.argv[3]||path.resolve(folder,'../../..','data-live'));
 const api='https://api.openai.com/v1', auth='https://auth.openai.com', model='gpt-6.1-terra';
 const nonce=()=>randomBytes(32).toString('base64url');
@@ -507,8 +508,14 @@ function serve(){
   server.listen(18766,'127.0.0.1')
 }
 async function main(){
-  for(const dir of [folder,data]){
-    const sd=fs.lstatSync(dir);requireOK(sd.isDirectory()&&sd.uid===process.getuid()&&!(sd.mode&0o077))
+  if(windows){
+    // The offline parser check opens no private files or listening sockets.
+    // The Windows service needs a supervisor before it can use either.
+    requireOK(process.argv[2]==='check'&&path.isAbsolute(process.env.SystemRoot||''));
+  }else{
+    for(const dir of [folder,data]){
+      const sd=fs.lstatSync(dir);requireOK(sd.isDirectory()&&sd.uid===process.getuid()&&!(sd.mode&0o077))
+    }
   }
   if(process.argv[2]==='serve')serve();
   else if(process.argv[2]==='metadata'){
