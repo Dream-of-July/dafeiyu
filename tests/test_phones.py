@@ -82,10 +82,12 @@ class Lifecycle(unittest.TestCase):
             port = sock.getsockname()[1]
             sock.close()
             with patch.object(phones, 'Phones', side_effect=OSError) as create, studio.start(home, port) as srv:
-                self.addCleanup(srv.studio.shutdown)
-                create.assert_called_once_with(home, port+3)
-                self.assertNotIn('phones', srv.studio.health())
-                self.assertEqual(srv.studio.state('')['phones'], dict(on=False, state='off', count=0))
+                try:
+                    create.assert_called_once_with(home, port+3)
+                    self.assertNotIn('phones', srv.studio.health())
+                    self.assertEqual(srv.studio.state('')['phones'], dict(on=False, state='off', count=0))
+                finally:
+                    srv.studio.shutdown()
 
     def test_workbench_page_and_real_state_over_loopback(self):
         with tempfile.TemporaryDirectory() as home, studio.start(home, 0) as server:
