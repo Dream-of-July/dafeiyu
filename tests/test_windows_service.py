@@ -779,6 +779,8 @@ class Installing(unittest.TestCase):
         first, _, menu = self.links.call_args_list
         self.assertEqual(first.args[1:], menu.args[1:])
         self.assertIn(f'"{self.app.root / lifecycle.MANAGER}" start', menu.args[2])
+        # Windows keeps 259 characters. Without the rest, PowerShell only reports a missing bracket.
+        self.assertLess(len(self.links.call_args_list[1].args[2]), 260)
         self.app.uninstall()
         self.assertFalse((self.menu / 'Dafeiyu.lnk').exists())
         self.install('1.0.1')
@@ -802,6 +804,32 @@ class Installing(unittest.TestCase):
         with patch.object(self.app, '_place', side_effect=OSError('synthetic')), redirect_stderr(io.StringIO()):
             self.assertEqual(self.app.rollback(), '1.0.0')
         self.assertEqual(self.app._state()['active']['version'], '1.0.0')
+
+    def test_a_manager_that_an_older_version_installed_brings_the_files_that_one_did_not_know(self):
+        root = Path(lifecycle.__file__).parents[1]
+        app = self.folder / 'older'
+        release = app / 'releases' / '1.1.0'
+        for folder in ('windows', 'platforms', 'luo'):
+            (release / folder).mkdir(parents=True)
+            for file in (root / folder).glob('*.py'):
+                shutil.copyfile(file, release / folder / file.name)
+        (release / 'release.json').write_bytes(b'synthetic manifest')
+        (app / 'releases' / '.stage-left').mkdir()
+        manager = app / 'bootstrap' / (hashlib.sha256(b'synthetic manifest').hexdigest() + '-0123456789ab')
+        # What the manager of the first Windows builds copies, whatever the release contains.
+        known = [f'windows/{name}.py' for name in ('lifecycle', 'package', 'credentials', 'sandbox', 'socket_broker',
+                                                  'supervisor', 'gateway', 'media', 'phone')]
+        known += ['platforms/__init__.py', 'platforms/windows.py', 'platforms/base.py', 'platforms/macos.py']
+        for name in (*known, *(f'luo/{file.name}' for file in (release / 'luo').iterdir())):
+            (manager / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(release / name, manager / name)
+        (manager / 'run.py').write_bytes(lifecycle.ENTRY)
+        for _ in range(2):
+            done = subprocess.run([sys.executable, '-I', '-S', '-B', str(manager / 'run.py'), '--help'],
+                                  capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual({file.name for file in (manager / 'windows').glob('*.py')},
+                         {file.name for file in (root / 'windows').glob('*.py')})
 
     def test_a_damaged_manager_is_replaced_and_new_files_reach_the_disk_first(self):
         did, sync, write = [], os.fsync, lifecycle.atomic_write
@@ -827,6 +855,9 @@ class Installing(unittest.TestCase):
         self.assertEqual([line for line in lines[run+2:] if 'python' in line], [])
         # Only an uninstallation that came to its end may remove the manager.
         remove = next(i for i, line in enumerate(lines) if 'uninstall --launcher-cleanup' in line)
+        self.assertEqual(lines[remove-3:remove], [
+            'if /i "%~1"=="--no-pause" if /i "%~2"=="uninstall" goto remove',
+            'if /i not "%~1"=="uninstall" goto run', ':remove'])
         self.assertEqual(lines[remove+1:remove+4],
                          ['if errorlevel 3 goto broken', 'if not errorlevel 0 goto broken', 'if errorlevel 1 exit /b 1'])
         self.assertRegex(lines[remove+4], r'^for /l .*rd /s /q "%~dp0bootstrap"')  # A file may be held for a moment.

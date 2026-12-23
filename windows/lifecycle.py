@@ -6,7 +6,6 @@ from http.client import HTTPException
 from io import BytesIO
 from pathlib import Path
 import argparse
-import base64
 import json
 import os
 import re
@@ -18,6 +17,25 @@ import uuid
 import webbrowser
 import zipfile
 
+
+def complete(manager):
+    """Bring the files of this manager that are missing. Versions before 1.1 only copy those that they know."""
+    last = manager / 'windows/desktop.py'
+    if manager.parent.name != 'bootstrap' or last.exists():
+        return
+    for manifest in (manager.parent.parent / 'releases').glob('*/release.json'):
+        # The folder of a manager has the name of the release that it belongs to.
+        if sha256(manifest.read_bytes()).hexdigest() != manager.name.partition('-')[0]:
+            continue
+        release = manifest.parent
+        files = {file.relative_to(release) for folder in ('windows', 'platforms', 'luo')
+                 for file in (release / folder).glob('*.py')}
+        for name in sorted(files, key=lambda name: manager / name == last):
+            if not (manager / name).exists() or manager / name == last:
+                shutil.copyfile(release / name, manager / name)
+
+
+complete(Path(__file__).resolve().parent.parent)
 from . import desktop, package, supervisor
 from .credentials import CredentialVault, MAX_SECRET, NAMES, atomic_write, plain
 from platforms import native
@@ -162,7 +180,9 @@ class Installation:
         # line that starts the manager also ends the script, and nothing is read after it.
         script = (
             '@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n'
+            'if /i "%~1"=="--no-pause" if /i "%~2"=="uninstall" goto remove\r\n'
             'if /i not "%~1"=="uninstall" goto run\r\n'
+            ':remove\r\n'
             f'{entry} uninstall --launcher-cleanup\r\n'
             'if errorlevel 3 goto broken\r\n'
             'if not errorlevel 0 goto broken\r\n'
@@ -237,19 +257,16 @@ class Installation:
 
     def _shortcuts(self):
         system = Path(os.environ['SystemRoot']) / 'System32'
-        cleanup = (
-            f'& ./{MANAGER} uninstall; $code = $LASTEXITCODE; '
-            f"if ($code -eq 0) {{ Remove-Item -LiteralPath './{MANAGER}' -Force }}; "
-            "if (-not [Console]::IsInputRedirected) { [void](Read-Host '按回车键关闭窗口') }; exit $code"
-        )
-        encoded = base64.b64encode(cleanup.encode('utf-16-le')).decode('ascii')
+        # Windows cuts the arguments of a link after 259 characters.
+        cleanup = (f'& ./{MANAGER} uninstall; $c = $LASTEXITCODE; if ($c -eq 0) {{ del ./{MANAGER} }}; '
+                   "if (![Console]::IsInputRedirected) { [void](Read-Host '按回车键关闭窗口') }; exit $c")
         for name in SHORTCUTS:
             with suppress(FileNotFoundError):
                 plain(self.root / name, directory=False)
         start = system / 'cmd.exe', f'/d /s /c ""{self.given / MANAGER}" start"', self.given
         desktop.shortcut(self.root / SHORTCUTS[0], *start)
         desktop.shortcut(self.root / SHORTCUTS[1], system / 'WindowsPowerShell/v1.0/powershell.exe',
-                         f'-NoLogo -NoProfile -EncodedCommand {encoded}', self.given)
+                         f'-NoLogo -NoProfile -Command "{cleanup}"', self.given)
         if (menu := self._start_menu()) is not None:
             desktop.shortcut(menu / SHORTCUTS[0], *start)
 

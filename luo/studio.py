@@ -257,9 +257,9 @@ class Pool:
         for retry in (False,True):
             if self.studio.stop.is_set() or self.studio.halt.is_set():
                 raise ModelError('interrupted')
-            start=time.monotonic()
             try:
                 with self._long_call():
+                    start=time.monotonic()  # Waiting for the other long call does not count.
                     self._own_gateway()
                     return model_complete(self.client,system,text,max_output=cap,timeout=float(timeout))
             except ModelError as exc:

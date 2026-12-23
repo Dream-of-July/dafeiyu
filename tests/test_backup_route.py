@@ -78,6 +78,18 @@ class Routing(unittest.TestCase):
             for job in jobs:job.start()
             for job in jobs:job.join(5)
         self.assertEqual(most,[1,1])
+    def test_a_long_call_that_waited_for_another_is_still_repeated_on_the_backup_key(self):
+        clock=[0.0]
+        class Held:
+            """The other long call ends after 20 seconds."""
+            def acquire(self,timeout):clock[0]+=20;return True
+            def release(self):pass
+        self.s.dev_gate=Held()
+        refused=model.ModelError('http_424')
+        with patch.object(studio.time,'monotonic',lambda:clock[0]),\
+                patch.object(model,'_post',side_effect=[refused,self.success]) as post:
+            self.pool.develop('s',[dict(role='user',content='{}')])
+        self.assertEqual(post.call_count,2)
     def test_a_lookup_step_gets_only_the_time_that_is_left(self):
         usual=self.pool.client.timeout
         with patch.object(mate_tools,'_SECONDS',2):

@@ -675,7 +675,7 @@ $p.Dispose()
                 self.state('1.0.2', '1.0.0')
                 self.batch(manager, 'rollback')
                 self.state('1.0.0', '1.0.2')
-                self.batch(manager, 'uninstall')
+                self.batch(manager, '--no-pause', 'uninstall')
                 self.assertFalse((self.root / 'releases').exists())
                 self.assertFalse((self.root / 'bootstrap').exists())
             finally:
