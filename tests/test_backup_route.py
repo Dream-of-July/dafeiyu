@@ -96,7 +96,7 @@ class Routing(unittest.TestCase):
             step=mate_tools._Model(self.pool,mate_tools._Clock(lambda:True))
         with patch.object(model,'_post',return_value=self.success) as post:
             self.assertEqual(step.generate('sys',{},[],int(time.time())),{})
-        self.assertLessEqual(post.call_args.args[3],2)
+        self.assertLess(post.call_args.args[3],2.001)  # A clock that has not moved leaves a rounding error.
         self.assertEqual(self.pool.client.timeout,usual)
     def test_not_switched(self):
         self.s.links.status=lambda:dict(available=True,subscription=True)

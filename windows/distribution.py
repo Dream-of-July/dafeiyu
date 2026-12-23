@@ -1,5 +1,6 @@
 """Assemble the per-user Windows installer with a private Python runtime."""
 import argparse
+from importlib import metadata
 from importlib.resources import files
 from pathlib import Path
 import os
@@ -26,6 +27,9 @@ def copy_runtime(destination):
     raw_zones = files('tzdata') / 'zoneinfo'
     shutil.copytree(raw_zones, destination / 'tzdb',
                     ignore=shutil.ignore_patterns('__pycache__', '*.py', '*.pyc'))
+    for item in metadata.files('tzdata'):
+        if item.name.startswith('LICENSE'):
+            shutil.copyfile(item.locate(), destination / 'tzdb' / item.name)
 
 
 def copy_node(destination):

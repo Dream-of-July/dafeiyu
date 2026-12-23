@@ -1,5 +1,6 @@
 """The wizard only ever sees a disposable root and synthetic input."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -90,6 +91,12 @@ class Setup(unittest.TestCase):
         self.assertEqual(self.local(['n', 'y'], key=False)[0], 0)
         self.check('cutover_pending')
         self.assertFalse((self.home / 'model.secret').exists())
+
+    def test_a_running_workbench_is_named_before_the_first_question(self):
+        self.assertEqual(self.local(['y', 'y'])[0], 0)
+        with open(self.home / 'runtime.lock', 'r+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.invoke(), (1, '工作台正在运行，请先停止再设置。'))
 
     def test_no_or_interrupted_is_clean(self):
         self.assertNotEqual(self.local(['y', 'n'])[0], 0)

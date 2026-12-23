@@ -49,12 +49,21 @@ class Preview(unittest.TestCase):
                     self.assertEqual(response.status, 200)
                     self.assertTrue(response.read().startswith(b"window.localView = "))
 
+                    conn.request("GET", "/ui-icon.png")
+                    response = conn.getresponse()
+                    self.assertEqual((response.status, response.getheader("Content-Type")), (200, "image/png"))
+                    response.read()
+
                     conn.request("GET", "/ws-state")
                     response = conn.getresponse()
                     self.assertEqual(response.status, 404)
                     response.read()
                 finally:
                     conn.close()
+                second = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ROOT / "scripts" / "ui_preview.py"), str(port)],
+                                        capture_output=True, encoding="utf-8", timeout=15)
+                self.assertEqual((second.returncode, second.stdout), (1, ""))
+                self.assertEqual(second.stderr.strip(), f"端口 {port} 用不了，可能已被占用。请用 --port 换一个。")
             finally:
                 server.terminate()
                 server.wait(timeout=5)

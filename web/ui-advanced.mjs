@@ -29,10 +29,11 @@ function background(app) {
 const files = app => app.S.windowsUnavailable
   ? [['数据', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\'], ['接入配置', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\live.json'], ['密钥', '已加密，仅限当前 Windows 用户读取']]
   : [['数据', '~/Library/Application Support/ALuo/data-live/'], ['接入配置', '~/Library/Application Support/ALuo/data-live/live.json'], ['密钥', '钥匙串，或仅限本人读取的单独文件']];
+const serial = release => release?.replace(/^1\.0-/, '');  // Every release has this prefix. It is not the version.
 export const advanced = app => html`<details class="rare" data-keep data-key="rare"><summary><span>高级</span></summary>
   ${limits(app)}
   ${background(app)}
-  ${group('', tech([['版本', app.S.version], ['运行中的版本', app.S.restart?.probation?.release], ['上一版本', app.S.restart?.previous], ['工作台', location.origin + '/'], ...files(app)]))}
+  ${group('', tech([['版本', app.S.version], ['安装编号', serial(app.S.restart?.probation?.release)], ['上一版的编号', serial(app.S.restart?.previous)], ['工作台', location.origin + '/'], ...files(app)]))}
 </details>`;
 
 const saveLimit = (app, name, value) => app.api('ws-limits', {patch: {[name]: value}, open: []}).then(out => { app.ws = {...app.ws, limits: out.limits || app.ws.limits}; });

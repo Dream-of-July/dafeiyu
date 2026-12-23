@@ -21,8 +21,8 @@ _COMMAND = re.compile(
 _COLOUR = re.compile(r'#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})(?!\S)', re.I)
 _MARKUP = re.compile(
     r'\[CQ:[\w.-]+|<\|[\w-]{1,40}\|>|(?-i:^\s{0,9}\[INST\]|\[/INST\])|<</?SYS>>'  # a song may be called ... [Inst]
-    # Not List<System>, <system_error> or <instructions.txt>.
-    r'|(?<!\w)<\s*(?:/\s*)?(?:system|instructions?)(?:\s[^<>]{0,400})?>'
+    # Not List<System>, <system_error> or <instructions.txt>. A Chinese word before it changes nothing.
+    r'|(?<![A-Za-z0-9_])<\s*(?:/\s*)?(?:system|instructions?)(?:\s[^<>]{0,400})?>'
     # These names are everyday code, so only where a turn would begin.
     r'|^[ \t]*<\s*(?:/\s*)?(?:user|assistant|tool|function)(?:\s[^<>]{0,400})?>', re.I | re.M)
 _WRAPPED = {'text', 'node', 'forward', 'json', 'xml', 'share', 'markdown'}

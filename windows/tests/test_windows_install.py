@@ -1,6 +1,6 @@
 """Exercise the Windows installer and version manager in disposable profiles."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -144,6 +144,10 @@ class NativeInstallation(unittest.TestCase):
         distribution.build(ROOT, '1.0.2', cls.upgrade_bundle)
         cls.next = cls.upgrade_bundle / 'release.zip'
         cls.next_digest = package.digest_file(cls.next)
+
+    def test_the_licences_of_the_runtime_come_along(self):
+        for name in ('LICENSE.txt', 'node/LICENSE', 'tzdb/LICENSE'):
+            self.assertTrue((self.bundle / 'python' / name).stat().st_size, name)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -647,6 +651,11 @@ $p.Dispose()
                             self.assertTrue(state['fenced'])
                             self.assertEqual(state['wiring'], 'ready')
                             self.assertEqual(self.press('chat-owner', name='小满', pronoun='他'), dict(restarting=True))
+                            # QQ stays connected until she leaves. After a lost connection the old process may
+                            # come back once more before it ends.
+                            with suppress(ConnectionError):
+                                while stream.read1():
+                                    pass
                         # She comes back by herself with the choice.
                         with onebot.accept()[0] as peer, peer.makefile('rb') as stream:
                             peer.settimeout(20)
@@ -660,6 +669,8 @@ $p.Dispose()
                         self.batch(manager, 'stop')
                         stdout, stderr = running.communicate(timeout=25)
                     self.assertEqual(running.returncode, 0, stdout + stderr + self.logs())
+                while select([onebot], [], [], 0)[0]:  # The same for the process that has just ended.
+                    onebot.accept()[0].close()
 
                 with subprocess.Popen(**self.batch_command(manager, 'restart', '--no-browser'), stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as restarted:

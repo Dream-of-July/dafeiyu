@@ -34,6 +34,10 @@ class Workbench(unittest.TestCase):
         return self.post('controls', dict(version=controls.version(self.app.controls),
                                           controls=values, **extra), status)
 
+    def test_the_page_names_the_public_version(self):
+        self.assertEqual(self.app.state('')['version'], '1.1')
+        self.assertEqual(self.app.health()['version'], '1.0')  # The installer compares this one with its releases.
+
     def test_feeling_is_recent_strongest_and_nameless(self):
         db, now = sqlite3.connect(':memory:'), 1_797_900_000
         self.addCleanup(db.close)

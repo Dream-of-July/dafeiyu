@@ -61,7 +61,7 @@ def assets(name="full"):
     # No filesystem fallback, directory listing, proxy, or studio endpoints.
     files = {}
     for suffix, mime in ((".css", "text/css"), (".js", "text/javascript"), (".mjs", "text/javascript"),
-                         (".webp", "image/webp")):
+                         (".webp", "image/webp"), (".png", "image/png")):
         for path in WEB.glob("*" + suffix):
             if suffix == ".mjs" and not re.fullmatch(r"ui-[a-z0-9-]+\.mjs", path.name):
                 continue
@@ -99,7 +99,7 @@ class Preview(BaseHTTPRequestHandler):
             return
         mime, body = asset
         self.send_response(200)
-        self.send_header("Content-Type", mime if mime.startswith("image/webp") else mime + "; charset=utf-8")
+        self.send_header("Content-Type", mime if mime in ("image/webp", "image/png") else mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Security-Policy", POLICY)
         self.send_header("Cache-Control", "no-store")
@@ -126,7 +126,11 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=("full", "live", "asleep", "quiet", "many", "empty", "phone"), default="full")
     args = parser.parse_args()
     port = args.port if args.port_override is None else args.port_override
-    with PreviewServer(("127.0.0.1", port), Preview) as server:
+    try:
+        server = PreviewServer(("127.0.0.1", port), Preview)
+    except OSError:
+        sys.exit(f"端口 {port} 用不了，可能已被占用。请用 --port 换一个。")
+    with server:
         server.scenario = args.scenario
         if not sys.stdout.isatty():
             sys.stdout.reconfigure(encoding="utf-8")

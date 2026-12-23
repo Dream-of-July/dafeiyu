@@ -1,10 +1,10 @@
 # 群聊对比
 
-在 `Dafeiyu-Integrated` 目录设定 `BENCH_UPSTREAM`（含版本路径）、`BENCH_MODEL` 和 `BENCH_KEY_FILE`（密钥文件路径）。设定 `DOCKER_HOST` 指向测试 Docker，预装 MaiBot 1.4.11 镜像 `74640672289f`。设定 `BENCH_DSH` 指向 dsh 0.3.0-rc.4，Node 路径默认 `/usr/local/bin/node`，可用 `BENCH_NODE` 覆盖。dsh 隔离使用 macOS 的 `sandbox-exec`。
+在仓库根目录设定 `BENCH_UPSTREAM`（含版本路径）、`BENCH_MODEL` 和 `BENCH_KEY_FILE`（密钥文件路径）。设定 `DOCKER_HOST` 指向测试 Docker，预装 MaiBot 1.4.11 镜像 `74640672289f`。设定 `BENCH_DSH` 指向 dsh 0.3.0-rc.4，Node 路径默认 `/usr/local/bin/node`，可用 `BENCH_NODE` 覆盖。dsh 隔离使用 macOS 的 `sandbox-exec`。
 
 ```sh
-python3.12 bench/run_all.py --runs 1 --out /tmp/wo-bench
-python3.12 bench/score.py /tmp/wo-bench/results.json
+python3.12 bench/run_all.py --runs 1 --out /tmp/dafeiyu-bench
+python3.12 bench/score.py /tmp/dafeiyu-bench/results.json
 ```
 
 `--cap` 限制整次代理接收的请求数，涵盖生成、模型目录和 embedding。评分排除 `any` 和失败场景。字数和条数按有回复的场景取均值，字数去掉空白。Markdown 按含列表或标题的消息计数。
@@ -13,10 +13,10 @@ python3.12 bench/score.py /tmp/wo-bench/results.json
 
 ## 本机模型网关
 
-在 `Dafeiyu-Integrated` 目录打开 `BENCH_GATEWAY=1`。上游默认是 `http://127.0.0.1:18766`，模型为 `gpt-6.1-terra`，`BENCH_KEY_FILE` 指向已有的网关密钥文件。下面的命令选跑两个系统和两个场景。
+在仓库根目录打开 `BENCH_GATEWAY=1`。上游默认是 `http://127.0.0.1:18766`，模型为 `gpt-6.1-terra`，`BENCH_KEY_FILE` 指向已有的网关密钥文件。下面的命令选跑两个系统和两个场景。
 
 ```sh
-BENCH_GATEWAY=1 python3.12 bench/run_all.py --systems dafeiyu,dsh --scenes judge,split --parallel 2 --out /tmp/wo-bench-gateway
+BENCH_GATEWAY=1 python3.12 bench/run_all.py --systems dafeiyu,dsh --scenes judge,split --parallel 2 --out /tmp/dafeiyu-bench-gateway
 ```
 
 网关走付费 API 时，再设 `BENCH_PAID_MODEL`，写网关当前选用的模型名。这一轮只接受该模型，线路或模型一变就停；不设时只接受订阅。结束时打印整轮的输入和输出 token 数。

@@ -1121,7 +1121,8 @@ class Studio:
             paid=api_profiles.paid_route(self.home,self.controls)
             if paid:
                 model_link.update(available=True,selected='api',activeModel=paid[0]['model'])
-        return dict(self.health(),owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
+        # The installer compares /health with the prefix of its releases, so only the page gets the public number.
+        return dict(self.health(),version='1.1',owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
                     forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
                     providers=controls.configured(self.home,self.controls),apiProfiles=controls.public_profiles(self.home,self.controls),
                     controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,

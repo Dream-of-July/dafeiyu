@@ -291,6 +291,10 @@ def main(argv=None):
                     status = 'node_missing'
             print(status)
             return 0 if status == 'ready' else 1
+        lock = home / 'runtime.lock'
+        if lock.exists():  # Say it before the first question. save() looks once more.
+            with os.fdopen(os.open(lock, os.O_RDWR | os.O_NOFOLLOW), 'r+b') as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         files = collect(compose=bool(config))
         if not links.find_node(config.get('node')):
             print(links.NODE_MISSING)
