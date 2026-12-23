@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from select import select
 import socket
 import sqlite3
 import stat
@@ -264,6 +265,9 @@ class NativeInstallation(unittest.TestCase):
                 self.batch(manager, 'setup', '--stdin', stdin=json.dumps(
                     [configuration, {'model': 'synthetic-model', 'qq': 'synthetic-qq'}],
                 ))
+                self.assertIn('http://127.0.0.1:', self.batch(manager, 'smoke'))
+                self.assertFalse((self.root / 'data-live').exists())
+                self.assertFalse(select([onebot], [], [], 0)[0])
                 with subprocess.Popen(**self.batch_command(manager, 'start', '--no-browser'),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as running:
                     try:

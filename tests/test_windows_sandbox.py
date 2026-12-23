@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -120,7 +121,9 @@ class NativeIsolation(unittest.TestCase):
         # address or a way to open an arbitrary socket.
         shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
         probe = (
+            'from concurrent.futures import ThreadPoolExecutor\n'
             'import runpy, sys\n'
+            'from time import sleep\n'
             'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
             'try:\n'
             '    client.connect("model")\n'
@@ -128,13 +131,29 @@ class NativeIsolation(unittest.TestCase):
             '    pass\n'
             'else:\n'
             '    sys.exit(1)\n'
-            'with client.connect("qq") as peer:\n'
-            '    peer.settimeout(2)\n'
-            '    peer.sendall(b"fixture request")\n'
-            '    with peer.makefile("rb") as reply:\n'
-            '        if reply.read(13) != b"fixture reply":\n'
-            '            sys.exit(2)\n'
+            'try:\n'
+            '    client.connect("media", "127.0.0.1")\n'
+            'except ConnectionError:\n'
+            '    pass\n'
+            'else:\n'
+            '    sys.exit(2)\n'
+            'with ThreadPoolExecutor(max_workers=1) as tasks:\n'
+            '    http = tasks.submit(client.fetch, "page", "fixture", 4)\n'
+            '    sleep(.2)\n'
+            '    with client.connect("qq") as peer:\n'
+            '        peer.settimeout(2)\n'
+            '        peer.sendall(b"fixture request")\n'
+            '        with peer.makefile("rb") as reply:\n'
+            '            assert reply.read(13) == b"fixture reply"\n'
+            '    assert http.result(4) == (200, "text/plain", b"approved HTTP fixture")\n'
         )
+        qq_answered = threading.Event()
+
+        def mock_http(operation, target, _timeout):
+            if (operation, target) != ('page', 'fixture') or not qq_answered.wait(3):
+                raise ValueError('The independent QQ route did not complete')
+            return 200, 'text/plain', b'approved HTTP fixture'
+
         read_request, write_request = os.pipe()
         read_response, write_response = os.pipe()
         with (
@@ -153,11 +172,13 @@ class NativeIsolation(unittest.TestCase):
             ) as (pid, wait):
                 child_input.close()
                 child_output.close()
-                broker = workers.submit(serve_sockets, requests, responses, pid, {'qq': listener.getsockname()})
+                broker = workers.submit(serve_sockets, requests, responses, pid, {'qq': listener.getsockname()},
+                                        http=mock_http)
                 with listener.accept()[0] as peer, peer.makefile('rb') as incoming:
                     peer.settimeout(4)
                     self.assertEqual(incoming.read(15), b'fixture request')
                     peer.sendall(b'fixture reply')
+                    qq_answered.set()
                 code = wait(5)
             broker.result(timeout=5)
             errors.seek(0)
