@@ -27,12 +27,15 @@ import tempfile
 import threading
 import time
 
+from platforms import native
 from . import owner as owner_info
 from . import outside
 
 
-# mac/** and commands are install-only. Other protected files need owner approval.
-PROTECTED = ('mac/**', '*.command', 'luo/selfupdate.py', 'luo/qq_policy.py',
+# The platform implementations and tool process limits are install-only.
+_INSTALL_DIRS = ('mac/', 'platforms/', 'windows/')
+_INSTALL_FILES = {'luo/tool_runtime.py'}
+PROTECTED = ('mac/**', 'platforms/**', 'windows/**', 'luo/tool_runtime.py', '*.command', 'luo/selfupdate.py', 'luo/qq_policy.py',
              'luo/workshop.py', 'luo/workshop_stub.py', 'luo/liveconfig.py', 'luo/owner.py',
              'luo/api_profiles.py', 'luo/controls.py', 'luo/macos_link.py',
              'luo/phones.py', 'web/profile_gateway.mjs')
@@ -54,7 +57,7 @@ def is_protected(path, exists=True):
     low = path.casefold()        # the release lives on a case-insensitive disk
     if not exists and re.fullmatch(r'tests/test_[a-z0-9_]+\.py', low):
         return False
-    if low.startswith('mac/') or low.endswith('.command') or low == 'luo/_sdk_local.json':
+    if low.startswith(_INSTALL_DIRS) or low in _INSTALL_FILES or low.endswith('.command') or low == 'luo/_sdk_local.json':
         return True
     if low in {p.casefold() for p in PROTECTED}:
         return True
@@ -65,8 +68,11 @@ def refusal(path, text, release_root):
     """Why this file can never be applied, or None."""
     if not isinstance(path, str) or not path or '\0' in path or '\\' in path:
         return '路径无效'
-    if path.casefold().startswith('mac/') or path.casefold().endswith('.command'):
+    low = path.casefold()
+    if low.startswith('mac/') or low.endswith('.command'):
         return '隔离用的文件只能在 Mac 上安装。'
+    if low.startswith(_INSTALL_DIRS) or low in _INSTALL_FILES:
+        return '隔离用的文件只能随安装包更新。'
     if (path.casefold() + '/').startswith('luo/_sdk_local.json/'):
         return '本机接口目录只能随安装包更新。'
     parts = path.split('/')
@@ -184,7 +190,7 @@ def unittest_runner(staging_dir, timeout=TEST_SECONDS, tests_dir=None):
             raw, _ = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                native.terminate_group(process, signal.SIGKILL)
             except OSError:
                 process.kill()
             raw, _ = process.communicate()

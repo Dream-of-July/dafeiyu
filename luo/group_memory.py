@@ -5,11 +5,11 @@ this module. Neither free-form card content nor archived text is accepted.
 """
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
 
+from platforms import native
 from . import localtime
 from .autowire import _private_file, _unique
 
@@ -49,11 +49,8 @@ def _read(db, room, peer, now, identity=None):
         bot, uid = identity
         if Path(path).name != 'chat-' + bot + '.sqlite' or uid == bot:
             return None
-        fd = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+        with native.directory(Path(path).parent) as fd:
             data = json.loads(_private_file(fd, NAME, MAX_BYTES), object_pairs_hook=_unique)
-        finally:
-            os.close(fd)
         if data.get('v') != 1 or not re.fullmatch('[a-f0-9]{32}', data['salt']):
             return None
         record = data['members'][key(data['salt'], bot, room, uid)]

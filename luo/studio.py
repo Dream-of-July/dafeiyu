@@ -5,14 +5,12 @@ import argparse
 from contextlib import closing
 from datetime import datetime, timezone
 import hmac
-import fcntl
 import stat
 from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
 import re
-import pwd
 import secrets
 import signal
 import sqlite3
@@ -21,6 +19,8 @@ import time
 import webbrowser
 from zoneinfo import ZoneInfo, available_timezones
 
+from platforms import native
+from platforms.base import atomic_write
 from . import owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import outside
@@ -48,18 +48,7 @@ SCHEDULE={k:v[0] for k,v in rhythm._PHASES.items()}
 ZONES=sorted(available_timezones())
 
 def fenced():
-    try:
-        # Probe the account directory without enumerating its contents.
-        try:
-            home = pwd.getpwuid(os.getuid()).pw_dir
-        except (KeyError, OSError):
-            home = Path.home()  # supervisor supplies the account home
-        with os.scandir(home):
-            return False
-    except PermissionError:
-        return True
-    except (OSError, KeyError):
-        return False
+    return native.fenced()
 
 
 def raw(obj):
@@ -292,20 +281,13 @@ def _conn(path):
     # The client meter is used from the UI and the model worker. Do not
     # share cached cursors across those threads while network calls are active.
     db=sqlite3.connect(path,check_same_thread=False,cached_statements=0)
-    os.chmod(path,0o600)
+    native.enforce_private_path(path)
     db.execute('PRAGMA busy_timeout=4000')
     return db
 
 
 def atomic(path,data):
-    tmp=path.with_name('.'+path.name+secrets.token_hex(5))
-    try:
-        with os.fdopen(os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:
-            f.write(data)
-        os.replace(tmp,path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    atomic_write(native, path, data, sync=False)
 
 
 class Studio:
@@ -315,11 +297,10 @@ class Studio:
         self.workshop=self.dev=None  # W2: her workshop and dev agent, set by _open_dev()
         self.home=Path(home).absolute()
         self.home.mkdir(parents=True,exist_ok=True,mode=0o700)
-        meta=self.home.lstat()
-        check(stat.S_ISDIR(meta.st_mode) and meta.st_uid==os.getuid() and not meta.st_mode&0o022,
+        check(native.private_directory(self.home, mask=0o022),
               '请使用本账户独享的数据目录')
         lock=self.home/'runtime.lock'
-        self.fd=os.open(lock,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        self.fd=native.open_file(lock, os.O_RDWR | os.O_CREAT, nonblocking=False)
         self.mutex=threading.RLock()
         self.meter_gate=threading.Lock()
         self.csrf=secrets.token_urlsafe(32)
@@ -331,9 +312,8 @@ class Studio:
         self.feed_state={}
         self.alarm=''
         try:
-            info=os.fstat(self.fd)
-            check(stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_uid==os.getuid())
-            fcntl.flock(self.fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            check(native.private_file(self.fd, mask=0))
+            native.lock_exclusive(self.fd)
             self._open()
         except BaseException:
             self.shutdown()
@@ -1533,7 +1513,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _asset(self,name,kind):
         try:
-            fd=os.open(ROOT/'web'/name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            fd=native.open_file(ROOT/'web'/name)
             with os.fdopen(fd,'rb') as source:
                 check(stat.S_ISREG(os.fstat(fd).st_mode),'找不到此页面',404)
                 body=source.read()
@@ -1692,7 +1672,7 @@ def start(home,port,*,listener=None):
 
 def main():
     parser=argparse.ArgumentParser(description='大肥鱼本机工作台')
-    parser.add_argument('--home',type=Path,default=Path.home()/'Library/Application Support/ALuo/data-live')
+    parser.add_argument('--home',type=Path,default=native.data_home())
     parser.add_argument('--port',type=int,default=18765)
     parser.add_argument('--open',action='store_true')
     args=parser.parse_args()

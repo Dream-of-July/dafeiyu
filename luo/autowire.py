@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import subprocess
 import sys
 
+from platforms import native
 from . import bridge, outside
 
 
@@ -31,13 +31,10 @@ def _unique(pairs):
 def _private_file(directory, filename, limit):
     # The directory is already open. A symlink, FIFO or hard link cannot be
     # substituted for a regular, owner-only file between inspection and read.
-    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                 dir_fd=directory)
+    fd = native.open_file(filename, parent=directory)
     try:
         info = os.fstat(fd)
-        _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                 and stat.S_IMODE(info.st_mode) == 0o600
-                 and info.st_nlink == 1 and 0 < info.st_size <= limit)
+        _require(native.private_file(fd, exact=0o600) and 0 < info.st_size <= limit)
         value = os.read(fd, limit + 1)
         _require(len(value) == info.st_size)
         return value

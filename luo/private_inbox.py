@@ -7,13 +7,13 @@ import queue
 import re
 import secrets
 import sqlite3
-import stat
 import threading
 import time
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 
+from platforms import native
 from . import owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
@@ -151,11 +151,14 @@ class Inbox:
                 s = os.lstat(str(path)+suffix)
             except FileNotFoundError:
                 continue
-            if (not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or s.st_uid!=os.getuid()
-                    or stat.S_IMODE(s.st_mode)&0o077):
+            if not native.private_path(str(path)+suffix, info=s):
                 raise ValueError('私聊记录路径无效')
-        fd = os.open(path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
-        os.close(fd)
+        fd = native.open_file(path, os.O_CREAT | os.O_RDWR, nonblocking=False)
+        try:
+            if not native.private_file(fd):
+                raise ValueError('私聊记录路径无效')
+        finally:
+            os.close(fd)
         self.db = sqlite3.connect(path,check_same_thread=False,cached_statements=0)
         with self.db:
             self.db.execute('PRAGMA synchronous=FULL')

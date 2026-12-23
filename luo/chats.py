@@ -1,12 +1,12 @@
 """Owner-only workbench choices. QQ directories and their opaque handles stay in memory."""
 import json
 import logging
-import os
 import re
-import secrets
 import threading
 import time
 
+from platforms import native
+from platforms.base import atomic_write
 from . import bridge, emoji_library, liveconfig, onebot, voice
 from . import owner as owner_info
 from .studio import Problem, check, raw
@@ -26,19 +26,9 @@ def _replace(fd, name, doc, limit, guard):
     """Stage beside the checked file. Recheck the binding just before publishing."""
     data = raw(doc)
     check(len(data) <= limit, '名单过大，无法保存')
-    tmp = '.' + name + '.' + secrets.token_hex(8)
-    out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
-    try:
-        with os.fdopen(out, 'wb') as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+    def recheck():
         check(guard(), '配置已更改，请重新打开后再选择', 409)
-        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
-    except BaseException:
-        os.unlink(tmp, dir_fd=fd)
-        raise
+    atomic_write(native, name, data, parent=fd, before_replace=recheck)
 
 
 def _stamp(fd):

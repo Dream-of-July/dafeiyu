@@ -6,10 +6,9 @@ element from load() is suitable for display. The plan stays in memory.
 from __future__ import annotations
 
 import json
-import os
-import stat
 from contextlib import contextmanager
 
+from platforms import native
 from . import autowire as private, bridge, owner as owner_info
 
 MODELS = {'terra':'gpt-6.1-terra', 'claude':'claude-sonnet-5-5'}
@@ -31,21 +30,16 @@ class _Private(dict):
 
 @contextmanager
 def _directory(home):
-    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(fd)
-        _require(info.st_uid == os.getuid() and not info.st_mode & 0o022)
+    with native.directory(home) as fd:
+        info = native.directory_info(fd)
+        _require(native.private_directory(home, mask=0o022, handle=fd))
         # Files such as SQLite WALs are created or removed frequently.
         # Ignore directory time changes while checking the directory identity.
         yield fd, (info.st_dev, info.st_ino)
-    finally:
-        os.close(fd)
 
 
 def _stamp(fd, filename):
-    info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
-    _require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
-             and info.st_uid == os.getuid() and info.st_nlink == 1)
+    info = native.private_stat(fd, filename, exact=0o600)
     return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
 
 

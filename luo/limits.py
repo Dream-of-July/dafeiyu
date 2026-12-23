@@ -6,11 +6,11 @@ close the chat loop. `save` is strict and writes atomically with mode 0600.
 """
 import json
 import os
-import secrets
-import stat
 import threading
 import time
 from pathlib import Path
+from platforms import native
+from platforms.base import atomic_write
 
 NAME = 'limits.json'
 # name: (default, minimum, maximum)
@@ -51,11 +51,10 @@ def validate(patch):
 
 def _read(path):
     try:
-        s = os.lstat(path)
-        if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or s.st_uid != os.getuid()
-                or s.st_size > 4096):
-            return None, {}
-        with open(path, 'rb') as f:
+        with os.fdopen(native.open_file(path), 'rb') as f:
+            s = os.fstat(f.fileno())
+            if not native.private_file(f.fileno(), mask=0) or s.st_size > 4096:
+                return None, {}
             data = json.loads(f.read(4097).decode('utf-8'))
         return (s.st_mtime_ns, s.st_size), data if type(data) is dict else {}
     except (OSError, ValueError, RecursionError):
@@ -112,20 +111,7 @@ def save(home, patch):
         stored = {k: v for k, v in data.items() if k in RANGES and _ok(k, v)}
         stored.update(patch)
         body = json.dumps(stored, ensure_ascii=False, sort_keys=True, indent=1).encode()
-        temp = base / ('.' + NAME + '.' + secrets.token_hex(8))
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, 'wb') as f:
-                f.write(body)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp, path)
-        except BaseException:
-            try:
-                os.unlink(temp)
-            except OSError:
-                pass
-            raise
+        atomic_write(native, path, body)
         _cache.pop(str(path), None)
     return {**DEFAULTS, **stored}
 

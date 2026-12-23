@@ -6,6 +6,17 @@ on:
 permissions:
   contents: read
 jobs:
+  native-platform-files:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: ".;tests"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -B -m unittest -v test_platform_files
   test:
     runs-on: macos-latest
     timeout-minutes: 40

@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import tempfile
+from platforms import native
 import threading
 import time
 
@@ -595,7 +596,7 @@ class Grants:
         folder = os.path.dirname(self.path) or '.'
         fd, temp = tempfile.mkstemp(prefix='.qq-grants-', dir=folder)
         try:
-            os.fchmod(fd, 0o600)
+            native.enforce_private(fd)
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 json.dump(doc, handle, ensure_ascii=False, indent=1)
                 handle.flush()

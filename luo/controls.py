@@ -1,6 +1,7 @@
 """Local GUI settings have a fixed schema. Provider credentials are isolated from public settings."""
 from . import emoji_library, api_profiles
-import hashlib,json,os,re,time,secrets,stat
+import hashlib,json,os,re,time,secrets
+from platforms import native
 from .anthropic import DEFAULT_MODEL
 
 PROVIDERS=dict(apiProvider='openai',apiStyle='chat',claudeModel=DEFAULT_MODEL,openaiSlot='',anthropicSlot='')
@@ -15,13 +16,13 @@ def _credential(home,c,provider,*,prefix=False):
     path=credential_path(home,provider,c[provider+'Slot'])
     try:
         s=path.lstat()
-        if not (stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and s.st_nlink==1 and stat.S_IMODE(s.st_mode)==0o600 and 0<s.st_size<=4096):return ''
-        with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as fp:
-            if not os.path.samestat(s,os.fstat(fp.fileno())):return ''
+        if not (native.private_path(path, info=s, exact=0o600) and 0<s.st_size<=4096):return ''
+        with os.fdopen(native.open_file(path),'rb') as fp:
+            if not os.path.samestat(s,os.fstat(fp.fileno())) or not native.private_file(fp.fileno(), exact=0o600):return ''
             key=fp.read(7 if prefix else 4097).decode('ascii')
         if (provider=='anthropic')==key.startswith('sk-ant-') and re.fullmatch(r'[!-~]{1,4096}',key):
             return key
-    except (OSError,UnicodeError):pass
+    except (OSError,ValueError):pass
     return ''
 def configured(home,c):
     return {p:bool(_credential(home,c,p,prefix=True)) for p in ('openai','anthropic')}
@@ -120,7 +121,7 @@ def _store(home,d):
     changed=[k for k in SIDE if d[k]!=_side(home,k)]
     previous=None
     if changed and os.path.lexists(path):
-        with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as fp:
+        with os.fdopen(native.open_file(path),'rb') as fp:
             previous=fp.read()
     kept={k:v for k,v in d.items() if k not in APART}
     emoji_library._write(path,json.dumps(kept,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode())

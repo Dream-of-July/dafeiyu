@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from platforms import native
 import threading
 import time
 
@@ -95,7 +96,7 @@ def refresh(call) -> int:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
                                              prefix=f'.{path.name}.', delete=False) as file:
                 temporary = file.name
-                os.fchmod(file.fileno(), 0o600)
+                native.enforce_private(file.fileno())
                 json.dump({'at': at, 'faces': faces}, file, ensure_ascii=False)
             os.replace(temporary, path)
             temporary = None

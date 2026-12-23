@@ -4,7 +4,7 @@ from heapq import merge
 import os
 import re
 import sqlite3
-import stat
+from platforms import native
 import time
 
 from . import cards, localtime
@@ -48,9 +48,7 @@ _LIMIT = 500
 
 def _archived(path,bot,room,uid,start,end):
     try:
-        info=path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_uid!=os.getuid()
-                or info.st_mode & 0o077 or path.parent.is_symlink()
+        if (not native.private_path(path) or path.parent.is_symlink()
                 or any(os.path.lexists(str(path)+part) for part in ('-wal','-shm','-journal'))):
             return
         with closing(sqlite3.connect(path.absolute().as_uri()+'?immutable=1&mode=ro',uri=True)) as db:

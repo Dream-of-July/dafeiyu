@@ -2,9 +2,12 @@
 import base64
 import hashlib
 import hmac
+import os
 import secrets
 import sqlite3
+import stat
 from contextlib import closing
+from platforms import native
 from . import owner as owner_info
 from . import biography, localtime, relationships, rhythm
 import re
@@ -219,7 +222,7 @@ class Directory:
                 (room,speaker,speaker,term)).fetchall()
         matches={mid:(ids.get(k,''),ts,body) for mid,k,ts,body in local}
         path=self.base/'search.sqlite'
-        if path.is_file() and not path.is_symlink() and not path.stat().st_mode&0o077:
+        if path.is_file() and not path.is_symlink() and native.private_permissions(path):
             with closing(sqlite3.connect(path.as_uri()+'?immutable=1&mode=ro',uri=True)) as archive:
                 archive.execute('PRAGMA trusted_schema=OFF')
                 archive.execute('PRAGMA query_only=ON')
@@ -297,9 +300,17 @@ class Directory:
             _dir(self.base)
             folder=self.base/kind
             _dir(folder)
-            path=folder/key
-            if path.is_symlink() or not path.is_file() or path.stat().st_size>qq._MAX_IMAGE:raise ValueError()
-            b=path.read_bytes()
+            with native.directory(folder) as parent:
+                fd = native.open_file(key, parent=parent)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > qq._MAX_IMAGE:
+                        raise ValueError()
+                    with os.fdopen(os.dup(fd), 'rb') as file:
+                        b=file.read(qq._MAX_IMAGE+1)
+                finally:
+                    os.close(fd)
+            if len(b)>qq._MAX_IMAGE:raise ValueError()
             if kind=='history-media' and hashlib.sha256(b).hexdigest()!=key:raise ValueError()
         else:raise ValueError()
         uri=qq._image_uri({'file_id':'local'},room,lambda *_:b)

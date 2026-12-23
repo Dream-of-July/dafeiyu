@@ -182,10 +182,18 @@ def copy_request(tmp, source, dest, cancelled):
 
 def protected(tree, *, commands=True):
     files = {}
-    for path in (tree / 'mac').rglob('*'):
-        require(not path.is_symlink())
-        if path.is_file():
-            files[path.relative_to(tree)] = path.read_bytes()
+    for name in ('mac', 'platforms', 'windows'):
+        folder = tree / name
+        require(not folder.is_symlink())
+        for path in folder.rglob('*'):
+            require(not path.is_symlink())
+            if path.is_file():
+                files[path.relative_to(tree)] = path.read_bytes()
+    limits = tree / 'luo/tool_runtime.py'
+    require(not limits.is_symlink())
+    if limits.exists():
+        require(limits.is_file())
+        files[limits.relative_to(tree)] = limits.read_bytes()
     if not commands:
         return files
     # Self-updates must test and ship the exact catalog of their base release.

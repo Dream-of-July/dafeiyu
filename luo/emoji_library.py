@@ -6,13 +6,13 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
-import tempfile
 import threading
 import sqlite3
 import time
 from copy import deepcopy
 
+from platforms import native
+from platforms.base import atomic_write
 from . import qq, stickers, preview_image
 from .model import ModelError
 
@@ -71,32 +71,22 @@ def _require(condition):
 
 
 def _dir(path):
-    s = path.lstat()
-    _require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and not s.st_mode & 0o077)
+    _require(native.private_directory(path))
 
 
 def _load(path):
-    _dir(path.parent)
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as fp:
-        s = os.fstat(fp.fileno())
-        _require(stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and s.st_nlink == 1
-                 and stat.S_IMODE(s.st_mode) == 0o600 and s.st_size <= 8388608)
-        return json.loads(fp.read(8388609).decode('utf-8'))
+    with native.directory(path.parent) as parent:
+        _require(native.private_directory(path.parent, handle=parent))
+        with os.fdopen(native.open_file(path.name, parent=parent), 'rb') as fp:
+            s = os.fstat(fp.fileno())
+            _require(native.private_file(fp.fileno(), exact=0o600) and s.st_size <= 8388608)
+            return json.loads(fp.read(8388609).decode('utf-8'))
 
 
 def _write(path, value):
-    _dir(path.parent)
-    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp:
-        try:
-            tmp.write(value)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name,path)
-        finally:
-            try:
-                os.unlink(tmp.name)
-            except FileNotFoundError:
-                pass
+    with native.directory(path.parent) as parent:
+        _require(native.private_directory(path.parent, handle=parent))
+        atomic_write(native, path.name, value, parent=parent)
 
 
 def _filename(data, digest):
@@ -130,10 +120,7 @@ class _View(stickers.Album):
 
     def _read(self, filename, limit):
         _dir(self.root)
-        s = (self.root / filename).lstat()
-        _require(stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
-                 and s.st_nlink == 1 and stat.S_IMODE(s.st_mode) == 0o600)
-        return super()._read(filename, limit)
+        return super()._read(filename, limit, private=True)
 
 
 class Library:

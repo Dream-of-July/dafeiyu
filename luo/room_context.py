@@ -1,12 +1,12 @@
 """Local room summary. Model-facing context contains only codes mapped here, dates and counts."""
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
+from platforms import native
 from . import group_memory, localtime
 from .autowire import _private_file, _unique
 from .memory import rows
@@ -25,11 +25,8 @@ def _style(db,room,now):
         bot = db.execute('SELECT bot FROM owner WHERE id=1').fetchone()[0]
         if Path(path).name != 'chat-'+bot+'.sqlite':
             return None
-        fd = os.open(Path(path).parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-        try:
+        with native.directory(Path(path).parent) as fd:
             doc = json.loads(_private_file(fd,NAME,16384),object_pairs_hook=_unique)
-        finally:
-            os.close(fd)
         if doc['v']!=1 or not re.fullmatch('[a-f0-9]{32}',doc['salt']):
             return None
         row = doc['rooms'][group_memory.key(doc['salt'],bot,room)]

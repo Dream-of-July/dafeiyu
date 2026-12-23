@@ -1,0 +1,281 @@
+"""Handle-based file and process operations for native Windows."""
+from contextlib import ExitStack, contextmanager
+import ctypes as C
+from ctypes import wintypes as W
+import msvcrt
+import os
+from pathlib import Path, PureWindowsPath
+import stat
+
+
+_kernel = C.WinDLL('kernel32', use_last_error=True)
+_advapi = C.WinDLL('advapi32', use_last_error=True)
+_POINTER = C.POINTER(C.c_void_p)
+_READ_ATTRIBUTES, _READ_CONTROL = 0x80, 0x20000
+_GENERIC_READ, _GENERIC_WRITE = 0x80000000, 0x40000000
+_SHARE_READ_WRITE, _SHARE_DELETE = 3, 4
+_OPEN, _CREATE_NEW, _OPEN_ALWAYS = 3, 1, 4
+_REPARSE, _BACKUP = 0x00200000, 0x02000000
+_FILE_ATTRIBUTE_DIRECTORY = 0x10
+
+
+def _api(dll, name, result, *args):
+    function = getattr(dll, name)
+    function.restype, function.argtypes = result, args
+    return function
+
+
+def _check(condition):
+    if not condition:
+        raise C.WinError(C.get_last_error())
+
+
+class _AttributeTag(C.Structure):
+    _fields_ = [('attributes', W.DWORD), ('tag', W.DWORD)]
+
+
+class _Acl(C.Structure):
+    _fields_ = [('revision', W.BYTE), ('reserved', W.BYTE), ('size', W.WORD),
+                ('count', W.WORD), ('reserved2', W.WORD)]
+
+
+_create = _api(_kernel, 'CreateFileW', W.HANDLE, W.LPCWSTR, W.DWORD, W.DWORD,
+               C.c_void_p, W.DWORD, W.DWORD, W.HANDLE)
+_attributes = _api(_kernel, 'GetFileInformationByHandleEx', W.BOOL, W.HANDLE,
+                   C.c_int, C.c_void_p, W.DWORD)
+_file_type = _api(_kernel, 'GetFileType', W.DWORD, W.HANDLE)
+_close = _api(_kernel, 'CloseHandle', W.BOOL, W.HANDLE)
+_local_free = _api(_kernel, 'LocalFree', C.c_void_p, C.c_void_p)
+_current_process = _api(_kernel, 'GetCurrentProcess', W.HANDLE)
+_open_token = _api(_advapi, 'OpenProcessToken', W.BOOL, W.HANDLE, W.DWORD, C.POINTER(W.HANDLE))
+_token_info = _api(_advapi, 'GetTokenInformation', W.BOOL, W.HANDLE, C.c_int,
+                  C.c_void_p, W.DWORD, C.POINTER(W.DWORD))
+_sid_text = _api(_advapi, 'ConvertSidToStringSidW', W.BOOL, C.c_void_p, C.POINTER(W.LPWSTR))
+_security = _api(_advapi, 'GetSecurityInfo', W.DWORD, W.HANDLE, C.c_int,
+                 W.DWORD, _POINTER, _POINTER, _POINTER, _POINTER, _POINTER)
+_get_ace = _api(_advapi, 'GetAce', W.BOOL, C.c_void_p, W.DWORD, _POINTER)
+
+
+def _open(path, access, share, creation, is_dir):
+    handle = _create(str(path), access, share, None, creation, _REPARSE | (_BACKUP if is_dir else 0), None)
+    if handle == W.HANDLE(-1).value:
+        raise C.WinError(C.get_last_error())
+    try:
+        if _file_type(handle) != 1:
+            raise ValueError('expected a disk file or directory')
+        tag = _AttributeTag()
+        _check(_attributes(handle, 9, C.byref(tag), C.sizeof(tag)))
+        if (tag.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or bool(tag.attributes & _FILE_ATTRIBUTE_DIRECTORY) != is_dir):
+            raise ValueError('reparse point or unexpected file type')
+        return handle
+    except BaseException:
+        _close(handle)
+        raise
+
+
+def _descriptor(handle, flags):
+    try:
+        return msvcrt.open_osfhandle(handle, flags | os.O_BINARY)
+    except BaseException:
+        _close(handle)
+        raise
+
+
+@contextmanager
+def _ancestors(path):
+    path = Path(os.path.abspath(path))
+    if len(path.drive) != 2 or not path.drive.endswith(':'):
+        raise ValueError('expected a local volume')
+    with ExitStack() as stack:
+        for parent in reversed(path.parents):
+            handle = _open(parent, _READ_ATTRIBUTES, _SHARE_READ_WRITE, _OPEN, True)
+            stack.callback(_close, handle)
+        yield path
+
+
+class _Directory:
+    def __init__(self, path, fd):
+        self.path, self.fd = path, fd
+
+
+@contextmanager
+def directory(path):
+    with _ancestors(path) as pinned:
+        handle = _open(pinned, _READ_ATTRIBUTES | _READ_CONTROL, _SHARE_READ_WRITE, _OPEN, True)
+        fd = _descriptor(handle, os.O_RDONLY)
+        try:
+            yield _Directory(pinned, fd)
+        finally:
+            os.close(fd)
+
+
+def _child(parent, name):
+    part = PureWindowsPath(name)
+    if (part.anchor or len(part.parts) != 1 or part.name == '..' or part.is_reserved()
+            or ':' in part.name or part.name.endswith((' ', '.'))):
+        raise ValueError('expected a regular directory entry')
+    return parent.path / part.name
+
+
+def directory_info(handle):
+    return os.fstat(handle.fd)
+
+
+def open_file(path, flags=os.O_RDONLY, *, parent=None, mode=0o600, nonblocking=True):
+    access_mode = flags & (os.O_WRONLY | os.O_RDWR)
+    access = _GENERIC_WRITE if access_mode == os.O_WRONLY else _GENERIC_READ
+    if access_mode == os.O_RDWR:
+        access |= _GENERIC_WRITE
+    creation = _OPEN
+    if flags & os.O_CREAT:
+        creation = _CREATE_NEW if flags & os.O_EXCL else _OPEN_ALWAYS
+    if flags & ~(os.O_RDONLY | os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_EXCL):
+        raise ValueError('unsupported secure file flags')
+    with ExitStack() as stack:
+        target = _child(parent, path) if parent is not None else stack.enter_context(_ancestors(path))
+        handle = _open(target, access | _READ_CONTROL, _SHARE_READ_WRITE | _SHARE_DELETE, creation, False)
+        return _descriptor(handle, access_mode)
+
+
+@contextmanager
+def _token():
+    handle = W.HANDLE()
+    _check(_open_token(_current_process(), 8, C.byref(handle)))
+    try:
+        yield handle
+    finally:
+        _close(handle)
+
+
+def _information(token, kind):
+    size = W.DWORD()
+    _token_info(token, kind, None, 0, C.byref(size))
+    _check(size.value)
+    result = C.create_string_buffer(size.value)
+    _check(_token_info(token, kind, result, size.value, C.byref(size)))
+    return result
+
+
+def fenced():
+    with _token() as token:
+        return bool(W.DWORD.from_buffer(_information(token, 29)).value)
+
+
+def _sid(pointer):
+    value = W.LPWSTR()
+    _check(_sid_text(pointer, C.byref(value)))
+    try:
+        return value.value
+    finally:
+        _local_free(C.cast(value, C.c_void_p))
+
+
+def _private_acl(fd):
+    with _token() as token:
+        user = _information(token, 1)
+        user_sid = _sid(C.c_void_p.from_buffer(user).value)
+        permitted = {user_sid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4'}
+        app = _information(token, 31)
+        app_sid = C.c_void_p.from_buffer(app).value
+        if app_sid:
+            permitted.add(_sid(app_sid))
+    owner, dacl, descriptor = C.c_void_p(), C.c_void_p(), C.c_void_p()
+    result = _security(msvcrt.get_osfhandle(fd), 1, 5, C.byref(owner), None,
+                       C.byref(dacl), None, C.byref(descriptor))
+    try:
+        if result:
+            raise C.WinError(result)
+        if not owner.value or _sid(owner) != user_sid or not dacl.value:
+            return False
+        for index in range(_Acl.from_address(dacl.value).count):
+            ace = C.c_void_p()
+            _check(_get_ace(dacl, index, C.byref(ace)))
+            kind, flags = C.string_at(ace, 2)
+            if kind == 1:  # a deny ACE cannot grant access
+                continue
+            if kind != 0:
+                return False
+            holder = _sid(ace.value + 8)
+            if holder not in permitted and not (holder == 'S-1-3-0' and flags & 8):
+                return False
+        return True
+    finally:
+        if descriptor.value:
+            _local_free(descriptor)
+
+
+def private_file(fd, *, exact=None, mask=0o077):
+    info = os.fstat(fd)
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _private_acl(fd)
+
+
+def private_stat(parent, name, *, exact=None, mask=0o077):
+    fd = open_file(name, parent=parent)
+    try:
+        if not private_file(fd):
+            raise ValueError('invalid private file ACL')
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def private_path(path, *, exact=None, mask=0o077, info=None):
+    fd = open_file(path)
+    try:
+        return private_file(fd)
+    finally:
+        os.close(fd)
+
+
+def private_permissions(path):
+    return private_path(path)
+
+
+def private_directory(path, *, mask=0o077, handle=None):
+    if handle is not None:
+        return _private_acl(handle.fd)
+    with directory(path) as pinned:
+        return _private_acl(pinned.fd)
+
+
+def enforce_private(fd):
+    if not private_file(fd):
+        raise PermissionError('file is not private to the Windows account')
+
+
+def enforce_private_path(path):
+    if not private_path(path):
+        raise PermissionError('file is not private to the Windows account')
+
+
+def lock_exclusive(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+
+def replace(source, target, *, parent=None):
+    if parent is not None:
+        source, target = _child(parent, source), _child(parent, target)
+    os.replace(source, target)
+
+
+def unlink(path, *, parent=None):
+    os.unlink(_child(parent, path) if parent is not None else path)
+
+
+def data_home():
+    return Path(os.environ['LOCALAPPDATA']) / 'Dafeiyu/data-live'
+
+
+def terminate_group(process, signal):
+    # Windows supervisors must terminate their job, not search for PIDs.
+    process.terminate_job()
+
+
+def image_command(kind, *args, folder, timeout):
+    raise OSError('Native image conversion is not configured')
+
+
+def network(*, cancelled, rank, run=None):
+    return None  # Phone access needs a trustworthy native network identity.

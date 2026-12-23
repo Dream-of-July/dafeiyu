@@ -8,6 +8,7 @@ import re
 import sqlite3
 import stat
 
+from platforms import native
 from .qq import _image_uri, _MAX_IMAGE
 
 
@@ -69,16 +70,15 @@ class Album:
                 raise ValueError("表情内容或短编号重复")
             self._items[key] = (filename, intent, digest)
 
-    def _read(self, filename, limit):
-        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        finally:
-            os.close(directory)
+    def _read(self, filename, limit, *, private=False):
+        with native.directory(self.root) as directory:
+            fd = native.open_file(filename, parent=directory)
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
                 raise ValueError("文件类型或大小无效")
+            if private and not native.private_file(fd, exact=0o600):
+                raise ValueError("文件权限无效")
             data = source.read(limit + 1)
             if len(data) > limit:
                 raise ValueError("文件过大")

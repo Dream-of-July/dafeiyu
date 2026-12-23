@@ -8,12 +8,12 @@ is UTC, like the chat meter in luo/model.py.  Standard library only.
 from __future__ import annotations
 
 import json
-import os
-import secrets
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from platforms import native
+from platforms.base import atomic_write as atomic_private
 
 DEFAULT_DAILY_TOKENS = 2_000_000
 KEPT_DAYS = 30
@@ -31,20 +31,7 @@ def atomic_write(path: Path, data: bytes) -> None:
     """Write through a private temporary file in the same directory."""
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.tmp-{secrets.token_hex(6)}")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, path)
-    except BaseException:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass
-        raise
+    atomic_private(native, path, data)
 
 
 def read_json(path: Path, default):
