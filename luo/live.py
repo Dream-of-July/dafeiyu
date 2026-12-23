@@ -94,6 +94,7 @@ class _Turn:
     sending: bool = False
     share: dict | None = None
     mate_guard: object = None
+    sequence: int = 0
 
     @property
     def key(self):
@@ -256,6 +257,8 @@ def _init(db, bot):
 
 
 class Live:
+    _queue_sequence = 0
+
     def __init__(self, app, bot, rooms, db_path, transport=None):
         self.bot, self.rooms = bridge._scope(bot, rooms)
         self.app, self.path, self.transport = app, db_path, transport
@@ -382,6 +385,9 @@ class Live:
             if len(self._pending) >= _MAX_PENDING or len(self._queues.get(room, ())) >= _ROOM_PENDING:
                 self._dropped += 1
                 return False
+            # Several arrivals can share a monotonic clock tick, especially on Windows.
+            self._queue_sequence += 1
+            job.sequence = self._queue_sequence
             if not history and not job.cancel and getattr(self.app, 'settings', {}).get('share'):
                 # Never retain the message body or sender in the idle timer.
                 self._idle[room] = (job.wire, job.generation, job.epoch, job.key[1], job.queued)
@@ -425,7 +431,7 @@ class Live:
             if self._stopped or job.epoch != self._epoch[room]:
                 return 'revoked'
             if not job.mate_guard and not job.share and not job.history and job.model and outdated(sum(
-                    x.queued>job.queued and not x.history and not x.cancel for x in self._queues.get(room,()))):
+                    x.sequence>job.sequence and not x.history and not x.cancel for x in self._queues.get(room,()))):
                 return 'stale'
             if job.share and (self.busy() or self._controls):
                 return 'give_space'

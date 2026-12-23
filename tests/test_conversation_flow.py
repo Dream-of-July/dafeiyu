@@ -179,10 +179,11 @@ class Offline(unittest.TestCase):
         self.assertEqual(self.calls[0]['text'],'@大肥鱼\n继续')
 
     def test_stale_gate_still_wins(self):
-        self.add(1,'大肥鱼',7)
-        for n in range(2,9):
-            self.add(n,'补充'+str(n),8-n)
-        self.live._run(self.db,self.pop())
+        with patch.object(live.time, 'monotonic', return_value=100):
+            self.add(1,'大肥鱼',7)
+            for n in range(2,9):
+                self.add(n,'补充'+str(n),8-n)
+            self.live._run(self.db,self.pop())
         self.assertEqual((self.calls,self.out),([],[]))
 
     def test_no_merge_with_previous_receipt(self):
