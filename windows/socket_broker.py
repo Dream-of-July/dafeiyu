@@ -153,6 +153,7 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
             responses.flush()
 
     def connect(route, number, peer):
+        shared = False
         try:
             if peer is None and route in addresses:
                 peer = _connect(addresses[route])
@@ -166,6 +167,7 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
                 if closed:
                     return
                 pending[number] = (route, peer)
+                shared = True
                 peer = None
             send(number, payload)
         except OSError:
@@ -173,8 +175,8 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
         finally:
             if peer is not None:
                 peer.close()
-            with state:
-                if number not in pending:
+            if not shared:
+                with state:
                     active.discard(route)
 
     # Daemon dialers cannot keep the process alive if a system DNS call stalls.

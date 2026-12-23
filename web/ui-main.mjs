@@ -88,8 +88,10 @@ export async function start() {
     const name = view.title ?? title(app.route), deep = !wide() && (app.route.part && app.route.page !== 'skills' || view.deep);
     patch($('#bar'), html`${deep ? html`<a class="glass" data-lens href="${view.back || back()}" aria-label="返回">${icon('back')}</a>` : ''}
       ${view.bar ? html`${view.list && !view.deep ? '' : html`<h1 class="vh">${name}</h1>`}${view.bar}` : html`<div class="cut"><h1 class="cut">${view.flush ? html`<span class="vh">${name}</span>` : name}</h1>${view.sub ? html`<div class="sub cut">${view.sub}</div>` : ''}</div>`}<span class="gap"></span>${view.tools}`);
-    $('#alert').hidden = !app.error;
-    patch($('#alert'), html`${icon('warn')}<span>${app.error}</span>`);
+    const availability = S.windowsUnavailable?.length ? 'Windows 暂不支持：' + S.windowsUnavailable.join('、') : '';
+    const notice = app.error || availability;
+    $('#alert').hidden = !notice;
+    patch($('#alert'), html`${icon('warn')}<span>${notice}</span>`);
     $('#list').hidden = !view.list;
     patch($('#list'), html`${view.list}`);
     $('#side').hidden = !view.side;

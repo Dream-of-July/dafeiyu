@@ -202,7 +202,7 @@ def _private_attributes(is_dir, app_sid=None):
     flags = 'OICI' if is_dir else ''
     aces = ''.join(f'(A;{flags};FA;;;{sid})' for sid in sorted(identities))
     descriptor = C.c_void_p()
-    label = f'S:({";".join(("ML", flags, "NW", "", "", "LW"))})' if app_sid else ''
+    label = f'S:(ML;{flags};NW;;;LW)' if app_sid else ''
     _check(_security_descriptor(f'O:{owner}D:P{aces}{label}', 1, C.byref(descriptor), None))
     attributes = _SecurityAttributes(C.sizeof(_SecurityAttributes), descriptor, False)
     try:

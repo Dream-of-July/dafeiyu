@@ -25,10 +25,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v6
-        id: node
-        with:
-          node-version: "22"
       - name: Install IANA time zone data for conversation tests
         run: python -m pip install tzdata
       - name: Native installer and AppContainer
@@ -45,6 +41,30 @@ jobs:
             }
             exit $code
           }
+      - name: Assemble the self-contained Windows installer
+        run: python -B -m windows.distribution "1.0.$env:GITHUB_RUN_NUMBER" "$env:RUNNER_TEMP/Dafeiyu-Windows"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Dafeiyu-Windows-x64
+          path: ${{ runner.temp }}/Dafeiyu-Windows
+          if-no-files-found: error
+
+
+  windows-shared:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: ".;tests;windows/tests"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - run: python -m pip install tzdata
       - name: Shared Python suite
         if: ${{ !cancelled() }}
         run: |
@@ -62,7 +82,7 @@ jobs:
           }
           if ($failed) { exit 1 }
       - name: Workbench unit tests
-        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        if: ${{ !cancelled() }}
         run: |
           $tests = @(
             "tests/test_controls.mjs",
@@ -76,10 +96,3 @@ jobs:
             node $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Assemble the self-contained Windows installer
-        run: python -B -m windows.distribution "1.0.$env:GITHUB_RUN_NUMBER" "$env:RUNNER_TEMP/Dafeiyu-Windows"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Dafeiyu-Windows-x64
-          path: ${{ runner.temp }}/Dafeiyu-Windows
-          if-no-files-found: error

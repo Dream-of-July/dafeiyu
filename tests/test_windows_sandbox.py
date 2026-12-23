@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from windows.sandbox import AppContainer
 from windows.socket_broker import open_workbench, serve_sockets
+from windows.supervisor import grant_read
 from test_local_connection import websocket_read, websocket_send, websocket_upgrade
 
 
@@ -278,3 +279,47 @@ class NativeIsolation(unittest.TestCase):
             finally:
                 endpoint.shutdown()
                 endpoint_worker.result(timeout=5)
+
+    def test_service_job_blocks_file_writes_extra_processes_and_network(self):
+        executable = self._python()
+        program = self.root / 'release'
+        program.mkdir()
+        immutable = program / 'immutable.txt'
+        immutable.write_text('unchanged', encoding='ascii')
+        grant_read(program, self.container.sid_string())
+        user_file = self.root / 'unshared.txt'
+        user_file.write_text('private fixture', encoding='ascii')
+        code = (
+            'from pathlib import Path\n'
+            'import socket, subprocess, sys\n'
+            'private, immutable, port = sys.argv[1:]\n'
+            'def denied(action):\n'
+            '    try:\n'
+            '        action()\n'
+            '    except OSError:\n'
+            '        return\n'
+            '    raise AssertionError("a denied action succeeded")\n'
+            'assert Path(immutable).read_text() == "unchanged"\n'
+            'denied(lambda: Path(immutable).write_text("changed"))\n'
+            'denied(Path(private).read_bytes)\n'
+            'denied(lambda: socket.create_connection(("127.0.0.1", int(port)), timeout=.3))\n'
+            'denied(lambda: socket.create_connection(("198.51.100.7", 443), timeout=.3))\n'
+            'denied(lambda: subprocess.run([sys.executable, "-I", "-c", "pass"], check=True))\n'
+            'try:\n'
+            '    bytearray(540 * 1024 * 1024)\n'
+            'except MemoryError:\n'
+            '    pass\n'
+            'else:\n'
+            '    raise AssertionError("the service job exceeded its memory limit")\n'
+        )
+        with socket.create_server(('127.0.0.1', 0)) as forbidden, tempfile.TemporaryFile() as errors:
+            with (open(os.devnull, 'rb') as source, open(os.devnull, 'wb') as target,
+                  self.container.start(
+                      executable, ['-I', '-S', '-B', '-c', code, str(user_file), str(immutable),
+                                   str(forbidden.getsockname()[1])],
+                      directory=self.work, stdio=(source, target, errors), service=True,
+                  ) as (_, wait)):
+                result = wait(8)
+            errors.seek(0)
+            self.assertEqual(result, 0, errors.read().decode('utf-8', errors='replace'))
+        self.assertEqual(immutable.read_text('ascii'), 'unchanged')

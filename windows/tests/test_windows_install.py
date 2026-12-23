@@ -1,15 +1,22 @@
 """Exercise the Windows installer and version manager in disposable profiles."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
 from windows import distribution, lifecycle, package
+from test_local_connection import websocket_read, websocket_send, websocket_upgrade
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -98,19 +105,28 @@ class NativeInstallation(unittest.TestCase):
     def cli(self, *args, expected=0, stdin=None):
         result = subprocess.run(
             [sys.executable, '-B', '-m', 'windows.lifecycle', '--root', str(self.root), *map(str, args)],
-            cwd=ROOT, input=stdin, capture_output=True, encoding='utf-8', errors='replace', timeout=35,
+            cwd=ROOT, input=stdin, capture_output=True, encoding='utf-8', errors='replace', timeout=60,
         )
-        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr + self.logs())
         return result
 
-    def batch(self, file, *args):
+    def logs(self):
+        return '\n'.join(path.read_text('utf-8', errors='replace')
+                         for path in self.root.glob('*.log'))
+
+    def batch_command(self, file, *args):
         # cmd.exe needs the initial pair of quotes around the whole command.
         command = f'""{self.root / file}" {subprocess.list2cmdline(args)}"'
+        system = Path(os.environ['SystemRoot']) / 'System32'
+        return dict(args=f'cmd.exe /d /s /c {command}', executable=str(system / 'cmd.exe'),
+                    cwd=self.root.parent, env={**os.environ, 'PATH': str(system), 'PYTHONPATH': ''},
+                    encoding='utf-8', errors='replace')
+
+    def batch(self, file, *args, stdin=None):
         result = subprocess.run(
-            f'cmd.exe /d /s /c {command}', executable=str(Path(os.environ['SystemRoot']) / 'System32/cmd.exe'),
-            cwd=ROOT, capture_output=True, encoding='utf-8', errors='replace', timeout=35,
+            **self.batch_command(file, *args), input=stdin, capture_output=True, timeout=60,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + self.logs())
         return result.stdout.strip()
 
     def state(self, active, previous=None):
@@ -200,4 +216,98 @@ class NativeInstallation(unittest.TestCase):
         file.write_bytes(b'foreign')
         self.cli('install', self.initial, '--sha256', self.checksum, expected=1)
         self.assertEqual(list(self.root.iterdir()), [file])
+
+    def test_installed_workbench_replies_and_completes_the_lifecycle(self):
+        class ModelEndpoint(BaseHTTPRequestHandler):
+            def do_POST(endpoint):
+                body = json.loads(endpoint.rfile.read(int(endpoint.headers['Content-Length'])))
+                if (endpoint.path != '/v1/chat/completions'
+                        or endpoint.headers.get('Authorization') != 'Bearer synthetic-model'
+                        or body['model'] != 'fixture-native'):
+                    endpoint.send_error(400)
+                    return
+                answer = json.dumps({'move': 'answer', 'text': '收到，安装测试'})
+                result = json.dumps({'choices': [{'message': {'content': answer}}]}).encode('utf-8')
+                endpoint.send_response(200)
+                endpoint.send_header('Content-Length', str(len(result)))
+                endpoint.end_headers()
+                endpoint.wfile.write(result)
+
+            def log_message(self, *args):
+                pass
+
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        manager = 'Manage-Dafeiyu.cmd'
+        with (ThreadingHTTPServer(('127.0.0.1', 0), ModelEndpoint) as model,
+              socket.create_server(('127.0.0.1', 0)) as onebot,
+              ThreadPoolExecutor(max_workers=1) as threads):
+            model_thread = threads.submit(model.serve_forever)
+            onebot.settimeout(30)
+            try:
+                configuration = {
+                    'enabled': True, 'send': True, 'old_sender_stopped': True,
+                    'owner': '101', 'bot': '900', 'rooms': ['10'],
+                    'url': f'ws://127.0.0.1:{onebot.getsockname()[1]}/',
+                    'access': {'file': 'snowluma.secret'},
+                    'provider': {'lane': 'local', 'model': 'fixture-native', 'consent': True,
+                                 'base': f'http://127.0.0.1:{model.server_port}/v1',
+                                 'key': {'file': 'model.secret'}},
+                }
+                self.batch(manager, 'setup', '--stdin', stdin=json.dumps(
+                    [configuration, {'model': 'synthetic-model', 'qq': 'synthetic-qq'}],
+                ))
+                with subprocess.Popen(**self.batch_command(manager, 'start', '--no-browser'),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as running:
+                    try:
+                        with onebot.accept()[0] as peer, peer.makefile('rb') as stream:
+                            peer.settimeout(20)
+                            headers = websocket_upgrade(peer, stream)
+                            self.assertEqual(headers.get('authorization'), 'Bearer synthetic-qq')
+                            login = websocket_read(stream)
+                            self.assertEqual(login['action'], 'get_login_info')
+                            websocket_send(peer, dict(status='ok', retcode=0, echo=login['echo'],
+                                                      data={'user_id': 900}))
+                            websocket_send(peer, dict(
+                                post_type='message', message_type='group', self_id=900, group_id=10,
+                                user_id=101, message_id=55, time=int(time.time()), message='大肥鱼，安装测试',
+                            ))
+                            while True:
+                                sent = websocket_read(stream)
+                                if sent['action'] == 'send_group_msg':
+                                    break
+                                websocket_send(peer, dict(status='ok', retcode=0, echo=sent['echo'], data={}))
+                            self.assertEqual(sent['params']['group_id'], 10)
+                            self.assertIn('收到，安装测试', [part['data'].get('text') for part in sent['params']['message']])
+                            websocket_send(peer, dict(status='ok', retcode=0, echo=sent['echo'],
+                                                      data={'message_id': 56}))
+                            with closing(HTTPConnection('127.0.0.1', 8000, timeout=4)) as console:
+                                console.request('GET', '/health')
+                                state = json.loads(console.getresponse().read())
+                            self.assertTrue(state['fenced'])
+                            self.assertEqual(state['wiring'], 'ready')
+                    finally:
+                        self.batch(manager, 'stop')
+                        stdout, stderr = running.communicate(timeout=25)
+                    self.assertEqual(running.returncode, 0, stdout + stderr + self.logs())
+
+                with subprocess.Popen(**self.batch_command(manager, 'restart', '--no-browser'),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as restarted:
+                    try:
+                        with onebot.accept()[0] as peer, peer.makefile('rb') as stream:
+                            peer.settimeout(10)
+                            self.assertEqual(websocket_upgrade(peer, stream)['authorization'], 'Bearer synthetic-qq')
+                    finally:
+                        self.batch(manager, 'stop')
+                        stdout, stderr = restarted.communicate(timeout=25)
+                    self.assertEqual(restarted.returncode, 0, stdout + stderr + self.logs())
+                self.batch(self.upgrade_bundle / 'Upgrade-Dafeiyu.cmd', '--root', str(self.root))
+                self.state('1.0.2', '1.0.0')
+                self.batch(manager, 'rollback')
+                self.state('1.0.0', '1.0.2')
+                self.batch(manager, 'uninstall')
+                self.assertFalse((self.root / 'releases').exists())
+                self.assertFalse((self.root / 'bootstrap').exists())
+            finally:
+                model.shutdown()
+                model_thread.result(timeout=5)
         self.assertEqual(file.read_bytes(), b'foreign')

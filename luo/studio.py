@@ -989,7 +989,7 @@ class Studio:
         details={} if self.native_runtime is None else {
             'windowsUnavailable': ['工具工坊', '自我更新', '手机访问', '特殊图片格式'],
         }
-        return dict(app='ALuo',version=VERSION,fenced=fenced(),wiring=code,connected=connected,
+        return dict(app='ALuo',version='1.1' if self.native_runtime is not None else VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
                     enabled=sum(self.modes.get(r)!='mute' for r in self.rooms),**details)
 
