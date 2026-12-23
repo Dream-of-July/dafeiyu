@@ -48,7 +48,7 @@ async function commit(app, r) {
 }
 
 function slot(app, r, time) {
-  const rows = app.ui.rows, S = app.S, own = app.ui.mark === r.id, part = !r.wrong && !r.fresh && pieces(S.settings.schedule).find(p => p.at === r.at);
+  const rows = app.ui.rows, last = r.saved && rows.filter(o => o.saved).length < 2, S = app.S, own = app.ui.mark === r.id, part = !r.wrong && !r.fresh && pieces(S.settings.schedule).find(p => p.at === r.at);
   const now = part && pieces(S.settings.schedule).some(p => p.at === r.at && minutes(time) >= p.from && minutes(time) < p.to);
   const names = Object.entries(S.phases || {});
   const trouble = r.wrong || r.failed && (app.note(PATH).error ? '无法保存，时间未更改。' + app.note(PATH).error : '无法保存。');
@@ -58,7 +58,7 @@ function slot(app, r, time) {
     <span class="main sub">${part ? html`${now ? html`<b>现在</b>` : ''}至 ${part.until}，${span(minutes(part.at), minutes(part.until))}` : r.fresh && !r.wrong ? '输入时间后添加' : ''}</span>
     ${own && !trouble ? said(app, PATH) : ''}
     <select class="pick" data-change="slot-phase" data-arg="${r.id}" aria-label="${r.at || '此时段'}的状态">${names.map(([id, name]) => html`<option value="${id}"${attr('selected', id === r.phase)}>${name}</option>`)}</select>
-    <button type="button" class="drop" data-do="slot-drop" data-arg="${r.id}" aria-label="删除 ${r.at || '此时段'}" title="${rows.length > 1 ? '删除' : '至少保留一个时段'}"${attr('disabled', rows.length < 2)}>${icon('close')}</button>
+    <button type="button" class="drop" data-do="slot-drop" data-arg="${r.id}" aria-label="删除 ${r.at || '此时段'}" title="${last ? '至少保留一个时段' : '删除'}"${attr('disabled', last)}>${icon('close')}</button>
     ${trouble ? html`<p class="bad-text" role="alert">${trouble}${r.failed ? text('重试', 'slot-again', r.id) : ''}</p>` : ''}
   </div>`;
 }
@@ -127,7 +127,7 @@ export default {
     },
     'slot-drop': (app, el) => {
       const r = app.ui.rows.find(x => x.id === el.dataset.arg);
-      if (!r || app.ui.rows.length < 2) return;
+      if (!r || r.saved && app.ui.rows.filter(o => o.saved).length < 2) return;
       app.ui.rows = app.ui.rows.filter(x => x !== r);
       return r.saved ? commit(app, r) : app.draw();
     },

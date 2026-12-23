@@ -24,13 +24,14 @@ export function sheets(app, box, ask) {
   /** Open a sheet. view() is drawn again whenever the state changes. */
   app.open = (view, {size = '', closed} = {}) => {
     if (box.classList.contains('leaving')) gone(box);
-    sheet = {view, closed};
+    sheet = app.sheet = {view, closed};
     box.className = size;
     box.replaceChildren();
     patch(box, view());
     if (!box.open) show(box);
   };
-  app.close = () => { const last = sheet; sheet = null; hide(box); last?.closed?.(); };
+  /** A save that ends late passes the sheet it was pressed in, so it never closes the one opened since. */
+  app.close = only => { if (only && only !== sheet) return; const last = sheet; sheet = app.sheet = null; hide(box); last?.closed?.(); };
 
   const answer = yes => { const last = question; question = null; hide(ask); last?.(yes); };
   /** Ask once before something that cannot be undone. The button names the action. */

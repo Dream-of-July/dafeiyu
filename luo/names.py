@@ -8,7 +8,7 @@ from . import owner as owner_info
 
 
 _URL = re.compile(r'(?i)(?:[a-z][a-z0-9+.-]*://|www\.)\S+|'
-                  r'(?<![\w.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/\?#]\S*)?(?![\w.-])')
+                  r'(?<![\w.-])(?:[a-z0-9-]+\.)+(?:com|org|net|cn|io|ai|edu|gov|app|dev|me|co|invalid|example|test|info|tv|xyz|top|cc|vip|club|site|shop|online)(?::\d+)?(?:[/\?#]\S*)?(?![\w.-])')
 _ROLE_WORD = r'(?:system|assistant|user|developer|administrator|admin|moderator|owner|bot|root|self)'
 _ROLE = re.compile(rf'^{_ROLE_WORD}(?:prompt|message|role|instructions?|admin|\d+)?$|^(?:你|全体成员)$|'
                    r'系统|助手|用户指令|管理员|群管理|群主|开发者|机器人|大肥鱼')

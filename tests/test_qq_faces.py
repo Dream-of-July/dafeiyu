@@ -6,12 +6,13 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import test_private_inbox as inbox_fixture
 from private_permissions import assert_private_file
-from luo import onebot, private_inbox, qq, qq_faces
+from luo import bridge, onebot, private_inbox, qq, qq_faces
 
 
 CATALOG = {'packs': [{'emojis': [{'q_sid': '14', 'q_des': '/微笑'}]}]}
@@ -115,6 +116,36 @@ class QQFacesTest(unittest.TestCase):
             self.assertIs(transport._face_refresh, worker)
             call.assert_called_once()
             self.assertEqual(call.call_args.args[:3], ('fetch_sys_faces', '200', {}))
+
+    def test_a_long_connection_refreshes_the_names(self):
+        transport = onebot.OneBot('ws://127.0.0.1:1/', '', '100', ['200'],
+                                  lambda event: None, threading.Event(), lambda status: None)
+        clock, asked = [100000.0], []
+
+        def receive(action, *args):
+            asked.append(clock[0])
+            if len(asked) == 1:
+                raise TimeoutError()
+            return CATALOG
+
+        def packets(*args, **kwargs):
+            yield dict(status='ok', retcode=0, data=dict(user_id=100), echo='e')
+            transport._face_refresh.join(2)
+            for _ in range(60*30):
+                clock[0] += 60
+                yield dict(post_type='meta_event', self_id=100)
+                transport._face_refresh.join(2)
+
+        wire = SimpleNamespace(deadline=0, since=0, sendall=lambda data: None, lock=threading.RLock())
+        with (patch.object(bridge, '_handshake'), patch.object(bridge, '_events', packets),
+              patch.object(onebot.secrets, 'token_hex', return_value='e'),
+              patch.object(transport, '_admin_call', side_effect=receive),
+              patch.object(onebot.time, 'monotonic', side_effect=lambda: clock[0]),
+              patch.object(qq_faces.time, 'time', side_effect=lambda: clock[0])):
+            transport._read(wire)
+        self.assertEqual(qq_faces.name(14), '微笑')
+        # Refused at login, asked again an hour later, then once the names are a day old.
+        self.assertEqual([round((at-100000)/3600) for at in asked], [0, 1, 26])
 
     def group(self, *segments):
         with closing(sqlite3.connect(':memory:')) as db:

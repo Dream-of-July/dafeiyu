@@ -1,4 +1,5 @@
 """Anonymous public previews. No sessions, cookies, proxies, model input or arbitrary URL reader."""
+from contextlib import contextmanager
 import html
 from html.parser import HTMLParser
 from datetime import datetime
@@ -71,6 +72,21 @@ def _remaining(end):
     return min(left,7.0)
 
 
+@contextmanager
+def _cut(sock,end):
+    """Every byte that arrives restarts a socket timeout. This ends the read at the deadline itself."""
+    def stop():
+        try:sock.shutdown(socket.SHUT_RDWR)
+        except OSError:pass
+    timer=threading.Timer(max(0,end-time.monotonic()),stop)
+    timer.daemon=True
+    timer.start()
+    try:yield
+    finally:
+        timer.cancel()
+        _remaining(end)  # Cut off means a timeout, whatever the half answer looked like.
+
+
 def _request(url,end):
     if not _permitted(url):
         raise ValueError('not an approved public address')
@@ -92,7 +108,7 @@ def _request(url,end):
             tls.settimeout(_remaining(end))
             conn.request('GET',p.path+('?'+p.query if p.query else ''),headers={
                 'Accept-Encoding':'identity','User-Agent':'Dafeiyu/1.0 (+public preview)','Connection':'close'})
-            with conn.getresponse() as res:
+            with _cut(tls,end),conn.getresponse() as res:
                 if res.status!=200:
                     return res.status,res.getheader('Location','')[:2048],b''
                 if (res.getheader('Content-Encoding','identity').lower()!='identity'
@@ -145,7 +161,7 @@ def _item(channel,url,title,summary=''):
 def _bili(end,bvid=''):
     doc=json.loads(_get(_VIEW+bvid if bvid else _POPULAR,end))
     if doc.get('code')!=0:
-        return []
+        raise ValueError('refused')
     entries=[doc['data']] if bvid else doc['data']['list'][:20]
     items={}
     for row in entries:
@@ -162,7 +178,7 @@ def _bili(end,bvid=''):
 def _bangumi(end):
     doc=json.loads(_get(_TIMELINE,end))
     if doc.get('code')!=0:
-        return []
+        raise ValueError('refused')
     episodes={}
     for day in doc['result'][:3]:
         for row in day['episodes'][:64]:
@@ -320,16 +336,16 @@ def _bounded(fn,default):
 
 
 def fetch(channel):
-    """Read one fixed public source. Return an empty listing on failure or a login wall."""
+    """Read one fixed public source. None means it could not be read, [] that it had nothing."""
     if not isinstance(channel,str) or channel not in CHANNELS:
         return []
     if channel=='bilibili':
-        return _bounded(_bili,[])
+        return _bounded(_bili,None)
     if channel=='xiaohongshu':
-        return _bounded(_discover_xhs,[])
+        return _bounded(_discover_xhs,None)
     if channel=='bangumi':
-        return _bounded(_bangumi,[])
-    return _bounded(lambda end:_feed(channel,end),[])
+        return _bounded(_bangumi,None)
+    return _bounded(lambda end:_feed(channel,end),None)
 
 
 def _inspect(url,end):

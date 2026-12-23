@@ -61,7 +61,8 @@ class Channel:
         return json.loads(line)
 
     def send(self, message: dict) -> None:
-        data = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
+        # Half an emoji cannot be encoded; it must not cost the whole answer.
+        data = json.dumps(message, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
         view = memoryview(data)
         while view:
             written = self._out.write(view)

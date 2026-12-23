@@ -51,7 +51,7 @@ export async function start() {
   const phone = preview ? window.localView.viewer === 'phone' : $('meta[name=viewer]').content === 'phone';
   const api = preview ? (await import('/ui-preview.mjs')).createApi(window.localView) : transport($('meta[name=token]').content, {held, phone});
   const app = createApp({api, phone}), pages = new Map(), sheet = sheets(app, $('#sheet'), $('#ask'));
-  let page = null, posing, queued = false, fresh = true;
+  let page = null, posing, queued = false, fresh = true, missing = '';
   const lenses = glass();
   window.addEventListener('blur', () => document.documentElement.classList.add('inactive'));
   window.addEventListener('focus', () => document.documentElement.classList.remove('inactive'));
@@ -77,7 +77,7 @@ export async function start() {
       return;
     }
     pose(S);
-    const view = page ? page.view(app) : {body: html`<div class="boot"><i class="spin"></i></div>`};
+    const view = page ? page.view(app) : {body: html`<div class="boot">${missing ? html`<b>无法打开此页面</b><button type="button" class="btn" data-do="reopen">重新载入</button>` : html`<i class="spin"></i>`}</div>`};
     stick.measure();
     box.className = [view.list && 'has-list', view.side && 'has-side', view.flush && 'flush', view.deep && 'deep'].filter(Boolean).join(' ');
     $('#scene').className = view.flush ? 'near' : '';
@@ -112,6 +112,7 @@ export async function start() {
 
   const shared = {
     again: () => app.refresh(),
+    reopen: async () => { await app.refresh(); if (!app.error) location.reload(); },
     step: (_, el) => app.save(el.dataset.arg, Number(el.dataset.to)),
     ...sheet.actions,
     'side-close': () => { app.ui.side = null; app.draw(); },
@@ -166,9 +167,10 @@ export async function start() {
     if (route.page === 'chat' && route.part && route.part !== app.room) { app.room = route.part; if (app.S) app.refresh(); }
     const name = moduleOf(route);
     page = pages.get(name) || null;
+    missing = '';
     app.draw();
     if (!page) {
-      try { pages.set(name, (await import(`./ui-${name}.mjs`)).default); } catch (error) { console.error(error); app.error = '无法打开此页面。请重新载入。'; }
+      try { pages.set(name, (await import(`./ui-${name}.mjs`)).default); } catch (error) { console.error(error); if (moduleOf(app.route) === name) missing = name; }
       if (moduleOf(app.route) !== name) return;
       page = pages.get(name) || null;
       fresh = true;

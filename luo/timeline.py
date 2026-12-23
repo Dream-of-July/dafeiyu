@@ -39,6 +39,7 @@ class Timeline:
         self.path=app.home/('timeline-'+key(app.bot)[:16]+'.json')
         self.media={}
         self._pending_recalls={}
+        self._saved,self._dirty=float('-inf'),False
         self.min_ts=lambda:int(time.time())-14*86400
         try:
             raw=emoji_library._load(self.path)
@@ -107,6 +108,16 @@ class Timeline:
         with self.lock:
             if not notice and self.rows.get(h,{}).get('deleted'):return
             self.rows[h]=dict(scope=scope,ts=ts,parts=parts[:12],notice=notice)
+            # Every write syncs the whole file. Labels may be seconds late on disk, a recall may not.
+            self._dirty=True
+            if notice or time.monotonic()-self._saved>=5:self._save()
+
+    def flush(self):
+        with self.lock:
+            if self._dirty:self._save()
+
+    def _save(self):
+        with self.lock:
             if len(self.rows)>1000 or len(self.rows)%32==0:
                 fresh=[(k,x) for k,x in self.rows.items() if self._fresh(x)]
                 self.rows=dict([(k,x) for k,x in fresh if x.get('deleted')][-4096:]+
@@ -114,6 +125,7 @@ class Timeline:
                 self.media={k:v for k,v in self.media.items() if k[0] in self.rows}
             clean=json.dumps(self.rows,ensure_ascii=False,separators=(',',':')).encode()
             if len(clean)<7000000:emoji_library._write(self.path,clean)
+            self._saved,self._dirty=time.monotonic(),False
 
     def capture(self,event,uid=None):
         room=None if uid else peer(event.get('group_id'))
@@ -190,20 +202,22 @@ class Timeline:
         group=peer(p.get('group_id'))
         shown=True
         if group:
-            if group not in self.app.rooms or not self.app.live_allowed(group) or t=='friend_recall':return
+            if group not in self.app.rooms or t=='friend_recall':return
+            shown=self.app.live_allowed(group)
+            if not shown and t!='group_recall':return
             scope=channel(group,None)
         else:
             if t not in ('friend_recall','poke','friend_add') or p.get('group_id') not in (None,'',0,'0'):return
             uid=other if who==self.app.bot else who
             if not uid or uid==self.app.bot:return
             shown=self.app.private_allowed(uid)
-            # What somebody takes back goes, also after the owner switched them off.
+            # What somebody takes back goes, also after the owner switched them off. The same holds for a group.
             if not shown and (t!='friend_recall' or uid not in getattr(self.app.inbox,'contacts',())):return
             if t=='poke' and self.app.bot not in (other,who):return
             scope=channel(None,uid)
         mid=identity(p.get('message_id'))
         ts=int(p.get('time',0))
-        if not (-15<=time.time()-ts<=65):return
+        if not (-15<=time.time()-ts<=(86400 if t in ('group_recall','friend_recall') else 65)):return
         actor=key(scope,peer(p.get('operator_id')) or who)
         if t in ('group_recall','friend_recall') and mid:
             h=key(scope,mid)
@@ -213,6 +227,7 @@ class Timeline:
                 self.films.drop(scope,mid)
                 self.media={k:v for k,v in self.media.items() if k[0]!=h}
                 self.rows[h]=dict(scope=scope,ts=ts,parts=[],deleted=True)
+                self._dirty=True
         elif t=='poke' and who and other:row=dict(kind='poke',actor=key(scope,who),target=key(scope,other))
         elif t in SYSTEM:
             row=dict(kind='other',actor=key(scope,who),detail=SYSTEM[t])
@@ -220,6 +235,7 @@ class Timeline:
         else:return
         try:
             if shown:self.put(scope,key(t,mid,who,other,ts,*(row.get('faces') or ()),*(['gone'] if row.get('gone') else ())),[row],ts,True)
+            else:self._save()  # Not shown, but the mark has to outlive a restart.
         finally:
             # Never wait for SQLite while holding the timeline lock.
             if t=='group_recall':
@@ -230,9 +246,9 @@ class Timeline:
                 redact=getattr(getattr(self.app,'inbox',None),'withdraw',None)
                 if redact:redact(uid,mid)
 
-    def group(self,room,data,db):
+    def group(self,room,data,db,known=None):
         scope=channel(room,None)
-        people,byuid,_=self.app.directory._people(db,room)
+        people,byuid,_=known or self.app.directory._people(db,room)
         names={key(scope,uid):people.get(sp,{}).get('name','群成员') for uid,sp in byuid.items()}
         self.enrich(scope,data['lines'],names,False)
     def private(self,uid,items):

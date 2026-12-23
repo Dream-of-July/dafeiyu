@@ -231,6 +231,21 @@ class Portrait(unittest.TestCase):
                 self.assertEqual(person.group(self.db, B, UID, [A, B], {}), dict(into=[], notes=()))
                 self.assertFalse(self.shared()['into'] or self.shared()['notes'])
 
+    def test_names_are_read_once_for_all_people_of_a_prompt(self):
+        labels = {A: {OTHER: ['山蓝']}, B: {UID: ['海棠']}}
+        self.db.execute('INSERT INTO display_names VALUES(?,?,?)', (A, OTHER, '北风'))
+        names.set_aliases(self.db, B, OTHER, ['Cloud'])
+        for uid in (UID, OTHER):
+            for room in (A, B):
+                cards.seed(self.db, room, uid, dict(into=['拼图'+room, '山蓝', '北风', 'Cloud', '海棠']))
+        for room in (A, B):
+            index, ran = [], []
+            alone = [person.group(self.db, room, uid, [A, B], labels) for uid in (UID, OTHER)]
+            self.db.set_trace_callback(ran.append)
+            self.assertEqual([person.group(self.db, room, uid, [A, B], labels, index) for uid in (UID, OTHER)], alone)
+            self.db.set_trace_callback(None)
+            self.assertEqual(len([sql for sql in ran if 'FROM display_names' in sql]), 1)
+
     def test_edit_accepts_only_existing_draft_across_name_collision(self):
         labels = {A: {}, B: {OTHER: ['原神', '新月']}}
         for held in (False, True):
@@ -251,6 +266,34 @@ class Portrait(unittest.TestCase):
                 person.edit(self.db, uid, patch, NOW, labels)
                 for room in (A, B):
                     self.assertEqual(cards._person(self.db, room, uid)['into'], patch['into'])
+
+    def test_names_are_found_the_same_way_in_small_and_big_groups(self):
+        rng = random.Random(7)
+        letters = '澄月岚溪棠舟野枫'
+        word = lambda low, high: ''.join(rng.choice(letters) for _ in range(rng.randint(low, high)))
+        for size, short, long in ((5, 2, 3), (200, 3, 9), (1500, 4, 12)):
+            records = person._Records(self.db, [A, B], {}, UID)
+            for i in range(size):
+                for room in (A, B):
+                    records._add_names(room, rng.choice((UID, str(i))), [word(short, long)])
+            blocked = 0
+            for _ in range(400):
+                text, room = word(0, 24), rng.choice((A, B, None))
+                expected = not any(name in person.turns.norm(text) and users != {UID}
+                                   for r in ((A, B) if room is None else (room,)) for name, users in records.names[r].items())
+                self.assertEqual(records._allowed(room, UID, text), expected, (size, text))
+                blocked += not expected
+            self.assertTrue(40 < blocked < 360, (size, blocked))
+
+    def test_a_short_text_is_not_compared_with_every_name_of_a_big_group(self):
+        class Names(dict):
+            def items(self):
+                raise AssertionError('walked through every name')
+        records = person._Records(self.db, [A], {}, UID)
+        records._add_names(A, OTHER, ['合成'+str(i) for i in range(3000)])
+        records.names[A] = Names(records.names[A])
+        self.assertTrue(records._allowed(A, UID, '周末折纸'))
+        self.assertFalse(records._allowed(A, UID, '和合成27折纸'))
 
     def test_group_merge_recency_ownership_and_local_only_items(self):
         def layer(room):
@@ -362,6 +405,18 @@ class Closeness(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             rhythm.closeness(db, UID, NOW)
         self.assertEqual(rhythm.closeness(db, UID, NOW+14400, A), .034)
+
+    def test_a_clock_that_ran_ahead_does_not_freeze_her_feelings(self):
+        rhythm.interact(self.db, A, UID, NOW+3*86400, 'insult')
+        rhythm.interact(self.db, A, UID, NOW, 'apology')
+        person = lambda: self.db.execute('SELECT stamp,signal FROM rhythm_person').fetchone()
+        self.assertEqual(person(), (NOW, 'apology'))
+        before = rhythm.closeness(self.db, UID, NOW, A)
+        rhythm.interact(self.db, A, UID, NOW+14400, 'warmth')
+        self.assertGreater(rhythm.closeness(self.db, UID, NOW+14400, A), before)
+        self.assertEqual(self.db.execute('SELECT stamp FROM rhythm_mood').fetchone(), (NOW+14400,))
+        rhythm.interact(self.db, A, UID, NOW, 'insult')   # Four hours late is late, not a wrong clock.
+        self.assertEqual(person(), (NOW+14400, 'warmth'))
 
     def test_float_identity_and_multi_room_floor(self):
         rng, now = random.Random(71), NOW
@@ -1081,7 +1136,7 @@ class Forget(unittest.TestCase):
         db.commit()
         received = []
         def answer(_, payload):
-            received.extend(x['text'] for x in json.loads(payload)['lines'])
+            received.extend(x['text'] for day in json.loads(payload)['lines'] for x in day['lines'])
             return dict(people={who: dict(into=['观鸟'], ev=[1])})
         self.assertEqual(cards.compose(db, A, NOW+1, answer)['cursor'], 4)
         self.assertEqual(received, ['观鸟', '别人'])
@@ -1152,6 +1207,15 @@ class Forget(unittest.TestCase):
                     self.assertEqual(tools._read(f.db, room, query, NOW-86400, NOW+2, 'all', anchor),
                                      [(OTHER, NOW-40, '集合0')])
 
+    def test_stopping_writes_the_labels_that_were_still_waiting(self):
+        app = self.fixture(Routes).app
+        log = app.timeline = timeline.Timeline(app)
+        for mid in ('1', '2'):
+            log.put(timeline.channel(None, UID), mid, [dict(kind='file')], NOW)
+        self.assertEqual(len(emoji_library._load(log.path)), 1)
+        app.shutdown()
+        self.assertEqual(emoji_library._load(log.path), log.rows)
+
     def test_restart_finishes_missing_private_and_timeline_writes_once(self):
         f = self.fixture(Routes)
         app = f.app
@@ -1164,6 +1228,7 @@ class Forget(unittest.TestCase):
             log.put(scope, 'old', [dict(kind='file')], NOW)
             log.put(scope, 'new', [dict(kind='file')], NOW+1)
             person.forget(f.db, uid, app.bot, OWNER, NOW)
+        log.flush()
         # One interruption before private cleanup, another after its commit.
         app.inbox.forget(OWNER, NOW)
         rel.set(A, OWNER, '新称呼', 'plain')
@@ -1249,13 +1314,37 @@ class Forget(unittest.TestCase):
         f.step()
         f.now += 7
         f.step()
-        old = f.live.mate.outbox
+        old = f.live.mate.outbox['20']
         epoch = f.live._epoch['20']
         person.forget_all(f.app, f.db, UID, f.now)
         self.assertEqual(old.cancel, 'revoked')
-        f.drain()
+        f.step()
         self.assertFalse(f.sent)
+        self.answered_afresh(f)
         self.assertEqual(f.live._epoch['20'], epoch)
+
+    def test_forget_asks_again_when_the_answer_points_at_the_cleared_person(self):
+        f = self.group()
+        f.add('那家店周一不开', uid=UID, room='20')
+        f.script.append(dict(say=['旧答案'], to=1))
+        f.add(uid=OTHER, room='20')
+        f.step()
+        f.step()
+        f.now += 7
+        f.step()
+        turn = f.live.mate.outbox['20']
+        self.assertNotEqual(turn.speaker, turn.peer)
+        person.forget_all(f.app, f.db, UID, f.now)
+        f.step()
+        self.assertFalse(f.sent)
+        self.answered_afresh(f)
+
+    def answered_afresh(self, f):
+        """Somebody else's question is not lost with the text that was prepared for it."""
+        f.script.append(dict(say=['新答案']))
+        f.now += 40
+        f.drain()
+        self.assertEqual(f.texts(), ['新答案'])
 
     def test_forget_during_other_room_model_call_suppresses_send(self):
         f = self.group()
@@ -1272,9 +1361,12 @@ class Forget(unittest.TestCase):
             return dict(say=['旧答案'])
         f.script.append(during)
         f.add(uid=OTHER, room='20')
-        f.drain()
+        f.step()
+        f.now += 7
+        f.step()
         self.assertIn(UID, cards.cutoffs(f.db))
         self.assertFalse(f.sent)
+        self.answered_afresh(f)
         self.assertEqual(allowed, [False])
         self.assertEqual(f.live._epoch['20'], epoch)
 
@@ -1299,7 +1391,7 @@ class Forget(unittest.TestCase):
             return dict(origin=dict(kind='private', peer=test_mate_private.A),
                         state='running', goal=goal, created_at=ts)
         jobs = [job('旧纸船', f.now-60), job('旧风筝', f.now)]
-        f.studio.dev = SimpleNamespace(snapshot=lambda: dict(jobs=jobs))
+        f.studio.dev = SimpleNamespace(snapshot=lambda *_: dict(jobs=jobs))
         f.script = [dict(say=[])]
         person.forget_all(f.studio, f.db, test_mate_private.A, f.now)
         f.now += 1
@@ -1487,8 +1579,13 @@ try:
 finally:
     w.doCleanups()
 """, str(source), str(ROOT/'tests')], cwd=tmp)
+            # The open QQ interfaces add exactly one line. See test_timezone.test_shanghai_bytes.
+            before = json.dumps('【你能做的事】\n', ensure_ascii=False)[1:-1].encode()
+            addition = json.dumps('你也能在 QQ 里办事，禁言、解禁、撤回、发公告、改群名、给头衔都行。'
+                                  '要对谁做什么写进 need。只有「刚查到的」说办成了，你才能说办成了。\n', ensure_ascii=False)[1:-1].encode()
             expected = render(tmp)
-            self.assertEqual(render(ROOT), expected)
+            self.assertEqual(expected.count(before), 2)
+            self.assertEqual(render(ROOT), expected.replace(before, before + addition))
 
     def test_step_two_release_round_trip(self):
         with TemporaryDirectory() as tmp:

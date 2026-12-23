@@ -11,6 +11,86 @@ import unittest
 from test_selfupdate import APP, SLOW, fence, STUB, fake_tree, free_port, load_manager
 
 
+@unittest.skipUnless(fence.check() and (APP / 'mac/aluoctl').is_file(),
+                     'needs a source checkout, caffeinate and ps')
+class KeepAwake(unittest.TestCase):
+    """The functions of aluoctl with a fast clock and a workbench that is only a file."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.control = self.base / 'Library/Application Support/ALuo-control'
+        self.control.mkdir(parents=True)
+        self.pid = self.control / 'keep-awake.pid'
+        self.up = self.base / 'up'
+        self.up.touch()
+        tools = self.base / 'bin'
+        tools.mkdir()
+        for name, body in (('curl', f'echo x >> "{self.base}/asked"; [ -e "{self.up}" ]'), ('sleep', '/bin/sleep .1')):
+            (tools / name).write_text('#!/bin/sh\n' + body + '\n')
+            (tools / name).chmod(0o700)
+        text = (APP / 'mac/aluoctl').read_text()
+        self.functions = text[text.index('\nawake_on() {'):text.index('\ncase "')]
+        self.env = dict(HOME=str(self.base), AWAKE=str(self.pid), URL='http://127.0.0.1:18765/',
+                        PATH=f'{tools}:/usr/bin:/bin')
+
+    def ask(self, command):
+        return subprocess.run(['/bin/zsh', '-c', self.functions + '\n' + command], env=self.env, timeout=10 * SLOW,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+    def checks(self, more):
+        asked = self.base / 'asked'
+        count = lambda: len(asked.read_text().splitlines()) if asked.exists() else 0
+        goal, until = count() + more, time.monotonic() + 10 * SLOW
+        while count() < goal and time.monotonic() < until:
+            time.sleep(.02)
+        return count() >= goal
+
+    def start(self):
+        self.assertTrue(self.ask('keep_awake'))
+        pid = int(self.pid.read_text())
+        def end():
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(end)
+        self.assertTrue(self.checks(1))
+        return pid
+
+    def test_a_restart_does_not_end_it(self):
+        pid = self.start()
+        self.assertTrue(self.ask('awake_on'))
+        self.assertTrue(self.ask('keep_awake'))
+        self.assertEqual(int(self.pid.read_text()), pid)     # one is enough
+        self.up.unlink()
+        self.assertTrue(self.checks(3))
+        self.up.touch()
+        self.assertTrue(self.checks(3))
+        self.assertTrue(self.ask('awake_on'))
+        self.up.unlink()
+        until = time.monotonic() + 15 * SLOW
+        while self.ask('awake_on') and time.monotonic() < until:
+            time.sleep(.1)
+        self.assertFalse(self.ask('awake_on'))
+
+    def test_the_number_of_another_program_is_not_hers(self):
+        with subprocess.Popen(['/bin/sleep', '60']) as other:
+            try:
+                self.pid.write_text(f'{other.pid}\n')
+                done = subprocess.run(['/bin/zsh', str(APP / 'mac/aluoctl'), 'stop'], env=dict(HOME=str(self.base)),
+                                      capture_output=True, text=True, timeout=15 * SLOW)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertFalse(self.pid.exists())
+                self.pid.write_text(f'{other.pid}\n')
+                self.assertNotEqual(self.start(), other.pid)
+                self.assertTrue(self.ask('awake_on'))
+                self.assertIsNone(other.poll())
+            finally:
+                other.kill()
+
+
 @unittest.skipUnless(fence.check(), 'sandbox-exec cannot apply a deny profile')
 class ManagerStart(unittest.TestCase):
     def open_release(self, slow=False, standin=False):

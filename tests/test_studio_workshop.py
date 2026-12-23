@@ -122,6 +122,21 @@ class Routes(Base):
             self.refused(400, 'ws-submit', goal=goal)
         self.refused(404, 'ws-nothing')
 
+    def test_windows_answers_only_permission_requests(self):
+        self.s = self.make(workshop=False)
+        self.s.native_runtime = object()
+        self.s.state = lambda room: 'state'
+        broker = self.s.forge.qq
+        broker.requests = [dict(id='r1', action='set_group_kick'), dict(id='r2', action='set_group_leave')]
+        self.assertEqual([r['id'] for r in self.act('forge-qq')['qq']['requests']], ['r1', 'r2'])
+        self.assertEqual(self.act('forge-qq-confirm', id='r1', allow=True), 'state')
+        self.assertEqual(self.act('forge-qq-confirm', id='r2', allow=False), 'state')
+        self.assertEqual(broker.granted, [('set_group_kick', True, None), ('set_group_leave', False, None)])
+        self.act('forge-qq-revoke', action='set_group_kick', scope='42')
+        self.assertEqual(broker.revoked, [('set_group_kick', '42')])
+        for route in ('ws-state', 'ws-grant', 'ws-submit', 'forge-request', 'forge-design', 'forge-grant', 'forge-search'):
+            self.assertIn('Windows', self.refused(409, route))
+
     def test_a_job_from_a_phone_is_remembered_as_one(self):
         mac = self.act('ws-submit', goal='在 Mac 上说的')['jobs'][-1]['id']
         phone = self.act('ws-submit', goal='从手机上说的', viewer='phone')['jobs'][-1]['id']
@@ -241,6 +256,17 @@ class Grants(Base):
         s.live = Obj(_pending={}, _queues={})
         self.assertTrue(s._ws_idle())
 
+    def test_a_refused_request_ends_the_job_that_waits_for_it(self):
+        broker = self.s.forge.qq
+        broker.requests += [dict(id='r1', action='kick'), dict(id='r2', action='kick')]
+        job = self.s.dev.submit('踢人', origin={'kind': 'workbench'})
+        self.s.dev._find(job).update(state='waiting_grant', grant_action='kick')
+        self.s._ws_confirm('r1', False)
+        self.assertEqual(self.s.dev._find(job)['state'], 'waiting_grant')   # asked for another group too
+        self.s._ws_confirm('r2', False)
+        self.assertEqual(self.s.dev._find(job)['state'], 'failed')
+        self.assertIn('没有同意', self.s.dev._find(job)['needs'])
+
     def test_forge_confirm_also_notifies(self):
         broker = self.s.forge.qq
         broker.requests.append(dict(id='r1', action='kick'))
@@ -261,6 +287,9 @@ class FakeUpdates:
 
     def status(self, patch_id):
         return dict(self.records.get(patch_id, {}))
+
+    def all_records(self):
+        return self.records
 
     def pending(self):
         return [dict(id=k, reason='<改>', files=[dict(path='luo/x.py', protected=True, added=1, removed=0)],
@@ -288,6 +317,11 @@ class FakeUpdates:
     def restart_info(self):
         return dict(waiting=dict(patch_id='p9', force_at=9) if self.records.get('p9') else None, probation=None)
 
+    watched = None
+
+    def on_probation(self):
+        return self.watched
+
     def restart_now(self):
         self.calls.append(('restart_now',))
         return self.restart_info()
@@ -306,6 +340,45 @@ class SelfUpdateAndLimits(Base):
         patches = self.act('ws-state')['updates']['patches']
         self.assertEqual({p['id']: p['job'] for p in patches}, {'p1': 'j1', 'p2': 'j2'})
 
+    def test_the_page_reads_the_update_records_once(self):
+        u = self.s.updates = FakeUpdates()
+        u.status = lambda patch_id: self.fail('the whole file again for every patch')
+        for number in range(12):
+            folder = self.s.dev.dir / 'patches' / ('p%d' % number)
+            folder.mkdir(parents=True)
+            (folder / 'meta.json').write_text(json.dumps(dict(id=folder.name, job_id='j')), encoding='utf-8')
+        u.records = dict(p3=dict(state='kept', test=dict(ok=True, passed=7)))
+        reads = []
+        u.all_records = lambda: reads.append(1) or u.records
+        patches = {p['id']: p for p in self.act('ws-state')['updates']['patches']}
+        self.assertEqual((patches['p3']['state'], patches['p4']['state'], len(reads)), ('kept', '', 1))
+
+    def test_a_patch_that_went_stale_is_made_again_by_its_job(self):
+        from luo import selfupdate
+        u = self.s.updates = FakeUpdates()
+        redone = []
+        self.s.dev.redo_patch = redone.append
+        def stale(patch_id, allow=True):
+            u.records[patch_id] = dict(state='refused', reason=selfupdate.STALE + '，……luo/x.py')
+            return u.records[patch_id]
+        u.records = {'p1': dict(state='waiting_owner')}
+        u.approve = stale
+        self.s._ws_approve_and_deploy('p1')
+        self.assertEqual(redone, ['p1'])
+        u.tick = lambda: None
+        u.advance = lambda owner_asked: stale('p2') and 'p2'
+        self.s.halt.wait = lambda seconds, rounds=iter([False, True]): next(rounds)
+        self.s._ws_update_loop()
+        self.assertEqual(redone, ['p1', 'p2'])
+        u.records, u.request = {'p4': dict(state='tests_failed')}, stale
+        self.act('ws-update-request', patch_id='p4')                        # she asked for the test herself
+        self.wait()
+        self.assertEqual(redone.pop(), 'p4')
+        u.records = {'p3': dict(state='refused', reason='路径无效')}
+        self.s._ws_redo('p3')
+        self.s._ws_redo(None)
+        self.assertEqual(redone, ['p1', 'p2'])
+
     def test_restart_button(self):
         u = self.s.updates = FakeUpdates()
         self.s._ws_idle = lambda: True
@@ -317,6 +390,10 @@ class SelfUpdateAndLimits(Base):
         self.assertEqual((info['waiting']['patch_id'], info['busy']), ('p9', True))
         self.assertIn('进入新版本', self.act('ws-restart')['message'])
         self.assertIn('会放弃', self.act('ws-restart')['message'])
+        self.assertEqual(u.calls.count(('restart_now',)), 3)
+        # The supervisor does not restart a release it is still watching. Asking anyway would restart her unasked later.
+        u.watched = dict(patch_id='p9')
+        self.assertIn('10 分钟后', self.refused(409, 'ws-restart'))
         self.assertEqual(u.calls.count(('restart_now',)), 3)
 
     def test_absent_selfupdate_degrades(self):

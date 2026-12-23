@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from test_selfupdate import APP, SLOW, fence, STUB, fake_tree, free_port, load_manager, studio_script
 
@@ -116,6 +118,51 @@ class InstallFallback(unittest.TestCase):
         self.check_restored(done)
         self.assertIn(f'{1.5 * SLOW} 秒', done.stderr)
         self.check_log('fell_back', 'timeout')
+
+    def test_power_cut_leaves_nothing_to_repair_by_hand(self):
+        group = int(subprocess.run(['pgrep', '-f', str(self.root) + '/releases/.*manager.py _serve'],
+                                   capture_output=True, text=True, check=True).stdout.split()[0])
+        os.killpg(os.getpgid(group), signal.SIGKILL)
+        until = time.monotonic() + 5 * SLOW
+        while self.manager.running() and time.monotonic() < until:
+            time.sleep(.05)
+        self.assertEqual(self.manager.read(self.manager.LIVE)['phase'], 'ready')
+        half = self.root / 'aluo-trial-half'         # a warm-up that ran at that moment
+        half.mkdir()
+        done = self.cli('open')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.manager.health(self.port)['mode'], 'old')
+        self.assertFalse(half.exists())
+        half.mkdir()
+        self.assertEqual(self.cli('open').returncode, 0)
+        self.assertTrue(half.exists(), 'nothing is cleared beside a running service')
+
+    def test_open_waits_for_the_way_back_and_lets_it_be_recorded(self):
+        # Power went while a new version was on trial. That version never answers, or ends at once.
+        supervisor = self.source / 'mac/manager.py'
+        wait = 'time.monotonic() + 10\n    while True:'         # for manage.lock, which Open holds
+        text = supervisor.read_text()
+        self.assertEqual(text.count(wait), 1)
+        supervisor.write_text(text.replace(wait, wait.replace('10', str(3 * SLOW))))
+        for mode in ('waiting', 'exit'):
+            with self.subTest(mode):
+                self.studio.write_text(studio_script((STUB % mode).replace("app='ALuo'", "app='waiting'")))
+                new = self.manager.install_tree(self.source)
+                self.assertEqual(self.cli('stop').returncode, 0)
+                self.manager.write(self.manager.STATE, [self.old, new])
+                self.manager.write(self.manager.PENDING, dict(from_release=self.old, to_release=new, patch_id=mode,
+                                                              health_seconds=2 * SLOW, ready_seconds=2 * SLOW))
+                done = self.cli('open')
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.manager.health(self.port)['mode'], 'old')
+                until = time.monotonic() + 5 * SLOW
+                while self.manager.PENDING.exists() and time.monotonic() < until:
+                    time.sleep(.05)
+                self.assertIsNone(self.manager.pending())
+                self.assertEqual(self.manager.read(self.manager.STATE), [self.old])
+                live, result = self.manager.read(self.manager.LIVE), self.manager.read(self.manager.RESULT)
+                self.assertEqual((live['release'], live['phase']), (self.old, 'ready'))
+                self.assertEqual((result['patch_id'], result['outcome']), (mode, 'rolled_back'))
 
     def test_warmup_runs_before_stop_and_is_logged(self):
         self.studio.write_text(studio_script(STUB % 'new'))
@@ -225,6 +272,53 @@ manager.wait_free = delayed
             self.assertEqual(self.manager.STATE.read_bytes(), self.stack)
             self.check_log('fell_back', 'port_busy')
 
+    def test_closing_the_window_does_not_stop_a_change_of_version(self):
+        # Every signal comes in the middle: the old version has stopped, the new one has not been recorded.
+        closed = '''
+import os, signal
+start, first = manager.start, []
+def closing(*args, **kwargs):
+    if not first:
+        first.append(1)
+        os.kill(os.getpid(), signal.SIGHUP)
+        os.kill(os.getpid(), signal.SIGINT)
+    return start(*args, **kwargs)
+manager.start = closing
+def opened(url, show):
+    recorded = manager.read(manager.STATE)[-1] == manager.read(manager.LIVE)['release']
+    if show:
+        with (manager.HOME / 'opened').open('a') as log:
+            log.write(str(recorded))
+manager.maybe_open = opened
+sys.argv.remove('--no-open')
+'''
+        self.check_restored(self.cli('install', setup=closed))
+        self.studio.write_text(studio_script(STUB % 'new'))
+        done = self.cli('install', setup=closed)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        new = self.manager.current_release()
+        self.assertEqual(self.manager.read(self.manager.STATE), [self.old, new])
+        self.assertEqual(self.manager.health(self.port)['mode'], 'new')
+        self.assertEqual((self.manager.HOME / 'opened').read_text(), 'True')
+
+    def test_going_back_to_a_version_that_does_not_start(self):
+        self.assertEqual(self.cli('install').returncode, 1)
+        self.studio.write_text(studio_script(STUB % 'new'))
+        self.assertEqual(self.cli('install').returncode, 0)
+        new = self.manager.current_release()
+        # The version that never ran is gone. The two that can still be used are there.
+        self.assertEqual({p.name for p in self.manager.RELEASES.iterdir()}, {self.old, new})
+        (self.manager.HOME / 'fail').write_text('99')
+        done = self.cli('rollback')
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('上一版本没有启动，已重新启动当前版本 ' + new, done.stderr)
+        self.assertEqual(self.manager.health(self.port)['mode'], 'new')
+        self.assertEqual(self.manager.read(self.manager.STATE), [self.old, new])
+        (self.manager.HOME / 'fail').unlink()
+        self.assertEqual(self.cli('rollback').returncode, 0)
+        self.assertEqual(self.manager.read(self.manager.STATE), [self.old])
+        self.assertTrue((self.manager.RELEASES / new).is_dir(), 'going back deletes nothing')
+
     def test_management_lock_does_not_report_running_service_as_down(self):
         with self.manager.lock('manage.lock') as acquired:
             self.assertIsNotNone(acquired)
@@ -232,3 +326,98 @@ manager.wait_free = delayed
         self.assertEqual(done.returncode, 1)
         self.assertEqual(self.manager.health(self.port)['mode'], 'old')
         self.check_log('fell_back', 'lock_held')
+
+
+class Files(unittest.TestCase):
+    """The installation folder itself. Nothing is started here."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.temp = Path(tmp.name).resolve()
+        self.m = load_manager(self.temp / 'ALuo')
+        self.addCleanup(os.umask, os.umask(0o077))
+
+    def test_a_first_install_that_was_cut_short_is_finished(self):
+        m = self.m
+        with patch.object(m.os, 'fsync', side_effect=OSError(28, 'full')):
+            self.assertRaises(OSError, m.prepare, True)
+        self.assertFalse(m.MARKER.exists())
+        (m.ROOT / 'tmpcut').write_text('[')              # a kill leaves the file it was writing
+        m.prepare(True)
+        self.assertEqual((m.read(m.STATE), m.MARKER.is_file()), ([], True))
+        m.set_root(self.temp / 'empty')
+        m.ROOT.mkdir()
+        m.prepare(True)
+        self.assertTrue(m.MARKER.is_file())
+
+    def test_a_folder_with_anything_else_in_it_is_left_alone(self):
+        m = self.m
+        for n, (name, text) in enumerate((('photo.png', 'x'), ('releases/other', 'x'), ('data-live/live.json', '{}'),
+                                          ('releases.json', '["1.0-x"]'), ('tmpfolder/x', 'x'))):
+            m.set_root(self.temp / str(n))
+            path = m.ROOT / name
+            path.parent.mkdir(parents=True)
+            path.write_text(text)
+            before = sorted(m.ROOT.rglob('*'))
+            with self.subTest(name), self.assertRaisesRegex(m.Failure, '非受管内容'):
+                m.prepare(True)
+            self.assertEqual((sorted(m.ROOT.rglob('*')), path.read_text()), (before, text))
+
+    def test_a_damaged_copy_is_replaced_unless_it_runs(self):
+        m, source = self.m, fake_tree(self.temp / 'source')
+        m.prepare(True)
+        name = m.fingerprint(source)
+        with patch.object(m.os, 'fsync', wraps=os.fsync) as sync:
+            release = m.stage(name, source)
+        self.assertGreaterEqual(sync.call_count, len(m.contents(source)))
+        for damage in (b'', bytes(20)):
+            (release / 'luo/live.py').write_bytes(damage)
+            m.stage(name, source)
+            self.assertEqual((release / 'luo/live.py').read_text(), 'VALUE = 1\n')
+        self.assertEqual([p.name for p in m.RELEASES.iterdir()], [name])
+        (release / 'luo/live.py').write_bytes(b'')
+        m.write(m.LIVE, dict(release=name, port=2000))
+        with m.lock('server.lock'):
+            self.assertRaises(m.Failure, m.stage, name, source)
+        self.assertEqual((release / 'luo/live.py').read_bytes(), b'')
+
+    def test_only_versions_no_record_names_are_removed(self):
+        m = self.m
+        m.prepare(True)
+        first, second, live, waiting, supervisor, unused = ('1.0-' + c * 20 for c in 'abcdef')
+        legacy = '0.5-' + 'a' * 20
+        everything = {first, second, live, waiting, supervisor, unused, legacy, 'tmpcut', 'notes'}
+        for name in everything:
+            (m.RELEASES / name / 'luo').mkdir(parents=True)
+        (m.ROOT / 'aluo-trial-cut/tree').mkdir(parents=True)
+        self.enterContext(patch.object(m, 'SOURCE', m.RELEASES / supervisor))
+        names = lambda: {p.name for p in m.RELEASES.iterdir()}
+        m.write(m.LIVE, dict(release=live, port=2000))
+        m.write(m.STATE, [first, second])
+        for path, text in ((m.PENDING, '{'), (m.STATE, '{'), (m.LIVE, '{')):   # in doubt, nothing goes
+            before = path.read_bytes() if path.exists() else None
+            path.write_text(text)
+            m.prune()
+            self.assertEqual(names(), everything)
+            path.unlink() if before is None else path.write_bytes(before)
+        m.write(m.PENDING, dict(from_release=second, to_release=waiting))
+        m.prune(unused)
+        self.assertEqual(names(), everything - {'tmpcut'})
+        m.prune()
+        self.assertEqual(names(), everything - {'tmpcut', unused})
+        self.assertFalse(list(m.ROOT.glob('aluo-trial-*')))
+
+    def test_a_way_back_that_was_not_recorded_is_kept_open(self):
+        m = self.m
+        m.prepare(True)
+        old, new = '1.0-' + 'a' * 20, '1.0-' + 'b' * 20
+        trial = dict(from_release=old, to_release=new, patch_id='p1')
+        m.write(m.STATE, [old, new])
+        m.write(m.PENDING, trial)
+        info = dict(release=new, port=2000)
+        with m.lock('manage.lock'):
+            m.retreat(info, trial, 'fixture', lambda: True)
+        self.assertEqual((info['release'], m.read(m.STATE), m.pending()), (old, [old, new], trial))
+        m.retreat(info, trial, 'fixture', lambda: False)
+        self.assertEqual((m.read(m.STATE), m.pending(), m.read(m.RESULT)['outcome']), ([old], None, 'rolled_back'))

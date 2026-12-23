@@ -49,6 +49,13 @@ export function stepper(app, path, label, {min, max, step = 1, coarse = Infinity
 export const field = (app, path, label, {sub, max, placeholder = '', cls = 'short', kind, value = app.get(path)} = {}) => row(label,
   html`${said(app, path)}<input class="input ${cls}" data-save="${path}"${attr('data-kind', kind, kind)} value="${value ?? ''}" aria-label="${label}"${attr('maxlength', max, max)} placeholder="${placeholder}" autocomplete="off">`, {sub, key: path});
 
+/** Spaces of any width become plain ones: a Chinese keyboard types wide ones, and the service takes only those it can print. */
+export const spaced = text => text.replace(/\p{Zs}/gu, ' ').trim();
+/** Said when an entry that is open here was changed or removed on another device. */
+export const GONE = '此项已更改，请重新打开。';
+/** Why the service would refuse these words although nothing wrong can be seen in them, or ''. */
+export const unseen = text => /[\p{C}\p{Zl}\p{Zp}]/u.test(text) ? '包含无法保存的特殊字符或表情，请删除后重试。' : '';
+
 export const button = (text, action, arg = '', {cls = '', disabled, busy} = {}) => html`<button type="button" class="btn ${cls}" data-do="${action}" data-arg="${arg}"${attr('disabled', disabled || busy)}>${busy ? html`<i class="spin"></i>` : ''}${text}</button>`;
 export const text = (label, action, arg = '', {cls = '', disabled} = {}) => html`<button type="button" class="text ${cls}" data-do="${action}" data-arg="${arg}"${attr('disabled', disabled)}>${label}</button>`;
 export const glass = (name, label, action, arg = '', pressed) => html`<button type="button" class="glass" data-lens data-do="${action}" data-arg="${arg}" aria-label="${label}" title="${label}"${pressed === undefined ? '' : attr('aria-pressed', true, String(pressed))}>${icon(name)}</button>`;

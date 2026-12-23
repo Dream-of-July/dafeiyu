@@ -182,7 +182,7 @@ class Chats:
             # Directory uses a process-local HMAC key. Keep these separate from media IDs.
             opaque = a.directory._hash('chat-friend', uid)
             ids[opaque] = uid
-            avatar = contact.get('avatar') or a.directory.avatar(a.rooms[0], 'u:'+uid)
+            avatar = a.directory.avatar(a.rooms[0], 'u:'+uid)
             on = owner or doc['people'].get(uid, doc['others'] and not box.legacy_refused(uid))
             result.append(dict(id=opaque, name=name, nick=nick if remark and remark != nick else '',
                                tail=uid[-4:] if len(uid)>4 else '', on=on, owner=owner,
@@ -234,6 +234,9 @@ class Chats:
             return self._leave(restart, '群聊名单')
 
     def _restarter(self, what):
+        runtime = getattr(self.app, 'native_runtime', None)
+        if runtime is not None:
+            return runtime.choose
         updates = getattr(self.app, 'updates', None)
         restart = getattr(updates, 'restart_now', None)
         check(callable(restart), '暂时无法重新启动，请稍后重试', 409)
@@ -248,11 +251,19 @@ class Chats:
                 old = _read(fd, liveconfig._CONFIG, liveconfig._LIMIT)
                 doc = dict(old)
                 edit(doc)
-                liveconfig._validate(doc)
-                _replace(fd, liveconfig._CONFIG, doc, liveconfig._LIMIT, self._current)
+                liveconfig._validate(doc, native_provider=getattr(self.app, 'native_runtime', None) is not None)
+                _replace(fd, liveconfig._CONFIG, doc, liveconfig._LIMIT,
+                         lambda: self._current() and self._hand_over(doc))
             return doc, old
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             raise Problem(f'无法保存{what}，请检查配置', 409) from None
+
+    def _hand_over(self, doc):
+        """The Windows supervisor keeps the binding outside the sandbox and copies it in at every start."""
+        runtime = getattr(self.app, 'native_runtime', None)
+        if runtime is not None:
+            runtime.choose({k:doc[k] for k in ('rooms','aliases','owner','owner_name','owner_pronoun') if k in doc})
+        return True
 
     def _leave(self, restart, what):
         a = self.app
@@ -295,7 +306,7 @@ class Chats:
                 back = self._tell_bound_files(owner=old['owner'])
                 try:
                     with liveconfig._directory(a.home) as (fd, _):
-                        _replace(fd, liveconfig._CONFIG, old, liveconfig._LIMIT, lambda: True)
+                        _replace(fd, liveconfig._CONFIG, old, liveconfig._LIMIT, lambda: self._hand_over(old))
                 except (OSError, ValueError):
                     back = False
                 self._leave(restart, '原来的设置')

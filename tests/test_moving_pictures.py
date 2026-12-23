@@ -1,12 +1,14 @@
 """Animations reach the model as a grid of moments. Made-up pictures only."""
 import base64
 import json
+import re
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 import test_emoji_library as fixture
@@ -141,12 +143,77 @@ class Moving(unittest.TestCase):
         self.assertEqual(preview_image.moments(some),2)
         self.assertEqual(cells(some,3,1)[:2],['red','green'])
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    def test_a_photo_seen_in_passing_keeps_a_readable_short_side(self):
+        def png(w,h):
+            part=lambda t,d:struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))
+            return (b'\x89PNG\r\n\x1a\n'+part(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))
+                    +part(b'IDAT',zlib.compress((b'\0'+bytes(range(256))*(w*3//256+1))[:w*3+1]*h))+part(b'IEND',b''))
+        def size(picture):
+            with tempfile.TemporaryDirectory() as folder:
+                path=Path(folder)/'a'
+                path.write_bytes(base64.b64decode(picture.split(',')[1]))
+                out=subprocess.run(['/usr/bin/sips','-g','pixelWidth','-g','pixelHeight',str(path)],check=True,capture_output=True)
+            return [int(n) for n in re.findall(rb': (\d+)',out.stdout)]
+        self.assertEqual(size(preview_image.glimpse(uri(png(1500,2400),'png'))),[768,1229])
+        self.assertEqual(size(preview_image.glimpse(uri(png(1080,4800),'png'))),[768,3413])
+        self.assertEqual(size(preview_image.glimpse(uri(png(2400,1500),'png'))),[1229,768])
+        grid=uri(preview_image.grid(gif([RED,GREEN],size=900)),'jpeg')
+        for same in (uri(png(700,2400),'png'),grid,uri(gif([RED,GREEN],size=900))):
+            self.assertEqual(preview_image.glimpse(same),same)
+        with patch.object(preview_image,'preview',return_value=b''):
+            broken=uri(png(1501,2400),'png')
+            self.assertEqual(preview_image.glimpse(broken),broken)
+
     @unittest.skipIf(sys.platform == 'win32', 'Requires a successful macOS animation grid to cache')
     def test_one_picture_is_laid_out_once(self):
         picture=uri(gif([RED,BLUE]))
         with patch.object(preview_image,'grid',wraps=preview_image.grid) as made:
             self.assertEqual(preview_image.model_image(picture),preview_image.model_image(picture))
         self.assertEqual(made.call_count,1)
+
+    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    def test_a_gif_with_one_frame_is_converted_once(self):
+        picture,started=uri(gif([RED])),[]
+        run=subprocess.run
+        def counted(args,**kw):
+            started.append(args[0])
+            return run(args,**kw)
+        with patch.object(preview_image.subprocess,'run',counted):
+            first=preview_image.model_image(picture)
+            before=len(started)
+            self.assertEqual([preview_image.model_image(picture) for _ in range(3)],[first]*3)
+        self.assertTrue(first.startswith('data:image/jpeg;'))
+        self.assertEqual((before>0,len(started)),(True,before))
+
+    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    def test_an_animation_that_ran_out_of_time_is_tried_again(self):
+        picture,run=uri(gif([RED,BLUE])),subprocess.run
+        def slow(args,**kw):
+            if args[0]=='/usr/bin/osascript':raise subprocess.TimeoutExpired(args,5)
+            return run(args,**kw)
+        with patch.object(preview_image.subprocess,'run',slow):preview_image.model_image(picture)
+        seen=base64.b64decode(preview_image.model_image(picture).split(',')[1])
+        self.assertEqual(preview_image.moments(seen),2)
+
+    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    def test_a_small_picture_is_not_enlarged(self):
+        def size(jpeg):
+            with tempfile.TemporaryDirectory() as folder:
+                path=Path(folder)/'a.jpg'
+                path.write_bytes(jpeg)
+                out=subprocess.run(['/usr/bin/sips','-g','pixelWidth','-g','pixelHeight',str(path)],check=True,capture_output=True).stdout
+            return [int(line.split()[-1]) for line in out.splitlines()[1:]]
+        self.assertEqual(size(preview_image.preview(gif([RED],size=120))),[120,120])
+        self.assertEqual(size(preview_image.preview(gif([RED],size=1600))),[1280,1280])
+        fx=fixture.Checks()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        fx.gallery.doc.update(autoRooms=['10'])
+        fx.gallery._save()
+        fx.reload()
+        key,=fx.observe(data=gif([RED,BLUE],size=120),reviewer=fixture.good)
+        self.assertEqual(size(base64.b64decode(fx.gallery.resolve(key,'10').split(',')[1])),[120,120])
 
     def test_damaged_files_are_refused(self):
         good=gif([RED,BLUE])

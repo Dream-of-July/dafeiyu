@@ -1,5 +1,8 @@
 """Windows native smoke tests using only disposable files and processes."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from hashlib import sha1
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -7,6 +10,7 @@ from pathlib import Path
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -15,13 +19,85 @@ import time
 import unittest
 from unittest.mock import patch
 
+from platforms import native
 from windows.sandbox import AppContainer
-from windows.socket_broker import open_workbench, serve_sockets
+from windows.socket_broker import fetch_root, open_workbench, serve_sockets
 from windows.supervisor import grant_read
 from test_local_connection import FIXTURE_PNG, websocket_read, websocket_send, websocket_upgrade
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# A disposable machine of GitHub with the internet. Never a developer's own PC.
+HOSTED = os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+
+# A certificate that nobody trusts. Its key was thrown away.
+UNTRUSTED = base64.b64decode(
+    'MIICGTCCAcACCQD18Reex1UY+TAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9maXh0dXJlLmludmFsaWQwIBcNMjYxMjIzMTMzMzQx'
+    'WhgPMjEyNjExMjkxMzMzNDFaMBoxGDAWBgNVBAMMD2ZpeHR1cmUuaW52YWxpZDCCAUswggEDBgcqhkjOPQIBMIH3AgEBMCwGByqG'
+    'SM49AQECIQD/////AAAAAQAAAAAAAAAAAAAAAP///////////////zBbBCD/////AAAAAQAAAAAAAAAAAAAAAP//////////////'
+    '/AQgWsY12Ko6k+ez671VdpiGvGUdBrDMU7D2O848PifSYEsDFQDEnTYIhucEk2pmeOETnSa3gZ9+kARBBGsX0fLhLEJH+Lzm5WOk'
+    'QPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfUCIQD/////AAAAAP//////////vOb6racX'
+    'noTzucrC/GMlUQIBAQNCAARSoQwIQgM/OXD1+6jEGiVy7wccf9BnJW+/UzWcC+aqiZ1so5maQ/3UVx8tVjDcc7ZPqOMOsxjrxSHn'
+    'QcixEEvNMAoGCCqGSM49BAMCA0cAMEQCIDy2pTQW+8SmL0qSe0Sd1uDIn84+Utz/ShqvlRdQ3p9eAiABXuy7n2C+XlZYVl6ODRcM'
+    '6tDu/o5SEnGFJZX1Cr+Gqg=='
+)
+
+# Takes a connected socket from stdin and tries to point it at another port of this computer.
+# Exit code 0: it worked. 3: Windows refused it, with the reason on stderr.
+RECONNECT = r"""
+import ctypes as C, socket, struct, sys, uuid
+from ctypes import wintypes as W
+
+SOCKET = C.c_size_t
+class Overlapped(C.Structure):
+    _fields_ = [('internal', C.c_size_t), ('high', C.c_size_t), ('offset', W.DWORD), ('offset_high', W.DWORD),
+                ('event', W.HANDLE)]
+
+def refused(step, code):
+    print(step, code, file=sys.stderr)
+    sys.exit(3)
+
+ws2 = C.WinDLL('ws2_32', use_last_error=True)
+kernel = C.WinDLL('kernel32', use_last_error=True)
+ws2.WSAIoctl.argtypes = [SOCKET, W.DWORD, C.c_void_p, W.DWORD, C.c_void_p, W.DWORD, C.POINTER(W.DWORD),
+                         C.c_void_p, C.c_void_p]
+ws2.WSAGetOverlappedResult.argtypes = [SOCKET, C.POINTER(Overlapped), C.POINTER(W.DWORD), W.BOOL,
+                                       C.POINTER(W.DWORD)]
+kernel.CreateEventW.argtypes = [C.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR]
+kernel.CreateEventW.restype = W.HANDLE
+kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+
+stdin = sys.stdin.buffer
+peer = socket.fromshare(stdin.read(int.from_bytes(stdin.read(4), 'big')))
+handle = peer.fileno()
+
+def extension(name, *args):
+    guid = C.create_string_buffer(uuid.UUID(name).bytes_le, 16)
+    pointer, count = C.c_void_p(), W.DWORD()
+    if ws2.WSAIoctl(handle, 0xC8000006, guid, 16, C.byref(pointer), C.sizeof(pointer), C.byref(count), None, None):
+        raise C.WinError(C.get_last_error())
+    return C.WINFUNCTYPE(W.BOOL, *args, use_last_error=True)(pointer.value)
+
+disconnect = extension('7fda2e11-8630-436f-a031-f536a6eec157', SOCKET, C.c_void_p, W.DWORD, W.DWORD)
+connect = extension('25a207b9-ddf3-4660-8ee9-76e58c74063e', SOCKET, C.c_void_p, C.c_int, C.c_void_p, W.DWORD,
+                    C.c_void_p, C.POINTER(Overlapped))
+assert peer.recv(1) == b''  # The other side closes first, so nothing lingers here.
+if not disconnect(handle, None, 2, 0):  # TF_REUSE_SOCKET
+    refused('DisconnectEx', C.get_last_error())
+target = C.create_string_buffer(struct.pack('<H', socket.AF_INET) + struct.pack('>H', int(sys.argv[1]))
+                                + socket.inet_aton('127.0.0.1') + bytes(8), 16)
+state = Overlapped(event=kernel.CreateEventW(None, True, False, None))
+if not connect(handle, target, 16, None, 0, None, C.byref(state)):
+    if C.get_last_error() != 997:  # ERROR_IO_PENDING
+        refused('ConnectEx', C.get_last_error())
+    if kernel.WaitForSingleObject(state.event, 5000):
+        refused('ConnectEx', 'timeout')
+    moved, flags = W.DWORD(), W.DWORD()
+    if not ws2.WSAGetOverlappedResult(handle, C.byref(state), C.byref(moved), False, C.byref(flags)):
+        refused('ConnectEx', C.get_last_error())
+peer.setsockopt(socket.SOL_SOCKET, 0x7010, b'')  # SO_UPDATE_CONNECT_CONTEXT
+peer.sendall(b'reconnected')
+"""
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'requires native Windows AppContainer')
@@ -71,6 +147,19 @@ class NativeIsolation(unittest.TestCase):
             if path.suffix.lower() == '.dll' or path.name == 'python.exe':
                 shutil.copy2(path, python / path.name)
         return python / 'python.exe'
+
+    def test_a_decoder_may_use_more_than_a_small_tool(self):
+        from windows.media import MEMORY
+
+        executable = self._python()
+        # Windows counts only user time, and compares it with the limit just every few seconds.
+        busy = 'from time import monotonic\nend = monotonic() + {}\nwhile monotonic() < end: sum(range(99999))'
+        for decoder, tool in (('block = bytearray(600 << 20)',) * 2, (busy.format(12), busy.format(60))):
+            with self.subTest(decoder):
+                self.assertEqual(self.container.run(executable, ['-I', '-S', '-B', '-c', decoder], directory=self.work,
+                                                    timeout=30, service=True, memory=MEMORY), 0)
+                self.assertNotEqual(self.container.run(executable, ['-I', '-S', '-B', '-c', tool],
+                                                       directory=self.work, timeout=40), 0)
 
     def test_supervisor_streams_work_without_loopback_access(self):
         executable = self._python()
@@ -387,6 +476,136 @@ class NativeIsolation(unittest.TestCase):
             errors.seek(0)
             self.assertEqual(result, 0, errors.read().decode('utf-8', errors='replace'))
         self.assertEqual(immutable.read_text('ascii'), 'unchanged')
+
+    def test_a_shared_socket_cannot_be_pointed_at_another_address(self):
+        executable = self._python()
+        (self.work / 'reconnect.py').write_text(RECONNECT, encoding='ascii')
+        with socket.create_server(('127.0.0.1', 0)) as approved, socket.create_server(('127.0.0.1', 0)) as other:
+            args = ['-I', '-S', '-B', 'reconnect.py', str(other.getsockname()[1])]
+
+            @contextmanager
+            def unrestricted(source, output, errors):
+                with subprocess.Popen([str(executable), *args], cwd=self.work, stdin=source, stdout=output,
+                                      stderr=errors) as process:
+                    yield process.pid, process.wait
+
+            def isolated(*stdio):
+                return self.container.start(executable, args, directory=self.work, stdio=stdio, service=True)
+
+            def attempt(start):
+                read, write = os.pipe()
+                with (os.fdopen(read, 'rb') as source, os.fdopen(write, 'wb') as sender,
+                      open(os.devnull, 'wb') as output, tempfile.TemporaryFile() as errors,
+                      socket.create_connection(approved.getsockname()) as shared):
+                    accepted = approved.accept()[0]
+                    with start(source, output, errors) as (pid, wait):
+                        data = shared.share(pid)
+                        sender.write(len(data).to_bytes(4, 'big') + data)
+                        sender.flush()
+                        accepted.close()
+                        code = wait(15)
+                    errors.seek(0)
+                    return code, errors.read().decode('utf-8', errors='replace')
+
+            # The same steps work for a program without the sandbox, so a refusal below means something.
+            other.settimeout(5)
+            code, reason = attempt(unrestricted)
+            self.assertEqual(code, 0, reason)
+            with other.accept()[0] as peer:
+                peer.settimeout(5)
+                self.assertEqual(peer.recv(11), b'reconnected')
+            code, reason = attempt(isolated)
+            self.assertEqual(code, 3, 'The worker left its approved connection. ' + reason)
+            other.settimeout(.5)
+            with self.assertRaises(TimeoutError):
+                other.accept()
+
+    def _secure(self, host, probe):
+        """Run code in the sandbox that can reach this host through the broker as client."""
+        shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
+        probe = ('import runpy, ssl, sys\n'
+                 'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
+                 + probe)
+        read_request, write_request = os.pipe()
+        read_response, write_response = os.pipe()
+        with (os.fdopen(read_request, 'rb') as requests, os.fdopen(write_request, 'wb') as child_output,
+              os.fdopen(read_response, 'rb') as child_input, os.fdopen(write_response, 'wb') as responses,
+              tempfile.TemporaryFile() as errors, ThreadPoolExecutor(max_workers=1) as workers):
+            # With the limits of the real worker. A runner has hundreds of roots to load.
+            with self.container.start(self._python(), ['-I', '-S', '-B', '-c', probe], directory=self.work,
+                                      stdio=(child_input, child_output, errors), service=True) as (pid, wait):
+                child_input.close()
+                child_output.close()
+                broker = workers.submit(serve_sockets, requests, responses, pid, {}, media=(host,))
+                code = wait(30)
+            broker.result(timeout=5)
+            errors.seek(0)
+            self.assertEqual(code, 0, errors.read().decode('utf-8', errors='replace'))
+
+    def test_windows_judges_a_certificate_chain(self):
+        roots = [data for data, kind, _ in ssl.enum_certificates('ROOT') if kind == 'x509_asn']
+        self.assertTrue(any(native.trusted_chain([root]) for root in roots))
+        self.assertFalse(native.trusted_chain([UNTRUSTED]))
+        self.assertFalse(native.trusted_chain([UNTRUSTED, roots[0]]))
+        self.assertFalse(native.trusted_chain([]))
+
+    def test_the_sandbox_sees_the_roots_that_windows_trusts(self):
+        self._secure('github.com', 'assert ssl.create_default_context().cert_store_stats()["x509_ca"] > 0\n')
+
+    @unittest.skipUnless(HOSTED, 'opens a real connection')
+    def test_the_sandbox_verifies_a_real_host(self):
+        self._secure('github.com', (
+            'context = ssl.create_default_context()\n'
+            'with client.connect("media", "github.com") as raw:\n'
+            '    raw.settimeout(10)\n'
+            '    with context.wrap_socket(raw, server_hostname="github.com") as peer:\n'
+            '        assert peer.getpeercert()\n'
+            'with client.connect("media", "github.com") as raw:\n'
+            '    raw.settimeout(10)\n'
+            '    try:\n'
+            '        context.wrap_socket(raw, server_hostname="example.com")\n'
+            '    except ssl.SSLCertVerificationError:\n'
+            '        pass\n'
+            '    else:\n'
+            '        sys.exit(1)\n'
+        ))
+
+    @unittest.skipUnless(HOSTED, 'removes a trusted root certificate for a moment')
+    def test_windows_fetches_a_root_that_python_lacks(self):
+        import _ssl
+
+        address = 'github.com', 443
+
+        def verified():
+            with socket.create_connection(address, timeout=10) as raw, \
+                    ssl.create_default_context().wrap_socket(raw, server_hostname=address[0]) as peer:
+                return peer._sslobj.get_verified_chain()[-1].public_bytes(_ssl.ENCODING_DER)
+
+        def certutil(*args):
+            subprocess.run([str(self.system32 / 'certutil.exe'), *args], capture_output=True, timeout=60)
+
+        root = verified()
+        saved = self.root / 'root.cer'
+        saved.write_bytes(root)
+        self.addCleanup(certutil, '-addstore', 'Root', str(saved))
+        for store in ('Root', 'AuthRoot'):
+            certutil('-delstore', store, sha1(root).hexdigest())
+        try:
+            verified()
+        except ssl.SSLCertVerificationError:
+            pass
+        else:
+            self.skipTest('Python still trusts this host without that root')
+        self.assertTrue(fetch_root(address))
+        until = time.monotonic() + 20
+        while True:
+            try:
+                verified()
+                break
+            except ssl.SSLCertVerificationError:
+                if time.monotonic() > until:
+                    raise
+                time.sleep(1)
 
     def test_supervisor_death_closes_the_service_job(self):
         import ctypes as C

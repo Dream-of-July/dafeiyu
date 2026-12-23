@@ -49,7 +49,7 @@ function upkeep(app, v) {
     return group('重新启动与版本', html`<div class="row"><span class="main"><small>Windows 暂不支持自我更新。请用 Windows 安装包升级，或用管理命令重新启动、恢复上一版本。</small></span></div>`);
   }
   if (!r) return group('重新启动与版本', html`<div class="row"><span class="main"><small>当前版本不支持在此重新启动，请在这台 Mac 上操作。</small></span></div>`);
-  return group('重新启动与版本', html`${v.does === 'restart' ? '' : row('重新启动', html`${said(app, 'restart')}${button('重新启动', 'restart', '', {disabled: v.busy, busy: app.note('restart').busy})}`, {sub: '约 30 秒内无法接收或回复消息。', key: 'restart'})}
+  return group('重新启动与版本', html`${v.does === 'restart' ? '' : row('重新启动', html`${said(app, 'restart')}${button('重新启动', 'restart', '', {disabled: v.busy || r.probation?.running, busy: app.note('restart').busy})}`, {sub: '约 30 秒内无法接收或回复消息。', key: 'restart'})}
     ${v.does === 'rollback' ? '' : r.previous ? row('恢复上一版本', html`${said(app, 'rollback')}${button('恢复', 'rollback', '', {disabled: v.busy, busy: app.note('rollback').busy})}`, {sub: '约 1 分钟内无法回复，此页面将短暂断开。', key: 'rollback'})
       : row('恢复上一版本', '', {sub: '没有可恢复的版本。', key: 'rollback'})}
     ${history.length ? fold('更新记录', history.map(h => html`<div class="row"><span class="main">${h.reason || '更新'}<small>${when(h.at, app.now, app.zone)}</small></span><span class="value">${ENDED[h.outcome] || h.outcome}</span></div>`), {key: 'updates'}) : ''}`);

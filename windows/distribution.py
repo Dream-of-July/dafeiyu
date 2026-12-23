@@ -69,9 +69,13 @@ def build(source, version, destination):
             command = f'-I -S -B -X utf8 "%~dp0bootstrap/run.py" %* {action} "%~dp0release.zip" --sha256 {checksum}'
             lines = [
                 '@echo off', 'setlocal DisableDelayedExpansion', 'chcp 65001 >nul',
+                # Explorer runs a file inside a zip without the files next to it.
+                r'if not exist "%~dp0python\python.exe" goto incomplete',
                 f'"%~dp0python/python.exe" {command}', 'exit /b %errorlevel%',
+                ':incomplete',
+                'echo 请先把整个压缩包解压到一个文件夹，再双击其中的这个文件。& pause & exit /b 1',
             ]
-            (bundle / f'{label}-Dafeiyu.cmd').write_bytes(('\r\n'.join(lines) + '\r\n').encode('ascii'))
+            (bundle / f'{label}-Dafeiyu.cmd').write_bytes(('\r\n'.join(lines) + '\r\n').encode('utf-8'))
         bundle.rename(destination)
 
 

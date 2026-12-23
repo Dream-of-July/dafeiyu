@@ -151,6 +151,8 @@ export function chatReply(raw){
     const n=raw.usage?.[k];
     if(Number.isSafeInteger(n)&&n>=0&&n<=1e10)usage[k]=n
   }
+  const cached=raw.usage?.prompt_tokens_details?.cached_tokens;
+  if(Number.isSafeInteger(cached)&&cached>=0&&cached<=1e10)usage.prompt_tokens_details={cached_tokens:cached};
   const done=choice.finish_reason==='stop'&&!choice.message.tool_calls?.length&&!choice.message.refusal;
   const content=done?choice.message.content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1'):'';
   return {choices:[{finish_reason:done?'stop':'length',message:{role:'assistant',content}}],usage}

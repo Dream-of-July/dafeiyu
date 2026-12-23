@@ -144,14 +144,14 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 | | |
 | --- | --- |
-| **电脑** | Apple 芯片的 Mac。用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
+| **电脑** | Apple 芯片的 Mac。Windows 版还是预览，没在真实电脑上验收过，[装法和限制看这里](docs/WINDOWS-PORT.md)。用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
 | **QQ** | 一个小号，登录在 OneBot 11 程序上，打开**正向 WebSocket** 并设好口令，[照这里做](docs/CONFIG.md#接-qq) |
 | **模型** | ChatGPT 订阅、API 密钥，或兼容 OpenAI 接口的本机地址，任选一种 |
 | **Node.js 22+** | 用 ChatGPT 订阅，或想让她改自己的代码时才需要 |
 
 **四步入群**
 
-1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.0.1.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
+1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.1.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
 2. 双击 `Setup.command`，按提示填她的 QQ、你的 QQ、要去的群、连接地址（一般是 `ws://127.0.0.1:3001/`）和刚才设的口令。
 3. 双击 `Install.command`，等工作台自动打开。
 4. 在「设置 → 模型」里连上模型，她就开始看群了。

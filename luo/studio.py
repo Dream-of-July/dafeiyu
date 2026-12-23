@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hmac
 import stat
@@ -149,6 +149,7 @@ class TerraModel(Model):
 
 class Pool:
     """A shared cost ledger, separate from user data and chat transaction rollbacks."""
+    bounded=True
     def __init__(self,studio):
         self.studio=studio
         self.model=studio.session.get('model','')
@@ -188,12 +189,14 @@ class Pool:
     def usage(self,now):
         return self.client.usage(now)
 
-    def generate(self,system,payload,images,now):
+    def generate(self,system,payload,images,now,*,seconds=None):
         if self.lane=='offline':
             raise ModelError('not_configured')
         writing=isinstance(payload,writer.Payload)
         gate=self.studio.meter_gate
-        with writer.limited(self.client,gate,getattr(payload,'seconds',writer.TIMEOUT)) if writing else gate:
+        if writing:seconds=getattr(payload,'seconds',writer.TIMEOUT)
+        prepared=[preview_image.model_image(uri) for uri in images]  # outside the gate, a long animation takes seconds
+        with gate if seconds is None else writer.limited(self.client,gate,seconds):
             if self.studio.stop.is_set():
                 raise ModelError('interrupted')
             if getattr(self,'guard',None) and not self.guard():
@@ -201,7 +204,6 @@ class Pool:
             # Budget changes take effect even for already queued messages.
             self.client.daily_calls=self.studio.settings['daily']
             self.client.daily_tokens=self.studio.settings['tokens']
-            prepared=[preview_image.model_image(uri) for uri in images]
             if prepared and (self.studio.stop.is_set() or self.studio.halt.is_set() or (self.guard and not self.guard())):
                 raise ModelError('interrupted')
             start=time.monotonic()
@@ -245,7 +247,9 @@ class Pool:
                 raise ModelError('interrupted')
             start=time.monotonic()
             try:
-                return model_complete(self.client,system,text,max_output=cap,timeout=float(timeout))
+                with self._long_call():
+                    self._own_gateway()
+                    return model_complete(self.client,system,text,max_output=cap,timeout=float(timeout))
             except ModelError as exc:
                 # Mirrors generate(): 424 is the bundled gateway saying "nothing was produced, the backup key may be used".
                 if (retry or exc.code!='http_424' or self.lane!='local' or not self.studio.links
@@ -257,6 +261,22 @@ class Pool:
                     raise
     # --- end W2 ----------------------------------------------------------------
 
+    @contextmanager
+    def _long_call(self,wait=185):
+        # The gateway takes one long call at a time and refuses a second one at once.
+        gate,end=getattr(self.studio,'dev_gate',None) or threading.Lock(),time.monotonic()+wait
+        while not gate.acquire(timeout=.5):
+            if self.studio.stop.is_set() or self.studio.halt.is_set():raise ModelError('interrupted')
+            if time.monotonic()>end:raise ModelError('busy')
+        try:yield
+        finally:gate.release()
+
+    def _own_gateway(self):
+        # Another program on her gateway's port must get neither the key nor the chat.
+        down=getattr(getattr(self.studio,'links',None),'down',None)
+        if down and self.key and self.studio.session.get('base')=='http://127.0.0.1:18766/v1' and down():
+            raise ModelError('transport')
+
     def _invoke(self,system,payload,images):
         actual=int(time.time())
         db=self.studio.meter
@@ -264,6 +284,7 @@ class Pool:
         before=self.usage(actual)
         outcome='ok'
         try:
+            self._own_gateway()
             return self.client.generate(system,payload,images,actual)
         except ModelError as e:
             outcome=e.code
@@ -296,7 +317,7 @@ def _conn(path):
 
 
 def atomic(path,data):
-    atomic_write(native, path, data, sync=False)
+    atomic_write(native, path, data)
 
 
 class Studio:
@@ -315,6 +336,7 @@ class Studio:
         self.fd=native.open_file(lock, os.O_RDWR | os.O_CREAT, nonblocking=False)
         self.mutex=threading.RLock()
         self.meter_gate=threading.Lock()
+        self.dev_gate=threading.Lock()
         self.csrf=secrets.token_urlsafe(32)
         self.stop=threading.Event()
         self.halt=threading.Event()
@@ -396,7 +418,10 @@ class Studio:
 
             self.links=platform.for_binding(self.home,self.session)
             if self.links:
-                self.links.ensure(True)
+                try:
+                    self.links.ensure(True)
+                except Exception:
+                    pass  # _watch asks again every 8 checks.
                 if self.links.key is not None and not platform.NODE:
                     # Do not send gateway credentials to a different listener on its port.
                     self.without_node=True
@@ -453,7 +478,7 @@ class Studio:
         self.live.start()
         if self.native_runtime is None:
             self._open_dev()
-        for target in (self.transport.run,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run):
+        for target in (self._listen,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run):
             t=threading.Thread(target=target,daemon=True)
             t.start()
             self.threads.append(t)
@@ -547,9 +572,16 @@ class Studio:
                 pass
             self._ws_collect()
             try:
-                self.updates.advance(getattr(self.dev,'owner_asked',None))
+                self._ws_redo(self.updates.advance(getattr(self.dev,'owner_asked',None)))
             except Exception:
                 pass
+
+    def _ws_redo(self,patch_id):
+        """A patch made before another one went live would undo that one. It was refused; its job makes it again."""
+        from . import selfupdate
+        record=self.updates.status(patch_id) if patch_id else {}
+        if record.get('state')=='refused' and str(record.get('reason')).startswith(selfupdate.STALE) and self.dev:
+            self.dev.redo_patch(patch_id)
 
     def _broker(self):
         return getattr(getattr(self,'forge',None),'qq',None)
@@ -606,8 +638,10 @@ class Studio:
         check(type(request_id) is str and type(allow) is bool and scope in (None,'all'))
         row=next((r for r in broker.snapshot().get('requests',[]) if r.get('id')==request_id),None)
         check(row and broker.confirm(request_id,allow,scope),'此请求已处理或已失效',409)
-        if allow and self.dev:
+        if self.dev and allow:
             self.dev.notify_grant(row['action'])
+        elif self.dev and not any(r.get('action')==row['action'] for r in broker.snapshot().get('requests',[])):
+            self.dev.deny_grant(row['action'])
 
     def _ws_revoke(self,action,scope):
         broker=self._broker()
@@ -643,14 +677,15 @@ class Studio:
         busy=dict(getattr(self,'_ws_busy',{}))
         notes=dict(getattr(self,'_ws_notes',{}))
         patches=[]
+        try:
+            records=u.all_records() if u is not None else {}
+        except Exception:
+            records={}
         for meta in (self.dev.patches() if self.dev else [])[-40:]:
             item={k:meta.get(k) for k in ('id','reason','files','needs_owner','at','created_at')}
             item['job']=meta.get('job_id') or meta.get('job')
             if u is not None:
-                try:
-                    record=u.status(meta.get('id'))
-                except Exception:
-                    record={}
+                record=records.get(meta.get('id')) or {}
                 test=record.get('test') or {}
                 item.update(state=record.get('state',''),state_reason=str(record.get('reason') or '')[:600],
                             release=record.get('release',''),
@@ -688,11 +723,8 @@ class Studio:
                            else '学习功能启动失败，请检查数据目录和 git。')
             out['updates']=dict(available=False,patches=[])
             return out
-        snap=dev.snapshot()
-        jobs=[]
-        for job in snap.get('jobs',[])[-60:]:
-            steps=job.get('steps') or []
-            jobs.append(dict(job,steps_total=len(steps),steps=steps if job.get('id') in opened else []))
+        snap=dev.snapshot(opened)
+        jobs=snap.get('jobs',[])[-60:]
         tools=[]
         for tool in ws.list_tools():
             tool=dict(tool,path='tools/'+tool['name']+'.py')
@@ -731,6 +763,7 @@ class Studio:
         record=self.updates.approve(patch_id,True)
         if (record or {}).get('state')=='ready':
             self.updates.deploy(patch_id)
+        self._ws_redo(patch_id)
 
     def _workshop_action(self,route,p):
         from .devagent import DevError
@@ -825,6 +858,7 @@ class Studio:
             elif route=='ws-restart':
                 u=getattr(self,'updates',None)
                 check(u is not None,'重新启动功能尚未就绪',409)
+                check(not u.on_probation(),'正在检查新版本的运行情况，请在 10 分钟后再重新启动',409)
                 waiting=(u.restart_info() or {}).get('waiting')
                 u.restart_now()
                 message=('正在重启进入新版本，约半分钟后恢复；看门狗会观察 10 分钟' if waiting
@@ -847,7 +881,7 @@ class Studio:
                         message='已拒绝，线上不变'
                 elif route=='ws-update-request':
                     check(state in ('','tests_failed','install_failed','aborted',None),'此更新正在处理',409)
-                    self._ws_background(patch_id,'testing',lambda:u.request(patch_id))
+                    self._ws_background(patch_id,'testing',lambda:(u.request(patch_id),self._ws_redo(patch_id)))
                     message='已提交测试'
                 else:
                     check(state=='ready','仅可安装已通过测试的更新',409)
@@ -912,16 +946,33 @@ class Studio:
     def _status(self,state):
         self.wsstate=state
 
+    def _listen(self):
+        # Until the old sender was seen stopped, a listener on the tunnel's port is not to be trusted.
+        while getattr(self.links,'compose',False) and not self.links.cleared:
+            self._status('reconnecting')
+            if self.halt.wait(1):return
+        self.transport.run()
+
     def _watch(self):
-        checks=0
+        checks=changed=0
+        since,patience=time.monotonic(),60
         while not self.halt.wait(1):
             checks+=1
             if self.links and checks%8==0 and liveconfig.exists_unchanged(self.home,self.plan):
+                now=time.monotonic()
+                if self.transport.connected:since,patience=now,60
                 try:
-                    self.links.ensure(True)
+                    if getattr(self.links,'compose',False) and now-since>=patience:
+                        # The tunnel stays up when the QQ container comes back with another address.
+                        since,patience=now,min(600,patience*5)
+                        self.links.renew()
+                    else:
+                        self.links.ensure(True)
                 except Exception:
                     pass
-            if not liveconfig.exists_unchanged(self.home,self.plan) or (self.links and not self.links.handover_valid()):
+            changed=changed+1 if liveconfig.binding(self.home,self.plan) is False else 0
+            # On Windows other programs can disturb a single look at the file.
+            if changed>(2 if getattr(self,'native_runtime',None) else 0) or (self.links and not self.links.handover_valid()):
                 self.halt.set()
                 self._bio_wake.set()
                 self.live.revoke()
@@ -1025,9 +1076,9 @@ class Studio:
             rooms.sort(key=lambda x:x['last'] or x['latest'],reverse=True)
             selected=room if room in self.rooms else rooms[0]['room']
             current=self.live.snapshot(selected)
-            self.directory.enrich(db,selected,current)
+            known=self.directory.enrich(db,selected,current)
             if getattr(self,'timeline',None):
-                self.timeline.group(selected,current,db)
+                self.timeline.group(selected,current,db,known)
                 for item in rooms:
                     if item['room']==selected and current['lines']:
                         last=current['lines'][-1]
@@ -1141,7 +1192,9 @@ class Studio:
         room=p.get('room','')
         check(type(room) is str)
         if getattr(self, 'native_runtime', None) is not None:
-            if route.startswith('ws-') or route.startswith('forge-'):
+            if route in ('forge-qq','forge-qq-confirm','forge-qq-revoke'):
+                pass  # QQ permissions are not part of the workshop.
+            elif route.startswith('ws-') or route.startswith('forge-'):
                 raise Problem('Windows 暂不支持工具工坊和自我更新', 409)
             if route in ('api-profile','profile-models','profile-test') or route=='model-options' and not self.links:
                 raise Problem('请在 Windows 安装目录的设置命令中更换模型线路', 409)
@@ -1389,10 +1442,13 @@ class Studio:
                 check(self.links is not None,'请先在 Windows 设置命令中选择 ChatGPT 订阅',409)
             check(self.links and self.wiring=='ready' and not self.halt.is_set(),'请检查工作台的连接配置',409)
             try:
-                self.links.ensure(True)
+                if route=='reconnect' and getattr(self.links,'compose',False) and not self.transport.connected:
+                    self.links.renew()
+                else:
+                    self.links.ensure(True)
                 if route=='authorize':
                     return self.links.rpc('authorize')
-                return self.state(room)
+                with self.mutex:return self.state(room)
             except Exception:
                 raise Problem('连接暂不可用，请检查模型服务或 SnowLuma。',503) from None
         if route=='state':
@@ -1424,7 +1480,7 @@ class Studio:
             self.paused,self.modes=paused,modes
             if paused:self.forge.invalidate()
             elif route=='mode':self.forge.invalidate(room)
-            if self.inbox:self.inbox.revoke()
+            if self.inbox and route=='pause':self.inbox.revoke()
             self.moderator.revoke(room if route=='mode' else None)
             self.live.revoke(room if route=='mode' else None)
         elif route=='cooldown-clear':
@@ -1504,6 +1560,9 @@ class Studio:
             thread.join(.35)
         idle=not self.live or self.live.join(timeout=1.5)
         if self.inbox:idle=self.inbox.join(timeout=1.5) and idle
+        if getattr(self,'timeline',None):
+            try:self.timeline.flush()
+            except (OSError,ValueError):pass  # Only labels of the last seconds are lost.
         if idle and self.meter and not any(t.is_alive() for t in self.threads):
             self.meter.close()
         # On shutdown with outstanding network I/O the process owns the lock
@@ -1515,6 +1574,7 @@ class Studio:
 class Handler(BaseHTTPRequestHandler):
     server_version='Dafeiyu/1.0'
     viewer='mac'
+    timeout=12
     sensitive=('Origin','X-ALuo','Sec-Fetch-Site','Authorization','Content-Type')
 
     def log_message(self,*args):
@@ -1654,9 +1714,11 @@ class Handler(BaseHTTPRequestHandler):
         if route in ('phone-state','phone-switch','phone-pair','phone-remove'):
             check(getattr(a,'phones',None),'手机访问暂时不可用',409)
             return a.phones.mac(route,p)
-        if route in ('model-options','profile-models','profile-test','lookup-check','chat-choices'):
+        if route in ('model-options','profile-models','profile-test','lookup-check','chat-choices','authorize','reconnect'):
             # A slow catalog request must not delay live state or pause actions.
-            return a.action(route,p)
+            out=a.action(route,p)
+            self._still()  # The phone may have been removed while this took its time.
+            return out
         with a.mutex:
             self._still()
             return a.action(route,p)

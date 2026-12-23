@@ -15,7 +15,7 @@ export default {
   enter: app => app.workshop(),
   view(app) {
     if (app.S.windowsUnavailable?.includes('工具工坊')) {
-      return {title: '能力', body: html`<div class="page skills"><p class="quiet">Windows 暂不支持工具工坊。</p></div>`};
+      return {title: '能力', body: html`<div class="page skills"><p class="quiet">Windows 暂不支持工具工坊。</p>${grants(app)}</div>`};
     }
     const here = PARTS[app.route.part] ? app.route.part : 'active';
     return {title: '能力', tools: tabs(here, 'bar'), body: html`<div class="page skills" data-key="${here}">${tabs(here, 'top')}${PARTS[here][1](app)}</div>`};

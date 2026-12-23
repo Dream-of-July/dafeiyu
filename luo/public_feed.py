@@ -50,13 +50,21 @@ class Feed:
                 self.running=True
                 self.last=int(time.time())
                 self.wake.clear()
+            asked=missed=0
             for k in self.channels:
                 if self.app.halt.is_set():return
                 if k not in self.active:continue
+                asked+=1
                 with self.lock:self.state[k]='正在读取'
                 try:
                     rows=media.fetch(k)
                     if self.app.halt.is_set():return
+                    if rows is None:
+                        missed+=1
+                        with self.lock:
+                            # What was read before still stands.
+                            if k in self.active:self.state[k]='仅公开笔记链接' if k=='xiaohongshu' else 'failed'
+                        continue
                     now=int(time.time())
                     items=[]
                     for x in rows[:12]:
@@ -74,7 +82,9 @@ class Feed:
                 except Exception:
                     with self.lock:self.state[k]='failed'
 
-            with self.lock:self.running=False
+            with self.lock:
+                self.running=False
+                if asked and missed==asked:self.last-=3300  # No network at all: ask again in five minutes.
 
     def available(self,item):
         return any(x['url']==item['url'] and item['source']==x['source'] for x in self.status()['items'])

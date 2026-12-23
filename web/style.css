@@ -125,7 +125,7 @@ img, svg { display: block; }
 .page { width: min(100% - 48px, var(--page)); margin: 2px auto 0; padding-bottom: 64px; }
 .wide { --page: 900px; }
 .boot { display: grid; place-content: center; justify-items: center; gap: 14px; min-height: 70vh; color: var(--label2); text-align: center; }
-#alert { position: sticky; top: 62px; z-index: 4; margin: 0 24px 10px; padding: 10px 16px; border-radius: 18px; background: light-dark(#ffe9df, #4a2b20); color: light-dark(#7c2c10, #ffc7a8); display: flex; gap: 10px; align-items: center; }
+#alert { position: sticky; top: calc(62px + env(safe-area-inset-top)); z-index: 4; margin: 0 24px 10px; padding: 10px 16px; border-radius: 18px; background: light-dark(#ffe9df, #4a2b20); color: light-dark(#7c2c10, #ffc7a8); display: flex; gap: 10px; align-items: center; }
 #alert span { flex: 1; }
 #tabs { display: none; }
 

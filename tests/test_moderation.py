@@ -323,6 +323,66 @@ class TestModerator(unittest.TestCase):
         self.assertFalse(self.writes)
         self.assertFalse(self.m.status(ROOM)['enabled'])
 
+    def test_one_failed_write_does_not_close_moderation(self):
+        full=patch.object(mod.emoji_library,'_write',side_effect=OSError(28,'full'))
+        with full:
+            self.assertTrue(self.request('8'))
+            self.flush_failing()
+            self.assertRaises(OSError,self.m.toggle,False)
+        self.assertFalse(self.writes)
+        self.assertFalse(self.m._records)
+        self.assertTrue(self.m.status(ROOM)['enabled'])
+        self.now+=1
+        self.mute()
+        self.assertFalse(self.m.toggle(False))
+        with full:self.assertRaises(OSError,self.m.toggle,True)
+        self.assertFalse(self.m.status(ROOM)['enabled'])
+        self.assertTrue(self.m.toggle(True))
+        self.assertTrue(mod.Moderator(self.app).status(ROOM)['enabled'])
+
+    def test_a_write_that_failed_after_the_file_changed_still_closes(self):
+        write=mod.emoji_library._write
+        def late(path,data):
+            write(path,data)
+            raise OSError(5,'io')
+        with patch.object(mod.emoji_library,'_write',late):
+            self.assertTrue(self.request())
+            self.flush_failing()
+        self.assertFalse(self.writes)
+        self.assertFalse(self.m.status(ROOM)['enabled'])
+
+    def flush_failing(self):
+        with self.assertRaises(OSError):self.m._process(self.m._q.get_nowait())
+
+    def test_an_automatic_mute_that_never_left_costs_nothing(self):
+        for error in (ValueError('busy'),mod.onebot.Rejected('rejected')):
+            self.now+=1
+            def refuse():raise error
+            self.before=refuse
+            self.assertTrue(self.request(str(self.now)))
+            self.flush()
+            status=self.m.status(ROOM)
+            self.assertEqual((status['active'],status['recent'][0]['status']),([],'blocked'))
+        self.before=lambda:None
+        self.now+=1
+        self.assertTrue(self.request('9'))
+        self.flush()
+        self.assertEqual(self.writes,[(ROOM,USER,120)])  # The first one is the short one.
+
+    def test_the_role_is_renewed_before_it_expires(self):
+        self.m._maintenance()
+        self.now+=545
+        seen=[]
+        ask=self.wire.moderation
+        def renewing(*args):
+            seen.append(self.m.status(ROOM)['available'])
+            return ask(*args)
+        self.wire.moderation=renewing
+        self.m._maintenance()
+        self.assertEqual(seen,[True,True])  # One question for each group. She stays able to act meanwhile.
+        self.now+=100
+        self.assertTrue(self.m.status(ROOM)['available'])
+
     def test_recall_evidence(self):
         packet={**BAD,'moderation':'recall','category':'abuse'}
         self.assertFalse(self.request(route='review',packet={**packet,'category':'spam'}))

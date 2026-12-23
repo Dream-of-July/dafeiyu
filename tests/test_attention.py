@@ -191,6 +191,20 @@ class AttentionTests(unittest.TestCase):
         self.assertIsNone(policy._rooms['q'].lull)
         self.assertEqual(self.due(policy, 60, modes={'r': 'direct'}), [])
 
+    def test_calm_keeps_running_conversations_only(self):
+        policy = self.policy()
+        self.line(policy, 0, addressed=True)
+        self.due(policy, 4)
+        policy.spoke('r', NOON + 5, ('p1',), question=True)
+        policy.looked('r', NOON + 5, 'said', seen=0)
+        self.line(policy, 20, '那就周六下午好了')
+        self.line(policy, 21, '大肥鱼今天天文讲座好玩', peer='p2')
+        self.line(policy, 22, '天文讲座真的很好玩啊', peer='p3')
+        looks = self.due(policy, 40, modes={'r': 'calm'})
+        self.assertEqual([(look.reason, look.peers) for look in looks], [('talk', ('p1',))])
+        self.assertEqual([p.reason for p in policy._rooms['r'].pending.values()], [])
+        self.assertIsNone(policy._rooms['r'].lull)
+
     def test_noise_and_blocked_mention_prefixes(self):
         for body, flags in (
             ('天文讲座，想问肥鱼', dict(ignorable=True)),

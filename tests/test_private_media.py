@@ -199,9 +199,17 @@ class PrivateMedia(unittest.TestCase):
 
     def test_expired(self):
         self.admit()
-        with patch.object(onebot.time,'monotonic',return_value=time.monotonic()+65):
+        with patch.object(onebot.time,'monotonic',return_value=time.monotonic()+905):
             self.assertFalse(self.resolve())
         self.assertFalse(self.saved)
+
+    def test_every_picture_can_be_fetched_as_long_as_the_message_may_wait(self):
+        pictures = [dict(file=c*32+'.jpg') for c in 'abc']
+        self.event['message'] = [dict(type='image',data=data) for data in pictures]
+        self.admit()
+        with patch.object(onebot.time,'monotonic',return_value=time.monotonic()+895):
+            self.assertEqual([self.resolve(data=data) for data in pictures],[PIXELS]*3)
+        self.assertEqual([request['params'] for request in self.saved],pictures)
 
     def test_real_dispatch_mocked_reader(self):
         ready=threading.Event()

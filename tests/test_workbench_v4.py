@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_manual_controls3 as fixture
-from luo import cards, controls, directory, memory, rhythm, studio
+from luo import cards, controls, directory, memory, rhythm, studio, timeline
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOM = fixture.ROOM
@@ -178,6 +178,28 @@ class Workbench(unittest.TestCase):
         self.assertIsNone(limited[0]['speaker'])
         with patch.object(studio.liveconfig,'exists_unchanged',return_value=False):
             self.post('people',status=403)
+
+    def test_one_state_reads_the_people_of_the_open_group_once(self):
+        app = self.app
+        app.directory = directory.Directory(app.home, fixture.BOT, app.rooms, 'owner')
+        app.timeline = timeline.Timeline(app)
+        with closing(sqlite3.connect(app.path)) as db, db:
+            directory.init(db)
+            who = memory.handle(db,ROOM,'fixture-a')
+            db.execute("INSERT INTO display_names VALUES(?,?,'阿澄')",(ROOM,'fixture-a'))
+            db.execute("INSERT INTO lines VALUES(NULL,?,'m1',?,'合成',60,'','human','direct')",(ROOM,who))
+        real, group = app.directory._people, app.timeline.group
+        with patch.object(app.directory,'_people',side_effect=real) as people:
+            state = app.state(ROOM)
+        self.assertEqual(people.call_count, 1)
+        self.assertEqual(state['current']['lines'][-1]['name'], '阿澄')
+        # The same names reach the timeline as when it reads them itself.
+        seen = []
+        with patch.object(app.timeline,'enrich',side_effect=lambda scope,lines,names,private: seen.append(names)):
+            group(ROOM,dict(lines=[]),app.live.reader)
+            group(ROOM,dict(lines=[]),app.live.reader,app.directory._people(app.live.reader,ROOM))
+        self.assertEqual(seen[0], seen[1])
+        self.assertIn('阿澄', seen[0].values())
 
     def test_static_allowlist(self):
         web = self.app.home/'web'

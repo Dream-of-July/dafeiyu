@@ -83,6 +83,20 @@ class Details(unittest.TestCase):
         self.assertIn('导入',data['4'])
         self.assertIn('导入',data['5'])
 
+    def test_looks_are_read_in_order_without_sorting_the_whole_log(self):
+        from luo import evolution
+        evolution.init(self.db)
+        ran = []
+        self.db.set_trace_callback(ran.append)
+        member_details.looks(self.db, 'a')
+        self.db.set_trace_callback(None)
+        query = next(sql for sql in ran if 'FROM lookup_log' in sql)
+        plan = ' '.join(row[-1] for row in self.db.execute('EXPLAIN QUERY PLAN ' + query))
+        self.assertIn('lookup_log_room', plan)
+        self.assertNotIn('TEMP B-TREE', plan)
+        trim = self.db.execute('EXPLAIN QUERY PLAN DELETE FROM lookup_log WHERE ts<?', (1,)).fetchall()
+        self.assertIn('lookup_log_time', trim[0][-1])
+
     def test_missing_and_unknown(self):
         self.db.execute("UPDATE live_turns SET status='unknown',reason='receipt_unknown',out_id='' WHERE room='a' AND mid='1'")
         self.add_line('a','8','self','无法匹配',self.now,'follow')

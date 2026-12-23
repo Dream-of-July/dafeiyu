@@ -10,11 +10,13 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import urlsplit
 
 from luo.loopback import ThreadingHTTPServer
+from .credentials import reread
 from .sandbox import AppContainer
 from .socket_broker import _connect, open_workbench
 
@@ -23,10 +25,15 @@ PORT = 18766
 HOST = '127.0.0.1:18766'
 BODY_LIMIT = 12 * 1024 * 1024
 RESULT_LIMIT = 2 * 1024 * 1024
+# Member cards, room cards and the diary. Keep these in sync with devOutput and its limits in web/plan.mjs.
+LONG_OUTPUT = 8000
+LONG_RESULT_LIMIT = 8 * 1024 * 1024
 FRAME_LIMIT = 18 * 1024 * 1024
 CALLBACK = '/auth/callback'
+TOKEN = '/api/accounts/oauth/token'
+RECORDS = ('subscription.json', 'subscription-host.json')
 ENDPOINTS = {
-    ('auth.openai.com', '/api/accounts/oauth/token'): ('POST', 'application/x-www-form-urlencoded'),
+    ('auth.openai.com', TOKEN): ('POST', 'application/x-www-form-urlencoded'),
     ('auth.openai.com', '/.well-known/jwks.json'): ('GET', None),
     ('api.openai.com', '/v1/models'): ('GET', None),
     ('api.openai.com', '/v1/responses'): ('POST', 'application/json'),
@@ -40,7 +47,9 @@ def upstream(payload):
             or url.query or url.fragment or not isinstance(body, str)):
         raise ValueError('invalid upstream request')
     expected, content_type = ENDPOINTS[url.hostname, url.path]
-    timeout = 40 if url.path == '/v1/responses' else 8
+    long = payload.get('long') is True and url.path == '/v1/responses'
+    timeout = 175 if long else {'/v1/responses': 40, TOKEN: 30}.get(url.path, 8)
+    limit = LONG_RESULT_LIMIT if long else RESULT_LIMIT
     data = body.encode('utf-8')
     if method != expected or len(data) > BODY_LIMIT or method == 'GET' and data:
         raise ValueError('invalid upstream request')
@@ -52,26 +61,37 @@ def upstream(payload):
         if not re.fullmatch(r'Bearer [!-~]{1,16384}', token):
             raise ValueError('invalid authorization')
         headers['Authorization'] = token
-    connection = HTTPSConnection(url.hostname, timeout=timeout)
-    def dial(address, seconds, source):
-        peer = _connect(address)
-        peer.settimeout(seconds)
-        return peer
-    connection._create_connection = dial
     end = time.monotonic() + timeout
+
+    def left(needed=0):
+        seconds = end - time.monotonic()
+        if seconds <= needed:
+            raise TimeoutError()
+        return seconds
+
+    def dial(address, _seconds, _source):
+        peer = _connect(address, min(8, left()))
+        peer.settimeout(max(.1, end - time.monotonic()))
+        return peer
+
+    connection = HTTPSConnection(url.hostname, timeout=timeout)
+    connection._create_connection = dial
     try:
+        connection.connect()
+        sock = connection.sock  # getresponse() lets go of it on "Connection: close"
+        # The provider spends the old refresh token when it reads this request. Keep time for the new one.
+        sock.settimeout(left(5 if url.path == TOKEN else 0))
         connection.request(method, url.path, body=data or None, headers=headers)
+        sock.settimeout(left())
         with connection.getresponse() as response:
             if 300 <= response.status < 400 or response.getheader('Content-Encoding', 'identity') != 'identity':
                 raise ValueError('unsupported upstream response')
             chunks = bytearray()
-            while len(chunks) <= RESULT_LIMIT:
-                remaining = end - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError()
-                if connection.sock:
-                    connection.sock.settimeout(remaining)
-                part = response.read1(min(65536, RESULT_LIMIT+1-len(chunks)))
+            while len(chunks) <= limit:
+                seconds = left()
+                if not response.isclosed():  # a finished body has closed the socket
+                    sock.settimeout(seconds)
+                part = response.read1(min(65536, limit+1-len(chunks)))
                 if not part:
                     return dict(status=response.status, body=base64.b64encode(chunks).decode('ascii'))
                 chunks.extend(part)
@@ -81,10 +101,11 @@ def upstream(payload):
 
 
 class Pipe:
-    def __init__(self, source, target, vault):
+    def __init__(self, source, target, vault, files):
         self.source = source
         self.target = target
         self.vault = vault
+        self.files = files
         self.write_lock = threading.Lock()
         self.state = threading.Lock()
         self.next = 0
@@ -145,6 +166,10 @@ class Pipe:
             if operation == 'fetch':
                 value = upstream(payload)
             elif operation == 'store':
+                if payload['key'] not in RECORDS:
+                    raise ValueError('unknown gateway record')
+                # A new worker must get the latest login even if the disk refuses it now.
+                self.files[payload['key']] = payload['value']
                 self.vault.set_document(payload['key'], payload['value'])
                 value = None
             else:
@@ -157,7 +182,7 @@ class Pipe:
                 self.send(reply)
             self.operations.release()
 
-    def call(self, method, path, headers, body):
+    def call(self, method, path, headers, body, timeout=47):
         with self.state:
             if self.closed or len(self.calls) >= 8:
                 raise ConnectionError('gateway unavailable')
@@ -167,7 +192,7 @@ class Pipe:
         try:
             self.send(dict(kind='call', id=number, method=method, path=path, headers=headers,
                            body=base64.b64encode(body).decode('ascii')))
-            return future.result(timeout=47 if path != CALLBACK else 20)
+            return future.result(timeout=timeout)
         except TimeoutError:
             with suppress(OSError, ValueError):
                 self.send(dict(kind='cancel', id=number))
@@ -175,6 +200,14 @@ class Pipe:
         finally:
             with self.state:
                 del self.calls[number]
+
+
+def _patience(path, body):
+    """A little longer than the worker allows itself for the same call."""
+    if path.startswith(CALLBACK):
+        return 50
+    request = json.loads(body) if body else None
+    return 180 if isinstance(request, dict) and request.get('max_tokens') == LONG_OUTPUT else 47
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -227,7 +260,7 @@ class Handler(BaseHTTPRequestHandler):
                 headers['content-type'] = types[0]
             if not path.startswith(CALLBACK+'?'):
                 headers['authorization'] = 'Bearer '+self.server.key
-            reply = self.server.pipe.call(self.command, path, headers, body)
+            reply = self.server.pipe.call(self.command, path, headers, body, _patience(path, body))
             status = reply['status']
             payload = reply['body'].encode('utf-8')
             if reply['kind'] != 'reply' or type(status) is not int or not 200 <= status < 600 or len(payload)>RESULT_LIMIT:
@@ -253,55 +286,120 @@ class GatewayServer(ThreadingHTTPServer):
         pass  # Callback URLs and request bodies must never appear in logs.
 
 
+def _saved(vault):
+    """The stored login. A record that cannot be read must not keep the workbench closed."""
+    found = {}
+    for name in RECORDS:
+        try:
+            value = reread(vault.get_document, name)
+        except (OSError, ValueError):
+            if name == 'subscription.json':
+                print('读不出已保存的 ChatGPT 登录，请在工作台重新登录', file=sys.stderr, flush=True)
+            continue
+        if value is not None:
+            found[name] = value
+    return found
+
+
 @contextmanager
-def serve(node, folder, home, profile, vault, log, *, grant_read):
+def _ending(stream):
+    """Close a pipe to a process that may have ended. What it never read must not hide its exit code."""
+    try:
+        yield stream
+    finally:
+        with suppress(OSError):
+            stream.close()
+
+
+@contextmanager
+def _worker(container, node, args, home, log, vault, files, stopping):
+    """One life of the gateway process, ready to answer."""
+    read_calls, write_calls = os.pipe()
+    read_replies, write_replies = os.pipe()
+    with (os.fdopen(read_calls, 'rb') as calls, _ending(os.fdopen(write_calls, 'wb')) as target,
+          os.fdopen(read_replies, 'rb') as source, os.fdopen(write_replies, 'wb') as replies):
+        pipe = Pipe(source, target, vault, files)
+        reader = threading.Thread(target=pipe.read, daemon=True)
+
+        def begin():
+            with suppress(OSError, ValueError):  # An early exit is reported below with its code.
+                pipe.send(dict(kind='start', files=dict(files)))
+
+        with container.start(node, args, directory=home, service=True, stdio=(calls, replies, log)) as (_, wait):
+            calls.close()
+            replies.close()
+            reader.start()
+            # A login can be larger than the pipe, and then this waits until the process reads it.
+            threading.Thread(target=begin, daemon=True).start()
+            # As long as the workbench gets. An exit closes the pipe and ends this at once.
+            until = time.monotonic() + 24
+            while not pipe.started.done() and time.monotonic() < until and not stopping.wait(.05):
+                pass
+            if not (pipe.started.done() and pipe.started.result()):
+                try:
+                    code = f'0x{wait(1) & 0xffffffff:08X}'
+                except subprocess.TimeoutExpired:
+                    code = '等待就绪超时'
+                raise OSError(f'订阅网关未能启动（{code}）')
+            yield pipe
+        reader.join(2)
+
+
+@contextmanager
+def serve(node, folder, home, profile, vault, log, *, grant_read, key=None):
     from platforms import native
 
-    key = secrets.token_urlsafe(32)
+    key = key or secrets.token_urlsafe(32)
     with AppContainer(profile+'-plan') as container, open_workbench(PORT) as listener:
         grant_read(folder, container.sid_string())
-        with GatewayServer.from_listener(listener, Handler) as server:
-            read_calls, write_calls = os.pipe()
-            read_replies, write_replies = os.pipe()
-            with (os.fdopen(read_calls, 'rb') as calls, os.fdopen(write_calls, 'wb') as target,
-                  os.fdopen(read_replies, 'rb') as source, os.fdopen(write_replies, 'wb') as replies,
-                  native.directory(folder)):
-                server.key, server.pipe = key, Pipe(source, target, vault)
-                server.slots = threading.BoundedSemaphore(8)
-                # The verified release is held open, and no reparse points are allowed in it.
-                # Node's default realpath walks up to the inaccessible drive root.
-                args = ['--jitless', '--preserve-symlinks', '--preserve-symlinks-main',
-                        str(folder / 'windows' / 'plan-worker.mjs')]
-                with container.start(node, args,
-                                     directory=home, service=True, stdio=(calls, replies, log)) as (_, wait):
-                    calls.close()
-                    replies.close()
-                    reader = threading.Thread(target=server.pipe.read, daemon=True)
-                    reader.start()
-                    files = {'model.secret':key}
-                    for name in ('subscription.json','subscription-host.json'):
-                        value = vault.get_document(name)
-                        if value is not None:
-                            files[name] = value
-                    server.pipe.send(dict(kind='start', files=files))
+        with GatewayServer.from_listener(listener, Handler) as server, native.directory(folder):
+            server.key, server.pipe = key, None
+            server.slots = threading.BoundedSemaphore(8)
+            # The verified release is held open, and no reparse points are allowed in it.
+            # Node's default realpath walks up to the inaccessible drive root.
+            args = ['--jitless', '--preserve-symlinks', '--preserve-symlinks-main',
+                    str(folder / 'windows' / 'plan-worker.mjs')]
+            files = {'model.secret': key, **_saved(vault)}
+            first, stopping = Future(), threading.Event()
+
+            def keep():
+                # The listener and its key outlive a worker, so the workbench finds the next one by itself.
+                pause = 1
+                while True:
+                    began, ran = time.monotonic(), False
                     try:
-                        ready = server.pipe.started.result(timeout=8)
-                    except TimeoutError:
-                        ready = False
-                    if not ready:
-                        try:
-                            code = f'0x{wait(1) & 0xffffffff:08X}'
-                        except subprocess.TimeoutExpired:
-                            code = '等待就绪超时'
-                        raise OSError(f'订阅网关未能启动（{code}）')
-                    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-                    server_thread.start()
-                    try:
-                        yield key
-                    finally:
-                        server.shutdown()
-                        server_thread.join(2)
-                reader.join(2)
+                        with _worker(container, node, args, home, log, vault, files, stopping) as pipe:
+                            server.pipe, ran = pipe, True
+                            if not first.done():
+                                first.set_result(None)
+                            while not pipe.closed and not stopping.wait(.25):
+                                pass
+                    except Exception as error:
+                        if not first.done():
+                            first.set_exception(error)
+                            return
+                    if stopping.is_set():
+                        return
+                    if ran:
+                        print('ChatGPT 网关意外退出，正在重新启动', file=sys.stderr, flush=True)
+                    pause = 1 if time.monotonic() - began > 60 else min(pause * 2, 60)
+                    if stopping.wait(pause):
+                        return
+
+            keeper = threading.Thread(target=keep, daemon=True)
+            keeper.start()
+            try:
+                first.result()
+                server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                server_thread.start()
+                try:
+                    yield key
+                finally:
+                    server.shutdown()
+                    server_thread.join(2)
+            finally:
+                stopping.set()
+                keeper.join(8)
 
 
 class Link:

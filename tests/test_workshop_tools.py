@@ -60,13 +60,13 @@ class FakeShop:
                 dict(name='draft', title='草稿', description='没上线', params={}, active=False, version=0),
                 dict(name='broken', title='坏的', description='', params={}, active=True, version=1, error='snapshot mismatch')]
 
-    def call(self, name, args, ctx, services, *, timeout=None, preview=False):
+    def call(self, name, args, ctx, services, *, timeout=None, preview=False, record=None):
         self.seen.append((name, args, ctx, sorted(services), timeout))
         if args.get('text') == 'boom':
             return dict(ok=False, result=None, error='ZeroDivisionError', ms=3)
         return dict(ok=True, result=dict(echo=args.get('text'), big='长' * args.get('size', 0)), error='', ms=7)
 
-    def run_hook(self, name, payload, *, services=None, timeout=None):
+    def run_hook(self, name, payload, *, services=None, timeout=None, record=None):
         self.seen.append((name, payload, sorted(services or ()), timeout))
         hook = self.hooks.get(name)
         return hook(payload) if hook else None
@@ -160,6 +160,26 @@ class Registration(Base):
         self.assertTrue(big['ok'])
         self.assertIn('note', big)
         self.assertLessEqual(len(json.dumps(big, ensure_ascii=False).encode()), 48000)
+
+    def test_a_call_that_was_cut_short_is_not_a_fault_of_the_tool(self):
+        shop = self.app.workshop = FakeShop()
+        said = {}
+        def call(name, args, ctx, services, *, timeout=None, preview=False, record=None):
+            error = args['text']
+            if error == 'called off: x':
+                self.fx.ok = False
+            said[error] = record(error)
+            return dict(ok=False, result=None, error=error, ms=3, recorded=said[error])
+        shop.call = call
+        s = self.session()
+        run = lambda text: s.workshop_bridge.tool('echo')(text=text)[0]
+        self.assertIn('已记进工坊故障记录', run('ZeroDivisionError')['note'])
+        self.assertIn('已记进工坊故障记录', run('timeout: killed after 60 s')['note'])
+        s.started -= s.limits['turn_seconds'] - 8                  # the turn is nearly over
+        self.assertNotIn('故障记录', run('timeout: killed after 8 s')['note'])
+        self.assertIn('已记进工坊故障记录', run('KeyError')['note'])
+        self.assertNotIn('故障记录', run('called off: x')['note'])
+        self.assertEqual(list(said.values()), [True, True, False, True, False])
 
     def test_services(self):
         self.app.workshop = FakeShop()

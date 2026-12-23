@@ -22,7 +22,7 @@ const config=(route,extra={})=>write('controls.json',{route,retry:true,cooldown:
 const body={model:terra,stream:false,max_tokens:1536,response_format:{type:'json_object'},messages:[{role:'system',content:'format'},{role:'user',content:'data'}]};
 let listener, mode='ok';
 const original={server:http.createServer,fetch:globalThis.fetch,argv:process.argv,umask:process.umask()};
-const seen=[];
+const seen=[],refreshed=[];
 async function rpc(url='/health',value,headers={}){
  const payload=value===undefined?'':JSON.stringify(value);
  const req=Readable.from(payload?[Buffer.from(payload)]:[]);
@@ -42,6 +42,13 @@ try {
  http.createServer=fn=>{listener=fn;return{listen(port,host){assert.equal(port,18766);assert.equal(host,'127.0.0.1')}}};
  globalThis.fetch=async(url,opts)=>{
    assert.equal(opts.redirect,'error');
+   if(url.endsWith('/oauth/token')){
+     refreshed.push(opts.body.get('refresh_token'));
+     if(mode==='token-down')throw new TypeError('fetch failed');
+     if(mode==='token-spent')return Response.json({error:'invalid_grant'},{status:400});
+     return Response.json({access_token:'local-sub',refresh_token:'second',expires_in:3600,scope:'resource.invoke chatgpt.tokens.use.direct',
+       id_token:'x.'+Buffer.from(JSON.stringify({sub:mode==='other-person'?'b':'a'})).toString('base64url')+'.x'});
+   }
    assert.ok(/^https:\/\/api\.openai\.com\/v1\/(models|chat\/completions|responses)$/.test(url));
    const sub=opts.headers.Authorization==='Bearer local-sub';
    assert.ok(sub||opts.headers.Authorization==='Bearer local-api');
@@ -202,6 +209,32 @@ try {
  assert.notEqual(await call(),424);
  assert.equal((await health()).selected,'blocked');
  assert.equal(seen.length,prior+1);
+ // Without a backup a brief error costs seconds. A used-up allowance still waits the full time.
+ config('subscription',{cooldown:600});plan();mode='error';
+ assert.equal(await call(),503);
+ assert.ok(Math.abs(read('subscription.json').blockedUntil-now()-15)<=1);
+ plan();mode='quota';
+ assert.notEqual(await call(),424);
+ assert.ok(Math.abs(read('subscription.json').blockedUntil-now()-600)<=1);
+ // A refreshed login is kept at once, and only a spent one asks for a new sign-in.
+ const old={sub:'a',client_id:'c',expires:now()+10,refresh_token:'first'};
+ plan(old);mode='token-down';
+ assert.equal(await call(),503);
+ assert.equal(read('subscription.json').refresh_token,'first');
+ assert.equal((await health()).status,'');
+ mode='ok';
+ assert.equal(await call(),200);
+ assert.equal(read('subscription.json').refresh_token,'second');
+ assert.deepEqual(refreshed,['first','first']);
+ plan(old);mode='other-person';
+ assert.equal(await call(),503);
+ assert.equal((await health()).status,'unsupported');
+ plan(old);mode='token-spent';
+ assert.equal(await call(),503);
+ assert.equal((await health()).status,'expired');
+ const asked=refreshed.length;
+ assert.equal(await call(),503);
+ assert.equal(refreshed.length,asked);
  console.log('offline model controls, isolation, quota, retry, catalog and authorization checks passed');
 }finally{
  http.createServer=original.server;globalThis.fetch=original.fetch;process.argv=original.argv;process.umask(original.umask);

@@ -10,6 +10,8 @@ from .model import Model, ModelError, _content, _day, _encode, _check_image, _wi
 
 
 DEFAULT_MODEL = 'claude-sonnet-5-5'
+# These answer 400 to an effort setting.
+_NO_EFFORT = re.compile(r'claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01]|-20\d{6})?(?:$|@))')
 
 
 def _post(key, body, timeout, *, connect=None):
@@ -134,7 +136,7 @@ class ClaudeModel(Model):
                          type='base64',media_type=meta[5:].split(';')[0],data=encoded)))
             body = _encode({
                 'model': self.model, 'max_tokens': self.max_output, 'stream': False,
-                'output_config': {'effort': 'medium'}, 'system': system,
+                **({} if _NO_EFFORT.match(self.model) else {'output_config': {'effort': 'medium'}}), 'system': system,
                 'messages': [{'role': 'user', 'content': content}],
             })
         except (ValueError, TypeError, RecursionError):

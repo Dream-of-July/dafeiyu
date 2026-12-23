@@ -60,6 +60,7 @@ def _valid_device(d):
 
 class Phones:
     desktop = 'Mac'
+    poll = None
 
     def __init__(self, home, port, *, look=network, clock=time.time):
         self.path = Path(home) / 'phones.json'
@@ -122,7 +123,7 @@ class Phones:
             if self.on and (not probe or not probe.is_alive()):
                 probe = threading.Thread(target=self.refresh, daemon=True)
                 probe.start()
-            self.stop.wait(_POLL)
+            self.stop.wait(self.poll or _POLL)
 
     def _look(self, epoch):
         try:
@@ -178,6 +179,9 @@ class Phones:
         self.listener = server
         self._publish('open')
 
+    def _absent(self):
+        return f'这台 {self.desktop} 未连接 Wi-Fi'
+
     def _listen(self, ip, prefix, identity):
         return _Listener((ip, self.port), self, prefix)
 
@@ -229,8 +233,7 @@ class Phones:
                     self.epoch += 1
                     if not observed or not observed[2]:
                         self._apply(observed)
-                        raise Problem('无法识别当前 Wi-Fi，请稍后重试' if observed else
-                                      f'这台 {self.desktop} 未连接 Wi-Fi', 409)
+                        raise Problem('无法识别当前 Wi-Fi，请稍后重试' if observed else self._absent(), 409)
                     if self.on and observed[2] != self.trusted:
                         self._disconnect()
                         self._publish('away')
@@ -479,7 +482,8 @@ class PhoneHandler(Handler):
         if self.path in ('/health', '/subscription-return'):
             raise Problem('找不到此页面', 404)
         if post:
-            check(self.path.startswith('/api/') and self.path[5:] in ALLOWED, _MAC_ONLY, 403)
+            check(self.path.startswith('/api/') and self.path[5:] in ALLOWED,
+                  _MAC_ONLY.replace('Mac', self.server.phones.desktop), 403)
         elif self.path == '/':
             self._set_cookie(self.cookie)
         return super().handle_route(post)
@@ -493,6 +497,7 @@ class PhoneHandler(Handler):
     def _action(self, route, p):
         # A user can remove the device while the request body is still arriving.
         phones = self.server.phones
+        mac_only = _MAC_ONLY.replace('Mac', phones.desktop)
         d = phones.authenticate(self.server, self.cookie)
         check(d, '请重新配对', 401)
         check(type(p) is dict)
@@ -504,9 +509,9 @@ class PhoneHandler(Handler):
             self._set_cookie('')
             return {'ok': True}
         if route == 'ws-update-approve':
-            check(p.get('allow') is False, _MAC_ONLY, 403)
+            check(p.get('allow') is False, mac_only, 403)
         if route == 'ws-submit':
             p = dict(p, viewer='phone')
         if route == 'controls':
-            check('credentials' not in p or p['credentials'] == {}, _MAC_ONLY, 403)
+            check('credentials' not in p or p['credentials'] == {}, mac_only, 403)
         return super()._action(route, p)

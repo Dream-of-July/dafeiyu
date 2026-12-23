@@ -1,4 +1,5 @@
 import json
+import socket
 import threading
 import time
 import unittest
@@ -49,6 +50,46 @@ class StartupHealthTest(unittest.TestCase):
             self.assertIsInstance(srv.studio, Slow)
         finally:
             srv.server_close()
+
+    def test_a_connection_that_never_speaks_is_closed(self):
+        self.assertEqual(studio.Handler.timeout, 12)
+        server = studio.ThreadingHTTPServer(('127.0.0.1', 0), studio.Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(.02,), daemon=True).start()
+        with mock.patch.object(studio.Handler, 'timeout', .2):
+            for said in (b'', b'GET / HTTP/1.1\r\nHost: '):
+                with socket.create_connection(server.server_address, timeout=3) as quiet:
+                    if said:
+                        quiet.sendall(said)
+                    self.assertEqual(quiet.recv(1), b'')
+
+    def test_a_tunnel_that_is_late_once_does_not_stop_the_start(self):
+        import test_chats
+        home = test_chats.Home('setUp')
+        self.addCleanup(home.doCleanups)
+        home.setUp()
+        home.close()
+        asked = []
+
+        def ensure(live):
+            asked.append(live)
+            raise OSError('not ready')
+        link = mock.Mock(key=None, model=None, ensure=ensure)
+        work, init = [], threading.Thread.__init__
+
+        def note(thread, *args, target=None, **kw):
+            work.append(target)
+            init(thread, *args, target=target, **kw)
+        with (mock.patch('luo.macos_link.for_binding', return_value=link),
+              mock.patch('luo.outside.enabled', return_value=True),
+              mock.patch.object(threading.Thread, '__init__', note)):
+            app = home.open()
+            home.close()
+        self.assertTrue(asked)
+        # QQ is only listened to once a tunnel was built, which includes the check of the old sender.
+        self.assertIn(app._listen, work)
+        self.assertNotIn(app.transport.run, work)
 
     def test_start_never_waits_for_a_host_name(self):
         for name in ('getfqdn', 'gethostbyaddr'):

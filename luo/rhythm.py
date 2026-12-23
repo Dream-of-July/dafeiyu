@@ -206,7 +206,9 @@ def interact(db: sqlite3.Connection, room: str, user: str, now: int, signal: str
     _schema(db)
     stamp, familiar, joy, heat, previous, _, style = _person(db, room, user, now)
     if stamp is not None and now < stamp:
-        return
+        if stamp - now <= 86400:
+            return
+        stamp = now  # The clock ran ahead and was set right.
     base, last = _shared_base(db, user, now)
     base = base or 0.
     gain, cheer, impulse = _SIGNALS[signal]
@@ -233,7 +235,7 @@ def interact(db: sqlite3.Connection, room: str, user: str, now: int, signal: str
         (user, max(now, last or 0), shared))
     if impulse:
         stamp, value = _mood(db, now)
-        if now >= stamp:
+        if now >= stamp or stamp - now > 86400:
             value = max(-.35, min(.35, value + impulse))
             db.execute("INSERT OR REPLACE INTO rhythm_mood VALUES (1,?,?)", (now, value))
 

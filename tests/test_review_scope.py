@@ -143,6 +143,15 @@ class Targets(unittest.TestCase):
         self.members.add((43, 73))
         self.assertEqual(self.broker.execute('get_msg', dict(message_id=12), GROUP)['status'], 'ok')
 
+    def test_an_unreadable_store_is_an_unknown_source(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.app.path = Path(tmp.name) / 'chat.sqlite'
+        self.app.path.write_bytes(b'not a database, long enough to be read as one' * 40)
+        self.reply = dict(raw_message='withheld')
+        result = self.broker.execute('get_msg', dict(message_id=12), GROUP)
+        self.assertEqual(result, dict(status='refused', message='无法核实返回内容的会话归属'))
+
     def test_untrusted_embedded_room_and_unscoped_forward_sibling(self):
         self.reply = dict(message_id=22, raw_message='withheld')
         self.assertNotIn('data', self.broker.execute('get_msg', dict(message_id=900), GROUP))

@@ -154,6 +154,29 @@ class Setup(unittest.TestCase):
         plan = liveconfig.load(self.home)[1]
         self.assertEqual((plan['bot'], plan['owner'], plan['owner_name'], plan['rooms']), ('98', '76', '阿青', ['12', '34']))
 
+    def test_no_slip_is_only_found_after_the_last_question(self):
+        code, text = self.invoke(
+            self.answers[:4] + ['12 一家\u200d人', '12 ' + '名' * 49, ','.join(map(str, range(1, 130))), '12:，12 测试甲，34',
+             'ws://127.0.0.1:3001/event', 'ws://127.0.0.1:3001/OneBot/API/', '', '2', 'http://127.0.0.1:99999/v1',
+             'http://127.0.0.1:11434/v1', '我的 模型', 'local-model', 'y', 'y'],
+            ['abc def', self.access, '密钥', self.access, self.key])
+        self.assertEqual(code, 0, text)
+        plan = liveconfig.load(self.home)[1]
+        self.assertEqual((plan['rooms'], plan['aliases'], plan['provider']['model']),
+                         (['12', '34'], {'12': '测试甲'}, 'local-model'))
+        self.assertTrue(plan['access'] == self.access and plan['provider']['key'] == self.key)
+
+    def test_an_interrupted_first_installation_can_still_be_set_up(self):
+        for folder in (self.root, self.root / 'releases', self.home):
+            folder.mkdir(mode=0o700)
+        (self.root / 'tmpcut').write_text('[')
+        self.assertEqual(self.local(['y', 'y'])[0], 0)
+        self.check('ready')
+        self.assertTrue((self.root / '.aluo-managed').is_file())
+        (self.root / '.aluo-managed').unlink()
+        (self.root / 'releases/photos').mkdir()
+        self.assertNotEqual(self.local(['y', 'y', 'y'])[0], 0)
+
     def test_compose_uses_forwarded_port_with_empty_data_directory(self):
         self.root.mkdir(mode=0o700)
         self.home.mkdir(mode=0o700)

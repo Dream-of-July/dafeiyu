@@ -1,7 +1,10 @@
 // The shared half of the workbench: markup, saving, addresses, status, decisions, requests and the files themselves.
 // Plain Node with a stand-in service. No browser, network or QQ.
 import assert from 'node:assert/strict';
-import {existsSync, readFileSync, readdirSync} from 'node:fs';
+import {cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {esc, html, raw, attr, patch, clock, daysAgo, hourOf, when, sameDay, num} from '../web/ui-dom.mjs';
 import {createApp} from '../web/ui-store.mjs';
 import {HER, SETTINGS, resolve, settle, title} from '../web/ui-router.mjs';
@@ -380,12 +383,24 @@ await check('skills keep the last answer when a read fails', async () => {
   assert.deepEqual(calls, [['ws-state', {}], ['ws-state', {open: 'job-1'}]]);
 });
 
+await check('an old answer about skills never replaces a newer one', async () => {
+  const {held, reply} = gate(), {app, calls} = store(reply);
+  const reading = app.workshop();
+  app.ws = {jobs: [], note: 'written meanwhile'};
+  await held.shift()({jobs: ['old'], note: 'asked for earlier'});
+  assert.deepEqual(app.ws, {jobs: [], note: 'written meanwhile'});
+  assert.equal(calls.length, 2, 'it is asked for again');
+  await held.shift()({jobs: ['new']});
+  await reading;
+  assert.deepEqual(app.ws, {jobs: ['new']});
+});
+
 // ---- ui-api ----------------------------------------------------------------
 await check('requests carry the token, stay on this machine and fail in Chinese', async () => {
   const sent = [], real = globalThis.fetch;
   let answer;
   const respond = (status, body) => () => ({ok: status < 400, status, json: async () => { if (body === undefined) throw SyntaxError('Unexpected token <'); return body; }});
-  globalThis.fetch = async (url, options) => { sent.push([url, options]); return answer(); };
+  globalThis.fetch = async (url, options) => { sent.push([url, options]); return answer(url, options); };
   try {
     const api = transport('token-1');
     answer = respond(200, {fine: true});
@@ -443,8 +458,7 @@ await check('requests carry the token, stay on this machine and fail in Chinese'
     let writing = true;
     const busy = transport('old', {held: () => writing});
     sent.length = 0;
-    answer = () => {
-      const [url, options] = sent.at(-1);
+    answer = (url, options) => {
       if (url === '/') return {ok: true, text: async () => '<meta name="token" content="new">'};
       return respond(...options.headers['X-ALuo'] === 'new' ? [200, {fine: true}] : [403, {error: '请重新打开工作台'}])();
     };
@@ -452,6 +466,10 @@ await check('requests carry the token, stay on this machine and fail in Chinese'
     assert.deepEqual(sent.map(([url]) => url), ['/api/settings', '/', '/api/settings']);
     assert.equal(JSON.parse(sent.at(-1)[1].body).patch.persona, '写了很久');
     assert.equal(reloads, 1, 'nothing reloads while something is unsaved');
+    // Several requests are on their way when the token changes. Each of them goes out again with the new one.
+    const several = transport('old', {held: () => writing});
+    assert.deepEqual(await Promise.all(['state', 'ws-state', 'forge-qq'].map(route => several(route))), Array(3).fill({fine: true}));
+    assert.equal(reloads, 1);
     writing = false;
     await busy('state');
     assert.equal(reloads, 2, 'afterwards the page catches up');
@@ -521,6 +539,7 @@ await check('the worst problem is said first and the others are not hidden', () 
   assert.equal(status(calm(worst)).tone, 'warn');
   assert.equal(status(calm({connected: false, connection: 'identity_mismatch'})).line, '当前登录的 QQ 号与设置不符。');
   assert.equal(status(calm({connected: false, wiring: 'missing'})).head, '未连接 QQ');
+  assert.deepEqual([status(calm({connection: 'clock_wrong'})).head, status(calm({connection: 'clock_wrong'})).tone], ['电脑时间不准', 'bad']);
   assert.equal(status(calm({modelLink: {available: true, selected: 'blocked'}})).head, '模型未授权');
   assert.deepEqual(status(calm({rooms: [{room: '1', error: 'x'}]})).head, '部分群消息处理失败');
   assert.equal(status(calm({alarm: ['album', 'constructor']})).head, '表情库未启动');
@@ -757,7 +776,7 @@ await check('a phone never sends a key, and goes back to pairing once it was rem
   try {
     const phone = transport('t', {phone: true}), mac = transport('t');
     for (const [route, body] of [['authorize'], ['api-profile', {op: 'save'}], ['profile-models', {id: 'x'}], ['profile-test', {id: 'x'}], ['controls', {controls: {}, credentials: {openai: 'made-up-key'}}]]) {
-      await assert.rejects(phone(route, body), {message: '请在 Mac 上完成此操作', status: 403});
+      await assert.rejects(phone(route, body), {message: '请在电脑上完成此操作', status: 403});
       assert.equal(sent, 0, route + ' left the phone');
       await mac(route, body);
       assert.equal(sent, 1);
@@ -862,6 +881,12 @@ await check('手机: every state has its own words, and a phone sees only itself
   has(show({...base, state: 'away', address: ''}), 'Wi-Fi 已更改', '在此 Wi-Fi 下打开');
   has(show({...base, state: 'offline', address: ''}), '未连接 Wi-Fi');
   has(show({...base, state: 'busy', address: ''}), '暂时无法打开');
+  const windows = {...base, desktop: 'Windows'};
+  has(show({...windows, state: 'public', address: ''}), '当前 Wi-Fi 是公用网络', '设为专用网络', '防火墙');
+  has(show({...windows, state: 'unknown', address: ''}), '无法识别当前 Wi-Fi');
+  has(show({...windows, reached: false}), '等待手机配对', '允许应用通过防火墙', '管理员权限');
+  assert(!show({...windows, reached: true}).includes('防火墙'), 'a phone came in, so the firewall lets it');
+  assert(!show(base).includes('防火墙'), 'nothing about Windows on a Mac');
   const pairing = {expires: Date.now() / 1000 + 200, url: 'http://192.168.0.2:18768/pair#long-secret', code: '204816', codeDead: false, qr: ['10', '01']};
   const open = show({...base, pairing});
   has(open, 'class="qr"', '204 816', 'http://192.168.0.2:18768');
@@ -911,7 +936,7 @@ await check('on a phone, keys and her own code are left to the Mac', async () =>
     const text = String(model.view(app).body), cards = todoList(app).join('');
     for (const step of ['authorize', 'official', 'profile', 'profile-test']) assert.equal(text.includes(`data-do="${step}"`), !phone, `${step} ${phone}`);
     assert.equal((cards.match(/data-do="todo-yes"/g) || []).length, phone ? 0 : 2);
-    assert.equal((cards.match(/请在 Mac 上批准/g) || []).length, phone ? 2 : 0);
+    assert.equal((cards.match(/请在电脑上批准/g) || []).length, phone ? 2 : 0);
     has(cards, 'data-do="todo-no"');
     let opened = 0;
     Object.assign(app, {open: () => { opened++; }, confirm: async () => false});
@@ -1004,6 +1029,230 @@ await check('every page draws full, busy, empty and failing data', async () => {
   assert(!wrong.length, wrong.join('\n'));
 });
 
+// ---- pages that wait for an answer -----------------------------------------
+const el = arg => ({dataset: {arg: String(arg)}});
+/** A page's own app with a stand-in for its sheet. The service answers when told to. */
+function waiting(state) {
+  const {held, reply} = gate(), {app, calls} = store(reply, state);
+  app.open = (view, {closed} = {}) => { app.sheet = {view, closed}; };
+  app.close = only => { if (only && only !== app.sheet) return; const last = app.sheet; app.sheet = null; last?.closed?.(); };
+  return {app, calls, held, sheet: () => app.sheet ? String(app.sheet.view()) : ''};
+}
+const load = async name => (await import(new URL(`ui-${name}.mjs`, WEB))).default;
+
+await check('a feed is added or removed once, and the right one', async () => {
+  const {actions, view} = await load('interests'), feed = host => ({url: `https://${host}.example.com/rss`, tags: []}), [a, b, c] = ['a', 'b', 'c'].map(feed);
+  const form = ({url}) => ({elements: {url: {value: url}, tags: {value: ''}}});
+  const open = (at, now = [a, b, c]) => {
+    const all = waiting({settings: {timezone: ZONE, sources: [a, b, c]}, controls: {}});
+    actions.feed(all.app, el(at));
+    all.app.S.settings.sources = now;
+    return all;
+  };
+  for (const [at, name, given, expected] of [[-1, 'feed-save', form(feed('d')), [a, b, c, feed('d')]], [1, 'feed-drop', undefined, [a, c]]]) {
+    const {app, calls, held, sheet} = open(at), first = actions[name](app, given);
+    await settled();
+    assert.equal((sheet().match(/<button[^>]* disabled/g) || []).length, at < 0 ? 1 : 2, name + ' can be pressed again');
+    actions[name](app, given);
+    await settled();
+    lacks(sheet(), 'role="alert"');
+    await held.shift()({});
+    await first;
+    await settled();
+    assert.deepEqual(calls.map(([, body]) => body.patch), [{sources: expected}], name);
+    assert.equal(app.sheet, null);
+  }
+  // Another device changed the list while the sheet was open.
+  for (const [now, name, given, expected] of [[[b, c], 'feed-drop', undefined, [c]], [[b, c], 'feed-save', form(feed('e')), [feed('e'), c]], [[a, c], 'feed-drop'], [[a, c], 'feed-save', form(feed('e'))]]) {
+    const {app, calls, sheet} = open(1, now);
+    actions[name](app, given);
+    await settled();
+    assert.deepEqual(calls.map(([, body]) => body.patch.sources), expected ? [expected] : [], name);
+    if (!expected) has(sheet(), '此项已更改，请重新打开。');
+  }
+  const {app, held} = open(0), late = actions['feed-save'](app, form(feed('d')));
+  await settled();
+  app.close();
+  actions.feed(app, el(1));
+  const next = app.sheet;
+  await held.shift()({});
+  await late;
+  assert.equal(app.sheet, next, 'a save that ends late closed the next sheet');
+  has(view(app).body, '每个订阅约每两小时更新一次');
+});
+
+await check('a feed is found again when the service stored its address in another form', async () => {
+  const {actions} = await load('interests'), {app, calls, sheet} = waiting({settings: {timezone: ZONE, sources: [{url: 'https://Blog.Example.com', tags: []}]}, controls: {}});
+  actions.feed(app, el(0));
+  app.S.settings.sources = [{url: 'https://a.example.com/', tags: []}, {url: 'https://blog.example.com/', tags: []}]; // what the next poll brings
+  actions['feed-drop'](app);
+  await settled();
+  lacks(sheet(), 'role="alert"');
+  assert.deepEqual(calls.map(([, body]) => body.patch), [{sources: [{url: 'https://a.example.com/', tags: []}]}]);
+});
+
+await check('a feed that is refused after its sheet was closed is still reported, beside the list and not in another sheet', async () => {
+  const {actions, view} = await load('interests'), form = {elements: {url: {value: 'https://b.example.com/rss'}, tags: {value: ''}}}, words = '无法使用此地址';
+  const list = app => String(view(app).body);
+  for (const next of [false, true]) {
+    const {app, held, sheet} = waiting({settings: {timezone: ZONE, sources: [{url: 'https://a.example.com/rss', tags: []}]}, controls: {}});
+    actions.feed(app, el(0));
+    const late = actions['feed-save'](app, form);
+    await settled();
+    app.close();
+    if (next) actions.feed(app, el(0));
+    await held.shift().fail(Error('请检查作息时间和公开源。源地址须为不含查询参数的 HTTPS 网址。'));
+    await late;
+    if (next) { lacks(sheet(), words); lacks(list(app), words); app.close(); }
+    has(list(app), words);
+  }
+  // While its own sheet is open the sheet says it, and closing that sheet settles it.
+  const {app, held, sheet} = waiting({settings: {timezone: ZONE, sources: []}, controls: {}});
+  actions.feed(app, el(-1));
+  const saving = actions['feed-save'](app, form);
+  await settled();
+  await held.shift().fail(Error('请检查作息时间和公开源。源地址须为不含查询参数的 HTTPS 网址。'));
+  await saving;
+  has(sheet(), words);
+  lacks(list(app), words);
+  app.close();
+  lacks(list(app), words);
+});
+
+await check('a zone that is saved late closes only its own sheet', async () => {
+  const {actions} = await load('rhythm'), {app, held} = waiting({zones: [ZONE, 'Europe/London']});
+  actions.city(app);
+  const saving = actions['city-pick'](app, el('Europe/London'));
+  await settled();
+  const next = app.sheet = {view: () => 'next'};
+  await held.shift()({});
+  await saving;
+  assert.equal(app.sheet, next);
+});
+
+await check('the only saved time of her day cannot be removed beside a new, empty one', async () => {
+  const {actions, view} = await load('rhythm'), {app, calls} = waiting({phases: {free: '休息', sleep: '睡眠'}, schedulePhase: 'free', settings: {timezone: ZONE, schedule: [['08:00', 'free']]}, defaults: {schedule: [['08:00', 'free']]}});
+  const drops = () => [...String(view(app).body).matchAll(/<button[^>]*data-do="slot-drop"[^>]*>/g)].map(([tag]) => tag);
+  drops();
+  actions['slot-add'](app);
+  const [saved, fresh] = drops();
+  assert(/ disabled/.test(saved) && saved.includes('至少保留一个时段') && !/ disabled/.test(fresh), saved + fresh);
+  const [first, second] = app.ui.rows.map(r => r.id);
+  actions['slot-drop'](app, el(first));
+  await settled();
+  assert.deepEqual([calls, app.ui.rows.map(r => r.id)], [[], [first, second]]);
+  actions['slot-drop'](app, el(second));
+  assert.deepEqual([calls, app.ui.rows.map(r => r.id)], [[], [first]]);
+});
+
+await check('the home page reads a group again when its last message changed or a minute has passed', async () => {
+  const home = await load('home'), asked = [];
+  const {app} = store((_, {room}) => { asked.push(room); return {current: {lines: []}}; }, {rooms: [{room: '100', latest: 5, sent: 1}, {room: '2', latest: 5, sent: 1, preview: '你好'}], current: {room: '100', lines: []}});
+  const peeks = async () => { await home.tick(app); return asked.splice(0); };
+  assert.deepEqual([await peeks(), await peeks()], [['2'], []]);
+  app.S.rooms[1].preview = '撤回了一条消息';
+  assert.deepEqual([await peeks(), await peeks()], [['2'], []]);
+  app.S.now += 61;
+  assert.deepEqual([await peeks(), await peeks()], [['2'], []]);
+});
+
+await check('every page opens before the state was read', async () => {
+  const wrong = [];
+  globalThis.window = {};
+  globalThis.location = {origin: 'http://127.0.0.1:18765'};
+  try {
+    for (const page of pages) {
+      const {app} = store(() => { throw Error('无法连接工作台，可能正在重新启动。'); }), view = await load(page);
+      app.S = null;
+      app.route = resolve('home');
+      try { await view.enter?.(app, app.route); for (const beat of [1, 2, 3, 6, 7]) await view.tick?.(app, beat); } catch (error) { wrong.push(`ui-${page}.mjs: ${error.message}`); }
+    }
+  } finally { delete globalThis.window; delete globalThis.location; }
+  assert(!wrong.length, wrong.join('\n'));
+});
+
+// ---- the window itself -----------------------------------------------------
+/** Just enough of a browser for ui-main.mjs and the sheets. undo() takes it away again. */
+function browser(serve = () => ({}), hash = '') {
+  const {doc} = fakeDocument(), page = {}, view = {}, every = [], before = new Map(), box = {};
+  const plain = doc.createElement, on = where => (name, work) => void (where[name] ||= []).push(work);
+  const dress = el => {
+    const names = new Set(), own = {};
+    return Object.assign(el, {style: {setProperty() {}, getPropertyValue: () => ''}, classList: {add: c => names.add(c), remove: c => names.delete(c), contains: c => names.has(c)}, addEventListener: on(own), own,
+      toggleAttribute() {}, animate() {}, scrollHeight: 0, clientHeight: 0, scrollTop: 0, querySelector: () => null, querySelectorAll: () => [], matches: () => false, open: false,
+      showModal() { el.open = true; }, close() { el.open = false; }, replaceChildren() { el.childNodes.splice(0); }});
+  };
+  for (const id of ['app', 'sheet', 'ask', 'main', 'body', 'scene', 'nav', 'tabs', 'bar', 'alert', 'list', 'side', 'zoom']) box[id] = dress(plain('div'));
+  Object.defineProperty(box.body, 'parentElement', {value: box.main});
+  Object.assign(doc, {documentElement: dress(plain('html')), body: box.main, scrollingElement: box.main, hidden: false, title: '', addEventListener: on(page), getElementById: id => box[id] || null, querySelectorAll: () => [],
+    querySelector: s => s === 'meta[name=viewer]' ? {content: 'mac'} : s === 'meta[name=token]' ? {content: 'T'} : /^#\w+$/.test(s) ? box[s.slice(1)] : null});
+  let reloads = 0;
+  const put = {document: doc, window: globalThis, innerWidth: 1200, location: {hash, origin: '', reload: () => { reloads++; }, replace() {}}, history: {replaceState: (_, __, to) => { globalThis.location.hash = to; }}, matchMedia: () => ({matches: false}), CSS: {supports: () => true},
+    ResizeObserver: class { observe() {} }, Image: class { decode() { return Promise.resolve(); } }, sessionStorage: {getItem: () => null, setItem() {}}, addEventListener: on(view), requestAnimationFrame: work => realTimeout(work, 0), setInterval: (work, ms) => { every.push({work, ms}); },
+    fetch: async (url, {body}) => { const out = await serve(url.replace('/api/', ''), JSON.parse(body)); return {ok: true, status: 200, json: async () => out}; }};
+  for (const [name, value] of Object.entries(put)) { before.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, {value, configurable: true, writable: true}); }
+  const rest = () => new Promise(r => realTimeout(r, 30));
+  return {box, rest, reloads: () => reloads, text: id => box[id].textContent.replace(/\s+/g, ' ').trim(),
+    go: async to => { globalThis.location.hash = '#' + to; for (const work of view.hashchange) work(); await rest(); },
+    poll: async () => { for (const {work, ms} of every) if (ms === 4500) work(); await rest(); },
+    press: async name => { const button = find(box.body, n => n.dataset?.do === name)[0]; for (const work of page.click) work({target: {closest: () => button}}); await rest(); },
+    undo: () => { for (const [name, was] of before) if (was) Object.defineProperty(globalThis, name, was); else delete globalThis[name]; }};
+}
+
+await check('a sheet is closed by its own save, not by one that belongs to an earlier sheet', async () => {
+  const {box, undo} = browser();
+  try {
+    const app = {}, {sheets} = await import(new URL('ui-sheet.mjs', WEB));
+    let closed = 0;
+    sheets(app, box.sheet, box.ask);
+    app.open(() => html`<p>one</p>`, {closed: () => { closed++; }});
+    const one = app.sheet;
+    app.close();
+    app.open(() => html`<p>two</p>`);
+    app.close(one);
+    assert.deepEqual([box.sheet.open, box.sheet.textContent, closed], [true, 'two', 1]);
+    app.close(app.sheet);
+    assert.deepEqual([box.sheet.open, app.sheet], [false, null]);
+  } finally { undo(); }
+});
+
+await check('a page that did not load says so and can be loaded again, and a page opened too early catches up', async () => {
+  // A copy without one page, as after a gap in the Wi-Fi. The pages keep their real names and imports.
+  const copy = mkdtempSync(join(tmpdir(), 'aluo-web-'));
+  let away = true;
+  const rooms = ['1', '2'].map(room => ({room, alias: '群' + room, mode: 'auto', avatar: '', latest: 1, sent: 0, received: 0}));
+  const states = JSON.parse(readFileSync(new URL('./fixtures/ui_state.json', import.meta.url), 'utf8'));
+  const page = browser((route, {room}) => {
+    if (away) throw TypeError('Load failed');
+    return route === 'state' ? {...states, connected: true, rooms, current: {...states.current, room: room || '1', lines: [], moderation: {enabled: true, role: 'admin', active: [], recent: []}}} : {available: false};
+  }, '#settings/groups');
+  const {error} = console;
+  try {
+    cpSync(WEB, copy, {recursive: true});
+    rmSync(join(copy, 'ui-voice.mjs'));
+    console.error = () => {};
+    const {start} = await import(pathToFileURL(join(copy, 'ui-main.mjs')));
+    await start();
+    has(page.text('body'), '无法连接大肥鱼');
+    away = false;
+    await page.poll();
+    await page.poll();
+    lacks(page.text('body'), '正在检查管理员权限');
+    assert.equal(page.text('body').split('她是管理员，可以管理').length, 3, 'the other groups are read without leaving the page: ' + page.text('body').slice(-300));
+
+    await page.go('her/voice');
+    has(page.text('body'), '无法打开此页面', '重新载入');
+    away = true;
+    await page.press('reopen');
+    assert.equal(page.reloads(), 0, 'no reload into an empty window');
+    away = false;
+    await page.press('reopen');
+    assert.equal(page.reloads(), 1);
+    await page.go('her/rhythm');
+    lacks(page.text('body'), '无法打开此页面');
+  } finally { console.error = error; page.undo(); rmSync(copy, {recursive: true, force: true}); }
+});
+
 await check('calendar days follow the chosen zone', async () => {
   const at = text => Date.parse(text) / 1000, London = 'Europe/London';
   // The clocks go back on 25 October 2026 and forward on 29 March: those days have 25 and 23 hours.
@@ -1049,6 +1298,8 @@ await check('small files, real imports, no outside addresses', () => {
   assert.doesNotMatch(page, /<script(?![^>]* src=)|\son\w+=/, 'the service refuses inline scripts');
   has(read('app.js'), '/ui-main.mjs');
   // The page a phone sees before it is let in. The service hands an unknown phone these files and no others.
+  // The same page meets phones of a Mac and of a Windows PC, before it can know which.
+  for (const name of ['pair.html', 'ui-pair.mjs']) lacks(read(name), 'Mac');
   const door = read('pair.html'), few = [...door.matchAll(/(?:src|href)="([^"]*)"/g)].map(m => m[1]);
   assert.deepEqual([...new Set(few)].sort(), ['/ui-face.webp', '/ui-icon.png', '/ui-pair.css', '/ui-pair.mjs']);
   for (const html of [page, door]) has(html, '<link rel="apple-touch-icon" href="/ui-icon.png">', 'name="apple-mobile-web-app-title" content="大肥鱼"');

@@ -1,6 +1,7 @@
 """Disposable Studio homes, synthetic identities and in-memory OneBot frames only."""
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -10,10 +11,10 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from private_permissions import assert_private_file, set_shared_read
-from luo import emoji_library, liveconfig, moderation, onebot, phones, qq_faces, selfupdate, studio
+from luo import emoji_library, liveconfig, moderation, onebot, phones, private_inbox, qq_faces, selfupdate, studio
 from test_private_media import frame
 
 BOT, OWNER, PEER, EXTRA = ('99000000000000000' + str(i) for i in range(4))
@@ -105,9 +106,9 @@ class Home(unittest.TestCase):
         if reason:
             self.assertEqual(exc.exception.reason, reason)
 
-    def incoming(self, uid=PEER, mid='1', body='示例', wait=True):
+    def incoming(self, uid=PEER, mid='1', body='示例', wait=True, nickname='临时联系人'):
         event = dict(post_type='message', message_type='private', sub_type='friend', time=int(time.time()),
-                     self_id=BOT, user_id=uid, sender=dict(user_id=uid, nickname='临时联系人'),
+                     self_id=BOT, user_id=uid, sender=dict(user_id=uid, nickname=nickname),
                      message_id=mid, message=body)
         self.wire.direct_event = event
         accepted = self.app.transport._incoming_friend(self.wire, event)
@@ -133,6 +134,25 @@ class Bindings(Home):
         app = self.change()
         self.assertTrue(app.inbox.binding_current())
         self.assertTrue(app.private_allowed(PEER))
+
+    def test_pictures_stay_available_after_many_other_links(self):
+        app, picture = self.app, lambda uid: hashlib.sha256(('u:'+uid).encode()).hexdigest()
+        folder = app.directory.base/'avatars'
+        folder.mkdir(mode=0o700, exist_ok=True)
+        for uid in (OWNER, PEER, EXTRA):
+            (folder/picture(uid)).write_bytes(b'fixture')
+        self.close()
+        app = self.open()
+        self.incoming()
+        self.qq.return_value = [dict(user_id=uid, nickname='朋友') for uid in (OWNER, PEER, EXTRA)]
+        for ask in (lambda: [c['avatar'] for c in app.inbox.summary()['contacts']],
+                    lambda: [f['avatar'] for f in self.read_friends()['friends']],
+                    lambda: [app.chats.owner_summary()['avatar']]):
+            for i in range(8193):
+                app.directory.link(OLD, 'album', str(i))
+            shown = ask()
+            self.assertTrue(shown and all(shown), shown)
+            self.assertEqual([url for url in shown if url.removeprefix('/media/') not in app.directory.links], [])
 
     def test_moderation_survives(self):
         self.assertTrue(self.app.moderator._intact())
@@ -185,6 +205,91 @@ class Bindings(Home):
             self.assertIn(NEW, saved['rooms'])
             self.assertEqual(saved['autoRooms'], opt)
             self.assertEqual(saved['collect'], opt)
+
+
+class Friends(Home):
+    """People who write to her privately and are in no list."""
+    def setUp(self):
+        self.enterContext(patch('luo.mate_private._due', return_value=0))
+        self.enterContext(patch('luo.mate.pause_seconds', return_value=0))
+        super().setUp()
+
+    def open(self):
+        app = super().open()
+        app.controls.update(mate=True)
+        self.model.side_effect = lambda system, payload, images, now: dict(say=['好'])
+        self.sent = []
+        app.transport.send_private = lambda uid, text, guard: self.sent.append(uid) or ('sent', str(time.monotonic_ns()))
+        return app
+
+    def expire(self, uid, mid):
+        """One line that waits too long for its turn."""
+        inbox, wall, steady, late = private_inbox, time.time, time.monotonic, [0]
+        with patch.object(inbox, 'time', NS(monotonic=lambda: steady()+late[0], sleep=time.sleep)), \
+                patch.object(inbox, '_now', lambda: int(wall())+late[0]):
+            self.assertTrue(self.incoming(uid, mid, wait=False))
+            late[0] = 700
+            self.app.inbox._q.join()
+        self.assertEqual(self.status(uid, mid), 'skipped')
+
+    def status(self, uid, mid):
+        return self.app.inbox.db.execute('SELECT status FROM inbox WHERE uid=? AND mid=?', (uid, mid)).fetchone()[0]
+
+    def restart(self):
+        self.close()
+        self.open()
+
+    def test_somebody_whose_first_line_waited_too_long_may_still_write_after_a_restart(self):
+        self.expire(EXTRA, '1')
+        self.restart()
+        self.assertTrue(self.app.private_allowed(EXTRA))
+        self.assertTrue(self.incoming(EXTRA, '2'))
+        self.assertEqual(self.sent, [EXTRA])
+        self.assertEqual(self.app.inbox.contacts[EXTRA]['name'], '临时联系人')
+
+    def test_a_line_an_older_release_left_behind_locks_nobody_out(self):
+        inbox, now = self.app.inbox, int(time.time())
+        with inbox.db:
+            inbox.db.execute("INSERT INTO inbox(uid,mid,ts,text,status) VALUES(?,'1',?,'示例','skipped')", (EXTRA, now-600))
+            # A roster contact who was removed stays out: this one was answered and is in no list.
+            inbox.db.execute("INSERT INTO inbox(uid,mid,ts,text,status) VALUES(?,'1',?,'示例','sent')", (EXTRA+'1', now-600))
+        self.restart()
+        self.assertTrue(self.incoming(EXTRA, '2'))
+        self.assertFalse(self.incoming(EXTRA+'1', '2'))
+
+    def test_an_old_friend_whose_last_line_waited_too_long_is_not_forgotten(self):
+        self.assertTrue(self.incoming(EXTRA, '1'))
+        inbox, old = self.app.inbox, int(time.time())-14*86400-5
+        with inbox.db:
+            inbox.db.execute('UPDATE inbox SET ts=? WHERE uid=?', (old, EXTRA))
+            inbox.db.execute('UPDATE inbox_people SET ts=? WHERE uid=?', (old, EXTRA))
+        self.expire(EXTRA, '2')
+        self.assertTrue(self.incoming(PEER, '9'))  # Anybody's line removes what is older than two weeks.
+        self.restart()
+        self.assertTrue(self.incoming(EXTRA, '3'))
+
+    def test_a_new_nickname_is_used_at_once_and_after_a_restart(self):
+        name = lambda: self.app.inbox.contacts[EXTRA]['name']
+        self.incoming(EXTRA, '1', nickname='旧昵称')
+        self.incoming(EXTRA, '2', nickname='新昵称')
+        self.assertEqual(name(), '新昵称')
+        for bad in ('', studio.owner_info.name, '快乐20081225号'):
+            self.incoming(EXTRA, 'x'+str(len(bad)), nickname=bad)
+            self.assertEqual(name(), '新昵称')
+        self.restart()
+        self.assertEqual(name(), '新昵称')
+        # The name from the list of friends stays.
+        self.incoming(PEER, '1', nickname='新昵称')
+        self.assertEqual(self.app.inbox.contacts[PEER]['name'], '联系人')
+
+    def test_a_group_setting_does_not_drop_a_private_message(self):
+        waiting = threading.Event()
+        with patch('luo.mate_private._due', side_effect=lambda first, last: waiting.set() or last.queued+.5):
+            self.assertTrue(self.incoming(wait=False))
+            self.assertTrue(waiting.wait(5))
+            self.post('mode', room=OLD, mode='direct')
+            self.app.inbox._q.join()
+        self.assertEqual((self.status(PEER, '1'), self.sent), ('sent', [PEER]))
 
 
 class Transport(unittest.TestCase):
@@ -317,6 +422,58 @@ class Owner(Home):
         self.error(409, 'settings', dict(patch=dict(persona='你叫大肥鱼，和小满很熟。')), '正在重新启动，请稍后再更改')
         self.close()
         self.assertEqual(self.open().july, OWNER)
+
+
+class Windows(Home):
+    """There the supervisor stores the binding and restarts her."""
+    def setUp(self):
+        super().setUp()
+        self.supervisor = Mock()
+        self.app.updates = None
+        self.app.native_runtime = NS(choose=self.supervisor)
+        self.qq.return_value = [dict(group_id=int(NEW), group_name='新群')]
+
+    def test_groups_are_handed_over_before_the_restart(self):
+        self.post('chat-choices', kind='groups')
+        self.assertEqual(self.post('chat-groups', chosen=[KEPT, NEW]), dict(restarting=True))
+        chosen = dict(rooms=[KEPT, NEW], aliases={KEPT:'保留别名', NEW:'新群'})
+        self.assertEqual(self.supervisor.mock_calls, [call(dict(chosen, owner=OWNER)), call()])
+        self.assertEqual(json.loads(self.live.read_text()), self.binding | chosen)
+
+    def test_the_owner_is_handed_over_with_every_kind_of_model_service(self):
+        doc = dict(self.binding, provider=dict(lane='subscription', consent=True, model=liveconfig.MODELS['terra']))
+        save(self.live, doc)
+        self.app.plan = NS(document=lambda: None)
+        with patch.object(type(self.app.chats), '_check'), patch.object(type(self.app.chats), '_current', return_value=True):
+            self.assertEqual(self.post('chat-owner', name='小满', pronoun='他'), dict(restarting=True))
+        self.assertEqual(self.supervisor.mock_calls, [
+            call(dict(rooms=[OLD, KEPT], aliases=self.binding['aliases'], owner=OWNER, owner_name='小满', owner_pronoun='他')),
+            call()])
+
+    def test_a_refusal_changes_nothing(self):
+        self.post('chat-choices', kind='groups')
+        before = self.live.read_bytes()
+        self.supervisor.side_effect = OSError
+        self.error(409, 'chat-groups', dict(chosen=[NEW]), '无法保存群聊名单，请检查配置')
+        self.assertEqual(self.live.read_bytes(), before)
+        self.assertTrue(self.app.live_allowed(OLD))
+        self.supervisor.assert_called_once()
+
+    def test_a_half_written_change_of_the_owner_is_taken_back_there_too(self):
+        write, failed = emoji_library._write, []
+        def broken(path, data):
+            if path == self.policy and not failed:
+                failed.append(path)
+                raise OSError
+            write(path, data)
+        self.qq.return_value = [dict(user_id=EXTRA, nickname='朋友')]
+        who = self.identify(EXTRA)
+        with patch.object(emoji_library, '_write', broken):
+            self.error(409, 'chat-owner', dict(id=who, name='小满', pronoun='他'))
+        first, back, restart = self.supervisor.mock_calls
+        self.assertEqual((first.args[0]['owner'], back.args[0]['owner'], restart), (EXTRA, OWNER, call()))
+        self.assertNotIn('owner_name', back.args[0])
+        self.assertEqual(json.loads(self.live.read_text()), self.binding)
 
 
 class Groups(Home):

@@ -127,7 +127,7 @@ def refresh(call) -> int:
                 temporary = file.name
                 native.enforce_private(file.fileno())
                 json.dump({'at': at, 'faces': faces}, file, ensure_ascii=False)
-            os.replace(temporary, path)
+            native.replace(temporary, path)
             temporary = None
             _cache = (at, faces)
         return len(faces)

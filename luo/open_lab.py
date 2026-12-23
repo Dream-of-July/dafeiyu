@@ -92,7 +92,10 @@ class Lab(programs.Programs):
             note(row,'testing',f"原版 v{previous['version']} 末尾多一个引号，仅删除此字符并重跑全部原样例")
             self.data['jobs'].insert(0,row)
             self._trim()
-            self._save()
+            try:self._save()
+            except Refused:
+                self.data['jobs'].remove(row)
+                raise
         try:self._publish(row,prior,row['code'],row['tests'])
         except ValueError as err:
             with self.lock:
@@ -325,7 +328,7 @@ class Lab(programs.Programs):
 
     def bind_lab(self,s,origin,epoch,used,seen,bind_policy):
         from .forge import Refused
-        if self.data['limit']>0:
+        if self.buildable() and self.data['limit']>0:
             deferred=self._used()>=self.data['limit']
             def design(kind,action='',point='',name='',title='',spec='',after=''):
                 if not s.allowed() or epoch!=self.epoch:return None

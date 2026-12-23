@@ -4,7 +4,7 @@ const SLOW = {'model-options': 12000, 'browse-refresh': 45000, browse: 12000, 'c
 const CODES = {budget: '今日额度已用完。', timeout: '模型响应超时。请重试。', transport: '无法连接模型服务。', not_configured: '尚未设置模型。'};
 
 /** Keys and sign-ins stay on the Mac. A phone's connection is not encrypted, so they are not even sent. */
-export const MAC = '请在 Mac 上完成此操作';
+export const MAC = '请在电脑上完成此操作';
 const kept = (route, body) => ['authorize', 'api-profile', 'profile-models', 'profile-test'].includes(route) || Object.keys(body.credentials || {}).length > 0;
 
 export class ApiError extends Error {
@@ -25,10 +25,11 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     if (phone && kept(route, body)) throw new ApiError(MAC, 403);
     if (behind && !held()) reopen();
     const signal = AbortSignal.timeout(timeout || SLOW[route] || 10000);
+    const used = token;
     let res;
     try {
       res = await fetch('/api/' + route, {method: 'POST', cache: 'no-store',
-        headers: {'X-ALuo': token, 'Content-Type': 'application/json'}, body: JSON.stringify(body), signal});
+        headers: {'X-ALuo': used, 'Content-Type': 'application/json'}, body: JSON.stringify(body), signal});
     } catch (e) {
       // Safari only says it was aborted. Why is in the signal.
       throw new ApiError([e.name, signal.reason?.name].includes('TimeoutError') ? '请求超时。请重试。' : '无法连接工作台，可能正在重新启动。');
@@ -37,7 +38,7 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     if (phone && res.status === 401) location.replace('/pair'); // Removed on the Mac, or not used for a long time.
     if (res.status === 403 && out?.error === '请重新打开工作台') {
       const next = held() ? await renew() : reopen();
-      if (next && next !== token) { token = next; behind = true; return api(route, body, {timeout}); }
+      if (next && next !== used) { token = next; behind = true; return api(route, body, {timeout}); }
     }
     if (!res.ok || !out) throw new ApiError(words(out?.error, res.status), res.status);
     return out;

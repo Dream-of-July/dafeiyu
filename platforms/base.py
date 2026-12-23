@@ -1,9 +1,27 @@
 """POSIX file handling, also used by the macOS implementation."""
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import secrets
 import stat
+import time
+
+
+def patiently(action, *args, seconds):
+    """Repeat a rename or removal while another program has one of the files open.
+
+    Windows refuses it until the last handle is closed, and virus scanners open every new file.
+    """
+    until = time.monotonic() + seconds
+    while True:
+        try:
+            return action(*args)
+        except OSError as error:
+            # A folder still holds what was just deleted from it until those handles close too.
+            if error.errno not in (errno.EACCES, errno.EPERM, errno.ENOTEMPTY) or time.monotonic() >= until:
+                raise
+        time.sleep(.1)
 
 
 @contextmanager

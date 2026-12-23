@@ -6,9 +6,9 @@ const at = (object, path) => path.split('.').reduce((o, k) => o?.[k], object);
 const named = S => { const room = S?.current && S.rooms?.find(r => r.room === S.current.room); return room ? {...S, current: {...room, ...S.current}} : S; };
 
 export function createApp({api, phone = false, draw = () => {}, sleep = ms => new Promise(r => setTimeout(r, ms)), now = () => Date.now()}) {
-  let state = null, turn = 0; // turn counts what changed here, so an answer asked for earlier is not taken
+  let state = null, ws = null, wsTurn = 0, turn = 0; // turn counts what changed here, so an answer asked for earlier is not taken
   const app = {
-    get S() { return state; }, set S(value) { state = named(value); turn++; }, ws: null, room: '', error: '', wish: '', route: null, ui: {}, notes: new Map(), saving: 0,
+    get S() { return state; }, set S(value) { state = named(value); turn++; }, get ws() { return ws; }, set ws(value) { ws = value; wsTurn++; }, room: '', error: '', wish: '', route: null, ui: {}, notes: new Map(), saving: 0,
     draw, api, phone, // phone: this page is open on a phone, where some steps are left to the Mac
     get zone() { return app.S?.settings?.timezone || 'Asia/Shanghai'; },
     get now() { return app.S?.now || now() / 1000; },
@@ -43,7 +43,11 @@ export function createApp({api, phone = false, draw = () => {}, sleep = ms => ne
   };
   app.workshop = async function workshop(open = '') {
     if (app.S?.windowsUnavailable?.includes('工具工坊')) return;
-    try { app.ws = await api('ws-state', open ? {open} : {}); app.wsError = ''; } catch (e) { app.wsError = e.message; }
+    try {
+      let asked, out;
+      do { asked = wsTurn; out = await api('ws-state', open ? {open} : {}); } while (asked !== wsTurn);
+      ws = out; app.wsError = '';
+    } catch (e) { app.wsError = e.message; }
     app.draw();
   };
 

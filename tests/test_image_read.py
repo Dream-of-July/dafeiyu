@@ -4,6 +4,7 @@ import io
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -102,6 +103,20 @@ class ImageRead(unittest.TestCase):
         qq_media.miss(flow.ROOM, 'unexpected detail')
         self.assertEqual(len(self.misses()), 2)
         self.assertFalse(qq_media.misses('other'))
+
+    def test_pictures_of_two_groups_wait_for_each_other_at_the_gateway(self):
+        def send(packet):
+            request = self.wire.fetch or self.wire.thumbnail
+            def answer():
+                request.result = b'loaded'
+                request.ready.set()
+            threading.Timer(.1, answer).start()
+        self.wire.files.update({(flow.ROOM, key): 1000 for key in ('one', 'two')})
+        calls = [lambda: self.bot.resolve_image(flow.ROOM, 'one'), lambda: self.bot.resolve_image(flow.ROOM, 'two')]
+        asks = [lambda: self.bot.thumbnail_message(flow.ROOM, str(n), until=130) for n in (1, 2)]
+        with patch.object(self.wire, 'sendall', send), ThreadPoolExecutor(2) as pool:
+            for pair in (calls, asks):
+                self.assertEqual([f.result(5) for f in [pool.submit(call) for call in pair]], [b'loaded']*2)
 
     def test_refresh_once_in_segment_order_with_no_file_id(self):
         self.fresh.append(image(url=ref('second')))

@@ -14,7 +14,7 @@ import time
 import weakref
 
 from . import owner as owner_info
-from . import moderation, qq_policy as policy, qq_scope, qq_scaffold as sdk, snow_tools as snow, timeline
+from . import moderation, onebot, qq_policy as policy, qq_scope, qq_scaffold as sdk, snow_tools as snow, timeline
 
 NEVER = 4102444800          # 2100-01-01。待办不过期；旧版工作台靠 until 判断是否还能点。
 
@@ -200,7 +200,10 @@ class Broker:
         return result
 
     def _request(self, action, scope, reason, params):
-        request_id = self.grants.request(action, scope, reason, params)
+        try:
+            request_id = self.grants.request(action, scope, reason, params)
+        except OSError:
+            return dict(status='unavailable', message=f'这个要{owner_info.name}授权，但待办现在存不下来，没有挂上，也没有执行')
         if not request_id:
             full = len(self.grants.pending()) >= policy.PENDING_CAP
             return dict(status='denied', message=f'授权待办已满，等{owner_info.name}处理后再申请' if full
@@ -219,7 +222,8 @@ class Broker:
         if write:
             target = next((str(params[k]) for k in ('user_id', 'target_id', 'message_id')
                            if params.get(k) is not None), '')
-            ok, wait = self.limiter.admit(action, ctx.scope, target)
+            lane = ctx.scope if ctx.kind == 'group' else 'private:' + ctx.peer
+            ok, wait = self.limiter.admit(action, lane, target)
             if not ok:
                 return dict(status='rate_limited', retry_after=wait, message=f'太频繁了，{wait} 秒后再试，未执行')
             key = _digest(ctx.scope, ctx.message, action, json.dumps(params, sort_keys=True, default=str))
@@ -227,6 +231,7 @@ class Broker:
             with self.lock:
                 self.done = {k: t for k, t in self.done.items() if t > now}
                 if key in self.done:
+                    self.limiter.forget(action, lane, target)
                     return dict(status='duplicate', message='同一请求已经提交过，不重复执行')
                 # 先记账再发出：之后无论回执如何，这一请求都不会再发第二次。
                 self.done[key] = now + 600
@@ -236,7 +241,15 @@ class Broker:
             # 传输层在写出字节之前就拒绝了（会话已变、连接忙）。确定没有发出，可以稍后再提。
             with self.lock:
                 self.done.pop(key, None)
+            if write:
+                self.limiter.forget(action, lane, target)
             return dict(status='not_sent', message='会话已变化或连接正忙，没有发出')
+        except onebot.Rejected:
+            with self.lock:
+                self.done.pop(key, None)
+            if write:
+                self._receipt(action, 'denied', 'QQ 拒绝了这次操作')
+            return dict(status='failed', message='QQ 拒绝了这次请求，没有生效')
         except Exception:
             if not write:
                 return dict(status='failed', message='没有取得结果')
@@ -417,7 +430,7 @@ class Broker:
             result = self.execute(action, params, ctx, guard=guard, _session=session,
                                   external_read=bool(getattr(session, 'external_read', False)))
             if action in policy.MODERATION and result['status'] == 'refused':
-                result['retryable'] = True  # No write reached the wire.
+                result.setdefault('retryable', True)  # No write reached the wire.
             if 'web_search' in session.tools and hasattr(session,'personal_names'):
                 session.remember_names(result.get('data'))
             # 执行后不再因连接变化而丢弃结果：结果未知也要如实告诉她。会话被打断时由回合循环自己丢弃。

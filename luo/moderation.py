@@ -200,7 +200,10 @@ class Moderator:
             emoji_library._write(self._file,json.dumps(data,separators=(',',':')).encode())
             self._bound=_stamp(self._file)
         except Exception:
-            self._valid=self._enabled=False
+            # A full disk leaves the previous file whole. Only a file somebody replaced closes the ledger.
+            try:same=self._bound is not None and _stamp(self._file)==self._bound
+            except OSError:same=False
+            if not same:self._valid=self._enabled=False
             raise
 
     def _intact(self):
@@ -223,7 +226,10 @@ class Moderator:
             if enabled!=self._enabled:
                 self.revoke()
                 self._enabled=enabled
-                self._save()
+                try:self._save()
+                except Exception:
+                    if self._valid:self._enabled=not enabled
+                    raise
         return self._enabled
 
     def _base(self,room):
@@ -465,7 +471,10 @@ class Moderator:
             rec=dict(id=secrets.token_hex(16),at=_now(),action=j.action,status='unknown',reason=j.reason,
                      seconds=seconds,source=j.source,target=self._hash('target',j.uid),group=self._hash('room',j.room))
             self._records.append(rec)
-            self._save()
+            try:self._save()
+            except Exception:
+                if rec in self._records:self._records.remove(rec)
+                raise
             if j.action=='mute':
                 self._owned[j.room,j.uid]=Obj(id=rec['id'],uid=j.uid,at=rec['at'],until=rec['at']+seconds,
                     seconds=seconds,wire=j.wire,generation=j.generation,proof=False,committed=False,sent=False,
@@ -543,7 +552,8 @@ class Moderator:
                 message={'mute':f'已禁言 {seconds} 秒。','release':'已解除禁言。','recall':'已撤回消息。'}[kind]
                 return receipt('ok',message,data={} if kind=='recall' else dict(duration=seconds))
             except _Refused as exc:
-                return receipt('refused',str(exc))
+                extra=dict(retryable=False) if isinstance(exc.__cause__,onebot.Rejected) else {}
+                return receipt('refused',str(exc),**extra)
             except Exception:
                 if job and job.submitted:
                     # An unconfirmed release must not trigger another automatic
@@ -592,20 +602,19 @@ class Moderator:
                 params=dict(group_id=int(j.room),user_id=int(j.uid),duration=rec['seconds'])
                 # Success data can be null. Uncertain writes raise OSError or TimeoutError.
                 j.wire.moderation('set_group_ban',params,guard)
-        except ValueError:
-            if not direct and j.submitted:raise
+        except (ValueError,onebot.Rejected) as exc:
             # OneBot refused before sending, so no quota or ownership was used.
             j.submitted=False
             if direct:j.mark(False)
             with self._lock:
                 rec['status']='blocked'
-                if direct and j.action=='mute':
+                if j.action=='mute':
                     if previous and self._rev.get((j.room,j.uid),0)==j.rev:
                         self._owned[j.room,j.uid]=previous
                     else:
                         self._owned.pop((j.room,j.uid),None)
                 self._save()
-            if direct:raise _Refused('会话已变化或连接正忙，没有发出。')
+            if direct:raise _Refused('QQ 拒绝了这次操作。' if isinstance(exc,onebot.Rejected) else '会话已变化或连接正忙，没有发出。') from exc
             return
         with self._lock:
             rec['status']='sent'
@@ -632,7 +641,7 @@ class Moderator:
         for r in self.rooms:
             if not self._base(r) or not any(map(self._control,_ACTIONS)):continue
             role,gen,stamp=self._roles.get(r,('',-1,0))
-            if wire.generation!=gen or _now()-stamp>=(15 if role=='unknown' else 600):
+            if wire.generation!=gen or _now()-stamp>=(15 if role=='unknown' else 540):
                 generation,epoch=wire.generation,self._epoch[r]
                 def guard(room=r,g=generation,e=epoch):
                     return (self._base(room) and self.app.transport is wire and

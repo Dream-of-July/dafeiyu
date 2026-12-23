@@ -7,19 +7,27 @@ from itertools import islice
 import json
 import random
 import re
+from concurrent.futures import Future
+from contextlib import closing
+import sqlite3
+import threading
 import time
 from types import SimpleNamespace
 
 from . import storage, owner as owner_info
-from . import (attention, bili_card, cards, chat_style, curiosity, directory, extensions, live, localtime,
-               mate, memory, model, names, person, public_feed, qq, qq_faces, qq_policy,
-               recall, rhythm, scene, stickers, timeline as transcript, tone, turns, video, voice)
+from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, live, localtime,
+               mate, memory, model, names, person, preview_image, public_feed, qq, qq_faces, qq_policy,
+               recall, rhythm, scene, selfupdate, stickers, timeline as transcript, tone, turns, video, voice)
 from .engine import Config, initiative_level
 
-_CRISIS = re.compile(r'想去?死|不想再?活|活不下去|自杀|轻生|割腕|跳楼|吞药|吃药')
+_CRISIS = re.compile(r'想去?死(?![你您他她它我])|不想再?活|活不下去|自杀|轻生|割腕|跳楼|吞药|吃药')
 _QUESTION = re.compile(r'[？?吗呢]$|什么|啥|多少|怎么|咋|谁|哪|几点|为什么|为啥|有没有|是不是|能不能')
 _FACES = dict(赞=76, 爱心=66, 笑哭=182, 吃瓜=271, 捂脸=264, 问号=32, 流泪=5, 惊讶=0)
 _UNPROMPTED = ('glance','lull','chain')
+# A segment in either of the two forms of a message. Cards and plain words mention images too.
+_PICTURE = re.compile(r'(?:"type": "|\[CQ:)(?:image|sticker|mface|market_face)\b')
+_LOADING = 20  # seconds a group waits for its pictures
+_CALM = 3  # seconds until the next bubble that leave room for another group's model call
 _LOOKS = dict(addressed='有人叫她', talk='接着聊', mention='有人提到她', missed='醒后补看', glance='翻群',
               lull='群里安静', chain='大家在刷同一句')
 _OUTCOMES = {'said':'说了', 'pass':'没说', 'failed':'没成'}
@@ -119,6 +127,7 @@ class _Batch:
     seen: int = 0
     answered: set = field(default_factory=set)
     failed: bool = False
+    lost: list = field(default_factory=list)
     reacted: bool = False
     held: bool = False
     video_until: float = 0
@@ -156,9 +165,11 @@ class _Turn:
     cfg: Config | None = None
     join: int = 12
     trigger_text: str = ''
+    again: bool = False  # cancelled for somebody else's sake, so the asker is owed another look
     gesture: str = ''  # the reaction or poke that went through, for the log
     ask: object = None
     found: object = None
+    query: object = None
     trace: list = field(default_factory=list)
     watching: dict = field(default_factory=dict)
 
@@ -183,19 +194,51 @@ class MateLive:
             zone=getattr(self.app,'settings',{}).get('timezone', localtime.DEFAULT))
         self.ready, self.tools = deque(), deque()
         self.waiting = []
+        self.looking, self.slots = [], threading.BoundedSemaphore(2)
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
-        # A waiting chain excludes every other room, so there is only one
-        # occupied outbox at a time. Incoming messages still take priority.
-        self.outbox = self.current = None
+        # The reply being sent in each room. Incoming messages still take priority.
+        self.outbox, self.current = {}, None
         self.seen, self.called, self.crisis, self.last_tool = {}, {}, {}, {}
         self.peers, self.metadata, self.pictures = {}, OrderedDict(), OrderedDict()
         self.names, self.direct = {}, set()
+        self.images_after, self.loading = {}, {}
+        self.loads = threading.BoundedSemaphore(2)
         self.model = None
         self.connection = self._connection()
         self.share_at = time.monotonic() + live._IDLE_CHECK
         with db:
             cards.init(db)
             directory.init(db)
+            evolution.init(db)
+        self.seen.update(db.execute("SELECT room,max(seq) FROM lines WHERE side='self' GROUP BY room"))
+        self._overnight()
+
+    def _overnight(self):
+        """Calls she has slept through. Attention keeps them in memory only, and that ends with the process."""
+        now = live._now()
+        # Right after waking the look at them is still ahead of her.
+        end = next((ts for ts in range(now,now-901,-60) if not self._awake(ts)),None)
+        if end is None:
+            return
+        start = next((ts for ts in range(end,now-36000,-60) if self._awake(ts)),now-36000)
+        withdrawn = getattr(getattr(self.app,'timeline',None),'withdrawn',lambda *_: False)
+        waiting = False
+        for room in self.live.rooms:
+            for peer,mid,ts,seq in self.db.execute("""SELECT l.speaker,l.mid,l.ts,l.seq FROM lines l
+                    JOIN live_turns t USING(room,mid) WHERE l.room=? AND l.ts>? AND l.side='human'
+                    AND l.kind IN ('direct','poke') AND t.status='silent' AND t.reason='seen'
+                    AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.room=l.room AND n.peer=l.speaker AND n.ts>=l.ts)
+                    AND NOT EXISTS(SELECT 1 FROM lookup_log g JOIN lines x USING(room,mid)
+                                   WHERE g.room=l.room AND x.speaker=l.speaker AND g.ts>=l.ts)
+                    AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room AND p.peer=l.speaker AND p.until_ts>?)
+                    ORDER BY l.seq""",(room,start,now)).fetchall():
+                if not self._awake(ts) and not withdrawn(room,None,mid):
+                    self.attention._rooms[room].missed[peer] = attention._Pending('missed',mid,peer,ts,seq,ts,ts)
+                    waiting = True
+        if waiting:
+            self.attention.due(now,awake=False)  # The first real look may come after she wakes up.
+            if self._awake(now):  # As if she woke up now.
+                self.attention.due(now)
 
     def close(self):
         self.cancel()
@@ -206,8 +249,9 @@ class MateLive:
                                       look=b.look,seen=b.seen,answered=tuple(b.answered),held=b.held)
         self.ready.clear()
         self.waiting.clear()
+        self.looking.clear()
         self.tools.clear()
-        self.outbox = None
+        self.outbox.clear()
         self.reader.close()
 
     def _connection(self):
@@ -215,7 +259,7 @@ class MateLive:
         return wire, getattr(wire, 'generation', 0)
 
     def _items(self):
-        return [t for t in (self.current, self.outbox, *self.ready, *self.tools, *self.waiting) if t]
+        return [t for t in (self.current, *self.outbox.values(), *self.ready, *self.tools, *self.waiting, *self.looking) if t]
 
     def cancel(self, room=None):
         """Called under Live._cv. Never touch the worker's SQLite handle here."""
@@ -225,8 +269,15 @@ class MateLive:
         for r in self.live.rooms if room is None else (room,):
             if self.films:
                 self.films.drop(transcript.channel(r,None))
+            state = self.attention._rooms[r]
+            missed = dict(state.missed)
+            due = {k:p for k,p in state.pending.items() if p.reason == 'missed'}
             self.attention.stop(r)
-            self.seen.pop(r, None)
+            state.missed.update(missed)
+            state.pending.update(due)
+            for t in self._items():
+                if t.room == r and self.seen.get(r,0) > t.batch.baseline:
+                    self.seen[r] = t.batch.baseline
             for key in [k for k in self.called if k[0] == r]:
                 self.called.pop(key)
 
@@ -297,21 +348,27 @@ class MateLive:
                                  zone=settings.get('timezone', localtime.DEFAULT))
         return rate
 
-    def _due(self, now):
+    def _due(self, now, held=()):
         rate = self._configure()
         modes = {}
         for room in self.live.rooms:
             mode = getattr(self.app,'modes',{}).get(room)
             if mode == 'mute' or not self.app.live_allowed(room):
                 modes[room] = 'off'
-            elif (not rate or mode == 'direct' or room in self.direct or
-                  self.db.execute('SELECT 1 FROM pause WHERE room=? AND until_ts>?',(room,now)).fetchone()):
+            elif not rate or mode == 'direct' or room in self.direct:
                 modes[room] = 'direct'
+            elif self.db.execute('SELECT 1 FROM pause WHERE room=? AND until_ts>?',(room,now)).fetchone():
+                modes[room] = 'calm'
         usage = getattr(self.model,'usage',None)
         optional = True
         if usage:
             optional = not quiet(usage(int(now)))
-        for look in self.attention.due(now, awake=self._awake(now), optional_ok=optional, modes=modes):
+        with self.live._cv:
+            for t in self._items():  # a look with work left is not lost
+                state = self.attention._rooms[t.room]
+                if state.active == t.look:
+                    state.busy_until = now+120
+        for look in self.attention.due(now, awake=self._awake(now), optional_ok=optional, modes=modes, held=held):
             asks = look.asks or ((self._line(look.room,look.mid).get('speaker',''), look.mid),)
             batch = _Batch(look,len(asks),self.seen.get(look.room,0))
             for peer,mid in asks:
@@ -325,31 +382,59 @@ class MateLive:
                     or not self._guard(turn) or getattr(self.app,'manual',{}).get('mediaPaused')):
                 self.waiting.remove(turn)
                 self.ready.append(turn)
-        if self.outbox:
-            t = self.outbox
-            if not t.cancel and now < t.due:
-                return None, max(.05,min(t.due-now,live._IDLE_CHECK))
-        else:
-            if not self.ready:
-                self._due(now)
-            if self.ready or self.tools:
-                overdue = (self.tools and time.monotonic() - self.tools[0].tool_at > 15
-                           and self.ready and not self.ready[0].found)
-                t = (self.tools if overdue or not self.ready else self.ready).popleft()
-            else:
-                if self.waiting:
-                    until = min(t.batch.video_until for t in self.waiting)
-                    return None, max(0,min(.1,until-time.monotonic()))
-                deadline = self.attention.next_at()
-                wait = self.share_at - time.monotonic()
-                if wait <= 0:
-                    self.share_at = time.monotonic() + live._IDLE_CHECK
-                    if not self.busy():
-                        return None, None
-                    wait = live._IDLE_CHECK
-                return None, max(.05,min(wait,deadline-now) if deadline is not None else wait)
-        self.current = t
-        return t, 0
+        for turn in self.looking[:]:
+            done = turn.query.done()
+            if done or not self._guard(turn):
+                if not done:
+                    turn.cancel = turn.cancel or 'blocked'  # For good, so the lookup that still runs does nothing either.
+                self.looking.remove(turn)
+                self.ready.append(turn)
+        held = self._held()
+        replies = [t for t in self.outbox.values() if t.cancel or t.row or t.room not in held]
+        t = next((t for t in sorted(replies,key=lambda t:t.due) if t.cancel or not now < t.due <= now+10),None)
+        # A model call now would hold up the next bubble, so it needs a pause that is long enough.
+        calm = all(t.due-now >= _CALM for t in replies)
+        t = t or self._turn(now,held,calm)
+        if t:
+            self.current = t
+            return t, 0
+        if self.waiting:
+            until = min(t.batch.video_until for t in self.waiting)
+            return None, max(0,min(.1,until-time.monotonic()))
+        wait = self.share_at - time.monotonic()
+        if wait <= 0:
+            self.share_at = time.monotonic() + live._IDLE_CHECK
+            if not self.busy():
+                return None, None
+            wait = live._IDLE_CHECK
+        waits = [wait, *(t.due-now for t in replies)]
+        if held:
+            waits.append(1)
+        deadline = self.attention.next_at(held) if calm else None
+        if deadline is not None:
+            waits.append(deadline-now)
+        return None, max(.05,min(waits))
+
+    def _held(self):
+        """Rooms that wait for a picture before she looks. One picture after another may not hold up an answer."""
+        now = time.monotonic()
+        self.loading = {room:self.loading.get(room,now) for room in self.live._loading()}
+        return {room for room,since in self.loading.items() if now-since < _LOADING}
+
+    def _turn(self, now, held, calm):
+        """The next look or lookup of a group that is neither being answered nor waiting for a picture."""
+        def first(turns):
+            return next((t for t in turns if t.room not in self.outbox and (t.cancel or t.room not in held)),None)
+        ready = first(self.ready) if calm else None
+        if calm and not ready:
+            self._due(now,held)
+            ready = first(self.ready)
+        tool = first(self.tools)
+        overdue = tool and time.monotonic() - tool.tool_at > 15 and ready and not ready.found
+        t = tool if tool and (overdue or not ready) else ready
+        if t:
+            (self.tools if t is tool else self.ready).remove(t)
+        return t
 
     def _line(self,room,mid):
         return memory.first(self.db, 'SELECT * FROM lines WHERE room=? AND mid=?', room,mid)
@@ -359,6 +444,43 @@ class MateLive:
 
     def _marked(self,room,peer):
         return self.crisis.get((room,peer),0) > live._now()
+
+    def fetch(self,job):
+        """Read a message with pictures beside the worker, once. True while only its own group waits for it."""
+        room = job.key[0]
+        if (job.loading is not None or time.monotonic() < self.images_after.get(room,0)
+                or not _PICTURE.search(json.dumps(job.event['message'])) or self.live._blocked(job)
+                or self.db.execute('SELECT 1 FROM live_turns WHERE room=? AND mid=?',job.key).fetchone()):
+            return False
+        resolver = self.app.engine(room,self.db).resolve_image
+        if not resolver:
+            return False
+        job.loading, until = True, time.monotonic()+_LOADING
+        def run():
+            slot = self.loads.acquire(timeout=_LOADING)
+            try:
+                with closing(storage.connect(self.live.path)) as db, db:
+                    images = live._TurnImages(job,resolver,self.live._blocked,db.commit)
+                    images.until = images.refresh_until = until
+                    job.parsed = qq.parse(job.event,self.live.bot,db,resolve_image=images)
+                    if time.monotonic() >= until:
+                        self.images_after[room] = time.monotonic()+60  # a dead server may not hold up every picture
+            except Exception:
+                pass  # The worker reads the line again, without its pictures.
+            finally:
+                if slot:
+                    self.loads.release()
+            with self.live._cv:
+                job.loading = False
+                self.live._cv.notify_all()
+        try:
+            threading.Thread(target=run,name='group-pictures',daemon=True).start()
+        except RuntimeError:
+            return False
+        with self.live._cv:
+            if not self.live._stopped:
+                self.live._queues.setdefault(room,deque()).appendleft(job)
+        return True
 
     def ingest(self,job,blocked):
         room,mid = job.key
@@ -386,20 +508,15 @@ class MateLive:
         state = self.attention._rooms[room]
         member = state.people.get(peer)
         talking = bool(member and attention._conversation(member,now))
-        resolver = engine.resolve_image
-        if resolver:
-            engine.resolve_image = live._TurnImages(job,resolver,self.live._blocked)
-        try:
-            result = engine.ingest(raw,now,active=self._active(room,peer,now), talking=talking,
-                                   recent=bool(member and member.turns and now-member.turns[-1]<=600),
-                                   marked=self._marked(room,peer),accepted=raw.get('_accepted_stop',False),
-                                   bot=raw.get('_bot',False), passive=bool(blocked))
-        finally:
-            engine.resolve_image = resolver
+        engine.resolve_image = None  # never download here, one worker serves every group
+        result = engine.ingest(raw,now,parsed=job.parsed,active=self._active(room,peer,now), talking=talking,
+                               recent=bool(member and member.turns and now-member.turns[-1]<=600),
+                               marked=self._marked(room,peer),accepted=raw.get('_accepted_stop',False),
+                               bot=raw.get('_bot',False), passive=bool(blocked))
         if 'heard' not in result:
             self.live._record(self.db,job,'silent',result['reason'])
             return
-        self.live._record(self.db,job,'silent','seen')
+        self.live._record(self.db,job,'silent',blocked if blocked in ('expired','disconnected') else 'seen')
         ev, message = result['heard'], result['message']
         peer = ev.peer
         self.peers[room,uid] = peer
@@ -439,8 +556,8 @@ class MateLive:
             if not ev.ignorable and ev.crisis and (ev.addressed or talking):
                 self.crisis[room,peer] = now+900  # said to her, not just said out loud
             self.attention.heard(ev)
-            t = self.outbox
-            if (t and t.room == room and t.row and t.speaker == peer and not self._marked(room,peer)
+            t = self.outbox.get(room)
+            if (t and t.row and t.speaker == peer and not self._marked(room,peer)
                     and any(p.mid == mid and p.reason in ('addressed','talk') for p in state.pending.values())):
                 t.cancel = 'newer'
 
@@ -479,7 +596,7 @@ class MateLive:
 
     def run(self,t):
         first = not t.job
-        if first:
+        if first or t.ask and t.found is None:  # the queue wait is not the message's age
             self._start(t)
         try:
             if first and t.look.reason == 'addressed':
@@ -500,7 +617,7 @@ class MateLive:
             else:
                 engine.controls = t.controls
                 engine.cfg = t.cfg
-            if t is self.outbox:
+            if t is self.outbox.get(t.room):
                 return self._bubble(t,engine)
             client = getattr(engine.model,'delegate',engine.model)
             previous = getattr(client,'guard',None)
@@ -517,6 +634,9 @@ class MateLive:
         except model.ModelError:
             if t.row:
                 raise  # The live worker reconciles the exact claimed row.
+            if t.found and t.sent and self._guard(t):
+                t.reply = mate.Reply(('没查成',),None,False,'','',False,'','','')
+                return self._plan(t,engine)
             self._finish(t,'model',failed=self._guard(t))
         finally:
             with self.live._cv:
@@ -527,15 +647,19 @@ class MateLive:
 
     def _finish(self,t,why='',*,failed=False):
         b = t.batch
+        failed |= t.again and not t.sent and not t.gesture
         with self.live._cv:
-            if self.outbox is t:
-                self.outbox = None
+            if self.outbox.get(t.room) is t:
+                del self.outbox[t.room]
             b.left -= 1
             b.failed |= failed
+            if failed:
+                b.lost.append((t.peer,t.mid))
             if not b.left:
                 outcome = 'said' if b.answered else 'failed' if b.failed else 'pass'
                 self.attention.looked(t.room,live._now(),outcome,look=t.look,seen=b.seen,
-                                      answered=tuple(b.answered),held=b.held)
+                                      answered=tuple(b.answered),held=b.held,
+                                      lost=tuple(x for x in b.lost if x[0] not in b.answered))
         outcome = 'said' if t.spoke else 'failed' if failed or why in ('receipt','worker','receipt_unknown','send_failed') else 'pass'
         # The owner reads these lines in the workbench, so no internal codes.
         done = t.gesture if t.gesture and not t.sent else _OUTCOMES[outcome]
@@ -544,10 +668,25 @@ class MateLive:
             summary.append('还'+t.gesture)
         if why:
             summary.append(_STOPS.get(why,'中途停下了')+(f'，{len(t.bubbles)}条没发' if t.bubbles else ''))
-        with self.db:
-            self.db.execute('INSERT OR REPLACE INTO lookup_log VALUES(?,?,?,?)',
-                            (t.room,t.target,live._now(),json.dumps(summary,ensure_ascii=False)))
-            self.db.execute('DELETE FROM lookup_log WHERE ts<?',(live._now()-14*86400,))
+        try:
+            with self.db:
+                self.db.execute('INSERT OR REPLACE INTO lookup_log VALUES(?,?,?,?)',
+                                (t.room,t.target,live._now(),json.dumps(summary,ensure_ascii=False)))
+                self.db.execute('DELETE FROM lookup_log WHERE ts<?',(live._now()-14*86400,))
+        except sqlite3.Error:
+            pass  # Only the log. Raising here would finish the same turn twice.
+
+    def _stored(self,key,start=0):
+        stored = []
+        for idx,blob in self.db.execute('''SELECT idx,body FROM display_media WHERE room=?
+                AND mid=? AND idx BETWEEN ? AND ? ORDER BY idx''',(*key,start,start+2)):
+            if idx != start+len(stored):
+                break
+            try:
+                stored.append(qq._image_uri({'file_id':'preview'},key[0],lambda *_:blob))
+            except ValueError:
+                break
+        return tuple(stored)
 
     def _scene(self,t,cfg,now):
         room = t.room
@@ -570,32 +709,27 @@ class MateLive:
         pictures, missing = {}, []
         focus_missing = False
         quoted = next((line.quote_mid for line in view.lines if line.mid == t.mid),'')
+        # A second look, a lookup or somebody else's question in between must not hide what they just showed her.
+        shown_since = (self._line(room,t.mid).get('ts') or now)-300
         for line in sorted(reversed(view.lines),key=lambda line: (
                 line.mid != t.mid, line.mid != quoted, line.who != t.peer)):
-            if not (line.new or line.mid in (t.mid,quoted)) or line.who == 'self':
+            if line.who == 'self' or not (line.new or line.mid in (t.mid,quoted) or line.who == t.peer
+                                          and t.look.reason in ('addressed','missed') and line.ts >= shown_since):
                 continue
             key = room,line.mid
             gaps = self.metadata.get(key,(None,None,None,()))[3]
-            missing.extend(gaps)
             if 'image' in gaps or '[图]' in line.text:
                 pics = self.pictures.get(key,(0,()))[1]
                 if not pics and len(pictures)<3:
-                    blobs = self.db.execute('''SELECT idx,body FROM display_media WHERE room=?
-                        AND mid=? AND idx BETWEEN 0 AND 2 ORDER BY idx''',key)
-                    stored = []
-                    for idx,blob in blobs:
-                        if idx != len(stored):
-                            break
-                        try:
-                            stored.append(qq._image_uri({'file_id':'preview'},room,lambda *_:blob))
-                        except ValueError:
-                            break
-                    pics = tuple(stored)
+                    pics = self._stored(key)
+                    if not pics and (pics := self._stored(key,10)):  # fetched after the line had arrived
+                        gaps = [gap for gap in gaps if gap != 'image']
                 if pics:
                     pictures[line.mid] = pics
                 if 'image' in gaps or not pics:
                     missing.append('image')
                     focus_missing |= line.who == t.peer
+            missing.extend(gaps)
         if pictures:
             view = scene.build(self.db,room,now,**args,image_mids=pictures,trigger=t.mid)
         photos = [pictures[mid][i-1] if i<=len(pictures[mid]) else None for _,mid,i in view.images]
@@ -618,7 +752,8 @@ class MateLive:
         # A missed turn can outlive its line in the view. Keep checking that
         # person's notes even when there is no people entry to render.
         peer = self._uid(room,t.peer)
-        answered = person.group(self.db,room,peer,rooms,labels) if peer else None
+        index = []
+        answered = person.group(self.db,room,peer,rooms,labels,index) if peer else None
         t.shared_notes = answered['notes'] if answered else ()
         recent = list(dict.fromkeys(x.who for x in reversed(view.lines[-25:]) if x.who!='self'))
         owner = self.peers.get((room,cfg.july),'')
@@ -647,7 +782,7 @@ class MateLive:
                     parts.append('常聊')
                 if call := person.call(self.db,uid):
                     parts.append(f'{owner_info.name}让你叫TA{call}')
-            layer = answered if code == t.peer else person.group(self.db,room,uid,rooms,labels)
+            layer = answered if code == t.peer else person.group(self.db,room,uid,rooms,labels,index)
             parts.extend(cards.people(self.db,room,[uid],now,noted=(uid,) if code==t.peer else (),
                                       shared={uid:layer}))
             if parts:
@@ -681,15 +816,18 @@ class MateLive:
             labels = dict(queued='排队中',running='在写',failed='没写成',published='已上线',
                           waiting_grant=f'等{owner_info.name}授权',cancelled='已取消',done='已结束，没上线')
             updates = getattr(self.app,'updates',None)
-            pending = set()
+            pending,patched = set(),{}
             if jobs and updates:
                 ids = {ident for ident,_,_ in jobs}
                 for meta in dev.patches():
                     ident = meta.get('job_id') or meta.get('job')
-                    if ident in ids and updates.status(meta['id']).get('state')=='waiting_owner':
-                        pending.add(ident)
+                    if ident in ids:
+                        patched[ident] = updates.status(meta['id']).get('state')
+                        if patched[ident]=='waiting_owner':
+                            pending.add(ident)
             for ident,goal,state in jobs:
-                label = f'写好了，等{owner_info.name}装' if ident in pending else labels.get(state)
+                label = (f'写好了，等{owner_info.name}装' if ident in pending else
+                         state=='done' and selfupdate.label(patched.get(ident)) or labels.get(state))
                 if label:
                     facts.append(' '.join(goal.split())[:32]+'：'+label)
         return '\n'.join(filter(None,[cards.diary(self.db,room,now,zone),*facts[:4]]))
@@ -771,7 +909,7 @@ class MateLive:
         if reply.need:
             reply = replace(reply,say=reply.say[:1],mood='',react='',poke=False)
         text = '\n'.join(reply.say)
-        if mate._CODE.search(text):
+        if re.search(r'(?<![a-zA-Z0-9_])p\d{3,}(?![a-zA-Z0-9_])',text):
             return None,'code'
         if '[cq:' in text.lower() or '<think>' in text.lower():
             return None,'text'
@@ -839,6 +977,11 @@ class MateLive:
                       card=cards.room(self.db,room,now),diary=self._diary(t,now,cfg.timezone),facts=facts,stickers=moods)
         system = mate.system(cfg.name,voice.visible_persona(cfg.persona),cfg.tastes,rules=t.rules,
                              poke=self._poke(t),moods=bool(moods))
+        sent = images
+        if t.look.optional:
+            asked = {t.mid,next((x.quote_mid for x in view.lines if x.mid==t.mid),'')}
+            passing = {ord(tag)-65 for tag,mid,_ in view.images if mid not in asked}
+            sent = [preview_image.glimpse(uri) if i in passing else uri for i,uri in enumerate(images)]
         for attempt in range(2):
             if not self._guard(t):
                 return self._finish(t,t.cancel or 'blocked')
@@ -849,7 +992,7 @@ class MateLive:
             t.shown = len(view.lines)
             start = time.monotonic()
             try:
-                raw = e.model.generate(system,payload,images,live._now())
+                raw = e.model.generate(system,payload,sent,live._now())
             except model.ModelError as error:
                 if error.code not in ('invalid_output','bad_response'):
                     raise
@@ -885,7 +1028,9 @@ class MateLive:
         if target and target.who!='self' and self.db.execute(
                 'SELECT 1 FROM pause WHERE room=? AND peer=? AND until_ts>?',
                 (room,target.who,live._now())).fetchone():
-            return self._finish(t,'paused')
+            if target.who==t.peer or t.look.reason in _UNPROMPTED:
+                return self._finish(t,'paused')
+            target, reply = None, replace(reply,quote=False,react='',poke=False)  # The answer is for the person who asked.
         if not t.found:
             t.target,t.speaker = (target.mid,target.who) if target and target.who!='self' else (t.mid,t.peer)
         if not self._guard(t):
@@ -928,7 +1073,7 @@ class MateLive:
     def _ask(self,t,view,images):
         trigger = self.metadata.get((t.room,t.mid))
         recent = tuple(dict(who=x.who,said=x.text) for x in view.lines[-12:])
-        own = [x for x in view.lines if x.new and x.who==t.peer]
+        own = [x for x in view.lines if x.who==t.peer and x.seq>t.batch.baseline]
         if own:
             text = '\n'.join(self.metadata.get((t.room,x.mid),(None,None,x.text))[2] for x in own[-6:])
         else:
@@ -962,10 +1107,10 @@ class MateLive:
     def _collect(self,t,e):
         if e.controls['lookup']=='off' or not self._guard(t):
             return self._finish(t,'blocked')
+        if not t.query:
+            return self._look_up(t,e)
         try:
-            from . import mate_tools
-            t.found = mate_tools.collect(self.app,self.db,e.model,mate_tools.Ask(**t.ask),
-                                         now=live._now(),guard=lambda:self._valid(t))
+            t.found = t.query.result(timeout=0)
         except Exception:
             t.found = SimpleNamespace(text='',urls=(),error='工具没有返回结果',trace=(),session=None)
         if not self._guard(t):
@@ -991,6 +1136,24 @@ class MateLive:
         t.relook = False
         self._start(t)
         self.ready.appendleft(t)
+
+    def _look_up(self,t,e):
+        from . import mate_tools
+        t.query, ask, pool = Future(), mate_tools.Ask(**t.ask), getattr(e.model,'delegate',e.model)
+        valid = lambda: self._valid(t)
+        def run():
+            try:
+                with self.slots, closing(storage.connect(self.live.path)) as db:
+                    pool.guard = valid
+                    found = mate_tools.collect(self.app,db,e.model,ask,now=live._now(),guard=valid)
+                t.query.set_result(found)
+            except BaseException as error:
+                t.query.set_exception(error)
+            with self.live._cv:
+                self.live._cv.notify_all()
+        threading.Thread(target=run,name='group-lookup',daemon=True).start()
+        with self.live._cv:
+            self.looking.append(t)
 
     def _sticker(self,t,e):
         room,now,mood = t.room,live._now(),t.reply.mood
@@ -1019,7 +1182,7 @@ class MateLive:
         self.db.commit()
         if t.bubbles:
             t.due = t.started + mate.pause_seconds(t.bubbles[0]['text'],self.rng)
-            self.outbox = t
+            self.outbox[t.room] = t
         elif reply.need:
             t.tool_at = time.monotonic()
             self.tools.append(t)
@@ -1076,11 +1239,24 @@ class MateLive:
                                  question=not t.echo and any(_QUESTION.search(x) for x in t.reply.say),
                                  unprompted=t.look.reason in _UNPROMPTED)
 
+    def _idle(self,body,at,own):
+        """A line that cannot change the answer: only faces, or plainly for somebody else."""
+        if _CRISIS.search(turns.norm(body)):
+            return False
+        if attention._face_only(re.sub(r'\[QQ表情 · [^\]]*\]','😀',body)):
+            return True
+        others = json.loads(at or '[]')
+        return bool(others) and self.live.bot not in others and not own
+
     def _fresh(self,t):
-        rows = self.db.execute("""SELECT speaker,mid FROM lines WHERE room=? AND seq>? AND side='human'
-            AND kind<>'history'""",(t.room,t.seen))
+        rows = self.db.execute("""SELECT l.speaker,l.mid,l.body,k.at,
+                k.reply_to IN (SELECT mid FROM lines WHERE room=l.room AND side='self')
+            FROM lines l LEFT JOIN line_links k USING(room,mid) WHERE l.room=? AND l.seq>? AND l.side='human'
+            AND l.kind<>'history'""",(t.room,t.seen)).fetchall()
         timeline = getattr(self.app,'timeline',None)
-        newer = [peer for peer,mid in rows if not timeline or not timeline.withdrawn(t.room,None,mid)]
+        rows = [r for r in rows if not timeline or not timeline.withdrawn(t.room,None,r[1])]
+        newer = [r[0] for r in rows]
+        fresh = {r[0] for r in rows if not self._idle(*r[2:])}
         if t.look.optional and not t.found and len(newer)>=5:
             self._finish(t,'moved_on')
             return False
@@ -1088,12 +1264,12 @@ class MateLive:
         if withdrawn and t.relook:
             self._finish(t,'revoked')
             return False
-        if not t.relook and (withdrawn or set(newer).intersection((t.peer,t.speaker))):
+        if not t.relook and (withdrawn or fresh.intersection((t.peer,t.speaker))):
             t.trace.append('发之前有消息撤回，重看了一遍' if withdrawn else '发之前又有新消息，重看了一遍')
             t.bubbles.clear()
             t.relook = True
             t.ask = None
-            self.outbox = None
+            self.outbox.pop(t.room,None)
             self.ready.appendleft(t)
             return False
         return True
@@ -1116,7 +1292,7 @@ class MateLive:
         now = live._now()
         with self.db:
             updated = self.db.execute("""UPDATE live_turns SET status='thinking',reason='',done=0
-                WHERE room=? AND mid=? AND status='silent' AND reason='seen'""",(room,mid))
+                WHERE room=? AND mid=? AND status='silent' AND reason IN ('seen','expired','disconnected')""",(room,mid))
             if not updated.rowcount:
                 key = mid
                 k = 0
@@ -1155,7 +1331,7 @@ class MateLive:
         if t.bubbles:
             t.due = time.time()+mate.pause_seconds(t.bubbles[0]['text'],self.rng)
         elif t.reply.need:
-            self.outbox = None
+            self.outbox.pop(t.room,None)
             t.tool_at = time.monotonic()
             self.tools.append(t)
         else:

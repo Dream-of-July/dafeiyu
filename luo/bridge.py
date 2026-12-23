@@ -11,6 +11,7 @@ import time
 
 LIMIT = 512 * 1024
 MAX_PENDING = 16
+DISCARD_LIMIT = 64 * 1024 * 1024
 _WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 
@@ -95,7 +96,11 @@ def _json(data):
             result[k] = v
         return result
     try:
-        return json.loads(data.decode('utf-8'), object_pairs_hook=unique)
+        value = json.loads(data.decode('utf-8'), object_pairs_hook=unique)
+        if b'\\ud' in data.lower():
+            # Half an emoji in a name or card cannot be stored or sent on. A whole one stays as it is.
+            value = json.loads(json.dumps(value, ensure_ascii=False).encode('utf-8', 'replace'))
+        return value
     except (ValueError, RecursionError):
         return None
 
@@ -170,7 +175,7 @@ def _control(sock, opcode, payload):
 
 def _events(reader, *, envelope_limit=LIMIT):
     partial = bytearray()
-    open_frame = False
+    open_frame = skipping = False
     while not reader.stop.is_set():
         a, b = reader.take(2)
         op, final = a & 15, bool(a & 128)
@@ -195,10 +200,18 @@ def _events(reader, *, envelope_limit=LIMIT):
             continue
         if open_frame != (op == 0):
             raise BridgeError('invalid_frame')
-        if size > envelope_limit - len(partial):
-            raise BridgeError('overflow')
-        partial.extend(reader.take(size))
         open_frame = not final
+        if skipping or size > envelope_limit - len(partial):
+            # Lose this one message, not the connection and everything else in flight.
+            skipped = (skipped if skipping else len(partial)) + size
+            if skipped > DISCARD_LIMIT:
+                raise BridgeError('overflow')
+            partial.clear()
+            while size:
+                size -= len(reader.take(min(size,65536)))
+            skipping = not final
+            continue
+        partial.extend(reader.take(size))
         if final:
             value = _json(partial)
             oversized = len(partial)>LIMIT

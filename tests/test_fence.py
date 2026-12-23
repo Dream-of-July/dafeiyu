@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -672,6 +673,41 @@ class Hostile(TempRoot):
         self.assertTrue(fence.sweep(mark))
         self.assertEqual(inside.wait(3), -9)
         self.assertEqual([c.poll() for c in others], [None, None])
+
+    def test_nothing_her_tests_started_is_left_running(self):
+        from mac import broker
+        snapshot, work = self.base / 'snapshot', self.tmp / 'work'
+        (snapshot / 'tests').mkdir(parents=True)
+        work.mkdir()
+        (snapshot / 'tests/test_a.py').write_text("""
+import os, pathlib, subprocess, unittest
+class A(unittest.TestCase):
+    def test_a(self):
+        child = subprocess.Popen(['/bin/sleep', '60'], start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child.returncode = 0
+        pathlib.Path(os.environ['TMPDIR'], 'pid').write_text(str(child.pid))
+""")
+        node = links.NODE
+        if node:
+            (snapshot / 'tests/test_b.mjs').write_text("""
+import {spawn} from 'node:child_process'; import {writeFileSync} from 'node:fs';
+const child = spawn('/bin/sleep', ['60'], {detached: true, stdio: 'ignore'});
+writeFileSync(process.env.TMPDIR + '/pid', String(child.pid)); child.unref();
+""")
+        ok, passed, failed, output = broker.run_tests(fence, snapshot, work, lambda: False, node=node)
+        self.assertTrue(ok, output)
+        found = [int(p.read_text()) for p in work.glob('*/pid')]
+        self.assertEqual(len(found), 2 if node else 1)
+        alive = []
+        for pid in found:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            alive.append(pid)
+            os.kill(pid, signal.SIGKILL)
+        self.assertEqual(alive, [])
 
 
 class Fallback(TempRoot):

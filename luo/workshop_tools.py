@@ -204,15 +204,23 @@ class Bridge:
 
     # ------------------------------------------------------------ tools
 
+    def _own_fault(self, timeout, usual):
+        """Tells a fault of her code from a turn that was called off or had little time left."""
+        return lambda error: self.s.allowed() and not (error.startswith('timeout:') and timeout < usual)
+
     def tool(self, name):
         def run(**args):
             s = self.s
             if not s.allowed():
                 return None
+            wall = getattr(self.shop, 'wall', 60)
+            timeout = self._remaining(wall)
             out = self.shop.call(name, args, self.context(), self.services(),
-                                 timeout=self._remaining(getattr(self.shop, 'wall', 60)))
+                                 timeout=timeout, record=self._own_fault(timeout, wall))
             if type(out) is not dict or not out.get('ok'):
                 error = _plain(str(out.get('error') if type(out) is dict else ''), 1200) or '没有结果'
+                if type(out) is dict and out.get('recorded') is False:
+                    return dict(ok=False, error=error, note='这次没跑完，不算工具出错。不要猜结果。'), '运行失败'
                 return (dict(ok=False, error=error,
                              note='工具这次没跑成，已记进工坊故障记录。不要猜结果，可以用 build 提修复。'),
                         '运行失败，已记录')
@@ -272,9 +280,11 @@ class Bridge:
             json.dumps(recent)
         except (TypeError, ValueError, RecursionError):
             recent = []
+        usual = s.limits['turn_seconds'] / 3
+        timeout = self._remaining(usual)
         try:
             out = self.shop.run_hook('before_turn', self._payload(recent=recent), services=self.services(),
-                                     timeout=self._remaining(s.limits['turn_seconds'] / 3))
+                                     timeout=timeout, record=self._own_fault(timeout, usual))
         except ModelError:
             raise
         except Exception:
@@ -296,9 +306,11 @@ class Bridge:
     def after_reply(self, text):
         """Returns the text to send, or None to stay silent. A fault keeps the original."""
         s = self.s
+        usual = s.limits['turn_seconds'] / 3
+        timeout = self._remaining(usual)
         try:
             out = self.shop.run_hook('after_reply', self._payload(reply=text), services=self.services(),
-                                     timeout=self._remaining(s.limits['turn_seconds'] / 3))
+                                     timeout=timeout, record=self._own_fault(timeout, usual))
         except ModelError:
             raise
         except Exception:

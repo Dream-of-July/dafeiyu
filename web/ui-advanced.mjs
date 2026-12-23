@@ -18,7 +18,7 @@ function limits(app) {
     const r = range(name), top = cap ? Math.min(cap, r.maximum) : r.maximum, key = 'limits.' + name;
     return stepper(app, key, label, {min: r.minimum, max: top, step, unit, value: soon(app, key, Math.min(top, value(name))), sub: cap && value(name) >= cap ? `${cap} ${unit}为当前上限。` : ''});
   });
-  return html`${range('message_age_seconds') ? group('过期消息', pick(app, 'limits.message_age_seconds', '停止回复早于此时间的消息', FRESH, value('message_age_seconds'), 'limit', {sub: '适用于群聊和私聊。', unusual: n => `${n} 秒`}), {key: 'fresh'}) : ''}
+  return html`${range('message_age_seconds') ? group('过期消息', pick(app, 'limits.message_age_seconds', '停止回复早于此时间的消息', FRESH, value('message_age_seconds'), 'limit', {sub: '适用于群聊和私聊。私聊最短为 10 分钟。', unusual: n => `${n} 秒`}), {key: 'fresh'}) : ''}
     ${turn.length ? group('单次回复限制', html`${turn}${SIZES.filter(([name]) => range(name)).map(([name, label, options, unusual]) => pick(app, 'limits.' + name, label, options, value(name), 'limit', {unusual}))}`, {key: 'turn', note: '限制单次回复中查询和使用工具的范围，从下一次回复开始生效。'}) : ''}
     ${range('reply_chars') ? group('', pick(app, 'limits.reply_chars', '单条私聊长度上限', [[140, '140 字'], [280, '280 字'], [560, '560 字'], [1000, '1,000 字'], [2000, '2,000 字']], value('reply_chars'), 'limit', {unusual: n => `${num(n)} 字`}), {key: 'length'}) : ''}`;
 }
@@ -26,10 +26,13 @@ function background(app) {
   const S = app.S;
   return group('后台', html`${flip(app, 'media', '处理表情和图片', !S.mediaPaused, 'media', {sub: '在后台识别新表情，并重新读取未能载入的图片。'})}`, {key: 'background'});
 }
+const files = app => app.S.windowsUnavailable
+  ? [['数据', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\'], ['接入配置', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\live.json'], ['密钥', '已加密，仅限当前 Windows 用户读取']]
+  : [['数据', '~/Library/Application Support/ALuo/data-live/'], ['接入配置', '~/Library/Application Support/ALuo/data-live/live.json'], ['密钥', '钥匙串，或仅限本人读取的单独文件']];
 export const advanced = app => html`<details class="rare" data-keep data-key="rare"><summary><span>高级</span></summary>
   ${limits(app)}
   ${background(app)}
-  ${group('', tech([['版本', app.S.version], ['运行中的版本', app.S.restart?.probation?.release], ['上一版本', app.S.restart?.previous], ['工作台', location.origin + '/'], ['数据', '~/Library/Application Support/ALuo/data-live/'], ['接入配置', '~/Library/Application Support/ALuo/data-live/live.json'], ['密钥', '钥匙串，或仅限本人读取的单独文件']]))}
+  ${group('', tech([['版本', app.S.version], ['运行中的版本', app.S.restart?.probation?.release], ['上一版本', app.S.restart?.previous], ['工作台', location.origin + '/'], ...files(app)]))}
 </details>`;
 
 const saveLimit = (app, name, value) => app.api('ws-limits', {patch: {[name]: value}, open: []}).then(out => { app.ws = {...app.ws, limits: out.limits || app.ws.limits}; });

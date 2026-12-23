@@ -144,6 +144,32 @@ await check('private image retention notice is available before opening anyone',
   }
 });
 
+await check('a list read before the switch was pressed does not turn it back', async () => {
+  const {app} = await openInbox(true), held = [];
+  const box = accepting => ({...app.dm.box, accepting});
+  app.api = route => new Promise(yes => held.push([route, yes]));
+  privately.tick(app, 3);
+  await flush();
+  assert.deepEqual(held.map(([route]) => route).filter(route => route === 'inbox'), ['inbox']);
+  const saving = privately.actions.switch(app, {checked: false});
+  await flush();
+  const answer = (name, value) => { const at = held.findIndex(([route]) => route === name); held.splice(at, 1)[0][1](value); return flush(); };
+  await answer('private-switch', box(false));
+  await saving;
+  await answer('inbox', box(true));
+  assert.equal(app.dm.box.accepting, false, 'the older answer came last');
+
+  // The list is read while the switch is still on its way.
+  const again = privately.actions.switch(app, {checked: true});
+  await flush();
+  privately.tick(app, 6);
+  await flush();
+  await answer('private-switch', box(true));
+  await again;
+  await answer('inbox', box(false));
+  assert.equal(app.dm.box.accepting, true);
+});
+
 if (failures.length) {
   console.error(`Private chat: ${checks - failures.length}/${checks} passed | ${failures.join(' | ')}`);
   process.exit(1);

@@ -1,6 +1,7 @@
 """Resolve QQ read provenance on the host. Never infer a message's room from input params."""
 from contextlib import closing
 import re
+import sqlite3
 
 from . import storage
 

@@ -40,3 +40,51 @@ test('trying again on the memory page reads the list instead of a dead id', asyn
   assert.equal(app.ui.side, null);
   assert.deepEqual(sent.map(x => x[0]), ['persons']);
 });
+
+/** One group's own card: the page shows it, and `fields` is what the owner typed over it. */
+const LISTS = ['into', 'jokes'];
+const inGroup = card => person({}, {groups: [{room: '1', speaker: 's', card}]});
+const cardForm = (card, fields = {}) => ({dataset: {arg: '1'}, elements: Object.fromEntries(['jokes', 'with_her', 'now', 'into', 'note'].map(k => [k, {value: fields[k] ?? (LISTS.includes(k) ? (card[k] || []).join('，') : card[k] || '')}]))});
+test('changing one field leaves everything else as it was, commas included', async () => {
+  const card = {into: ['喝酒,下棋', '看海、拍照'], jokes: ['来，干杯'], with_her: '好友', now: '备\u3000考', note: '旧'};
+  let {app, sent} = open(inGroup(card));
+  await act['card-save'](app, cardForm(card, {note: '新'}));
+  assert.deepEqual(sent[0], ['card', {room: '1', speaker: 's', op: 'edit', card: {note: '新'}}]);
+  ({app, sent} = open(inGroup(card)));
+  await act['card-save'](app, cardForm(card));
+  assert.deepEqual([sent, app.closed], [[], true]);
+  ({app, sent} = open(inGroup(card)));
+  await act['card-save'](app, cardForm(card, {into: '喝酒，下棋'}));
+  assert.deepEqual(sent[0][1].card, {into: ['喝酒', '下棋']}, 'a list that was typed over is split as before');
+
+  for (const [held, expected] of [[false, {name: '小青'}], [true, {name: '小青', into: ['喝酒,下棋']}]]) {
+    ({app, sent} = open(person({held, draft: ['喝酒,下棋']})));
+    await act['person-save'](app, form({name: '小青', into: '喝酒,下棋', note: ''}));
+    assert.deepEqual(sent[0][1].card, expected);
+  }
+});
+test('a full-width space is saved as a plain one, and what cannot be saved is named here', async () => {
+  for (const [route, save, typed] of [['person-card', 'person-save', fields => form({into: '', note: '', ...fields})], ['card', 'card-save', fields => cardForm({}, fields)]]) {
+    const data = {...person({}), groups: [{room: '1', speaker: 's', card: {}}]};
+    let {app, sent} = open(data);
+    await act[save](app, typed({into: '看\u3000海，\u3000拍照\u3000', note: '第一行\n第二\u00a0行'}));
+    assert.equal(sent[0][0], route);
+    assert.deepEqual(sent[0][1].card, {into: ['看 海', '拍照'], note: '第一行 第二 行'});
+    for (const fields of [{into: '👨\u200d👩\u200d👧'}, {note: '看\u200b海'}]) {
+      ({app, sent} = open(data));
+      await act[save](app, typed(fields));
+      assert.deepEqual([sent, app.closed], [[], undefined]);
+      assert.match([...app.notes.values()][0].error, /特殊字符或表情/);
+    }
+  }
+});
+test('a save that ends late closes only its own sheet', async () => {
+  for (const [save, typed] of [['person-save', form({name: '小青', into: '', note: ''})], ['card-save', cardForm({}, {note: '新'})]]) {
+    const {app} = open(inGroup({})), closed = [];
+    app.close = only => closed.push(only);
+    app.sheet = 'the one it was pressed in';
+    app.api = async () => { app.sheet = 'the next one'; return app.ui.member.data; };
+    await act[save](app, typed);
+    assert.deepEqual(closed, ['the one it was pressed in']);
+  }
+});

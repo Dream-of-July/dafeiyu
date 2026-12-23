@@ -25,6 +25,7 @@ Standard library only.
 from __future__ import annotations
 
 import ast
+import copy
 import importlib.util
 import hashlib
 import json
@@ -39,6 +40,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from . import owner as owner_info
@@ -183,6 +185,7 @@ class _Run:
     over_memory: bool = False
     done: dict | None = None
     problem: str = ""
+    infra: bool = False  # the sandbox never started: says nothing about her code
     ms: int = 0
 
 
@@ -320,6 +323,9 @@ def parse_tool_source(source: str) -> dict:
     return {"title": title, "description": description, "params": dict(params)}
 
 
+_described = lru_cache(maxsize=64)(parse_tool_source)  # The workbench asks again every few seconds.
+
+
 def check_hook_source(source: str) -> None:
     try:
         tree = ast.parse(source)
@@ -373,6 +379,7 @@ class Workshop:
             if not self._exists(".gitignore"):
                 self._write_bytes(".gitignore", GITIGNORE.encode())
             self._refresh_runtime()
+            self._drop_git_locks()
             if self._git and not (self.workspace / ".git").exists():
                 self._run_git("init", "-q")
                 self._commit("workshop: init")
@@ -422,19 +429,46 @@ class Workshop:
                 command, cwd=self.workspace, env=env, capture_output=True,
                 text=True, errors="replace", timeout=30, stdin=subprocess.DEVNULL,
             )
+        except subprocess.TimeoutExpired as error:
+            self._drop_git_locks()  # run() killed it, so it could not
+            return False, f"git failed: {error}"
         except (OSError, subprocess.SubprocessError) as error:
             return False, f"git failed: {error}"
         return done.returncode == 0, (done.stdout + done.stderr).strip()
+
+    def _drop_git_locks(self, age: float = 0) -> bool:
+        """Remove what a killed git left behind; every later commit would fail on it.
+        Only this process runs git here, one at a time."""
+        folder = self.workspace / ".git"
+        dropped = False
+        if folder.is_symlink():
+            return dropped
+        for name in ("index.lock", "HEAD.lock"):
+            try:
+                info = os.lstat(folder / name)
+                if stat.S_ISREG(info.st_mode) and abs(time.time() - info.st_mtime) >= age:
+                    os.unlink(folder / name)
+                    dropped = True
+            except OSError:
+                pass
+        return dropped
 
     def _commit(self, message: str) -> str:
         """Commit everything in the workspace; returns a short note for output."""
         with self._lock:
             if not self._git:
                 return "git: not installed, no commit"
-            ok, text = self._run_git("add", "-A")
+
+            def git(*args: str) -> tuple[bool, str]:
+                ok, text = self._run_git(*args)
+                if not ok and ".lock" in text and self._drop_git_locks(60):
+                    ok, text = self._run_git(*args)
+                return ok, text
+
+            ok, text = git("add", "-A")
             if not ok:
                 return f"git add failed: {text[-300:]}"
-            ok, text = self._run_git("commit", "-q", "--allow-empty", "-m", message)
+            ok, text = git("commit", "-q", "--allow-empty", "-m", message)
             if not ok:
                 return f"git commit failed: {text[-300:]}"
             ok, text = self._run_git("rev-parse", "--short", "HEAD")
@@ -663,9 +697,9 @@ class Workshop:
     def _spawn(self, job: dict, *, timeout: float | None, services: dict | None = None, stdin: str = "") -> _Run:
         timeout = self.wall if timeout is None else float(timeout)
         if not os.path.exists(SANDBOX_EXEC):
-            return _Run(problem="sandbox-exec is not available on this machine")
+            return _Run(problem="sandbox-exec is not available on this machine", infra=True)
         try:
-            job_line = json.dumps(job, ensure_ascii=False).encode("utf-8") + b"\n"
+            job_line = json.dumps(job, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
         except (TypeError, ValueError) as error:
             return _Run(problem=f"input is not JSON-serialisable: {error}")
 
@@ -692,7 +726,7 @@ class Workshop:
         except (OSError, ValueError) as error:
             for fd in (from_child_r, from_child_w, to_child_r, to_child_w):
                 _close(fd)
-            return _Run(problem=f"cannot start the sandbox: {error}")
+            return _Run(problem=f"cannot start the sandbox: {error}", infra=True)
         os.close(from_child_w)
         os.close(to_child_r)
 
@@ -793,7 +827,7 @@ class Workshop:
                     return
                 if message.get("op") == "call":
                     reply = self._answer_call(state, message)
-                    _write_all(write_fd, json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
+                    _write_all(write_fd, json.dumps(reply, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
         except (OSError, ValueError) as error:
             state.problem = str(error)
         finally:
@@ -840,7 +874,7 @@ class Workshop:
             with state.lock:
                 state.service_seconds += time.monotonic() - state.in_service_since
                 state.in_service_since = None
-        if len(encoded.encode("utf-8")) > self.max_rpc_result_bytes:
+        if len(encoded.encode("utf-8", "replace")) > self.max_rpc_result_bytes:
             return refuse(f"{service} result is larger than {self.max_rpc_result_bytes} bytes")
         return {"id": request_id, "ok": True, "result": result}
 
@@ -941,7 +975,7 @@ class Workshop:
                     source = working
                 else:
                     continue
-                info.update(parse_tool_source(source.decode("utf-8", "replace")))
+                info.update(copy.deepcopy(_described(source.decode("utf-8", "replace"))))
             except WorkshopError as error:
                 info["error"] = str(error)
                 if entry:
@@ -958,9 +992,11 @@ class Workshop:
         *,
         timeout: float | None = None,
         preview: bool = False,
+        record=None,
     ) -> dict:
         """Run a tool.  Live calls run the published snapshot; ``preview`` runs
-        the working file and never records incidents."""
+        the working file and never records incidents.  ``record(error)`` lets the
+        caller say that a failure was not the tool's own (False: no incident)."""
         started = time.monotonic()
         ctx = ctx if isinstance(ctx, dict) else {}
 
@@ -996,10 +1032,16 @@ class Workshop:
         result = run.done.get("result") if run.done and not error else None
         if not error and _is_empty(result):
             error = "empty result"
+        if not error:
+            try:
+                json.dumps(result, allow_nan=False)
+            except ValueError:  # the model request it goes into would be refused as a whole
+                error = "result contains NaN or Infinity"
         if error:
+            out = answer(False, error=error, run=run)
             if not preview:
-                self._record_incident(name, version, args, ctx, error)
-            return answer(False, error=error, run=run)
+                out["recorded"] = self._report(run, name, version, args, ctx, error, record)
+            return out
         return answer(True, result=result, run=run)
 
     def run_python(
@@ -1173,9 +1215,10 @@ class Workshop:
     # hooks
     # ------------------------------------------------------------------
 
-    def run_hook(self, name: str, payload, *, services: dict | None = None, timeout: float | None = None):
+    def run_hook(self, name: str, payload, *, services: dict | None = None, timeout: float | None = None,
+                 record=None):
         """Run a published hook.  Returns its dict, or None when there is no
-        such hook or it failed (failures are recorded as incidents)."""
+        such hook or it failed (failures are recorded as incidents, see call())."""
         try:
             self._check_name(name)
             entry = self._load_active()["hooks"].get(name)
@@ -1196,7 +1239,7 @@ class Workshop:
         if not error and not isinstance(result, dict):
             error = f"hook returned {type(result).__name__}, expected dict or None"
         if error:
-            self._record_incident(f"hook:{name}", version, payload, context, error)
+            self._report(run, f"hook:{name}", version, payload, context, error, record)
             return None
         return result
 
@@ -1221,7 +1264,14 @@ class Workshop:
 
     def _save_incidents(self, items: list[dict]) -> None:
         text = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items[-MAX_INCIDENTS:])
-        self._write_bytes("incidents.jsonl", text.encode("utf-8"), internal=True)
+        self._write_bytes("incidents.jsonl", text.encode("utf-8", "replace"), internal=True)
+
+    def _report(self, run: _Run, tool: str, version: int, args, ctx: dict, error: str, record) -> bool:
+        """Record a live failure, unless the caller or the host was the reason for it."""
+        if record is not None and not record(error) or run.infra:
+            return False
+        self._record_incident(tool, version, args, ctx, error)
+        return True
 
     def _record_incident(self, tool: str, version: int, args, ctx: dict, error: str) -> None:
         incident = {
@@ -1243,7 +1293,7 @@ class Workshop:
                 items = self._load_incidents()
                 items.append(incident)
                 self._save_incidents(items)
-        except WorkshopError:
+        except (WorkshopError, OSError, ValueError):
             pass  # recording must never break the caller
 
     def incidents(self, open_only: bool = True) -> list[dict]:

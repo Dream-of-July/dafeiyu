@@ -42,12 +42,21 @@ def _ask(question, parse, hint):
             print(hint)
 
 
-def _hidden(question):
+def _hidden(question, taken=''):
     # getpass normally falls back to echoing input without a terminal.
-    with warnings.catch_warnings():
-        warnings.simplefilter('error', getpass.GetPassWarning)
-        value = getpass.getpass(question)
-    return bridge._token(value, optional=True)
+    while True:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            value = getpass.getpass(question)
+        try:
+            value = bridge._token(value, optional=True)
+        except ValueError:
+            print('不能有空格、中文或全角符号，请重新输入。')
+            continue
+        if value and value == taken:
+            print('不能和 OneBot 令牌相同，请重新输入。')
+            continue
+        return value
 
 
 def _groups(value):
@@ -55,9 +64,14 @@ def _groups(value):
     for part in re.split('[,，、]', value):
         pieces = re.split(r'[：:\s]+', part.strip(), maxsplit=1)
         room = bridge._account(pieces[0])
-        rooms.append(room)
-        if len(pieces) == 2:
+        if room not in rooms:
+            rooms.append(room)
+        if len(pieces) == 2 and pieces[1]:
+            if not pieces[1].isprintable() or len(pieces[1]) > 48:
+                raise ValueError
             aliases[room] = pieces[1]
+    if len(rooms) > liveconfig.MAX_ROOMS:
+        raise ValueError
     return rooms, aliases
 
 
@@ -87,17 +101,19 @@ def collect(*, compose=False):
         return found
     display = _ask('她怎么称呼你（默认机主）：', called, '称呼不能超过 12 个字，且不能包含括号、引号或“管理员”等身份词。')
     pronoun = _ask('提到你时用哪个字（她、他、TA，默认 TA）：', referred, '请填她、他或 TA。')
-    rooms, aliases = _ask('她要去的群号。群号后可以加空格和昵称，多个群用逗号分隔：', groups, '没看懂。例子：123456 朋友群，234567')
+    rooms, aliases = _ask('她要去的群号。群号后可以加空格和昵称，多个群用逗号分隔：', groups,
+                          '没看懂。例子：123456 朋友群，234567。昵称最多 48 个字，有些表情不能用。')
     default = 'ws://127.0.0.1:18767/' if compose else DEFAULT_URL
 
     def address(value):
         value = value or default
-        port = bridge.parse_url(value)[0]
-        if compose and port != 18767:
+        port, path = bridge.parse_url(value)
+        if compose and port != 18767 or path.rstrip('/').lower().endswith(('/event', '/api')):
             raise ValueError
         return value
     url = _ask(f'OneBot 正向 WebSocket 地址（默认 {default}）：', address,
-               '已启用 SSH 隧道，请使用本机隧道端口 18767。' if compose else '只支持这台 Mac 上的地址，格式是 ws://127.0.0.1:端口/')
+               ('已启用 SSH 隧道，请使用本机隧道端口 18767。' if compose else '只支持这台 Mac 上的地址，格式是 ws://127.0.0.1:端口/。')
+               + '结尾不能是 /event 或 /api。')
     access = _hidden('OneBot 令牌（隐藏输入，未设可留空）：')
 
     def lane(value):
@@ -110,17 +126,18 @@ def collect(*, compose=False):
         key = secrets.token_urlsafe(32)  # local gateway authentication only
     else:
         def endpoint(value):
-            if value.rstrip('/') == GATEWAY or not re.fullmatch(r'http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1/?', value):
+            found = re.fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1/?', value)
+            if value.rstrip('/') == GATEWAY or not found or int(found[1]) > 65535:
                 raise ValueError
             return value
 
         def filled(value):
-            if not value:
+            if not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,120}', value):
                 raise ValueError
             return value
         base = _ask('接口地址（http://127.0.0.1:端口/v1）：', endpoint, '只支持这台 Mac 上的地址，格式是 http://127.0.0.1:端口/v1，不能用 18766 端口。')
-        model = _ask('模型名：', filled, '请填模型名。')
-        key = _hidden('API 密钥（隐藏输入，可留空）：')
+        model = _ask('模型名：', filled, '请填模型名，只能用字母、数字和 _ . : / -，中间不能有空格。')
+        key = _hidden('API 密钥（隐藏输入，可留空）：', access)
         provider = dict(lane='local', base=base, model=model, consent=True)
     if access and access == key:
         raise ValueError
@@ -224,9 +241,9 @@ def save(root, files):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         _private_dir(root)
         if not (root / '.aluo-managed').exists():
-            if any(p.name not in ('links.json', 'data-live', '.DS_Store') for p in root.iterdir()):
-                raise ValueError
             from mac import manager
+            if not manager.unfinished(root, ('data-live',)):
+                raise ValueError
             manager.initialize_empty(root)
         home.mkdir(mode=0o700, exist_ok=True)
         _private_dir(home)

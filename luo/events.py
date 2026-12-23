@@ -134,6 +134,12 @@ def ingest(db: sqlite3.Connection, items: list[dict], now: int) -> int:
         db.executemany("INSERT INTO public_terms VALUES(?,?,?)",
                        ((word, key, weight) for word, weight in terms.items()))
         changed += 1
+    # Every group message searches the terms, and nothing is picked from more than three days back.
+    # Keep versions and heads: they stop a feed that still lists an old item from indexing it again.
+    db.executemany("DELETE FROM public_terms WHERE event=?", db.execute(
+        """SELECT h.event FROM public_head h JOIN public_versions v USING(event,revision) WHERE v.published<?
+           AND EXISTS (SELECT 1 FROM public_terms t WHERE t.event=h.event)
+           AND h.event NOT IN (SELECT event FROM event_interest) LIMIT 100""", (now-14*_DAY,)).fetchall())
     return changed
 
 

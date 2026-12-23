@@ -12,7 +12,8 @@ import time
 
 
 PORT = 8003
-LEASE = 12
+LEASE = 100  # Three polls of the worker, and one slow survey does not end it.
+PUBLIC = 'public',
 _LANS = tuple(map(IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 _SURVEY = r"""
 $ErrorActionPreference = 'Stop'
@@ -21,6 +22,7 @@ $rows = @(
         $index = $_.ifIndex
         $config = Get-NetIPConfiguration -InterfaceIndex $index
         $profile = Get-NetConnectionProfile -InterfaceIndex $index
+        if ($profile.NetworkCategory -eq 'Public') { return @{public=$true} }
         if ($profile.NetworkCategory -ne 'Private') { return }
         $gateway = @($config.IPv4DefaultGateway.NextHop)[0]
         if (-not $gateway) { return }
@@ -52,6 +54,9 @@ def parse_survey(value):
     networks = []
     for row in rows:
         try:
+            if row.get('public') is True:
+                networks.append(PUBLIC)
+                continue
             address, prefix = row['address'], row['prefix']
             subnet = valid_network(address, prefix)
             gateway = IPv4Address(row['gateway'])
@@ -69,6 +74,7 @@ def parse_survey(value):
 
 
 def survey():
+    """The usable networks, or None when Windows did not answer."""
     shell = Path(os.environ['SystemRoot']) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
     try:
         result = subprocess.run([str(shell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
@@ -76,7 +82,7 @@ def survey():
                                 capture_output=True, check=True, timeout=5)
         return parse_survey(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
-        return []
+        return None
 
 
 class Coordinator:
@@ -86,6 +92,7 @@ class Coordinator:
         self.scanning = threading.Lock()
         self.listener = self.network = None
         self.networks = []
+        self.public = False
         self.until = 0
 
     def _close(self):
@@ -100,12 +107,19 @@ class Coordinator:
     def command(self, operation, value):
         if operation == 'look' and value is None:
             with self.scanning:
-                networks = self.observe()
+                rows = self.observe()
+                if rows is None:
+                    # Not an answer about the network: what is open stays until its lease ends.
+                    raise TimeoutError('the Wi-Fi survey failed')
+                networks = [row for row in rows if row != PUBLIC]
                 with self.lock:
+                    self.public = PUBLIC in rows
                     self.networks, self.until = networks, time.monotonic() + LEASE
                     if self.network not in networks:
                         self._close()
                 return networks
+        if operation == 'public' and value is None:
+            return self.public
         if operation == 'close' and value is None:
             self.close()
             return True
@@ -117,6 +131,8 @@ class Coordinator:
         with self.lock:
             if network not in self.networks or self.until <= time.monotonic():
                 raise PermissionError('unobserved Wi-Fi')
+            if self.listener is not None and self.network == network:
+                return True
             self._close()
             listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
@@ -139,8 +155,14 @@ class Coordinator:
             return None
         try:
             connection, address = listener.accept()
-        except TimeoutError:
+        except (TimeoutError, ConnectionError):
             return None
+        except OSError:
+            # A dead listener must not count as open, or 'open' would never replace it.
+            with self.lock:
+                if listener is self.listener:
+                    self._close()
+            raise
         with self.lock:
             if (listener is self.listener and self.until > time.monotonic()
                     and IPv4Address(address[0]) in valid_network(*network[:2])):

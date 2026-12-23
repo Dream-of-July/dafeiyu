@@ -368,6 +368,21 @@ await check('revoking a scope or tool sends its exact route only after confirmat
   assert.deepEqual(calls.filter(decision), entries.map(([, , expected]) => expected));
 });
 
+await check('Windows has no workshop, but permissions are asked for, given and taken back', async () => {
+  const {app, answer, calls, view} = workbench({...inventory, tools: [], qq: {...inventory.qq, requests: [request]}}, null);
+  app.S.windowsUnavailable = ['工具工坊', '自我更新'];
+  const page = view();
+  has(page, 'Windows 暂不支持工具工坊', '请求权限：更新&lt;示例&gt;', '已授予的权限', '所有群聊和私聊');
+  assert.equal(page.match(/data-do="revoke"/g)?.length, 2);
+  lacks(page, 'type="radio"', 'type="checkbox" role="switch"');
+  await answer(todos(app)[0], true);
+  app.answer = true;
+  await skills.actions.revoke(app, el(JSON.stringify([grant.action, ROOM])));
+  assert.deepEqual(calls.filter(decision), [['forge-qq-confirm', {room: ROOM, id: request.id, allow: true}],
+    ['forge-qq-revoke', {room: ROOM, action: grant.action, scope: ROOM}]]);
+  assert(!calls.some(([name]) => name.startsWith('ws-')), 'there is no workshop to ask');
+});
+
 await check('rolling a tool back asks first and pins its version', async () => {
   const {app, calls, prompts} = workbench({...inventory, tools: [live]});
   await skills.actions['forge-back'](app, el('forge-other'));

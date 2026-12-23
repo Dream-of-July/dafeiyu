@@ -101,7 +101,9 @@ class Loopback(unittest.TestCase):
             endpoint_worker = threads.submit(endpoint.serve_forever)
             try:
                 worker.start()
-                with patch.object(onebot.qq_faces, 'stale', return_value=False):
+                # The clock is the real one here. She must be awake at any hour the test runs.
+                with (patch.object(onebot.qq_faces, 'stale', return_value=False),
+                      patch.object(live.rhythm, 'effective_phase', return_value='chat')):
                     transport_worker = threads.submit(worker.transport.run)
                     with qq.accept()[0] as peer:
                         peer.settimeout(8)

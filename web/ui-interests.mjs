@@ -1,7 +1,7 @@
 // What she has been reading, where she looks, the feeds the owner added, and whether she may search by herself.
 import {html, attr, clock} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {button, empty, group, link, row, said, text, waiting} from './ui-kit.mjs';
+import {GONE, button, empty, group, link, row, said, text, waiting} from './ui-kit.mjs';
 
 const FEW = 4, MOST = 16, SOURCES = 'settings.sources';
 const FAILED = ['failed', 'error'];
@@ -18,6 +18,8 @@ export function publicURL(raw) {
   } catch { return ''; }
 }
 
+/** The service stores an address in its plain form: a small host name, and / for no path. */
+const same = (a, b) => { try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
 /** Why a feed address cannot be used, or ''. Same limits as the server. */
 export function feedTrouble(url, tags, others) {
   if (!url) return '请输入地址。';
@@ -26,7 +28,7 @@ export function feedTrouble(url, tags, others) {
   let u;
   try { u = new URL(url); } catch { return '无法打开此地址，请检查是否完整。'; }
   if (url.length > 800 || !/^https:\/\/[A-Za-z0-9.:%_~+/!$&()*=,@;-]+$/.test(url) || u.username || u.port || !/^([a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{1,62}$/.test(u.hostname) || /\.(localhost|local|internal)$/.test(u.hostname)) return '请输入公开网站的地址。';
-  if (others.some(o => { try { return new URL(o).href === u.href; } catch { return false; } })) return '此地址已添加。';
+  if (others.some(o => same(o, url))) return '此地址已添加。';
   if (tags.length > 10) return `最多添加 10 个标签，当前有 ${tags.length} 个。`;
   return tags.some(t => t.length > 24) ? '每个标签不能超过 24 个字。' : '';
 }
@@ -76,20 +78,24 @@ function feeds(app) {
   const list = app.S.settings.sources || [], last = app.S.feed;
   return group('订阅', html`${list.map((s, i) => html`<button type="button" class="row" data-key="feed-${s.url}" data-do="feed" data-arg="${i}"><span class="main">${host(s.url)}<small class="cut">${s.tags?.length ? s.tags.join('、') : s.url}</small>${last?.state === 'failed' && last.host && host('https://' + last.host) === host(s.url) ? html`<small class="warn">上次读取失败，稍后重试。</small>` : ''}</span>${icon('go', 'go')}</button>`)}
     ${list.length ? '' : html`<div class="row"><span class="main sub">暂无订阅。可添加博客或网站的 RSS 地址。</span></div>`}`,
-    {key: 'feeds', aside: html`${app.note(SOURCES).error ? '' : said(app, SOURCES)}${list.length < MOST ? text('添加订阅', 'feed', -1) : ''}`, note: list.length ? `每两小时更新一个订阅${list.length >= MOST ? `，最多 ${MOST} 个` : ''}。` : ''});
+    {key: 'feeds', aside: html`${app.sheet && app.note(SOURCES).error ? '' : said(app, SOURCES)}${list.length < MOST ? text('添加订阅', 'feed', -1) : ''}`, note: list.length ? `每个订阅约每两小时更新一次${list.length >= MOST ? `，最多 ${MOST} 个` : ''}。` : ''});
 }
+/** Where the opened feed is now. Another device may have changed the list meanwhile, so its number in it says nothing. */
+const place = (app, d) => (app.S.settings.sources || []).findIndex(s => same(s.url, d.was));
 function feedSheet(app) {
   const d = app.ui.draft, busy = app.note(SOURCES).busy;
   const wrong = at => d.error && d.error.includes('标签') === (at === 'tags') ? html`<small class="bad-text" role="alert">${d.error}</small>` : '';
-  return html`<form data-submit="feed-save" novalidate><h2>${d.at < 0 ? '添加订阅' : '编辑订阅'}</h2><p>输入网站的 RSS 地址，新文章会定期更新。</p>
+  return html`<form data-submit="feed-save" novalidate><h2>${d.was ? '编辑订阅' : '添加订阅'}</h2><p>输入网站的 RSS 地址，新文章会定期更新。</p>
     <label class="field"><span>地址</span><input class="input" name="url" type="url" inputmode="url" value="${d.url}" placeholder="https://" maxlength="800"${attr('aria-invalid', d.error && !d.error.includes('标签'), 'true')} autocomplete="off" spellcheck="false">${wrong('url')}</label>
     <label class="field"><span>标签</span><input class="input" name="tags" value="${d.tags}" placeholder="例如：动画，独立游戏（可选）" autocomplete="off">${wrong('tags')}</label>
-    <div class="foot">${d.at >= 0 ? html`<span class="said">${text('取消订阅', 'feed-drop', '', {cls: 'bad'})}</span>` : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go"${attr('disabled', busy)}>${d.at < 0 ? '添加' : '保存'}</button></div></form>`;
+    <div class="foot">${d.was ? html`<span class="said">${text('取消订阅', 'feed-drop', '', {cls: 'bad', disabled: busy})}</span>` : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go"${attr('disabled', busy)}>${d.was ? '保存' : '添加'}</button></div></form>`;
 }
 async function keep(app, list) {
-  if (await app.save(SOURCES, list)) return app.close();
+  const d = app.ui.draft;
+  if (await app.save(SOURCES, list)) { if (app.ui.draft === d) app.close(); return; }
   const why = app.note(SOURCES).error || '';
-  app.ui.draft.error = why.includes('公开源') ? '无法使用此地址。请输入公开网站的 https 地址。' : why || '无法保存。';
+  d.error = why.includes('公开源') ? '无法使用此地址。请输入公开网站的 https 地址。' : why || '无法保存。';
+  app.notes.set(SOURCES, {error: d.error}); // The list says it when this sheet was closed meanwhile.
   app.draw();
 }
 
@@ -118,18 +124,24 @@ export default {
       if (!ok) { set(!enabled); app.draw(); }
     },
     feed: (app, el) => {
-      const at = Number(el.dataset.arg), s = app.S.settings.sources[at];
+      const s = app.S.settings.sources?.[Number(el.dataset.arg)];
       app.notes.delete(SOURCES);
-      app.ui.draft = {at, url: s?.url || '', tags: (s?.tags || []).join('，'), error: ''};
-      app.open(() => feedSheet(app), {closed: () => { if (app.note(SOURCES).error) app.notes.delete(SOURCES); }});
+      const d = app.ui.draft = {was: s?.url, url: s?.url || '', tags: (s?.tags || []).join('，'), error: ''};
+      app.open(() => feedSheet(app), {closed: () => { if (d.error && app.note(SOURCES).error) app.notes.delete(SOURCES); }});
     },
     'feed-save': (app, form) => {
-      const d = app.ui.draft, list = [...(app.S.settings.sources || [])], url = form.elements.url.value.trim(), tags = [...new Set(form.elements.tags.value.split(/[,，、\s]+/).filter(Boolean))];
-      Object.assign(d, {url, tags: form.elements.tags.value, error: feedTrouble(url, tags, list.filter((_, i) => i !== d.at).map(s => s.url))});
+      if (app.note(SOURCES).busy) return;
+      const d = app.ui.draft, list = [...(app.S.settings.sources || [])], at = d.was ? place(app, d) : list.length, url = form.elements.url.value.trim(), tags = [...new Set(form.elements.tags.value.split(/[,，、\s]+/).filter(Boolean))];
+      Object.assign(d, {url, tags: form.elements.tags.value, error: at < 0 ? GONE : feedTrouble(url, tags, list.filter((_, i) => i !== at).map(s => s.url))});
       if (d.error) return app.draw();
-      if (d.at < 0) list.push({url, tags}); else list[d.at] = {url, tags};
+      list[at] = {url, tags};
       return keep(app, list);
     },
-    'feed-drop': app => keep(app, app.S.settings.sources.filter((_, i) => i !== app.ui.draft.at)),
+    'feed-drop': app => {
+      if (app.note(SOURCES).busy) return;
+      const at = place(app, app.ui.draft);
+      if (at < 0) { app.ui.draft.error = GONE; return app.draw(); }
+      return keep(app, app.S.settings.sources.filter((_, i) => i !== at));
+    },
   },
 };

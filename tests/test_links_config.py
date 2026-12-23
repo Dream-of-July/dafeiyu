@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from luo import liveconfig, macos_link, studio
+from luo import emoji_library, liveconfig, macos_link, studio
 from mac import fence, links, manager
 
 
@@ -131,6 +131,180 @@ class LinksConfig(unittest.TestCase):
             line.close()
             gateway.assert_not_called()
             read.assert_not_called()
+
+    def test_tunnel_is_renewed_only_when_it_can_come_back(self):
+        with patch.object(macos_link.outside, 'enabled', return_value=True), \
+                patch.object(macos_link.outside, 'call', side_effect=OSError) as call, \
+                patch.object(macos_link, 'NODE', '/usr/bin/true'), \
+                patch.object(macos_link, 'gateway', side_effect=RuntimeError) as gateway:
+            line = macos_link.Links('fixture', compose=True)
+            self.assertTrue(line.down())
+            self.assertRaises(RuntimeError, line.renew)
+            call.assert_not_called()                        # the tunnel in place was left alone
+            gateway.side_effect, gateway.return_value.poll.return_value = None, None
+            with patch.object(line, 'status', return_value=dict(available=True)):
+                self.assertRaises(OSError, line.ensure, True)
+                self.assertRaises(OSError, line.renew)
+                self.assertFalse(line.cleared or line.down())
+                call.side_effect, call.return_value = None, {'valid': True}
+                call.reset_mock()
+                line.renew()
+            self.assertEqual([c.kwargs['action'] for c in call.call_args_list], ['close', 'ensure'])
+            self.assertTrue(line.cleared)
+            gateway.return_value.poll.return_value = 1
+            self.assertTrue(line.down())
+        self.assertFalse(macos_link.Links(None, compose=True).down())
+
+    def test_only_a_lost_connection_rebuilds_the_tunnel(self):
+        from types import SimpleNamespace as NS
+        now, asked = [0], []
+
+        class Halt:
+            def wait(self, seconds):
+                now[0] += seconds
+                # QQ goes away for good after five minutes.
+                app.transport.connected = now[0] < 300
+                return now[0] > 1500
+
+        app = NS(halt=Halt(), home=None, plan=None, transport=NS(connected=True), links=NS(
+            compose=True, ensure=lambda live: None, handover_valid=lambda: True, renew=lambda: asked.append(now[0])))
+        with patch.object(studio, 'time', NS(monotonic=lambda: now[0])), \
+                patch.object(studio.liveconfig, 'exists_unchanged', return_value=True), \
+                patch.object(studio.liveconfig, 'binding', return_value=True):
+            studio.Studio._watch(app)
+            self.assertTrue(300 < asked[0] <= 368, asked)
+            self.assertTrue(300 <= asked[1] - asked[0] <= 308 and 600 <= asked[2] - asked[1] <= 608, asked)
+            now[0], app.links.compose = 0, False
+            asked.clear()
+            studio.Studio._watch(app)
+            self.assertEqual(asked, [])
+
+    def test_a_file_that_windows_cannot_open_for_a_moment_does_not_silence_her(self):
+        from types import SimpleNamespace as NS
+        file = self.home / 'live.json'
+        file.write_text('{}')
+        file.chmod(0o600)
+        with liveconfig._directory(self.home) as (fd, directory):
+            plan = dict(_binding=(directory, [('live.json', liveconfig._stamp(fd, 'live.json'))]))
+        stat = liveconfig.native.private_stat
+
+        def watch(answers, runtime):
+            """Whether she is still listening after these looks at the file, one a second."""
+            answers, looks, halted = list(answers), [], []
+
+            def look(*args, **options):
+                looks.append(True)
+                if (answer := answers.pop(0)) == 'gone':
+                    raise FileNotFoundError(2, 'gone')
+                if answer:
+                    error = PermissionError(13, 'held')
+                    error.winerror = answer
+                    raise error
+                return stat(*args, **options)
+
+            app = NS(halt=NS(wait=lambda seconds: not answers, set=lambda: halted.append(True)), home=self.home, plan=plan,
+                     transport=NS(connected=True), links=None, native_runtime=runtime, _bio_wake=NS(set=lambda: None),
+                     live=NS(revoke=lambda: None), moderator=NS(revoke=lambda: None), inbox=NS(revoke=lambda: None),
+                     _status=lambda *_: None, wiring='ready')
+            with patch.object(liveconfig.native, 'private_stat', look):
+                studio.Studio._watch(app)
+            return not halted, len(looks)
+
+        self.assertEqual(watch([5, 8, 32, 33, 1450, 1455, 0], object()), (True, 7))
+        self.assertEqual(watch(['gone', 'gone', 0, 'gone', 'gone', 0], object()), (True, 6))
+        self.assertEqual(watch(['gone', 'gone', 'gone', 0], object()), (False, 3))
+        self.assertEqual(watch(['gone', 0], None), (False, 1))
+
+    def test_reconnect_button_leaves_a_working_connection_alone(self):
+        import threading
+        from types import SimpleNamespace as NS
+        did = []
+        app = NS(stop=threading.Event(), halt=threading.Event(), mutex=threading.RLock(), wiring='ready', native_runtime=None,
+                 transport=NS(connected=True), state=lambda room: 'state',
+                 links=NS(compose=True, ensure=lambda live: did.append('ensure'), renew=lambda: did.append('renew')))
+        for connected, compose in ((True, True), (False, True), (False, False)):
+            app.transport.connected, app.links.compose = connected, compose
+            self.assertEqual(studio.Studio.action(app, 'reconnect', {}), 'state')
+        self.assertEqual(did, ['ensure', 'renew', 'ensure'])
+
+    def test_reconnect_does_not_hold_up_the_other_buttons(self):
+        import threading
+        from types import SimpleNamespace as NS
+        trying, free, order, lock = threading.Event(), threading.Event(), [], threading.RLock()
+
+        def ensure(live):
+            trying.set()
+            free.wait(5)
+
+        def state(room):
+            held = []
+            other = threading.Thread(target=lambda: held.append(not lock.acquire(blocking=False)))
+            other.start()
+            other.join()
+            self.assertEqual(held, [True], 'the state is read under the lock')
+            return 'state'
+
+        app = NS(stop=threading.Event(), halt=threading.Event(), mutex=lock, wiring='ready', native_runtime=None, transport=NS(connected=True),
+                 links=NS(compose=True, ensure=ensure), state=state)
+        app.action = lambda route, p: 'paused' if route == 'pause' else studio.Studio.action(app, route, p)
+        handler = studio.Handler.__new__(studio.Handler)
+        handler.server = NS(studio=app)
+        press = lambda route: order.append((route, handler._action(route, {})))
+        slow = threading.Thread(target=press, args=('reconnect',), daemon=True)
+        slow.start()
+        self.assertTrue(trying.wait(5))
+        quick = threading.Thread(target=press, args=('pause',), daemon=True)
+        quick.start()
+        quick.join(2)
+        free.set()
+        slow.join(5)
+        self.assertEqual(order, [('pause', 'paused'), ('reconnect', 'state')])
+
+    def test_only_a_changed_binding_stops_her(self):
+        import errno
+        import threading
+        from types import SimpleNamespace as NS
+        config = self.home / 'live.json'
+        emoji_library._write(config, b'{}')
+        with liveconfig._directory(self.home) as (fd, directory):
+            plan = {'_binding': (directory, [('live.json', liveconfig._stamp(fd, 'live.json'))])}
+        self.assertIs(liveconfig.binding(self.home, plan), True)
+
+        def watch(turns):
+            halt, left = threading.Event(), [turns]
+
+            def wait(seconds):
+                left[0] -= 1
+                return halt.is_set() or left[0] < 0
+            app = NS(home=self.home, plan=plan, links=None, live=NS(revoke=lambda: None), wiring='ready',
+                     _bio_wake=threading.Event(), halt=NS(wait=wait, set=halt.set))
+            studio.Studio._watch(app)
+            return halt.is_set(), app.wiring
+
+        for code in (errno.EMFILE, errno.ENFILE, errno.EIO):
+            with patch.object(liveconfig.native, 'directory', side_effect=OSError(code, 'fixture')):
+                self.assertIsNone(liveconfig.binding(self.home, plan))
+                self.assertFalse(liveconfig.exists_unchanged(self.home, plan), 'nothing is sent meanwhile')
+                self.assertEqual(watch(3), (False, 'ready'))
+        self.assertEqual(watch(3), (False, 'ready'))
+        config.unlink()
+        self.assertIs(liveconfig.binding(self.home, plan), False)
+        self.assertEqual(watch(3), (True, 'changed'))
+
+    def test_qq_waits_until_the_old_sender_was_seen_stopped(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        halt, transport = Mock(), Mock()
+        app = NS(halt=halt, transport=transport, _status=Mock(), links=NS(compose=True, cleared=False))
+        halt.wait.side_effect = [False, True]
+        studio.Studio._listen(app)
+        transport.run.assert_not_called()
+        halt.wait.side_effect = lambda seconds: setattr(app.links, 'cleared', True)
+        studio.Studio._listen(app)
+        transport.run.assert_called_once()
+        app.links = None
+        studio.Studio._listen(app)
+        self.assertEqual(transport.run.call_count, 2)
 
     def test_node_order_and_narrow_sandbox(self):
         with patch.object(links.shutil, 'which', side_effect=[None, None, None, '/path/node']) as which:

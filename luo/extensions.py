@@ -385,7 +385,7 @@ class Extensions(open_lab.Lab):
                 return dict(accepted=True,pending=wait,reason=label),label
             return dict(accepted=True,reason='已排队。测试和上线前不能使用，不要宣称已经学会。'),'已排队'
         session.register('snow_docs','查阅接口','q 用接口英文名或中文功能词，例如戳一戳。按 scaffold 的档位和参数直接调用 qq_action，无需构建。research 为旧接口演练。',docs)
-        if self.data['limit']>0:
+        if self.buildable() and self.data['limit']>0:
             more=''
             if self._used()<self.data['limit']:
                 more=('也能用 build=model 自写代码、测试。kind=harness 改检索；kind=behavior 改其他阶段，action 填阶段名：'

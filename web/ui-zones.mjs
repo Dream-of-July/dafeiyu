@@ -69,5 +69,5 @@ export function zoneSheet(app) {
 export const zoneActions = {
   city: app => { app.ui.city = ''; app.notes.delete('settings.timezone'); app.open(() => zoneSheet(app)); },
   'city-find': (app, el) => { app.ui.city = el.value; app.draw(); },
-  'city-pick': async (app, el) => { if (await app.save('settings.timezone', el.dataset.arg)) app.close(); },
+  'city-pick': async (app, el) => { const {sheet} = app; if (await app.save('settings.timezone', el.dataset.arg)) app.close(sheet); },
 };

@@ -36,12 +36,15 @@ const stored=()=>exists(record)?JSON.parse(read(record)):null;
 async function request(url,opts={},timeout=8000){
   return await fetchProvider(url,{...opts,signal:AbortSignal.timeout(timeout),redirect:'error'});
 }
-async function json(url,opts){
-  const r=await request(url,opts);
+// The provider spends a refresh token or a login code on receipt, so a late answer still has to be kept.
+// The Mac keeps the short limit: there a chat turn waits for this before it uses the API key instead.
+const tokenTimeout=()=>transport?31000:8000;
+async function json(url,opts,timeout){
+  const r=await request(url,opts,timeout);
   requireOK(r.ok);return r.json()
 }
 async function exchange(args){
-  return json(auth+'/api/accounts/oauth/token',{method:'POST',body:new URLSearchParams({...args,resource:api})});
+  return json(auth+'/api/accounts/oauth/token',{method:'POST',body:new URLSearchParams({...args,resource:api})},tokenTimeout());
 }
 async function claims(token,id,n){
   const parts=token.split('.');
@@ -137,6 +140,7 @@ function claudeRequest(plan,model,cap=chatOutput){
   });
   return {model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false}
 }
+const cachedCount=n=>Number.isSafeInteger(n)&&n>=0&&n<=1e10?{prompt_tokens_details:{cached_tokens:n}}:{};
 async function parseClaude(stream){
   const chunks=[];let size=0;
   for await(const part of stream){size+=part.length;requireOK(size<=524288);chunks.push(Buffer.from(part))}
@@ -147,7 +151,8 @@ async function parseClaude(stream){
   if([...inputs,u.output_tokens].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1e10)){
     usage.prompt_tokens=inputs.reduce((a,b)=>a+b);
     usage.completion_tokens=u.output_tokens;
-    usage.total_tokens=usage.prompt_tokens+u.output_tokens
+    usage.total_tokens=usage.prompt_tokens+u.output_tokens;
+    Object.assign(usage,cachedCount(u.cache_read_input_tokens??0))
   }
   const ok=obj.stop_reason==='end_turn'&&obj.content.every(b=>['thinking','redacted_thinking'].includes(b?.type)||(b?.type==='text'&&typeof b.text==='string'));
   let content=ok?obj.content.filter(b=>b.type==='text').map(b=>b.text).join('').trim():'';
@@ -221,6 +226,7 @@ function readStatus(file){
   }catch{return null}
 }
 // Chat and self-development requests can overlap; they must share one token refresh.
+const spent=['invalid_grant','invalid_refresh_token','token_expired','refresh_token_expired','refresh_token_invalidated','refresh_token_reused'];
 let activating=null;
 function active(){return activating??=activeOnce().finally(()=>{activating=null})}
 async function activeOnce(){
@@ -228,12 +234,20 @@ async function activeOnce(){
   if(!ready(p))return null;
   if(!(p.expires>now()+90)){
     if(!p.refresh_token||p.earliest_refresh_at>now())return null;
-    const fresh=await exchange({grant_type:'refresh_token',client_id:p.client_id,refresh_token:p.refresh_token});
+    const reply=await request(auth+'/api/accounts/oauth/token',{method:'POST',body:new URLSearchParams({grant_type:'refresh_token',client_id:p.client_id,refresh_token:p.refresh_token,resource:api})},tokenTimeout());
+    if(!reply.ok){
+      const issue=[400,401].includes(reply.status)?(await reply.json().catch(()=>null))?.error:null;
+      if(spent.includes(issue?.code||issue)&&stored()?.access_token===p.access_token)await save(record,{...p,refresh_token:''});
+      return null
+    }
+    const fresh=await reply.json();
     requireOK(fresh.access_token&&fresh.expires_in>90);
-    if(fresh.id_token)requireOK((await claims(fresh.id_token,p.client_id))===p.sub);
     requireOK(stored()?.access_token===p.access_token);
     p={...p,...fresh,sub:p.sub,client_id:p.client_id,expires:now()+Number(fresh.expires_in)};
-    if(transport)await save(record,p);else save(record,p);
+    await save(record,p); // The old refresh token is spent: keep the new one before anything else can fail.
+    if(fresh.id_token&&JSON.parse(Buffer.from(fresh.id_token.split('.')[1],'base64url').toString()).sub!==p.sub){
+      await save(record,{...p,eligible:false});return null
+    }
     if(!scopeOK(p))return null
   }
   return p
@@ -310,18 +324,24 @@ function cooldown(p,seconds){
 }
 async function parseStream(stream,diag={}){
   const decoder=new TextDecoder();
-  let size=0,raw='';
+  const parts=[];
+  let size=0,raw='',tail='';
   for await(const chunk of stream){
-    size+=chunk.length;requireOK(size<=2097152);
-    raw+=decoder.decode(chunk,{stream:true});
-    if(/(?:^|\n)data:.*"type"\s*:\s*"response\.(?:completed|failed|incomplete)"[^\n]*\r?\n\r?\n/.test(raw))break;
+    size+=chunk.length;requireOK(size<=8388608);
+    const text=decoder.decode(chunk,{stream:true});
+    parts.push(text);tail+=text;
+    if(/(?:^|\n)data:.*"type"\s*:\s*"response\.(?:completed|failed|incomplete)"[^\n]*\r?\n\r?\n/.test(tail))break;
+    const edge=Math.max(tail.lastIndexOf('\n\n'),tail.lastIndexOf('\r\n\r\n'));
+    if(edge>=0)tail=tail.slice(edge+1);
   }
-  raw+=decoder.decode();
+  raw=parts.join('')+decoder.decode();
   raw=raw.replace(/^\uFEFF/,'').trim().replace(/\r\n?/g,'\n');
-  let completed=null,items=[],deltas=[],texts=[],usage=null;
+  let completed=null,items=[],deltas=[],texts=[],usage=null,cut=false;
   const parse=e=>{
     requireOK(e&&typeof e==='object');
     if(/^response\.(?:output|content|reasoning|refusal|completed)/.test(e.type)||e.response?.output?.length||e.response?.usage?.output_tokens||e.output?.length||e.usage?.output_tokens||e.output_text||e.response?.output_text||[e.status,e.response?.status].includes('completed'))diag.started=true;
+    const open=e.type==='response.incomplete'?e.response:e.status==='incomplete'?e:null;
+    if(open&&!open.error&&!e.error&&open.incomplete_details?.reason==='max_output_tokens'){completed=open;cut=true;return}
     if(['error','response.failed','response.incomplete'].includes(e.type)||e.error){
       const issue=e.response?.error||e.error||e;
       diag.reason='provider_error';
@@ -359,14 +379,14 @@ async function parseStream(stream,diag={}){
     }
   }
   if(!completed){diag.reason='no_completion';throw Error('no completion')}
-  requireOK(!completed.error&&(!completed.status||completed.status==='completed'));
+  requireOK(!completed.error&&(cut||!completed.status||completed.status==='completed'));
   const output=completed.output?.length?completed.output:items;
   const chunks=output.filter(x=>x.type==='message'&&(!x.role||x.role==='assistant')).flatMap(x=>x.content||[]);
   requireOK(!chunks.some(x=>x.type==='refusal'));
   const value=chunks.filter(x=>x.type==='output_text').map(x=>x.text).join('')||completed.output_text||texts.join('')||deltas.join('');
-  if(typeof value!=='string'||!value.trim()){diag.reason='empty_text';throw Error('missing text')}
+  if(!cut&&(typeof value!=='string'||!value.trim())){diag.reason='empty_text';throw Error('missing text')}
   const u=completed.usage||usage||{};
-  return {choices:[{finish_reason:'stop',message:{role:'assistant',content:value}}],usage:{prompt_tokens:u.input_tokens,completion_tokens:u.output_tokens,total_tokens:u.total_tokens}}
+  return {choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:{prompt_tokens:u.input_tokens,completion_tokens:u.output_tokens,total_tokens:u.total_tokens,...cachedCount(u.input_tokens_details?.cached_tokens)}}
 }
 async function dispatch(body,signal){
   const planBody=convert(body);
@@ -393,13 +413,15 @@ async function dispatch(body,signal){
   const headers={'Content-Type':'application/json',...(claude?claudeHeaders(token):{Authorization:'Bearer '+token})};
   function backoff(){
     // 424 is internal. Only the host may reserve another metered generation.
-    const saved=cooldown(p,c.cooldown);
-    return saved&&c.route==='auto'&&c.retry&&Boolean(apiKey(c))
+    const spare=c.route==='auto'&&Boolean(apiKey(c));
+    const limit=['subscription_sharing_usage_limit_exceeded','usage_limit_reached','insufficient_quota'].includes(diag.category);
+    const saved=cooldown(p,spare||limit?c.cooldown:Math.min(15,c.cooldown));
+    return saved&&spare&&c.retry
   }
   signal.throwIfAborted();
   let result;
   try{
-    result=custom?await profiles.generate(custom,token,requestBody,signal):await fetchProvider(claude?anthropic+'/messages':api+(p||responses?'/responses':'/chat/completions'),{method:'POST',body:JSON.stringify(requestBody),headers,signal,redirect:'error'});
+    result=custom?await profiles.generate(custom,token,requestBody,signal):await fetchProvider(claude?anthropic+'/messages':api+(p||responses?'/responses':'/chat/completions'),{method:'POST',body:JSON.stringify(requestBody),headers,signal,redirect:'error',...(transport&&{long:dev})});
   }catch(err){
     const summary={at:now(),route:selected,provider,custom:Boolean(custom),model:upstream,http:0,parsed:false,reason:'transport'};
     try{save('route-status.json',summary);if(p)save('plan-issue.json',summary)}catch{}
@@ -445,7 +467,7 @@ async function dispatch(body,signal){
         const n=response.usage?.[name];
         if(Number.isSafeInteger(n)&&n>=0&&n<=1e10)usage[name]=n
       }
-      response.usage=usage
+      response.usage={...usage,...cachedCount(response.usage?.prompt_tokens_details?.cached_tokens)}
     }
     parsed=Boolean(response.choices?.[0]?.message?.content);
     return [200,response]
@@ -494,7 +516,8 @@ function handler(){
       const subscription=ready(plan);
       const last=readStatus('route-status.json'),issue=readStatus('plan-issue.json');
       if(attempt&&!attempt.running&&attempt.until<=now()){attempt=null;verdict='expired'}
-      const status=verdict||(plan&&!plan.eligible?'unsupported':'');
+      const spentLogin=plan&&!plan.refresh_token&&!(plan.expires>now()+90);
+      const status=(verdict==='approved'?'':verdict)||(plan&&!plan.eligible?'unsupported':spentLogin?'expired':'');
       return respond(200,{service:'DafeiyuModel',subscription,model,busy:busy.chat,devBusy:busy.dev,status,authorized:Boolean(plan),last,issue,...selection(c,subscription)})
     }
     if(req.method!=='POST'||req.url!=='/v1/chat/completions'||req.headers['content-type']!=='application/json'||!(Number(req.headers['content-length'])<=12582912))return respond(400);

@@ -6,9 +6,11 @@ from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import patch
 import sqlite3
+import threading
+import time
 
 from test_owner_name import use_legacy_owner as setUpModule
-from luo import controls, engine, live, model, onebot, rhythm
+from luo import controls, engine, live, mate_live, model, onebot, rhythm
 
 
 class Worker(TestCase):
@@ -35,7 +37,12 @@ class Worker(TestCase):
         self.db = sqlite3.connect(self.path)
         self.addCleanup(self.db.close)
         self.live._running = True
-        self.live._cv.wait = lambda timeout: self.fail(f"unexpected wait {timeout}")
+        wait = self.live._cv.wait
+
+        def only_for_lookups(timeout):
+            self.assertTrue(self.live.mate and (self.live.mate.looking or self.live._loading()), f"unexpected wait {timeout}")
+            return wait(5)
+        self.live._cv.wait = only_for_lookups
         self.index = 0
 
     def engine(self, room, db):
@@ -424,13 +431,17 @@ class Worker(TestCase):
         self.assertEqual(len(self.calls),1)
 
     def test_need_actor_and_queue_during_tool(self):
-        asks = []
+        asks, first = [], threading.Event()
         def collect(app,db,m,ask,*,now,guard):
+            if ask.uid=='102':  # The two run at once. Keep them in order here.
+                first.wait(5)
+                time.sleep(.05)
             asks.append(ask)
             if len(asks)==1:
                 for n in range(10):
                     self.add(f'插话{n}',uid='103')
             self.assertTrue(guard())
+            first.set()
             return self.found(text='合成结果',trace=('测试工具 · 完成',))
         self.tools(collect)
         self.add('大肥鱼，查甲')
@@ -765,6 +776,9 @@ class Worker(TestCase):
         self.assertIn('演示任务：写好了，等小满装',prompt)
         self.assertNotIn('过期任务',prompt)
         self.assertNotIn('隔壁任务',prompt)
+        for state,label in (('kept','已上线'),('rolled_back','已回滚'),('ready','写好了，等小满装'),('odd','已结束，没上线')):
+            self.app.updates = NS(status=lambda key:dict(state=state))
+            self.assertIn('演示任务：'+label,self.live.mate._diary(NS(room='10',peer='101',mid='0'),self.now))
 
     def test_real_worker_wakes_at_deadlines_and_owns_sends(self):
         import threading
@@ -843,8 +857,74 @@ class Worker(TestCase):
         self.add('/测试')
         self.drain()
         self.assertFalse(self.calls)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM live_turns WHERE status='silent' AND reason='seen'").fetchone()[0],3)
+        self.assertEqual(self.db.execute("SELECT status,reason FROM live_turns ORDER BY rowid").fetchall(),
+                         [('silent','seen'),('silent','expired'),('silent','seen')])
         self.assertEqual(self.db.execute('SELECT count(*) FROM line_links').fetchone()[0],3)
+
+    def test_worker_outlives_a_failed_write(self):
+        self.add()
+        self.script.append(dict(say=['还在']))
+        following, tries = self.live._next, []
+
+        def flaky(db):
+            tries.append(1)
+            if len(tries) == 1:
+                raise sqlite3.OperationalError('database is locked')
+            if not (self.live._queues or self.live.busy()):
+                return None
+            self.now += 10
+            return following(db)
+        self.live._cv.wait_for = lambda check, seconds: self.assertEqual(self.live._phase, 'error')
+        with patch.object(self.live, '_next', flaky):
+            self.live._worker()
+        self.assertEqual([part[0]['data']['text'] for _,part in self.sent], ['还在'])
+
+    def test_a_turn_ends_when_its_failure_cannot_be_written_either(self):
+        error = sqlite3.OperationalError('database or disk is full')
+        self.script.extend([dict(say=['没发出去']), dict(say=['还在'])])
+        self.add()
+        with (patch.object(self.live, '_deliver', side_effect=error),
+              patch.object(self.live, '_interrupted', side_effect=error)):
+            while not self.live._errors:
+                self.now += 0 if self.live._queues else 10
+                self.live._process(self.db, *self.live._next(self.db))
+        self.assertFalse(self.live.mate._items())
+        self.add()
+        self.drain()
+        self.assertEqual(self.texts(), ['还在'])
+
+    def test_a_log_that_cannot_be_written_does_not_finish_a_turn_twice(self):
+        self.add()
+        self.script.append(dict(say=['第一次']))
+        self.drain()
+        self.now += 60
+        self.add()
+        self.script.append(dict(say=['收到']))
+        with self.db:
+            self.db.execute("CREATE TRIGGER full BEFORE INSERT ON lookup_log BEGIN SELECT RAISE(ABORT,'disk full'); END")
+        self.drain()
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_picture_is_still_there_at_the_second_look(self):
+        picture = '[CQ:image,file=base64://iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4f0AAAASRAdBxCfwnAAAAAElFTkSuQmCC]'
+        self.add(picture)
+        self.now += 2
+        self.add('大肥鱼，这是什么')
+
+        def broken():
+            raise model.ModelError('timeout')
+        self.script.extend([broken, dict(say=['一个点'])])
+        for _ in range(12):
+            if len(self.calls) == 2:
+                break
+            self.now += 0 if self.live._queues else 30
+            self.step()
+        self.assertEqual([len(call[2]) for call in self.calls], [1,1])
+
+    def test_missing_somebody_is_not_a_warning_sign(self):
+        for text, marked in (('大肥鱼，想死你了', False), ('大肥鱼，我不想活了', True), ('大肥鱼，我想死', True)):
+            self.assertEqual(bool(mate_live._CRISIS.search(text)), marked, text)
 
     def test_worker_exception_does_not_damage_previous_receipt(self):
         self.plan(dict(say=['第一句','第二句']))
@@ -1198,7 +1278,90 @@ class Worker(TestCase):
         self.tools(lambda *args, **kw:asks.append(args[3]) or self.found(text='结果'))
         self.script.append(dict(say=[]))
         self.step()
+        self.live.mate.looking[0].query.result(5)
         self.assertEqual(len(asks),1)
+
+    def test_another_group_is_answered_during_a_lookup(self):
+        self.plan(dict(need='测试'))
+        going, held = threading.Event(), threading.Event()
+        self.addCleanup(held.set)
+
+        def slow(*args, guard, **kw):
+            going.set()
+            held.wait(10)
+            return self.found(text='查好了' if guard() else '')
+        self.tools(slow)
+        self.now += 20
+        self.step()
+        self.assertTrue(going.wait(5))
+        self.add(room='20')
+        self.script.append(dict(say=['在这']))
+        for _ in range(20):
+            if len(self.sent) == 1:
+                break
+            self.now += 0 if self.live._queues else 10
+            self.step()
+        self.assertEqual([(room, part[0]['data']['text']) for room,part in self.sent], [('20','在这')])
+        held.set()
+        self.script.append(dict(say=['查完告诉你']))
+        self.drain()
+        self.assertEqual(self.sent[-1][0], '10')
+        self.assertIn('查好了', self.calls[-1][1].text)
+
+    def test_a_lookup_that_outlives_the_question_ends_quietly(self):
+        for blip in (False, True):
+            with self.subTest(blip=blip):
+                self.sent.clear()
+                self.now += 300
+                self.plan(dict(need='测试'))
+                going, held, left = threading.Event(), threading.Event(), []
+                self.addCleanup(held.set)
+
+                def slow(*args, guard, **kw):
+                    going.set()
+                    held.wait(10)
+                    left.append(guard())
+                    return self.found(text='查好了')
+                self.tools(slow)
+                self.now += 20
+                self.step()
+                self.assertTrue(going.wait(5))
+                query, calls = self.live.mate.looking[0].query, len(self.calls)
+                if blip:  # One unreadable moment is enough to leave the question.
+                    self.app.modes['10'] = 'mute'
+                    self.live.mate.pick()
+                    self.app.modes.clear()
+                    self.live.mate.ready.append(self.live.mate.current)
+                    self.live.mate.current = None
+                else:
+                    self.now += 181
+                self.drain()
+                self.assertFalse(self.live.mate.looking)
+                held.set()
+                query.result(5)
+                self.assertEqual((left, self.sent, len(self.calls)), ([False], [], calls))
+
+    def test_a_muted_group_leaves_its_lookup(self):
+        self.plan(dict(need='测试'))
+        held = threading.Event()
+        self.addCleanup(held.set)
+        left = []
+
+        def slow(*args, guard, **kw):
+            held.wait(10)
+            left.append(guard())
+            return self.found(text='查好了')
+        self.tools(slow)
+        self.now += 20
+        self.step()
+        query = self.live.mate.looking[0].query
+        self.app.modes['10'] = 'mute'
+        self.drain()
+        self.assertFalse(self.live.mate.looking)
+        held.set()
+        query.result(5)
+        self.assertEqual(left, [False])
+        self.assertFalse(self.sent)
 
     def test_addressed_expires_from_ingest_not_event_time(self):
         self.add(time=self.now-100)
@@ -1342,3 +1505,598 @@ class Worker(TestCase):
             self.script.extend([dict(need='查询'),dict(say=['合成答复'+str(i)])])
             self.drain()
         self.assertEqual([[src['url'] for src in ask.cards] for ask in asks], [[url],[]])
+
+    def pump(self, seconds, step=2):
+        """Let that much time pass, however little there is to do."""
+        end = self.now+seconds
+        while self.now < end:
+            if self.live._readable() or self.live._controls:
+                self.step()
+                continue
+            with self.live._cv:
+                self.live.mate.sync()
+            turn, _ = self.live.mate.pick()
+            if turn:
+                turn.yield_inbox = False
+                self.live._process(self.db, turn.room, 'mate', turn)
+            else:
+                self.now += step
+
+    def broken(self):
+        raise model.ModelError('timeout')
+
+    def downloads(self, load):
+        plain = self.engine
+        def engine(room, db):
+            e = plain(room, db)
+            e.resolve_image = load
+            return e
+        self.app.engine = engine
+
+    def working(self, frozen=lambda: False):
+        """The real worker thread. Its waits pass at once, except while `frozen`."""
+        self.live._running = False
+        del self.live._cv.wait
+        wait = self.live._cv.wait
+        def advance(timeout=None):
+            if threading.current_thread() is not self.live._thread or not self.live.busy() or frozen():
+                return wait(.01)
+            wait(.001)
+            self.now += timeout
+            return False
+        self.live._cv.wait = advance
+        self.assertTrue(self.live.start())
+        self.addCleanup(self.live.join, 3)
+        self.addCleanup(self.live.stop)
+
+    def until(self, check):
+        with self.live._cv:
+            self.assertTrue(self.live._cv.wait_for(check, timeout=10))
+
+    PICTURE = dict(type='image', data=dict(file='a.png', file_id='x1'))
+    PIXEL = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4f0AAAASRAdBxCfwnAAAAAElFTkSuQmCC')
+
+    def test_a_slow_picture_holds_back_only_its_own_group(self):
+        import base64
+        loading, loaded = threading.Event(), threading.Event()
+        self.addCleanup(loaded.set)
+        def load(*args, **kw):
+            loading.set()
+            loaded.wait(10)
+            return base64.b64decode(self.PIXEL)
+        self.downloads(load)
+        self.model.generate = lambda system, payload, images, now: (
+            self.calls.append((system, payload, images)) or dict(say=['看到了' if images else '在这']))
+        self.working(frozen=lambda: self.sent and not loaded.is_set())
+        self.add([self.PICTURE])
+        self.add('大肥鱼，这是什么')
+        self.assertTrue(loading.wait(5))
+        self.add(room='20', uid='102')
+        self.until(lambda: self.sent)
+        self.assertFalse(loaded.is_set())
+        self.assertEqual([room for room, _ in self.sent], ['20'])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines WHERE room='10'").fetchone(), (0,))
+        loaded.set()
+        self.until(lambda: len(self.sent) == 2)
+        self.assertEqual(self.sent[-1][0], '10')
+        self.assertEqual(self.texts()[-1], '看到了')
+        self.assertEqual(self.db.execute("SELECT mid FROM lines WHERE room='10' AND side='human' ORDER BY seq").fetchall(),
+                         [('1',), ('2',)])
+
+    def test_a_dead_picture_server_does_not_blind_other_groups(self):
+        tried = []
+        def load(room, key, **kw):
+            tried.append(room)
+            if room == '10':
+                self.now += 30
+            return b''
+        self.downloads(load)
+        for room in ('10', '10', '20'):
+            self.add([self.PICTURE], room=room)
+            while self.live._queues:
+                self.step()
+        self.assertEqual(tried, ['10', '20'])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines WHERE body LIKE '%图片未读取%'").fetchone(), (3,))
+
+    def test_one_picture_after_another_does_not_hold_up_an_answer(self):
+        import base64
+        started = self.now
+        def load(*args, **kw):
+            self.now += 2
+            if self.now < started+200:
+                self.add([self.PICTURE], uid='105')
+            return base64.b64decode(self.PIXEL)
+        self.downloads(load)
+        wait = self.live._cv.wait
+        def advance(timeout):
+            if self.live._loading():
+                return wait(timeout)
+            self.now += timeout
+        self.live._cv.wait = advance
+        self.add()
+        self.add([self.PICTURE], uid='105')
+        self.script.append(dict(say=['在这']))
+        while not self.sent and self.live.busy():
+            self.step()
+        self.assertEqual(self.texts(), ['在这'])
+        self.assertLess(self.now-started, 40)
+
+    def test_only_a_picture_waits_for_pictures_of_other_groups(self):
+        self.downloads(lambda *a, **kw: b'')
+        self.add()
+        self.step()
+        for _ in range(2):
+            self.live.mate.loads.acquire()
+        card = '{"meta":{"a":{"image":"u","title":"合成"}}}'
+        for message in ('这个 image 是什么', [dict(type='json', data=dict(data=card))]):
+            self.add(message, room='20', uid='105')
+            self.step()
+            self.assertFalse(self.live._queues)
+        self.enterContext(patch.object(mate_live, '_LOADING', .05))  # and that wait has an end
+        self.add([self.PICTURE], room='20', uid='105')
+        self.step()
+        self.assertEqual(self.live._loading(), {'20'})
+        self.now += 1
+        while self.live._queues:
+            self.step()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines WHERE room='20'").fetchone(), (3,))
+
+    def test_a_message_delivered_twice_is_downloaded_once(self):
+        for number, message in enumerate(([self.PICTURE], '[CQ:image,file=a.png,file_id=x1]')):
+            tried = []
+            self.downloads(lambda *a, **kw: tried.append(1) or b'')
+            for _ in range(2):
+                self.index = number
+                self.add(message)
+                while self.live._queues:
+                    self.step()
+            self.assertEqual(len(tried), 1)
+
+    def test_a_picture_without_a_free_thread_does_not_block_its_group(self):
+        self.downloads(lambda *a, **kw: b'')
+        start = threading.Thread.start
+        def full(thread):
+            if thread.name == 'group-pictures':
+                raise RuntimeError("can't start new thread")
+            start(thread)
+        with patch.object(threading.Thread, 'start', full):
+            self.add([self.PICTURE])
+            self.add('路过')
+            while self.live._queues:
+                self.step()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines").fetchone(), (2,))
+
+    def test_no_write_lock_during_a_picture_download(self):
+        free = []
+        def load(*args, **kw):
+            other = sqlite3.connect(self.path, timeout=0)
+            try:
+                with other:
+                    other.execute("INSERT OR REPLACE INTO sweep VALUES('zz',1)")
+                free.append(True)
+            except sqlite3.OperationalError:
+                free.append(False)
+            finally:
+                other.close()
+            return b''
+        self.downloads(load)
+        self.add([dict(type='newthing', data=dict(title='合成标题', x=1)), self.PICTURE])
+        while self.live._queues:
+            self.step()
+        self.assertEqual(free, [True])
+        # Without an ID the picture is looked up through its message.
+        url = dict(type='image', data=dict(url='https://gchat.qpic.cn/gchatpic_new/1/0'))
+        self.wire.thumbnail_message = lambda room, mid: dict(
+            message_type='group', group_id=room, message_id=mid, user_id='101', time=int(self.now), message=[url])
+        self.enterContext(patch.object(live.qq_media, 'load', load))
+        self.add([dict(type='otherthing', data=dict(title='合成标题', x=1)), url])
+        while self.live._queues:
+            self.step()
+        self.assertEqual(free, [True, True])
+
+    def test_a_group_is_answered_between_the_bubbles_of_another(self):
+        said, asked = [], []
+        def send(room, segments, guard):
+            said.append((room, self.now, segments[0]['data']['text']))
+            if len(said) == 1:
+                self.add(room='20', uid='102')
+            return self.send(room, segments, guard)
+        def answer():
+            asked.append(self.now)
+            return dict(say=['在这'])
+        self.wire.send = send
+        lines = ['第一句话写得长一点点', '第二句话也写得长一点', '第三句话同样写得很长']
+        self.script.extend([dict(say=lines), answer])
+        self.working()
+        self.add()
+        self.until(lambda: len(said) == 4)
+        first = [(at, text) for room, at, text in said if room == '10']
+        self.assertEqual([text for _, text in first], lines)
+        self.assertLess(asked[0], first[-1][0])
+        self.assertLess(next(at for room, at, _ in said if room == '20'), first[-1][0])
+        for (before, _), (after, _) in zip(first, first[1:]):
+            self.assertGreaterEqual(after-before, 1.5)
+
+    def test_a_close_bubble_goes_out_before_another_groups_model_call(self):
+        self.plan(dict(say=['好', '嗯', '行']))
+        self.add(room='20', uid='102')
+        self.step()
+        self.now += 4
+        self.script.append(dict(say=['在这']))
+        self.assertEqual(self.step(), 'mate')
+        self.assertEqual(self.texts(), ['好'])
+        self.assertLess(self.live.mate.outbox['10'].due-self.now, 3.3)
+        self.live.mate.outbox['10'].due = self.now+2
+        self.assertIsNone(self.live.mate.pick()[0])
+        self.drain()
+        self.assertEqual(self.texts(), ['好', '嗯', '行', '在这'])
+
+    def test_a_stop_in_one_group_leaves_the_reply_of_the_other(self):
+        self.plan(dict(say=['甲群第一句写得长一点', '甲群第二句写得长一点']))
+        self.now += 10
+        self.step()
+        self.add(room='20', uid='102')
+        self.step()
+        self.live.mate.outbox['10'].due = self.now+9
+        self.now += 4
+        self.script.append(dict(say=['乙群的回答']))
+        self.step()
+        self.assertEqual(set(self.live.mate.outbox), {'10', '20'})
+        self.add('别说了')
+        self.drain()
+        self.assertEqual(self.texts(), ['甲群第一句写得长一点', '乙群的回答'])
+
+    def test_everybody_who_lost_an_answer_is_asked_again(self):
+        for answers, sent in (([self.broken]*3, 3), ([dict(say=['甲答'])]+[self.broken]*2, 3)):
+            with self.subTest(sent=sent, answers=len(answers)):
+                before = len(self.sent)
+                for uid in ('101', '102', '103'):
+                    self.add(uid=uid)
+                self.script.extend([*answers, *(dict(say=[f'补{before}答{i}']) for i in range(4))])
+                self.pump(300)
+                self.assertEqual(len(self.sent)-before, sent)
+                self.script.clear()
+
+    def test_an_answer_inside_another_turn_is_not_repeated_after_a_failure(self):
+        self.add('大肥鱼，甲问', uid='101')
+        self.add('大肥鱼，乙问', uid='102')
+        self.script.extend([dict(say=['答乙'], to=2), self.broken, *(dict(say=[f'又来{i}']) for i in range(3))])
+        self.pump(300)
+        self.assertEqual(self.texts(), ['答乙'])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_three_callers_get_three_lookups_and_three_answers(self):
+        asks = []
+        def collect(*args, **kw):
+            asks.append(args[3].text)
+            self.now += 55
+            return self.found(text='结果')
+        self.tools(collect)
+        for uid, text in zip(('101', '102', '103'), '甲乙丙'):
+            self.add('大肥鱼，查'+text, uid=uid)
+        self.script.extend(dict(need=text, to=i) for i, text in enumerate('甲乙丙', 1))
+        def answer():
+            self.now += 8
+            return dict(say=[f'答复{len(self.calls)}'])
+        self.script.extend([answer]*6)
+        for _ in range(60):
+            if len(self.sent) == 3:
+                break
+            if not self.live._queues:
+                self.now += 5
+            self.step()
+        self.pump(300)
+        self.assertEqual(len(asks), 3)
+        self.assertEqual(len(self.sent), 3)
+
+    def test_a_long_lookup_is_not_looked_at_a_second_time(self):
+        held = threading.Event()
+        self.addCleanup(held.set)
+        self.tools(lambda *args, **kw: held.wait(10) and self.found(text='结果'))
+        self.add('大肥鱼，查甲')
+        self.script.extend([dict(need='甲'), *(dict(say=[f'答复{i}']) for i in range(4))])
+        self.step()
+        self.now += 7
+        self.step()
+        self.now += 7
+        self.step()
+        self.add('大肥鱼，顺便看看丁')
+        self.pump(150)
+        self.assertEqual(len(self.calls), 1)
+        held.set()
+        self.live.mate.looking[0].query.result(5)
+        self.pump(200)
+        self.assertEqual(self.texts(), ['答复0'])
+        self.assertIn('顺便看看丁', self.calls[-1][1].text)
+
+    def test_a_promised_result_never_just_disappears(self):
+        self.tools(lambda *a, **kw: self.found(text='查到的结果'))
+        self.add('大肥鱼，查甲')
+        self.script.extend([dict(need='甲', say=['我查查']), self.broken])
+        self.drain()
+        self.assertEqual(self.texts(), ['我查查', '没查成'])
+
+    def night(self, *uids):
+        self.app.settings['schedule'] = [('00:00', 'sleep')]
+        for uid in uids:
+            self.add('大肥鱼，明天几点集合', uid=uid)
+        while self.live._queues:
+            self.step()
+        self.pump(60)
+
+    def morning(self, answers=3):
+        self.app.settings['schedule'] = [('00:00', 'chat')]
+        self.script.extend(dict(say=[f'早{i}']) for i in range(answers))
+        self.pump(1000)
+
+    def test_a_reconnect_or_a_setting_keeps_the_calls_of_the_night(self):
+        for event in ('reconnect', 'setting'):
+            with self.subTest(event=event):
+                before = len(self.sent)
+                self.night('101', '102')
+                if event == 'reconnect':
+                    self.wire.generation += 1
+                else:
+                    self.live.revoke('10')
+                self.pump(60)
+                self.script.clear()
+                self.morning()
+                self.assertEqual(len(self.sent)-before, 2)
+                self.now += 7200
+
+    def test_a_restart_keeps_the_calls_of_the_night(self):
+        def restart():
+            self.live.stop()
+            self.live = live.Live(self.app, '999', ['10', '20'], self.path, self.wire)
+            self.addCleanup(self.live.stop)
+            self.live._running = True
+            self.live._cv.wait = lambda timeout: None
+            self.add('早', uid='103')
+            self.step()
+        self.night('101', '102')
+        self.withdrawn.add(('10', '1'))
+        restart()
+        self.morning()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('你刚醒', self.calls[-1][1].text)
+        restart()
+        self.pump(1000)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_restart_seconds_before_waking_keeps_the_calls_of_the_night(self):
+        self.app.settings['schedule'] = [('00:00', 'sleep'), ('13:00', 'chat')]
+        self.now -= (self.now+8*3600) % 86400 - 12*3600
+        self.add('大肥鱼，明天几点集合')
+        self.step()
+        self.now += 3595
+        self.live.mate = mate_live.MateLive(self.live, self.db)
+        self.now += 10
+        self.script.append(dict(say=['八点']))
+        self.pump(1000)
+        self.assertEqual(self.texts(), ['八点'])
+
+    def test_a_call_she_let_pass_in_the_morning_stays_passed_after_a_restart(self):
+        self.app.settings['schedule'] = [('00:00', 'sleep'), ('13:00', 'chat')]
+        self.now -= (self.now+8*3600) % 86400 - 12*3600
+        self.add('大肥鱼，明天几点集合', uid='101')
+        self.step()
+        self.now += 3600
+        self.script.append(dict(say=[]))
+        self.live.mate._due(self.now)
+        self.live.mate.attention._rooms['10'].pending['missed', 'p1'].due = self.now+60
+        self.pump(80)
+        self.assertEqual(len(self.calls), 1)
+        self.live.mate.close()
+        self.live.mate = None
+        self.add('早', uid='103')
+        self.step()
+        self.assertFalse(self.live.mate.attention._rooms['10'].missed)
+        self.pump(1000)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_restart_just_after_waking_neither_loses_nor_delays_anybody(self):
+        self.app.settings['schedule'] = [('00:00', 'sleep'), ('13:00', 'chat')]
+        self.now -= (self.now+8*3600) % 86400 - 12*3600
+        self.add('大肥鱼，明天几点集合', uid='101')
+        self.step()
+        self.now += 3600+120
+        self.live.mate.close()
+        self.live.mate = None
+        self.script.extend([dict(say=['在']), dict(say=['八点'])])
+        self.add('大肥鱼，在吗', uid='102')
+        self.pump(20)
+        self.assertEqual(self.texts(), ['在'])
+        self.pump(900)
+        self.assertEqual(self.texts(), ['在', '八点'])
+
+    def test_a_lookup_after_a_reconnect_or_restart_asks_only_the_new_question(self):
+        asks = []
+        self.tools(lambda a, d, m, ask, **kw: asks.append(ask.text) or self.found(text='合成结果'))
+        for event in ('', 'reconnect', 'restart'):
+            self.add('大肥鱼，查一下甲地天气'+event)
+            self.script.extend([dict(need='甲地天气'), dict(say=['晴'+event])])
+            self.drain()
+            self.now += 120
+            if event == 'reconnect':
+                self.wire.generation += 1
+            elif event == 'restart':
+                self.live.mate.close()
+                self.live.mate = None
+            self.add('大肥鱼，查一下乙的票价'+event)
+            self.script.extend([dict(need='乙票价'), dict(say=['五十'+event])])
+            self.drain()
+            self.assertEqual(asks[-1], '大肥鱼，查一下乙的票价'+event)
+
+    def test_a_line_added_while_she_thinks_does_not_replace_the_question(self):
+        asks = []
+        self.tools(lambda a, d, m, ask, **kw: asks.append(ask) or self.found(text='周六'))
+        def first():
+            self.add('快点')
+            return dict(say=['我看看'], need='活动的时间')
+        self.add('大肥鱼，帮我查查这个活动几点开始')
+        self.script.extend([first, dict(say=['我看看'], need='活动的时间'), dict(say=['周六'])])
+        self.pump(200)
+        self.assertEqual(asks[0].text, '大肥鱼，帮我查查这个活动几点开始\n快点')
+
+    def test_other_groups_can_write_while_a_share_is_worded(self):
+        self.app.settings.update(share=True, sources=[dict(url='https://example.org/feed')])
+        self.app.share_allowed = lambda room: self.app.live_allowed(room)
+        self.meter['daily_tokens'] = 100000
+        self.add('路过')
+        self.step()
+        self.now += 700
+        item = dict(key='demo', revision=1, revision_id=1, title='测试标题', source='example.org', url='https://example.org/item')
+        with self.db:
+            live.events.ingest(self.db, [item], self.now)
+        locked = []
+        def slow():
+            locked.append(self.db.in_transaction)
+            return dict(say=['分享测试'], worth=2)
+        self.script.append(slow)
+        with patch.object(live.events, 'suggest', return_value=item):
+            self.assertEqual(self.step(), 'share')
+        self.assertEqual(locked, [False])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_busy_group_does_not_crowd_out_a_question(self):
+        def slow():
+            for i in range(40):
+                self.add(f'闲聊{i}', uid=str(200+i%6))
+                self.add(f'闲聊{i}', uid=str(200+i%6), room='20')
+            self.add('大肥鱼，在吗', uid='102', room='20')
+            return dict(say=['答第一个'])
+        self.add()
+        self.script.extend([slow, *(dict(say=[f'答{i}']) for i in range(4))])
+        self.pump(60)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines WHERE side='human'").fetchone(), (82,))
+        self.assertIn('20', [room for room, _ in self.sent])
+
+    def test_a_clock_set_back_does_not_hold_up_anything(self):
+        self.plan(dict(say=['一', '二']))
+        self.now += 10
+        self.step()
+        self.now -= 1800
+        self.pump(10)
+        self.assertFalse(self.live.busy())
+        self.add(room='20', uid='102')
+        self.script.append(dict(say=['在这']))
+        self.pump(20)
+        self.assertEqual(self.sent[-1][0], '20')
+
+    def test_bubbles_are_not_counted_as_received(self):
+        self.add()
+        self.script.append(dict(say=['一句', '两句', '三句']))
+        self.drain()
+        summary = self.live.summary('10')
+        self.assertEqual((summary['received'], summary['sent']), (1, 3))
+
+    def test_p2_is_an_ordinary_word(self):
+        self.add()
+        self.script.append(dict(say=['p2那张更好看']))
+        self.drain()
+        self.assertEqual(self.texts(), ['p2那张更好看'])
+
+    def test_a_picture_fetched_later_is_shown_to_her(self):
+        from luo import directory
+        self.album()
+        self.downloads(lambda *a, **kw: b'')
+        self.add([dict(type='text', data=dict(text='看')), self.PICTURE])
+        while self.live._queues:
+            self.step()
+        with self.db:
+            directory.remember(self.db, '10', '1', int(self.now), [self.uri], preview_only=True)
+        self.now += 20
+        self.add('[CQ:reply,id=1]大肥鱼，这张图是什么')
+        self.script.append(dict(say=['一个点']))
+        self.drain()
+        self.assertEqual(self.calls[-1][2], [self.uri])
+        self.assertIn('[图A]', self.calls[-1][1].text)
+        self.assertNotIn('没加载出来', self.calls[-1][1].text)
+
+    def test_quoting_somebody_who_wants_quiet_still_answers_the_asker(self):
+        self.add('今天的会取消了', uid='103')
+        self.add('大肥鱼闭嘴', uid='103')
+        self.pump(4)
+        self.add('大肥鱼，他说的会取消了是真的吗', uid='102')
+        def answer():
+            import re
+            line = re.search(r'#(\d+)[^\n]*取消了', self.calls[-1][1].text)
+            return dict(say=['他说取消了'], to=int(line[1]), quote=True, react='赞')
+        self.script.extend([answer]*2)
+        done = []
+        self.app.forge = NS(qq=NS(execute=lambda action, *a, **kw: done.append(action) or {}))
+        self.pump(120)
+        self.assertEqual(done, [])  # The reaction was meant for the other line.
+        self.assertEqual(self.texts(), ['他说取消了'])
+        self.assertFalse([part for _, parts in self.sent for part in parts if part['type'] == 'reply'])
+        self.assertEqual(self.db.execute("""SELECT h.user FROM notes n JOIN handles h
+            ON n.room=h.room AND n.peer='p'||h.id""").fetchall(), [('102',)])
+
+    def test_one_members_wish_for_quiet_does_not_end_another_conversation(self):
+        self.app.settings.update(join=100, tastes=[dict(topic='星空', stance='喜欢')])
+        self.add('大肥鱼闭嘴', uid='103')
+        self.pump(20)
+        self.add('大肥鱼，周末看什么电影好', uid='102')
+        self.script.extend([dict(say=['看科幻片吧']), dict(say=['那部还行'])])
+        self.pump(60)
+        self.add('沙丘那部你觉得怎么样', uid='102')
+        self.pump(60)
+        self.assertEqual(self.texts(), ['看科幻片吧', '那部还行'])
+        self.pump(240)
+        self.add('今天能看到星空了吗', uid='104')
+        self.pump(120)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_recall_during_a_lock_is_carried_out_with_the_next_message(self):
+        from luo import timeline
+        self.app.home, self.app.path, self.app.bot, self.app.rooms = self.path.parent, self.path, '999', ['10', '20']
+        self.app.timeline = timeline.Timeline(self.app)
+        self.add('这句等会要撤回', uid='102')
+        self.step()
+        lock = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(lock.close)
+        lock.execute('BEGIN IMMEDIATE')
+        self.app.timeline.notice(dict(post_type='notice', notice_type='group_recall', self_id='999', group_id='10',
+                                      user_id='102', operator_id='102', message_id='1', time=int(self.now)))
+        lock.execute('ROLLBACK')
+        self.assertTrue(self.app.timeline._pending_recalls)
+        self.add('路过')
+        self.step()
+        self.assertEqual(self.db.execute("SELECT body FROM lines WHERE mid='1'").fetchone(), ('',))
+        self.assertFalse(self.app.timeline._pending_recalls)
+
+    def test_a_silent_group_is_cleaned_up_too(self):
+        for mid, room, body in (('a', '20', '很久以前'), ('b', '20', '后来'), ('c', '30', '取消选择的群'), ('d', '10', '在聊')):
+            self.db.execute("INSERT INTO lines VALUES(NULL,?,?,'p1',?,?,'s','human','direct')", (room, mid, body, int(self.now)))
+        self.db.commit()
+        self.now += 31*86400
+        self.add('路过')
+        self.step()
+        # Deselecting a group keeps its memories, the workbench says so. The newest line keeps the numbering.
+        self.assertEqual(self.db.execute("SELECT mid FROM lines ORDER BY seq").fetchall(), [('c',), ('d',), ('1',)])
+        # The clock was a month ahead and is set right.
+        self.now -= 31*86400
+        for mid, room, age in (('e', '20', 31*86400), ('f', '10', 0)):
+            self.db.execute("INSERT INTO lines VALUES(NULL,?,?,'p1','样例',?,'s','human','direct')", (room, mid, int(self.now)-age))
+        self.db.commit()
+        self.add('路过')
+        self.step()
+        self.assertFalse(self.db.execute("SELECT 1 FROM lines WHERE mid='e'").fetchall())
+
+    def test_a_photo_in_passing_goes_out_smaller(self):
+        from luo import preview_image
+        self.enterContext(patch.object(preview_image, 'glimpse', lambda uri: 'small'))
+        uri = 'data:image/png;base64,'+self.PIXEL
+        picture = [dict(type='image', data=dict(file='base64://'+self.PIXEL))]
+        def more():
+            self.add(picture, uid='102')
+            self.step()
+        self.glance(dict(say=[]), before=more)
+        self.assertEqual(self.calls[-1][2], ['small'])
+        self.now += 60
+        self.add(picture, uid='103')
+        self.add('大肥鱼，看看这张', uid='103')
+        self.script.append(dict(say=['看到了']))
+        self.drain()
+        self.assertIn(uri, self.calls[-1][2])
+        self.assertNotIn('small', self.calls[-1][2])

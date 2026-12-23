@@ -7,8 +7,8 @@ import time
 import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
-from luo import onebot,private_inbox,studio,controls
-from test_private_media import frame
+from luo import onebot,private_inbox,qq_media,studio,controls
+from test_private_media import PNG,frame
 
 BOT,A,B,OWNER,OLD='10001','10002','10003','10004','10005'
 
@@ -65,6 +65,9 @@ class DynamicInbox(unittest.TestCase):
             if frame_data['action']=='get_login_info':
                 self.login=frame_data['echo']
                 return
+            if frame_data['action']=='get_image':
+                self.picture(frame_data)
+                return
             self.assertEqual(frame_data['action'],'send_private_msg')
             self.sent.append(str(frame_data['params']['user_id']))
             req=w.private_pending
@@ -96,6 +99,31 @@ class DynamicInbox(unittest.TestCase):
         self.read(self.event(A,'2'))
         self.assertEqual(self.sent,[A,B,A])
         self.assertEqual(len(self.calls),3)
+
+    def test_pictures_that_stall_hold_up_nobody_for_long(self):
+        late, steady, asked = [0.], time.monotonic, []
+        class Stalled:
+            def __init__(conn, host, timeout): conn.timeout = timeout
+            def request(conn, *args, **kwargs): pass
+            def close(conn): pass
+            def getresponse(conn):
+                late[0] += conn.timeout
+                self.now += int(conn.timeout)
+                raise TimeoutError
+        def answer(request):
+            asked.append(request['params']['file'])
+            pending = self.t._current.friend_fetch
+            pending.result = dict(status='ok',retcode=0,data={'base64':PNG},echo=request['echo'])
+            pending.ready.set()
+        self.picture = answer
+        pictures = [dict(type='image',data=dict(file=c*32+'.jpg',url='https://multimedia.nt.qq.com.cn/download?appid=1&fileid='+c)) for c in 'ab']
+        with patch.object(time,'monotonic',lambda:steady()+late[0]), patch.object(time,'sleep',lambda s:late.__setitem__(0,late[0]+s)), \
+                patch.object(qq_media.http.client,'HTTPSConnection',Stalled):
+            self.read(self.event(msg=[*pictures,dict(type='text',data=dict(text='看看这个'))]))
+        # One allowance for the whole message, then the gateway is asked for each picture.
+        self.assertLessEqual(late[0],onebot.IMAGE_BUDGET+1)
+        self.assertEqual(asked,['a'*32+'.jpg','b'*32+'.jpg'])
+        self.assertEqual(self.sent,[A])
 
     def test_not_a_generic_sender(self):
         self.read(self.event())

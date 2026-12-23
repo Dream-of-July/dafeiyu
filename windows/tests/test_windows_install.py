@@ -1,11 +1,12 @@
 """Exercise the Windows installer and version manager in disposable profiles."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from http.client import HTTPConnection
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 from select import select
 import socket
 import sqlite3
@@ -16,9 +17,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
+import zlib
 
-from windows import distribution, lifecycle, media, package, supervisor
+from windows import desktop, distribution, lifecycle, media, package, supervisor
 from run_installed_windows import verify_installation
 from test_local_connection import FIXTURE_PNG, websocket_read, websocket_send, websocket_upgrade
 
@@ -57,6 +60,21 @@ class Package(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'checksum'):
                 package.extract(archive, '0' * 64, extracted)
 
+    def test_a_script_started_inside_the_zip_says_what_to_do(self):
+        def copy(target):
+            target.mkdir(parents=True)
+            (target / 'python.exe').write_bytes(b'fixture')
+
+        with (tempfile.TemporaryDirectory() as temporary, patch.object(distribution, 'copy_runtime', copy),
+              patch.object(distribution, 'copy_node', lambda target: None),
+              patch.object(distribution, 'build_decoder', lambda *_: None)):
+            distribution.build(ROOT, '1.0.0', Path(temporary) / 'bundle')
+            for name in ('Install', 'Upgrade'):
+                lines = (Path(temporary) / 'bundle' / f'{name}-Dafeiyu.cmd').read_bytes().decode('utf-8').split('\r\n')
+                check = next(i for i, line in enumerate(lines) if line.startswith('if not exist') and 'goto' in line)
+                self.assertLess(check, next(i for i, line in enumerate(lines) if '-I -S -B' in line))
+                self.assertIn('解压', lines[lines.index(':incomplete') + 1])
+
     def test_windows_special_paths_are_rejected(self):
         for name in ('web/../escape.js', 'web/cat:stream', 'web/CON.txt', 'web/hello. ',
                      'web/a\\escape.js', 'web//empty', 'web/NUL', 'web/com¹.py'):
@@ -83,6 +101,32 @@ class Package(unittest.TestCase):
                 package.extract(archive, package.digest_file(archive), output)
 
 
+@unittest.skipUnless(sys.platform == 'win32', 'requires the Windows desktop')
+class Desktop(unittest.TestCase):
+    system = Path(os.environ.get('SystemRoot', '')) / 'System32'
+
+    def test_the_null_device_is_nobody_to_ask(self):
+        ask = 'from windows import desktop; raise SystemExit(desktop.interactive())'
+        self.assertEqual(subprocess.run([sys.executable, '-c', ask], cwd=ROOT, stdin=subprocess.DEVNULL).returncode, 0)
+        self.assertEqual(subprocess.run([sys.executable, '-c', ask], cwd=ROOT, input=b'').returncode, 0)
+
+    def test_text_on_the_clipboard(self):
+        if subprocess.run([str(self.system / 'clip.exe')], input=b'synthetic-key').returncode:
+            self.skipTest('this session has no clipboard')
+        self.assertEqual(desktop.clipboard().strip(), 'synthetic-key')
+
+    def test_the_pc_stays_awake_only_meanwhile(self):
+        def requests():
+            result = subprocess.run([str(self.system / 'powercfg.exe'), '/requests'], capture_output=True)
+            if result.returncode:
+                self.skipTest('only administrators may list power requests')
+            return result.stdout.lower()
+
+        with desktop.awake():
+            self.assertIn(b'python', requests())
+        self.assertNotIn(b'python', requests())
+
+
 @unittest.skipUnless(sys.platform == 'win32', 'requires Windows DPAPI and file locking')
 class NativeInstallation(unittest.TestCase):
     @classmethod
@@ -102,14 +146,18 @@ class NativeInstallation(unittest.TestCase):
         cls.next_digest = package.digest_file(cls.next)
 
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name) / 'Dafeiyu test'
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name).resolve()  # TEMP may name it in the short form, which cmd.exe writes out.
+        self.root = folder / 'Dafeiyu 小鱼 test'
+        self.menu = folder / 'Roaming' / 'Microsoft/Windows/Start Menu/Programs'
+        self.menu.mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, APPDATA=str(folder / 'Roaming')))
 
     def cli(self, *args, expected=0, stdin=None):
         result = subprocess.run(
             [sys.executable, '-B', '-m', 'windows.lifecycle', '--root', str(self.root), *map(str, args)],
-            cwd=ROOT, input=stdin, capture_output=True, encoding='utf-8', errors='replace', timeout=60,
+            cwd=ROOT, input=stdin or '', capture_output=True, encoding='utf-8', errors='replace', timeout=120,
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr + self.logs())
         return result
@@ -126,32 +174,75 @@ class NativeInstallation(unittest.TestCase):
                     cwd=self.root.parent, env={**os.environ, 'PATH': str(system), 'PYTHONPATH': ''},
                     encoding='utf-8', errors='replace')
 
-    def batch(self, file, *args, stdin=None):
+    def batch(self, file, *args, stdin=None, expected=0):
         result = subprocess.run(
-            **self.batch_command(file, *args), input=stdin, capture_output=True, timeout=60,
+            **self.batch_command(file, *args), input=stdin or '', capture_output=True, timeout=120,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + self.logs())
-        return result.stdout.strip()
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr + self.logs())
+        return (result.stderr if expected else result.stdout).strip()
 
     def state(self, active, previous=None):
         self.assertEqual(json.loads(self.cli('status').stdout), {'active': active, 'previous': previous})
 
-    def shortcut(self, name):
-        powershell = (Path(os.environ['SystemRoot']) /
-                      'System32/WindowsPowerShell/v1.0/powershell.exe')
-        result = subprocess.run(
+    def shortcut(self, link):
+        """Run what the shell reads from a link."""
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        link = Path(link).resolve()
+        found = subprocess.run(
             [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-             '$shell = New-Object -ComObject WScript.Shell; '
-             'exit $shell.Run(([string][char]34 + $env:DAFEIYU_TEST_LINK + [string][char]34), 0, $true)'],
-            env={**os.environ, 'DAFEIYU_TEST_LINK': str(self.root / name)},
-            capture_output=True, encoding='utf-8', errors='replace', timeout=35,
+             '[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
+             '$link = (New-Object -ComObject Shell.Application).NameSpace($env:DAFEIYU_TEST_FOLDER)'
+             '.ParseName($env:DAFEIYU_TEST_LINK).GetLink; '
+             'ConvertTo-Json @($link.Path, $link.Arguments, $link.WorkingDirectory)'],
+            env={**os.environ, 'DAFEIYU_TEST_FOLDER': str(link.parent), 'DAFEIYU_TEST_LINK': link.name},
+            input='', capture_output=True, encoding='utf-8', errors='replace', timeout=35,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(found.returncode, 0, found.stderr)
+        target, arguments, folder = json.loads(found.stdout.lstrip('\ufeff'))
+        self.assertEqual(Path(folder), self.root)
+        return dict(args=f'"{target}" {arguments}', executable=target, cwd=folder, encoding='utf-8', errors='replace')
+
+    @contextmanager
+    def started(self, command):
+        """Start her in the background and stop her at the end."""
+        with subprocess.Popen(**command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as running:
+            said = []
+            try:
+                yield said
+            finally:
+                self.batch('Manage-Dafeiyu.cmd', 'stop')
+                said.extend(running.communicate(timeout=25))
+            self.assertEqual(running.returncode, 0, ''.join(said) + self.logs())
+
+    def page(self, method='GET', path='/health', body=None, **headers):
+        with closing(HTTPConnection('127.0.0.1', 8000, timeout=8)) as console:
+            console.request(method, path, body, headers)
+            return console.getresponse().read()
+
+    def health(self, seconds=60):
+        """Her answer once she runs."""
+        until = time.monotonic() + seconds
+        while True:
+            try:
+                state = json.loads(self.page())
+                if not state.get('starting'):
+                    return state
+            except (OSError, HTTPException):
+                pass
+            self.assertLess(time.monotonic(), until, self.logs())
+            time.sleep(.2)
 
     def test_user_install_upgrade_rollback_and_default_uninstall(self):
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
         self.assertEqual(json.loads(self.batch('Manage-Dafeiyu.cmd', 'status'))['active'], '1.0.0')
+        self.assertIn('没有可以恢复的旧版本', self.batch('Manage-Dafeiyu.cmd', 'rollback', expected=1))
+        icacls = Path(os.environ['SystemRoot']) / 'System32/icacls.exe'
+        for folder in ((self.root / 'releases' / '1.0.0'), *(self.root / 'bootstrap').iterdir()):
+            # The permissions of the user reach the program from the folder above, whoever installed it.
+            rules = subprocess.run([str(icacls), str(folder)], capture_output=True, check=True).stdout
+            self.assertIn(b'(I)', rules)
         self.assertIn('http://127.0.0.1:', self.batch('Manage-Dafeiyu.cmd', 'smoke'))
         token = 'synthetic-qq-access-token'
         output = self.cli('credential-set', 'qq', '--stdin', stdin=token + '\n')
@@ -177,9 +268,13 @@ class NativeInstallation(unittest.TestCase):
         self.state('1.0.2', '1.0.0')
         (self.root / 'releases' / '1.0.2' / 'web' / 'index.html').write_text('tampered', encoding='ascii')
         self.cli('smoke')
-        self.state('1.0.0')
+        self.state('1.0.0', '1.0.2')
         self.assertEqual(installation.vault().get('qq'), token)
-        self.shortcut('Uninstall-Dafeiyu.lnk')
+        self.assertTrue((self.menu / 'Dafeiyu.lnk').is_file())
+        removed = subprocess.run(**self.shortcut(self.root / 'Uninstall-Dafeiyu.lnk'), input='', capture_output=True,
+                                 timeout=60)
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertFalse((self.menu / 'Dafeiyu.lnk').exists())
         self.assertFalse((self.root / 'bootstrap').exists())
         self.assertFalse((self.root / 'releases').exists())
         self.assertFalse((self.root / 'Dafeiyu.lnk').exists())
@@ -189,6 +284,82 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(installation.vault().get('qq'), token)
         self.cli('install', self.initial, '--sha256', self.checksum)
         self.state('1.0.0')
+
+    def worker(self):
+        """The processes that run the installed release."""
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        found = subprocess.run(
+            [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+             "Where-Object { $_.CommandLine -like '*worker.py*' } | ForEach-Object { $_.ProcessId }"],
+            input='', capture_output=True, encoding='utf-8', errors='replace', check=True, timeout=35,
+        )
+        return [int(number) for number in found.stdout.split()]
+
+    def test_the_start_menu_link_starts_her_and_a_crash_does_not_end_her(self):
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        with self.started(self.shortcut(self.menu / 'Dafeiyu.lnk') | dict(
+                env={**os.environ, 'BROWSER': 'cmd.exe /d /c rem %s'})) as said:
+            self.assertTrue(self.health()['fenced'])
+            first, = self.worker()
+            os.kill(first, 9)
+            until = time.monotonic() + 40
+            while not (now := [number for number in self.worker() if number != first]):
+                self.assertLess(time.monotonic(), until, self.logs())
+            self.assertTrue(self.health()['fenced'])
+        self.assertEqual(len(now), 1)
+        self.assertIn('请保持此窗口打开', said[0])
+        self.assertIn('大肥鱼意外退出', said[1])
+
+    def test_closing_the_window_stops_her_cleanly(self):
+        self.cli('install', self.initial, '--sha256', self.checksum)
+        with subprocess.Popen([sys.executable, '-B', '-m', 'windows.lifecycle', '--root', str(self.root),
+                               'start', '--no-browser'], cwd=ROOT, creationflags=subprocess.CREATE_NEW_CONSOLE) as running:
+            try:
+                self.health()
+                self.assertTrue((self.root / 'running.id').exists())
+                close = """
+import ctypes, sys
+from ctypes import wintypes
+kernel, user = ctypes.WinDLL('kernel32'), ctypes.WinDLL('user32')
+kernel.GetConsoleWindow.restype = wintypes.HWND
+user.PostMessageW.argtypes = wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+kernel.FreeConsole()
+window = kernel.AttachConsole(int(sys.argv[1])) and kernel.GetConsoleWindow()
+raise SystemExit(0 if window and user.PostMessageW(window, 0x10, 0, 0) else 3)
+"""
+                if subprocess.run([sys.executable, '-c', close, str(running.pid)], timeout=20).returncode:
+                    self.skipTest('this session has no console window to close')
+                try:
+                    running.wait(10)
+                except subprocess.TimeoutExpired:
+                    # Windows ends a process 5 s after the close event, whatever its handler does.
+                    self.skipTest('the window of this session does not pass on that it was closed')
+            finally:
+                if running.poll() is None:
+                    running.kill()
+                    running.wait()
+                    until = time.monotonic() + 20
+                    while self.worker() and time.monotonic() < until:  # It still holds files of the installation.
+                        pass
+        # Only the orderly end removes it.
+        self.assertFalse((self.root / 'running.id').exists())
+        self.assertEqual(self.worker(), [])
+
+    def test_an_installation_on_a_drive_behind_a_junction(self):
+        real, link = self.root.parent / 'moved', self.root.parent / 'user'
+        real.mkdir()
+        system = Path(os.environ['SystemRoot']) / 'System32'
+        subprocess.run([str(system / 'cmd.exe'), '/d', '/c', 'mklink', '/j', str(link), str(real)],
+                       check=True, capture_output=True)
+        self.addCleanup(link.rmdir)
+        self.root = link / 'Dafeiyu'
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        self.assertIn('http://127.0.0.1:', self.batch('Manage-Dafeiyu.cmd', 'smoke'))
+        self.assertTrue((real / 'Dafeiyu' / 'active.json').is_file())
+        # The sandbox is named after the path as given, so the links must not lead around the junction.
+        for file in (self.root / 'Dafeiyu.lnk', self.menu / 'Dafeiyu.lnk'):
+            self.assertIn(f'"{self.root / lifecycle.MANAGER}" start', self.shortcut(file)['args'])
 
     def test_dpapi_rejects_swapped_and_corrupt_values(self):
         vault = lifecycle.Installation(self.root, create=True).vault(create=True)
@@ -255,19 +426,118 @@ class NativeInstallation(unittest.TestCase):
             video = (Path(__file__).parent / 'fixtures' / 'synthetic.mp4').read_bytes()
             film = media.convert(container, decoder, 'video', video)
             if not film:
-                with (tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output,
-                      tempfile.TemporaryFile() as errors):
-                    source.write(video)
-                    source.seek(0)
-                    code = container.run(decoder, ['video'], directory=decoder.parent,
-                                         stdio=(source, output, errors))
-                    errors.seek(0)
-                    details = errors.read(2048).decode('ascii', 'replace').strip()
-                self.fail(f'Installed Media Foundation decoder exited with 0x{code:08X}\n{details}')
+                self.fail(self.decoder_answer(container, decoder, 'video', video))
             self.assertEqual(int.from_bytes(film[:4], 'big'), 2)
             frames = _windows_jpegs(film[4:])
             self.assertEqual(len(frames), 3)
             self.assertGreater(len(set(frames)), 1)
+
+    def decoder_answer(self, container, decoder, operation, data):
+        """What the decoder itself says. The service only learns that there is no picture."""
+        with (tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output,
+              tempfile.TemporaryFile() as errors):
+            source.write(data)
+            source.seek(0)
+            started = time.monotonic()
+            code = container.run(decoder, [operation], directory=decoder.parent, timeout=60,
+                                 stdio=(source, output, errors), service=True, memory=media.MEMORY)
+            errors.seek(0)
+            details = errors.read(2048).decode('ascii', 'replace').strip()
+        return f'The decoder exited with 0x{code:08X} after {time.monotonic() - started:.1f} s\n{details}'
+
+    def seen(self, picture):
+        """Size of a JPEG and its colour near the left, right, upper and lower edge."""
+        path = self.root.parent / 'picture.jpg'
+        path.write_bytes(picture)
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        result = subprocess.run(
+            [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '''
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$p = New-Object System.Drawing.Bitmap $env:DAFEIYU_TEST_PICTURE
+"$($p.Width) $($p.Height)"
+foreach ($at in @((0.1, 0.5), (0.9, 0.5), (0.5, 0.1), (0.5, 0.9))) {
+    $c = $p.GetPixel([int][Math]::Floor($p.Width * $at[0]), [int][Math]::Floor($p.Height * $at[1]))
+    "$($c.R) $($c.G) $($c.B)"
+}
+$p.Dispose()
+'''],
+            env={**os.environ, 'DAFEIYU_TEST_PICTURE': str(path)},
+            capture_output=True, encoding='utf-8', errors='replace', timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        size, *points = [tuple(map(int, line.split())) for line in result.stdout.splitlines() if line]
+        names = {'red': (255, 0, 0), 'green': (0, 255, 0), 'blue': (0, 0, 255), 'white': (255,) * 3, 'black': (0,) * 3}
+        return size, [min(names, key=lambda n: sum(abs(a - b) for a, b in zip(names[n], point))) for point in points]
+
+    def test_decoder_shows_pictures_and_clips_as_people_see_them(self):
+        from luo.preview_image import _windows_jpegs
+        from windows.sandbox import AppContainer
+
+        def png(width, height, kind, row):
+            part = lambda name, data: (struct.pack('>I', len(data)) + name + data
+                                       + struct.pack('>I', zlib.crc32(name + data)))
+            packer = zlib.compressobj(1)
+            pixels = b''.join(packer.compress(b'\0' + row) for _ in range(height)) + packer.flush()
+            return (b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, kind, 0, 0, 0))
+                    + part(b'IDAT', pixels) + part(b'IEND', b''))
+
+        red, blue = b'\xff\0\0', b'\0\0\xff'
+        release = self.root.parent / 'release'
+        release.mkdir()
+        package.extract(self.initial, self.checksum, release)
+        decoder = release / 'runtime' / 'media' / 'decode.exe'
+        with AppContainer() as container:
+            supervisor.grant_read(release, container.sid_string())
+
+            def still(data):
+                pictures = _windows_jpegs(media.convert(container, decoder, 'still', data))
+                if len(pictures) != 1:
+                    self.fail(self.decoder_answer(container, decoder, 'still', data))
+                return pictures[0]
+
+            def film(name):
+                clip = (Path(__file__).parent / 'fixtures' / name).read_bytes()
+                started = time.monotonic()
+                frames = _windows_jpegs(media.convert(container, decoder, 'video', clip)[4:])
+                print(f'{name}: {time.monotonic() - started:.1f} s', file=sys.stderr)
+                if len(frames) != 3:
+                    self.fail(self.decoder_answer(container, decoder, 'video', clip))
+                return [self.seen(frame) for frame in frames]
+
+            plain = still(png(320, 160, 2, red * 160 + blue * 160))
+            shown = self.seen(plain)
+            self.assertEqual((shown[0], shown[1][:2]), ((320, 160), ['red', 'blue']))
+            # A photo that a phone stored lying on its side, red end up.
+            exif = b'Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0%c\0\0\0\0\0\0'
+            for orientation, size, colours in (
+                (1, (320, 160), ('red', 'blue')), (3, (320, 160), ('blue', 'red')),
+                (6, (160, 320), ('red', 'blue')), (8, (160, 320), ('blue', 'red')),
+            ):
+                with self.subTest(orientation=orientation):
+                    tag = exif % orientation
+                    photo = plain[:2] + b'\xff\xe1' + struct.pack('>H', len(tag) + 2) + tag + plain[2:]
+                    shown, (left, right, upper, lower) = self.seen(still(photo))
+                    self.assertEqual((shown, (left, right) if orientation < 5 else (upper, lower)), (size, colours))
+            with self.subTest('transparent, with black stored underneath'):
+                shown = self.seen(still(png(320, 160, 6, bytes(4) * 160 + b'\0\0\0\xff' * 160)))
+                self.assertEqual(shown[1][:2], ['white', 'black'])
+                shown = self.seen(still(png(2600, 1300, 6, bytes(4) * 1300 + b'\0\0\0\xff' * 1300)))
+                self.assertEqual((shown[0], shown[1][:2]), ((1280, 640), ['white', 'black']))
+            with self.subTest('50 megapixels'):
+                photo = png(8160, 6120, 2, red * 4080 + blue * 4080)
+                self.assertEqual(self.seen(still(photo))[0], (1280, 960))
+
+            with self.subTest('portrait clip'):
+                for size, (_, _, upper, lower) in film('portrait.mp4'):
+                    self.assertEqual((size, upper, lower), ((180, 320), 'red', 'blue'))
+            with self.subTest('4K clip'):
+                for size, (left, right, _, _) in film('uhd.mp4'):
+                    self.assertEqual((size, left, right), ((1280, 720), 'red', 'blue'))
+            with self.subTest('one key frame'):
+                self.assertEqual([colours[0] for _, colours in film('one-key-frame.mp4')], ['red', 'green', 'blue'])
+            with self.subTest('half a minute of full HD'):
+                self.assertEqual([size for size, _ in film('fullhd.mp4')], [(1280, 720)] * 3)
 
     def test_installed_workbench_replies_and_completes_the_lifecycle(self):
         saw_image = []
@@ -317,7 +587,7 @@ class NativeInstallation(unittest.TestCase):
                 self.assertIn('http://127.0.0.1:', self.batch(manager, 'smoke'))
                 self.assertFalse((self.root / 'data-live').exists())
                 self.assertFalse(select([onebot], [], [], 0)[0])
-                with subprocess.Popen(**self.batch_command(manager, 'start', '--no-browser'),
+                with subprocess.Popen(**self.batch_command(manager, 'start', '--no-browser'), stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as running:
                     try:
                         with onebot.accept()[0] as peer, peer.makefile('rb') as stream:
@@ -364,12 +634,26 @@ class NativeInstallation(unittest.TestCase):
                                 state = json.loads(console.getresponse().read())
                             self.assertTrue(state['fenced'])
                             self.assertEqual(state['wiring'], 'ready')
+                            token = re.search(r'name="token" content="([^"]+)"', self.page(path='/').decode('utf-8'))[1]
+                            changed = json.loads(self.page(
+                                'POST', '/api/chat-owner', json.dumps(dict(name='小满', pronoun='他')).encode(),
+                                **{'Origin': 'http://127.0.0.1:8000', 'X-ALuo': token, 'Content-Type': 'application/json'}))
+                            self.assertEqual(changed, dict(restarting=True))
+                        # She comes back by herself with the choice.
+                        with onebot.accept()[0] as peer, peer.makefile('rb') as stream:
+                            peer.settimeout(20)
+                            self.assertEqual(websocket_upgrade(peer, stream)['authorization'], 'Bearer synthetic-qq')
+                            self.health()
+                        self.assertEqual(lifecycle.Installation(self.root).binding(),
+                                         configuration | dict(owner_name='小满', owner_pronoun='他'))
+                        live = json.loads((self.root / 'data-live' / 'live.json').read_text('utf-8'))
+                        self.assertEqual(live['owner_name'], '小满')
                     finally:
                         self.batch(manager, 'stop')
                         stdout, stderr = running.communicate(timeout=25)
                     self.assertEqual(running.returncode, 0, stdout + stderr + self.logs())
 
-                with subprocess.Popen(**self.batch_command(manager, 'restart', '--no-browser'),
+                with subprocess.Popen(**self.batch_command(manager, 'restart', '--no-browser'), stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as restarted:
                     try:
                         with onebot.accept()[0] as peer, peer.makefile('rb') as stream:

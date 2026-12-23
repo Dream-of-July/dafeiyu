@@ -74,8 +74,10 @@ def _label(value, fallback):
 
 def _read(body, *, mate=False):
     if isinstance(body,str):
-        body = list(islice(qq._cq(body),33))
-    if type(body) is not list or not 1 <= len(body) <= 32:
+        body = list(islice(qq._cq(body),128 if mate else 33))
+    if mate and type(body) is list:
+        body = body[:128]  # The same reach as in groups. The rest is not worth losing the message for.
+    if type(body) is not list or not 1 <= len(body) <= (128 if mate else 32):
         raise ValueError()
     text, images, quoted = [], [], False
     for segment in body:
@@ -108,19 +110,22 @@ def _read(body, *, mate=False):
             name=timeline.LABEL.get(k) if type(k) is str else None
             text.append('['+(name or '未识别内容')+']')
     msg = ''.join(text).strip()
+    if mate and len(msg)>3000:
+        from . import mate_private
+        msg = mate_private._middle(msg,3000)
     if len(msg)>3000 or not (msg or images or mate and any(x['type']=='text' for x in body)) or re.search(r'\[CQ:|\x00', msg, re.I):
         raise ValueError()
     return msg, images
 
 
-def _image(data):
+def _image(data, until=None):
     try:
         return qq._image_uri(data,'',None)
     except ValueError:
         ref = qq_media.private_reference(data)
         if not ref:
             raise
-        raw = qq_media.load(ref)
+        raw = qq_media.load(ref, until)
         return qq._image_uri({'file_id':'private'},'',lambda *_:raw)
 
 
@@ -136,7 +141,7 @@ class Inbox:
         self._admission = 0
         self._lock, self._sql = threading.RLock(), threading.RLock()
         self.choices = PrivateChoices(self)
-        self._q = queue.Queue(32)
+        self._q = queue.Queue(64)
         self._pending = set()
         self._visual = {}
         self._reply=None
@@ -183,7 +188,7 @@ class Inbox:
             self.db.execute('CREATE TABLE IF NOT EXISTS inbox_refusals (peer TEXT PRIMARY KEY)')
             self.db.execute('CREATE TABLE IF NOT EXISTS inbox_people (uid TEXT PRIMARY KEY,name TEXT,ts INTEGER)')
             old={row[0] for row in self.db.execute(
-                'SELECT DISTINCT uid FROM inbox WHERE uid NOT IN (SELECT uid FROM inbox_people)')}
+                "SELECT DISTINCT uid FROM inbox WHERE status<>'skipped' AND uid NOT IN (SELECT uid FROM inbox_people)")}
             self.db.executemany('INSERT OR IGNORE INTO inbox_legacy VALUES(?)',
                 [(self._key(uid),) for uid in old.union(self.contacts)])
             self._legacy={row[0] for row in self.db.execute('SELECT peer FROM inbox_legacy')}
@@ -210,12 +215,17 @@ class Inbox:
 
     def _add(self,uid,name):
         if uid in self.contacts:return
-        label=_label(name,'私聊用户')
-        if uid!=str(self.studio.july) and names.resembles_owner(label):label='私聊用户'
+        label=_label(name,'')
+        if label=='私聊用户' or uid!=str(self.studio.july) and names.resembles_owner(label):label=''
         self._epoch.setdefault(uid,0)
         # Other workers may be enumerating a prior snapshot.
         self.contacts={**self.contacts,uid:dict(name=label)}
         self.ids={**self.ids,secrets.token_hex(16):uid}
+
+    def _rename(self,uid,name):
+        label=_label(name,'')
+        if label and not (uid!=str(self.studio.july) and names.resembles_owner(label)):
+            self.contacts[uid]['name']=label
 
     def binding_current(self):
         relations=getattr(getattr(self.studio,'directory',None),'relations',None)
@@ -327,7 +337,7 @@ class Inbox:
         return bool(mid and seen and seen(uid,mid))
 
     def _age(self):
-        return limits.get(getattr(self.studio,'home',None),'message_age_seconds')
+        return max(600,limits.get(getattr(self.studio,'home',None),'message_age_seconds'))
 
     def _allowed(self, j, *, ignore_age=False):
         try:
@@ -390,8 +400,8 @@ class Inbox:
                 return False
             if not packet.get('_notice') and commands.blocked(self.studio,body):
                 return False
-            parts=list(islice(qq._cq(body),33)) if type(body) is str else body
             member = getattr(self.studio,'controls',{}).get('mate',False)
+            parts=list(islice(qq._cq(body),128 if member else 33)) if type(body) is str else body[:128] if member and type(body) is list else body
             if member and body=='':
                 parts=[dict(type='text',data=dict(text=''))]
             text,images = _read(parts,mate=True) if member else _read(parts)
@@ -419,6 +429,8 @@ class Inbox:
                             or self._q.full() or transport._current is not connection):
                         return False
                     self._add(uid,packet['sender'].get('nickname'))
+                elif live and self._key(uid) not in self._legacy:
+                    self._rename(uid,packet['sender'].get('nickname'))
             job = SimpleNamespace(uid=uid,mid=mid,ts=ts,text=text,images=images,quoted=quoted,
                 packet=packet if getattr(self.studio,'timeline',None) and not packet.get('_notice') else None,display_only=display_only,
                 video=member and any(k in ('video','short_video') for k in kinds),
@@ -436,7 +448,7 @@ class Inbox:
                     self.revoke(uid)
                     job.epoch = self._epoch[uid]
                 if (self._q.full() or (not (member and job.stop) and
-                        (sum(k[0]==uid for k in self._pending)>=8 or member and len(self._pending)>=32))):
+                        (sum(k[0]==uid for k in self._pending)>=(20 if member else 8) or member and len(self._pending)>=64))):
                     return False
                 self._pending.add(key)
                 self._q.put_nowait(job)
@@ -450,6 +462,7 @@ class Inbox:
                 j = self._q.get(timeout=.2)
             except queue.Empty:
                 with self._lock:
+                    if self._since is not None and self._since>_now()+15:self._since=_now()
                     for key,entry in list(self._visual.items()):
                         if entry[0]<time.monotonic():self._visual.pop(key,None)
                 continue
@@ -542,7 +555,8 @@ class Inbox:
         if now is None:now=_now()
         with self._sql:
             rows=self.db.execute("""SELECT text,ts,mid FROM inbox WHERE uid=? AND ts>=?
-                AND status IN ('sent','silent','thinking','stopped') ORDER BY rowid DESC LIMIT 160""",
+                AND (text LIKE '%叫我%' OR text LIKE '%以后%' OR text LIKE '%今后%' OR text LIKE '%忘掉%' OR text LIKE '%恢复%')
+                ORDER BY rowid DESC LIMIT 160""",
                 (uid,now-14*86400)).fetchall()
         for raw,ts,mid in rows:
             if self._recalled(uid,mid):continue
@@ -625,6 +639,12 @@ class Inbox:
         return (self.choices.allowed(j.uid) and self._epoch[j.uid]==j.epoch
                 and not self._recalled(j.uid,j.mid))
 
+    def _keep_person(self,j):
+        """Every retained row needs its contact, or a restart takes it for an unpinned one."""
+        if self._key(j.uid) not in self._legacy or (j.uid!=str(self.studio.july) and self.choices.allowed(j.uid,explicit=True)):
+            self.db.execute('INSERT OR REPLACE INTO inbox_people VALUES(?,?,?)',
+                            (j.uid,self.contacts[j.uid]['name'],j.ts))
+
     def _admit(self,j):
         if not self._allowed(j):
             return
@@ -636,6 +656,7 @@ class Inbox:
             if j.ts<=cutoff:
                 self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                                 VALUES(?,?,?,'','skipped')""",(j.uid,j.mid,j.ts))
+                self._keep_person(j)
                 return
             saved = j.text + '[图片]'*len(j.images)
             if not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
@@ -644,9 +665,7 @@ class Inbox:
             self.db.execute('DELETE FROM inbox WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
-            if peer not in self._legacy or (j.uid!=str(self.studio.july) and self.choices.allowed(j.uid,explicit=True)):
-                self.db.execute('INSERT OR REPLACE INTO inbox_people VALUES(?,?,?)',
-                                (j.uid,self.contacts[j.uid]['name'],j.ts))
+            self._keep_person(j)
             if j.boundary=='stop':
                 self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
                 self._refusals.add(peer)
@@ -705,6 +724,7 @@ class Inbox:
         why=[]
         fallbacks=[]
         image_text=['[图片]']*len(j.images)
+        until=time.monotonic()+onebot.IMAGE_BUDGET  # Shared by the pictures of one message.
         for index,(data,fallback) in enumerate(j.images):
             if not self._allowed(j):
                 return self._update(j,'skipped')
@@ -714,7 +734,7 @@ class Inbox:
             from . import qq_media as _media
             _media.take_reason()
             try:
-                imgs.append(_image(data))
+                imgs.append(_image(data,until))
             except Exception:
                 try:
                     raw=j.wire.resolve_friend_image(j.uid,j.mid,data,j.generation,lambda:self._allowed(j))
@@ -932,12 +952,10 @@ class Inbox:
         uid = self.ids[token]
         info = self.contacts[uid]
         july = uid==str(self.studio.july)
-        avatar = info.get('avatar','')
-        if not avatar and self._key(uid) not in self._legacy:
-            try:
-                avatar=self.studio.directory.avatar(self.studio.rooms[0],'u:'+uid)
-            except (AttributeError,IndexError,OSError):
-                avatar=''
+        try:
+            avatar=self.studio.directory.avatar(self.studio.rooms[0],'u:'+uid)
+        except (AttributeError,IndexError,OSError):
+            avatar=info.get('avatar','')
         return dict(id=token,name=owner_info.name if july else _label(info.get('name'),'好友'),
             avatar=avatar if isinstance(avatar,str) and re.fullmatch('/media/[a-f0-9]{64}',avatar) else '',
             is_july=july,last=stats[0] or 0,received=stats[1],sent=stats[2] or 0,used=stats[3] or 0,mood=self._mood(uid))

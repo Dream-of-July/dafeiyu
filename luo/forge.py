@@ -107,12 +107,14 @@ class Forge(extensions.Extensions):
         self.lock=threading.RLock()
         self.worker=threading.Lock()
         self.path=app.home/('tools-'+hashlib.sha256(app.bot.encode()).hexdigest()[:16]+'.json')
-        self.problem=''
+        self.problem=''  # the journal cannot be trusted: off for good
+        self.stalled=''  # the last write failed: off until one succeeds
         self.epoch=0
         from . import qq_broker
         self.qq=qq_broker.Broker(self)
         self.recovery=repair_cycle.Recovery(self)
         self.unchecked=set()
+        self.misses={}
         self.probes={}  # short-lived reproduction inputs, never written to the journal or sent to a model
         self.data=dict(schema=1,enabled=True,limit=LIMIT_DEFAULT,day='',used=0,seq=0,jobs=[],active={},quota_rev=1)
         try:
@@ -207,12 +209,13 @@ class Forge(extensions.Extensions):
         pending={j['id'] for j in self.data['jobs'] if j['status'] in PENDING}
         self.probes={k:v for k,v in self.probes.items() if k in pending and v[0]>time.monotonic()}
         try:
-            raw=json.dumps(self._journal(),ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+            raw=json.dumps(self._journal(),ensure_ascii=False,allow_nan=False,separators=(',',':')).encode('utf8','replace')
             require(len(raw)<=8000000,'记录已满')
             emoji_library._write(self.path,raw)
         except Exception:
-            self.problem='保存失败，已停用自研工具并保留上次成功记录'
-            raise Refused(self.problem) from None
+            self.stalled='保存失败，自研工具先停用，能保存后自动恢复'
+            raise Refused(self.stalled) from None
+        self.stalled=''
 
     def _get(self,ident):
         return next((j for j in self.data['jobs'] if j['id']==ident),None)
@@ -241,7 +244,7 @@ class Forge(extensions.Extensions):
 
     def _reason(self):
         a=self.app
-        if self.problem:return self.problem
+        if self.problem or self.stalled:return self.problem or self.stalled
         if not a.plan or a.stop.is_set() or a.halt.is_set() or a.paused:return '连接未启用或服务已暂停'
         if not a.settings['auto']:return '全局学习已关闭'
         if a.controls['lookup']=='off':return '工具检索已关闭'
@@ -249,6 +252,10 @@ class Forge(extensions.Extensions):
 
     def enabled(self):
         return self.data['enabled'] and not self._reason()
+
+    def buildable(self):
+        # Every check of new code needs a child process, and the Windows container allows none.
+        return getattr(self.app,'native_runtime',None) is None
 
     def snapshot(self):
         with self.lock:
@@ -266,7 +273,7 @@ class Forge(extensions.Extensions):
                     item['route']=self.display_route(j['action'],grants,installed)
                     if item['route']['access']=='open' and j['origin']:item['route']['scope']='原会话'
                 tools.append(item)
-            return dict(enabled=d['enabled'] and not self.problem,reason=self._reason(),used=self._used(),
+            return dict(enabled=d['enabled'] and not (self.problem or self.stalled),reason=self._reason(),used=self._used(),
                         qq=self.qq.snapshot(),autonomy=dict(search=d.get('search',True),repairs=self.recovery.state(),lookups=d.get('lookups',0),
                           searchReady=any(t['kind']=='search' and t['scope']=='全部会话' for t in tools)),
                         limit=d['limit'],extension=self.extension_snapshot(),tools=tools,jobs=[public(j) for j in d['jobs'][:32]])
@@ -346,6 +353,7 @@ class Forge(extensions.Extensions):
         with self.lock:
             d=self.data
             require(self.enabled(),self._reason() or '已关闭自研工具')
+            require(self.buildable(),'Windows 暂不支持自研工具')
             validate_spec(key,title,spec)
             require(discover or key!='custom_pending_pick','请换一个名称')
             require(kind!='text' or not key.startswith(('custom_harness','custom_qq_','custom_driver_','custom_stage_','custom_protocol_','custom_flow_','custom_reader_','custom_search_')),'请使用能力开发入口')
@@ -398,7 +406,10 @@ class Forge(extensions.Extensions):
                     record.update(task=row['id'],replacement=row['version'],status='queued',attempts=record['attempts']+1)
             d['jobs'].insert(0,row)
             self._trim()
-            self._save()
+            try:self._save()
+            except Refused:
+                if not repair:d['jobs'].remove(row)  # the caller is told it failed, so it must not run later
+                raise
             return row['id']
 
     def _compile(self,ident):
@@ -626,7 +637,10 @@ class Forge(extensions.Extensions):
             fixed=combined(row['examples'],prev['tests'] if prev and extensions.kind(row)=='adapter' else [])
             require(len(row['tests'])>len(fixed) and row['tests']==combined(fixed,row['tests']),'缺少完整测试')
             note(row,'testing','使用原代码和全部原样例重新验收，不调用模型')
-            self._save()
+            try:self._save()
+            except Refused:
+                note(row,'failed','保存失败，未上线')
+                raise
         try:self._publish(row,prev,row['code'],row['tests'])
         except (Refused,tool_runtime.RuntimeFault) as e:
             with self.lock:
@@ -677,6 +691,12 @@ class Forge(extensions.Extensions):
             self._save()
 
     def _verify(self,j,code,tests):
+        try:return self._verify_once(j,code,tests)
+        except (Refused,tool_runtime.RuntimeFault) as err:
+            if str(err) not in (tool_runtime._TIMEOUT,tool_runtime._FAILED):raise
+            return self._verify_once(j,code,tests)
+
+    def _verify_once(self,j,code,tests):
         if extensions.kind(j)=='text':return verify(code,tests)
         try:return extensions.check(j,code,tests)
         except ValueError as e:raise Refused(str(e)) from None
@@ -727,6 +747,11 @@ class Forge(extensions.Extensions):
             with self.lock:
                 if j['status'] in PENDING and not self.problem:
                     j.pop('resume_at',None)
+                    if self.stalled:  # a failed write says nothing about the code: this try does not count
+                        j['attempts']=max(0,j['attempts']-1)
+                        note(j,'queued','保存失败，能保存后重做')
+                        self._save()
+                        return
                     can=retry and (self._used()<self._cap(j) or j.get('incident')) and self.enabled()
                     note(j,'queued' if can else 'failed',msg+('，等待修正' if can else '，未上线'))
                     self._save()
@@ -777,13 +802,20 @@ class Forge(extensions.Extensions):
         require(j and j['version']==version,'工具已更新或已下架，请刷新')
         return j
 
-    def _recheck(self,j):
+    def _recheck(self,j,last=False):
+        """False when it did not pass. A busy Mac cannot be told from a broken worker, so a run that
+        did not finish takes a tool down only at the last of several audits."""
         try:self._verify(j,j['code'],j['tests'])
         except (Refused,tool_runtime.RuntimeFault,KeyError,TypeError) as err:
             reason=str(err) if isinstance(err,(Refused,tool_runtime.RuntimeFault)) else '记录异常'
+            if reason in (tool_runtime._TIMEOUT,tool_runtime._FAILED) and not last:
+                with self.lock:self.unchecked.add(j['id'])
+                return False
             self._rollback(j,'复检未通过 · '+reason,True)
             return False
-        with self.lock:self.unchecked.discard(j['id'])
+        with self.lock:
+            self.unchecked.discard(j['id'])
+            self.misses.pop(j['id'],None)
         return True
 
     def invoke(self,key,version,text,preview=False,*,record=True,reader_fault=None):
@@ -794,7 +826,9 @@ class Forge(extensions.Extensions):
             require(type(text) is str and len(text)<=1024,'输入限 1024 字')
             epoch=self.epoch
             check=j['id'] in self.unchecked
-        if check:require(self._recheck(j),'工具复检失败，已撤回')
+        if check and not self._recheck(j):
+            with self.lock:require(self._live(key) is not j,'工具复检没有跑完，请稍后再试')
+            raise Refused('工具复检失败，已撤回')
         try:
             out=tool_runtime.run(j['code'],text)
         except tool_runtime.RuntimeFault as err:
@@ -824,13 +858,18 @@ class Forge(extensions.Extensions):
             active=[self._get(i) for i in self.data['active'].values()]
         for j in active:
             if not self.enabled():return
-            self._recheck(j)
+            if not self._recheck(j,self.misses.get(j['id'],0)>=2):
+                self.misses[j['id']]=self.misses.get(j['id'],0)+1
 
     def run(self):
         a=self.app
-        review=0
+        review=faults=0
         while not a.halt.wait(3):
             try:
+                if self.stalled:
+                    with self.lock:
+                        try:self._save()
+                        except Refused:continue
                 if not self.enabled():continue
                 with self.lock:
                     if self.probes:self.probes={k:v for k,v in self.probes.items() if v[0]>time.monotonic()}
@@ -839,8 +878,13 @@ class Forge(extensions.Extensions):
                     self.audit()
                     review=time.monotonic()+3600
                 self.work_one()
+                faults=0
             except Exception:
-                with self.lock:self.problem='自检异常，工具开发与调用已暂停'
+                review=max(review,time.monotonic()+60)  # do not repeat the audit every three seconds
+                if self.stalled:continue
+                faults+=1
+                if faults>=20:
+                    with self.lock:self.problem='自检异常，工具开发与调用已暂停'
 
     def attach(self,session):
         if not self.enabled():return
@@ -866,7 +910,7 @@ class Forge(extensions.Extensions):
                 used[row['key']]=row['id']
                 return dict(value=value),f"第 {row['version']} 版 · 本地计算完成"
             return compute
-        if self._used()<self.data['limit']:
+        if self.buildable() and self._used()<self.data['limit']:
             session.register('request_tool','发现工具缺口',SUGGEST,ask)
         with self.lock:
             self.bind_extensions(session,origin,epoch,used)

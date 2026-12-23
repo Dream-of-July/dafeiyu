@@ -118,10 +118,11 @@ def _fetch(ref,until):
         if resp.status!=200 or resp.getheader('Content-Encoding','identity')!='identity':return b'','reference_http'
         limit=preview_image.MAX_FILE
         if resp.length is not None and resp.length>limit:return b'','over_size'
-        b=bytearray()
+        expected,b=resp.length,bytearray()
         while time.monotonic()<deadline and len(b)<=limit:
             chunk=resp.read1(min(65536,limit+1-len(b)))
             if not chunk:
+                if expected is not None and len(b)<expected:return None,'reference_http'  # Cut off early.
                 result=bytes(b)
                 picture=preview_image.readable(result,until-time.monotonic()-1)
                 return picture,'' if picture else 'over_size' if len(b)>qq._MAX_IMAGE else 'bad_bytes'

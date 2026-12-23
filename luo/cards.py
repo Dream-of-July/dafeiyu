@@ -539,8 +539,12 @@ def _payload(db, room, lines, now, owner="", zone=localtime.DEFAULT):
         if card and not hidden(db, uids[who]):
             current[who].update({field: card[field] for field in _PERSON_FIELDS
                                  if card[field] and (field != "now" or card["now_until"] > now)})
-    return _dump({"lines": [{"n": n, "who": line["speaker"], "day": _date(line["ts"], zone).isoformat(), "text": line["text"]}
-                            for n, line in enumerate(lines, 1)],
+    days = {}
+    for n, line in enumerate(lines, 1):
+        if line["text"]:
+            days.setdefault(_date(line["ts"], zone).isoformat(), []).append(
+                {"n": n, "who": line["speaker"], "text": line["text"]})
+    return _dump({"lines": [{"day": day, "lines": said} for day, said in days.items()],
                   "people": current, "room": _room_card(db, room, now)})
 
 

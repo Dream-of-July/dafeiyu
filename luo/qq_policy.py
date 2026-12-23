@@ -585,6 +585,15 @@ class RateLimiter:
             self.events.append((now, name, scope, target))
             return True, 0
 
+    def forget(self, action, scope, target=''):
+        """Nothing left the process, so give the latest matching use back."""
+        name = self._class(action)
+        with self.lock:
+            for i in range(len(self.events)-1, -1, -1):
+                if self.events[i][1:] == (name, scope, target):
+                    del self.events[i]
+                    return
+
 
 # ---------------------------------------------------------------- 授权账本
 
@@ -680,7 +689,10 @@ class Grants:
             for row in self.waiting:
                 if (row['action'], row['scope']) == (action, scope):
                     row['asked'] += 1
-                    self._save()
+                    try:
+                        self._save()
+                    except OSError:
+                        pass    # Already on disk; only the count is behind.
                     return row['id']
             now = int(self.clock())
             if now - self.denied.get((action, scope), -DENY_COOLDOWN) < DENY_COOLDOWN:
@@ -693,7 +705,11 @@ class Grants:
             row = dict(id=secrets.token_hex(12), action=action, scope=scope, reason=str(reason)[:200],
                        sample=sample, at=now, asked=1)
             self.waiting.append(row)
-            self._save()
+            try:
+                self._save()
+            except BaseException:
+                self.waiting.remove(row)
+                raise
             return row['id']
 
     def decide(self, request_id, allow, scope=None):
@@ -707,19 +723,31 @@ class Grants:
             target = row['scope'] if scope is None else str(scope)
             if not self._valid(row['action'], target):
                 return False
-            self.waiting.remove(row)
+            before = dict(self.grants), list(self.waiting), dict(self.denied)
             now = int(self.clock())
+            self.waiting.remove(row)
             if allow:
                 self.grants[row['action'], target] = now
                 self.denied.pop((row['action'], row['scope']), None)
+                if target == 'all':
+                    self.waiting = [r for r in self.waiting if r['action'] != row['action']]
             else:
                 self.denied[row['action'], row['scope']] = now
-            self._save()
+            try:
+                self._save()
+            except BaseException:
+                self.grants, self.waiting, self.denied = before
+                raise
             return True
 
     def revoke(self, action, scope):
         with self.lock:
-            found = self.grants.pop((action, str(scope)), None) is not None
-            if found:
+            at = self.grants.pop((action, str(scope)), None)
+            if at is None:
+                return False
+            try:
                 self._save()
-            return found
+            except BaseException:
+                self.grants[action, str(scope)] = at
+                raise
+            return True

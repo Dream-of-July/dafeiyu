@@ -1,41 +1,47 @@
 """Per-user installation and version management for the Windows workbench."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from getpass import getpass
+from hashlib import sha256
+from http.client import HTTPException
+from io import BytesIO
 from pathlib import Path
 import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 import webbrowser
 import zipfile
 
-from . import package, supervisor
+from . import desktop, package, supervisor
 from .credentials import CredentialVault, MAX_SECRET, NAMES, atomic_write, plain
 from platforms import native
+from platforms.base import patiently
 
 
 OWNER = b'Dafeiyu Windows installation v1\n'
 MANAGER = 'Manage-Dafeiyu.cmd'
 SHORTCUTS = ('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')
-BOOTSTRAP = (
-    'windows/lifecycle.py', 'windows/package.py', 'windows/credentials.py',
-    'windows/sandbox.py', 'windows/socket_broker.py', 'windows/supervisor.py', 'windows/gateway.py',
-    'windows/media.py', 'windows/phone.py',
-    'platforms/__init__.py', 'platforms/windows.py', 'platforms/base.py',
-)
+CHOICES = {'rooms', 'aliases', 'owner', 'owner_name', 'owner_pronoun'}
+PATIENCE = 10  # seconds for a virus scanner to finish with new files
+PROBATION = 30
 ENTRY = (b'from pathlib import Path\nimport sys\nsys.path.insert(0, str(Path(__file__).resolve().parent))\n'
          b'from windows.lifecycle import command_line\nraise SystemExit(command_line())\n')
 
 
 def bootstrap_files(source):
-    return (*BOOTSTRAP, *(file.relative_to(source).as_posix()
-                         for file in sorted((source / 'luo').glob('*.py'))))
+    """What the manager needs of a release. Taken from the release itself, so that an older one can be restored."""
+    return tuple(file.relative_to(source).as_posix()
+                 for folder in ('windows', 'platforms', 'luo') for file in sorted((source / folder).glob('*.py')))
+
+
+class Busy(OSError):
+    """Another process holds the lock."""
 
 
 @contextmanager
@@ -45,13 +51,45 @@ def locked(path):
         try:
             native.lock_exclusive(fd)
         except OSError:
-            raise OSError('Dafeiyu is running or another maintenance operation is in progress') from None
+            raise Busy('大肥鱼正在运行，或另一项维护操作尚未完成。请先停止大肥鱼') from None
         yield
+
+
+@contextmanager
+def scratch(folder, prefix):
+    """A temporary folder with the permissions of its parent.
+
+    TemporaryDirectory only admits administrators and the creator, and a rename keeps that. After an
+    installation by an administrator the user could not open the program.
+    """
+    path = folder / (prefix + uuid.uuid4().hex)
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)  # What a scanner still holds is removed after a later update.
+
+
+def rest(seconds, stopping):
+    """Wait, and report whether to go on."""
+    until = time.monotonic() + seconds
+    while not stopping():
+        if time.monotonic() >= until:
+            return True
+        time.sleep(.2)
+    return False
 
 
 class Installation:
     def __init__(self, root, *, create=False):
-        self.root = Path(root).absolute()
+        # The name of the sandbox belongs to the path as given, and existing data admits only that sandbox.
+        # So everything that starts her later must give the same path.
+        self.given = Path(root).absolute()
+        self.profile = sha256(os.fsencode(str(self.given).casefold())).hexdigest()[:32]
+        if create:
+            self.given.mkdir(parents=True, exist_ok=True)
+        # The user folder may be on another drive behind a junction. Below it none is accepted.
+        self.root = self.given.resolve()
         self.marker = self.root / '.dafeiyu'
         self.releases = self.root / 'releases'
         self.data = self.root / 'data'
@@ -60,14 +98,13 @@ class Installation:
         self.runtime = self.root / 'runtime.lock'
         self.running_id = self.root / 'running.id'
         self.stop_signal = self.root / 'stop.id'
-        if create:
-            self.root.mkdir(parents=True, exist_ok=True)
+        self.confirmed = self.root / 'confirmed.id'
         plain(self.root, directory=True)
         try:
             plain(self.marker, directory=False)
         except FileNotFoundError:
             if not create or any(self.root.iterdir()):
-                raise ValueError('The directory is not a Dafeiyu installation') from None
+                raise ValueError(f'{self.root} 不是大肥鱼的安装目录') from None
             with self.marker.open('xb') as stream:
                 stream.write(OWNER)
         with self.marker.open('rb') as stream:
@@ -100,108 +137,126 @@ class Installation:
 
     def _release(self, reference):
         if reference is None:
-            raise ValueError('No installed active release')
+            raise ValueError('还没有安装大肥鱼')
         plain(self.releases, directory=True)
         folder = self.releases / reference['version']
         package.verify(folder, reference)
         return folder
 
     def _bootstrap(self, folder, reference):
+        """Give a release its manager and return the folders in use below bootstrap."""
         bootstrap = self.root / 'bootstrap'
         bootstrap.mkdir(exist_ok=True)
         plain(bootstrap, directory=True)
-        generation = reference['manifest']
-        destination = bootstrap / generation
-        if destination.exists() and not self._manager_matches(folder, destination):
-            generation += '-' + uuid.uuid4().hex[:12]
-            destination = bootstrap / generation
-        if not destination.exists():
-            with tempfile.TemporaryDirectory(prefix='.manager-', dir=bootstrap) as temporary:
-                stage = Path(temporary) / 'manager'
-                shutil.copytree(folder / 'runtime', stage / 'python')
-                for name in bootstrap_files(folder):
-                    target = stage / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(folder / name, target)
-                (stage / 'run.py').write_bytes(ENTRY)
-                stage.rename(destination)
-        entry = (f'"%~dp0bootstrap/{generation}/python/python.exe" -I -S -B -X utf8 '
+        manifest = package.read_manifest((folder / package.MANIFEST).read_bytes())['files']
+        runtime = {name: manifest[name]['sha256'] for name in sorted(manifest) if name.startswith('runtime/')
+                   and not name.startswith(('runtime/node/', 'runtime/media/', 'runtime/tzdb/'))}
+        # Firewall rules name the full path of python.exe, so it only changes together with Python itself.
+        python = 'python-' + sha256(json.dumps(runtime).encode('ascii')).hexdigest()[:16]
+        python = self._place(bootstrap, python, {name.removeprefix('runtime/'): folder / name for name in runtime})
+        generation = self._place(bootstrap, reference['manifest'],
+                                 {'run.py': ENTRY, **{name: folder / name for name in bootstrap_files(folder)}})
+        entry = (f'"%~dp0bootstrap/{python}/python.exe" -I -S -B -X utf8 '
                  f'"%~dp0bootstrap/{generation}/run.py" --root "%~dp0."')
+        # cmd.exe reads a script line by line, and a rollback replaces this one while it runs. So the
+        # line that starts the manager also ends the script, and nothing is read after it.
         script = (
             '@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n'
-            'if /i "%~1"=="uninstall" goto cleanup\r\n'
-            f'{entry} %*\r\n'
-            'exit /b %errorlevel%\r\n'
-            ':cleanup\r\n'
+            'if /i not "%~1"=="uninstall" goto run\r\n'
             f'{entry} uninstall --launcher-cleanup\r\n'
-            'if errorlevel 1 exit /b %errorlevel%\r\n'
-            'rd /s /q "%~dp0bootstrap"\r\n'
+            'if errorlevel 3 goto broken\r\n'
+            'if not errorlevel 0 goto broken\r\n'
+            'if errorlevel 1 exit /b 1\r\n'
+            # A scanner may still hold one of the files.
+            'for /l %%i in (1,1,10) do if exist "%~dp0bootstrap" '
+            '(rd /s /q "%~dp0bootstrap" 2>nul & if exist "%~dp0bootstrap" ping -n 2 127.0.0.1 >nul)\r\n'
             'if exist "%~dp0bootstrap" exit /b 1\r\n'
             'exit /b 0\r\n'
+            ':run\r\n'
+            # The codes are written out because "cmd /c" may report 0 after a bare "exit /b" in such a line.
+            f'{entry} %* & if errorlevel 3 (goto broken) else if errorlevel 2 (exit /b 2) '
+            'else if errorlevel 1 (exit /b 1) else if errorlevel 0 exit /b 0\r\n'
+            ':broken\r\n'
+            'if %errorlevel% equ -1073741510 exit /b 1\r\n'  # Ended by Ctrl+C
+            'echo 大肥鱼的管理程序无法运行，请重新运行安装包里的 Install-Dafeiyu.cmd。& pause & exit /b 1\r\n'
         )
-        atomic_write(self.root / MANAGER, script.encode('ascii'))
-        self._shortcuts()
+        atomic_write(self.root / MANAGER, script.encode('utf-8'))
+        try:
+            self._shortcuts()
+        except (OSError, ValueError) as error:
+            print(f'没有创建快捷方式：{error}\n要打开大肥鱼，请运行 "{self.given / MANAGER}" start', file=sys.stderr)
+        return {python, generation}
+
+    def _place(self, bootstrap, name, files):
+        """Put files into a folder of this name, or of a similar one if a damaged folder has the name."""
+        if (bootstrap / name).exists():
+            if self._intact(bootstrap / name, files):
+                return name
+            name += '-' + uuid.uuid4().hex[:12]
+        with scratch(bootstrap, '.manager-') as temporary:
+            stage = temporary / 'manager'
+            for target, source in files.items():
+                (stage / target).parent.mkdir(parents=True, exist_ok=True)
+                with (BytesIO(source) if isinstance(source, bytes) else source.open('rb')) as read, \
+                        (stage / target).open('xb') as write:
+                    shutil.copyfileobj(read, write)
+                    # Nothing checks these files at start, so a power cut must not leave an empty one.
+                    write.flush()
+                    os.fsync(write.fileno())
+            patiently(stage.rename, bootstrap / name, seconds=PATIENCE)
+        return name
 
     @staticmethod
-    def _manager_matches(folder, destination):
+    def _intact(folder, files):
         try:
-            plain(destination, directory=True)
-            entry = destination / 'run.py'
-            plain(entry, directory=False)
-            if entry.read_bytes() != ENTRY:
-                return False
-            paths = [(folder / name, destination / name) for name in bootstrap_files(folder)]
-            paths.extend((file, destination / 'python' / file.relative_to(folder / 'runtime'))
-                         for file in (folder / 'runtime').rglob('*') if file.is_file())
-            for expected, target in paths:
-                plain(target, directory=False)
-                if package.digest_file(target) != package.digest_file(expected):
+            plain(folder, directory=True)
+            for name, source in files.items():
+                plain(folder / name, directory=False)
+                expected = sha256(source).hexdigest() if isinstance(source, bytes) else package.digest_file(source)
+                if package.digest_file(folder / name) != expected:
                     return False
             return True
         except (OSError, ValueError):
             return False
 
+    def _tidy(self, used):
+        """Remove versions and managers that neither a start nor a rollback can use. Both locks are held."""
+        versions = {entry['version'] for entry in self._state().values() if entry}
+        # This program still loads parts of itself, and Windows keeps a running python.exe.
+        mine = Path(__file__).resolve(), Path(sys.executable).resolve()
+        for folder in (*self.releases.iterdir(), *(self.root / 'bootstrap').iterdir(), *self.root.glob('.probe-*')):
+            if (folder.name not in versions | used
+                    and not any(path.is_relative_to(folder.resolve()) for path in mine)):
+                shutil.rmtree(folder, ignore_errors=True)
+
+    @staticmethod
+    def _start_menu():
+        """Every user has this folder. A policy may have removed it."""
+        folder = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs'
+        return folder if folder.is_absolute() and folder.is_dir() else None
+
     def _shortcuts(self):
         system = Path(os.environ['SystemRoot']) / 'System32'
-        powershell = system / 'WindowsPowerShell/v1.0/powershell.exe'
         cleanup = (
-            f'& ./{MANAGER} uninstall; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; '
-            f"Remove-Item -LiteralPath './{MANAGER}' -Force -ErrorAction Stop; exit 0"
+            f'& ./{MANAGER} uninstall; $code = $LASTEXITCODE; '
+            f"if ($code -eq 0) {{ Remove-Item -LiteralPath './{MANAGER}' -Force }}; "
+            "if (-not [Console]::IsInputRedirected) { [void](Read-Host '按回车键关闭窗口') }; exit $code"
         )
         encoded = base64.b64encode(cleanup.encode('utf-16-le')).decode('ascii')
-        script = (
-            "$ErrorActionPreference = 'Stop'; "
-            "$shell = New-Object -ComObject WScript.Shell; "
-            "foreach ($name in @('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')) { "
-            "$link = $shell.CreateShortcut((Join-Path $env:DAFEIYU_LINK_ROOT $name)); "
-            "if ($name -eq 'Dafeiyu.lnk') { "
-            "  $link.TargetPath = $env:DAFEIYU_LINK_CMD; $quote = [string][char]34; "
-            "  $link.Arguments = '/d /s /c ' + $quote + $quote + $env:DAFEIYU_LINK_MANAGER + $quote + ' start' + $quote; "
-            "} else { "
-            "  $link.TargetPath = $env:DAFEIYU_LINK_POWERSHELL; "
-            "  $link.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + $env:DAFEIYU_LINK_CLEANUP; "
-            "} "
-            "$link.WorkingDirectory = $env:DAFEIYU_LINK_ROOT; $link.Save() }"
-        )
         for name in SHORTCUTS:
-            try:
+            with suppress(FileNotFoundError):
                 plain(self.root / name, directory=False)
-            except FileNotFoundError:
-                pass
-        result = subprocess.run(
-            [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-            env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root), 'DAFEIYU_LINK_CMD': str(system / 'cmd.exe'),
-                 'DAFEIYU_LINK_MANAGER': str(self.root / MANAGER),
-                 'DAFEIYU_LINK_POWERSHELL': str(powershell), 'DAFEIYU_LINK_CLEANUP': encoded},
-            capture_output=True, timeout=15,
-        )
-        if result.returncode:
-            raise OSError('Windows could not create the Dafeiyu shortcuts')
+        start = system / 'cmd.exe', f'/d /s /c ""{self.given / MANAGER}" start"', self.given
+        desktop.shortcut(self.root / SHORTCUTS[0], *start)
+        desktop.shortcut(self.root / SHORTCUTS[1], system / 'WindowsPowerShell/v1.0/powershell.exe',
+                         f'-NoLogo -NoProfile -EncodedCommand {encoded}', self.given)
+        if (menu := self._start_menu()) is not None:
+            desktop.shortcut(menu / SHORTCUTS[0], *start)
 
     def _trial(self, folder):
         with supervisor.workbench(folder, self, probe=True) as (process, _):
             try:
-                code = process._wait(1)
+                code = process.wait(1)
             except subprocess.TimeoutExpired:
                 return
             raise supervisor.FailedStart(f'试运行期间退出（代码 {code}），请查看试运行日志')
@@ -216,8 +271,20 @@ class Installation:
             document = json.loads(stream.read(65537))
         if not isinstance(document, dict):
             raise ValueError('无效的 Windows 配置')
+        document = supervisor.liveconfig.with_own_model(document)
         supervisor.binding_routes(document)
         return document
+
+    def _store(self, doc):
+        atomic_write(self.root / 'binding.json', json.dumps(doc, ensure_ascii=False).encode('utf-8'))
+
+    def choose(self, fields):
+        """Store what was chosen in the workbench. It runs in the sandbox, so it may change nothing else here."""
+        if not isinstance(fields, dict) or fields.keys() - CHOICES:
+            raise ValueError('无效的 Windows 配置')
+        doc = {name: value for name, value in self.binding().items() if name not in CHOICES} | fields
+        supervisor.binding_routes(doc)
+        self._store(doc)
 
     def configure(self, doc, secrets):
         if not isinstance(doc, dict) or not isinstance(secrets, dict) or secrets.keys() - set(NAMES):
@@ -225,60 +292,69 @@ class Installation:
         for value in secrets.values():
             CredentialVault.validate(value)
         with locked(self.operation), locked(self.runtime):
-            supervisor.binding_routes(doc)
-            if secrets:
-                # An interruption must not leave a new key paired with the old provider.
-                atomic_write(self.root / 'binding.json', b'{"enabled": false}')
-                vault = self.vault(create=True)
-                for name, value in secrets.items():
-                    vault.set(name, value)
-            atomic_write(self.root / 'binding.json', json.dumps(doc, ensure_ascii=False).encode('utf-8'))
+            self._configure(doc, secrets)
+
+    def _configure(self, doc, secrets):
+        supervisor.binding_routes(doc)
+        if secrets:
+            # An interruption must not leave a new key paired with the old provider.
+            self._store({'enabled': False})
+            vault = self.vault(create=True)
+            for name, value in secrets.items():
+                vault.set(name, value)
+        self._store(doc)
 
     def install(self, archive, checksum, *, upgrade=False):
         with locked(self.operation), locked(self.runtime):
             state = self._state()
             old = state['active']
             if upgrade and old is None:
-                raise ValueError('Install a release before upgrading')
+                raise ValueError('还没有安装大肥鱼，请运行 Install-Dafeiyu.cmd')
             self.releases.mkdir(exist_ok=True)
             plain(self.releases, directory=True)
-            with tempfile.TemporaryDirectory(prefix='.stage-', dir=self.releases) as temporary:
-                stage = Path(temporary) / 'release'
+            with scratch(self.releases, '.stage-') as temporary:
+                stage = temporary / 'release'
                 stage.mkdir()
                 reference = package.extract(archive, checksum, stage)
                 package.verify(stage, reference)
                 same_release = old == reference
                 if old is not None and not upgrade and not same_release:
-                    raise ValueError('Use upgrade to install a different release')
+                    raise ValueError(f"已经安装了版本 {old['version']}。要更新到 {reference['version']}，"
+                                     '请运行 Upgrade-Dafeiyu.cmd')
                 if old is not None and upgrade and not same_release and (
                     package.version_parts(reference['version']) <= package.version_parts(old['version'])
                 ):
-                    raise ValueError('Upgrade requires a newer version; use rollback for an earlier version')
+                    raise ValueError(f"已安装的版本 {old['version']} 不比 {reference['version']} 旧。"
+                                     f'要回到之前的版本，请运行 {MANAGER} rollback')
                 destination = self.releases / reference['version']
                 self._trial(stage)
-                try:
-                    package.verify(destination, reference)
-                except FileNotFoundError:
-                    if not destination.exists():
-                        stage.rename(destination)
-                    else:
-                        self._repair(stage, destination)
-                except (ValueError, OSError):
+                if not destination.exists():
+                    patiently(stage.rename, destination, seconds=PATIENCE)
+                elif not self._whole(destination, stage, reference):
                     self._repair(stage, destination)
-                self._bootstrap(destination, reference)
+                used = self._bootstrap(destination, reference)
                 if not same_release:
                     self._activate(reference, old)
+            self._tidy(used)
             return reference['version']
+
+    @staticmethod
+    def _whole(folder, stage, reference):
+        try:
+            package.verify(folder, reference)
+        except (OSError, ValueError):
+            return False
+        return all((folder / name).exists() or not (stage / name).exists() for name in package.OPTIONAL)
 
     @staticmethod
     def _repair(stage, destination):
         plain(destination, directory=True)
         quarantine = stage.with_name('damaged')
-        destination.rename(quarantine)
+        patiently(destination.rename, quarantine, seconds=PATIENCE)
         try:
-            stage.rename(destination)
+            patiently(stage.rename, destination, seconds=PATIENCE)
         except OSError:
-            quarantine.rename(destination)
+            patiently(quarantine.rename, destination, seconds=PATIENCE)
             raise
 
     @staticmethod
@@ -288,19 +364,32 @@ class Installation:
         return (active is not None and previous is not None and
                 package.version_parts(previous['version']) < package.version_parts(active['version']))
 
-    def rollback(self, *, failed=None):
+    def _on_trial(self, state):
+        """Whether the selected version may still give way by itself: it never ran for long and an older one exists."""
+        try:
+            confirmed = self.confirmed.read_bytes()
+        except OSError:
+            confirmed = b''
+        return self._older(state) and confirmed != state['active']['manifest'].encode('ascii')
+
+    def _go_back(self, state):
+        """Select the version before. The one just left stays, so that the next rollback leads forward again."""
+        previous = state['previous']
+        self._activate(previous, state['active'])
+        try:
+            return self._bootstrap(self.releases / previous['version'], previous)
+        except (OSError, ValueError) as error:  # The present manager can start it too.
+            print(f"版本 {previous['version']} 已启用，但管理程序没有一起更换：{error}", file=sys.stderr)
+
+    def rollback(self):
         with locked(self.operation), locked(self.runtime):
             state = self._state()
-            previous = state['previous']
-            if failed is not None and (failed != state['active'] or not self._older(state)):
-                return None
-            if previous is None:
-                raise ValueError('No earlier release to restore')
-            folder = self._release(previous)
-            self._trial(folder)
-            self._bootstrap(folder, previous)
-            self._activate(previous, state['active'] if failed is None else None)
-            return previous['version']
+            if state['previous'] is None:
+                raise ValueError('没有可以恢复的旧版本')
+            self._trial(self._release(state['previous']))
+            if used := self._go_back(state):
+                self._tidy(used)
+            return state['previous']['version']
 
     def _stop_requested(self, run_id):
         try:
@@ -310,30 +399,53 @@ class Installation:
             return False
 
     @contextmanager
-    def running(self, *, probe=False):
+    def _session(self, *, probe=False):
+        """Hold the installation for one run. The stop command finds it by its id, also between two workers."""
         # Keep startup selection and lock acquisition atomic relative to an upgrade.
-        with locked(self.runtime), ExitStack() as service:
+        with locked(self.runtime):
             run_id = uuid.uuid4().hex.encode('ascii')
             if not probe:
                 atomic_write(self.running_id, run_id)
-                service.callback(self.running_id.unlink, missing_ok=True)
-            options = dict(probe=probe, stop_requested=lambda: self._stop_requested(run_id))
-            state = self._state()
+            try:
+                yield lambda: self._stop_requested(run_id)
+            finally:
+                if not probe:
+                    with suppress(OSError):
+                        self.running_id.unlink()
+
+    @contextmanager
+    def _serve(self, stopping, *, probe=False):
+        """Open the selected version. One that is still on trial gives way to the version before it."""
+        state = self._state()
+        if state['active'] is None:
+            raise ValueError('还没有安装大肥鱼')
+        with ExitStack() as service:
+            def enter(reference):
+                try:
+                    folder = self._release(reference)
+                except (OSError, ValueError) as error:
+                    raise supervisor.FailedStart('当前安装不完整，请重新运行安装包') from error
+                return service.enter_context(supervisor.workbench(folder, self, probe=probe, stop_requested=stopping))
+
             try:
                 try:
-                    folder = self._release(state['active'])
-                except (OSError, ValueError) as error:
-                    raise supervisor.FailedStart('当前安装不完整，请尝试修复') from error
-                ready = service.enter_context(supervisor.workbench(folder, self, **options))
+                    ready = enter(state['active'])
+                except supervisor.FailedStart:
+                    # Another program may have held one of the files for a moment.
+                    if not rest(2, stopping):
+                        raise
+                    ready = enter(state['active'])
             except supervisor.FailedStart:
-                previous = state['previous']
-                if not self._older(state):
+                if stopping() or not self._on_trial(state):
                     raise
-                folder = self._release(previous)
                 print('当前版本无法启动，正在恢复上一版本', file=sys.stderr, flush=True)
-                ready = service.enter_context(supervisor.workbench(folder, self, **options))
-                self._bootstrap(folder, previous)
-                self._activate(previous, None)
+                ready = enter(state['previous'])
+                self._go_back(state)
+            yield ready
+
+    @contextmanager
+    def running(self, *, probe=False):
+        with self._session(probe=probe) as stopping, self._serve(stopping, probe=probe) as ready:
             yield ready
 
     def stop(self):
@@ -352,68 +464,70 @@ class Installation:
                 time.sleep(.2)
         raise OSError('大肥鱼仍在收尾，请稍后重试')
 
+    def _follow(self, process, stopping):
+        """Wait for the worker to end, or for a reason to end it. Report its exit code in the first case."""
+        until = time.monotonic() + PROBATION
+        while not stopping() and not process.restarting():
+            if until and time.monotonic() >= until:
+                with suppress(OSError):
+                    atomic_write(self.confirmed, self._state()['active']['manifest'].encode('ascii'))
+                until = None
+            try:
+                return process.wait(1)
+            except subprocess.TimeoutExpired:
+                pass
+        return None
+
     def start(self, *, browser):
-        with self.running() as (process, url):
-            version = self._state()['active']
-            probation = time.monotonic() + 30
-            print(url, flush=True)
-            if browser:
-                webbrowser.open(url)
-            code = process.wait()
-        if code:
-            print(f'大肥鱼意外退出（代码 {code}），请查看启动日志', file=sys.stderr)
-            if time.monotonic() < probation:
-                restored = self.rollback(failed=version)
-                if restored is not None:
-                    print(f'试运行期间意外退出，已恢复版本 {restored}', file=sys.stderr, flush=True)
-                    return self.start(browser=browser)
-        return code
+        """Keep her running until somebody stops her, like the supervisor on macOS."""
+        with desktop.awake(), desktop.closing() as closed, self._session() as stop_requested:
+            def stopping():
+                return closed.is_set() or stop_requested()
+
+            served = crashed = False
+            tries = 0
+            while True:
+                began = time.monotonic()
+                try:
+                    with self._serve(stopping) as (process, url):
+                        began = time.monotonic()
+                        if not served:
+                            print(f'大肥鱼已启动：{url}\n请保持此窗口打开。关闭窗口会停止大肥鱼。', flush=True)
+                            if browser:
+                                webbrowser.open(url)
+                        served = True
+                        reason = f'代码 {self._follow(process, stopping)}'
+                    if process.restarting() and not stopping():
+                        continue
+                    failed = time.monotonic() - began < PROBATION
+                except (OSError, ValueError) as error:
+                    if not served and not stopping():
+                        raise
+                    reason, failed = error, False  # For example another program on the port
+                if stopping():
+                    return 0
+                print(f'大肥鱼意外退出（{reason}），正在重新启动。详情见启动日志', file=sys.stderr, flush=True)
+                state = self._state()
+                if failed and self._on_trial(state):
+                    if crashed:
+                        print(f"新版本反复退出，正在恢复版本 {state['previous']['version']}", file=sys.stderr, flush=True)
+                        self._go_back(state)
+                    crashed = not crashed
+                tries = 1 if time.monotonic() - began > 600 else tries + 1
+                if not rest(min(60, 2 ** tries), stopping):
+                    return 0
 
     def setup(self, *, from_stdin=False):
         if from_stdin:
             doc, credentials = json.loads(sys.stdin.read(65537))
+            self.configure(doc, credentials)
         else:
-            print('大肥鱼首次设置。请先启动 OneBot 11，并停止旧端的发送功能。')
-            owner = input('你的 QQ 号：').strip()
-            bot = input('机器人 QQ 号：').strip()
-            rooms = input('要授权的群号（多个群用逗号分开）：').replace('，', ',')
-            address = input('OneBot WebSocket 地址（ws://127.0.0.1:端口）：').strip()
-            lane = input('模型服务 [1 OpenAI / 2 Anthropic / 3 本机 / 4 其他 HTTPS 服务 / 5 ChatGPT 订阅]：').strip()
-            provider = {'consent': True}
-            if lane in ('1', '2'):
-                provider['lane'] = {'1': 'terra', '2': 'claude'}[lane]
-                provider['model'] = supervisor.liveconfig.MODELS[provider['lane']]
-            elif lane == '3':
-                provider.update(lane='local', base=input('本机模型地址（http://127.0.0.1:端口/v1）：').strip(),
-                                model=input('本机模型名称：').strip())
-            elif lane == '4':
-                from luo.api_profiles import base_url
-
-                formats = {'1': 'chat', '2': 'responses', '3': 'messages'}
-                style = input('接口格式 [1 Chat Completions / 2 Responses / 3 Messages]：').strip()
-                if style not in formats:
-                    raise ValueError('请选择接口格式 1、2 或 3')
-                provider.update(lane='custom', style=formats[style],
-                                base=base_url(input('模型服务 HTTPS 地址：').strip()),
-                                model=input('模型名称：').strip())
-            elif lane == '5':
-                provider.update(lane='subscription', model=supervisor.liveconfig.MODELS['terra'])
-            else:
-                raise ValueError('请选择模型服务 1、2、3、4 或 5')
-            doc = dict(enabled=True, send=True, old_sender_stopped=True, owner=owner, bot=bot,
-                       rooms=[room.strip() for room in rooms.split(',')], url=address, provider=provider)
-            credentials = {}
-            model = '' if lane == '5' else getpass('模型密钥（本机服务无需密钥时可留空）：')
-            qq = getpass('OneBot 访问令牌（未设置时可留空）：')
-            if model:
-                provider['key'] = {'file': 'model.secret'}
-                credentials['model'] = model
-            if qq:
-                doc['access'] = {'file': 'snowluma.secret'}
-                credentials['qq'] = qq
-            if input('已停用旧端发送，并授权使用上述模型？[y/N]：').strip().lower() != 'y':
-                return False
-        self.configure(doc, credentials)
+            # A refusal must come before the questions, not after the last one.
+            with locked(self.operation), locked(self.runtime):
+                answers = questions()
+                if answers is None:
+                    return False
+                self._configure(*answers)
         print('设置已保存。', flush=True)
         return True
 
@@ -429,23 +543,199 @@ class Installation:
     def uninstall(self, *, launcher_cleanup=False):
         with locked(self.operation), locked(self.runtime):
             self._state()
-            self.state_path.unlink(missing_ok=True)
+            for file in (self.state_path, self.confirmed):
+                patiently(lambda: file.unlink(missing_ok=True), seconds=PATIENCE)
             # A profile's data and vault deliberately stay available for a reinstall.
             bootstrap = self.root / 'bootstrap'
             bundled = launcher_cleanup or Path(sys.executable).resolve().is_relative_to(bootstrap.resolve())
-            for name in SHORTCUTS if bundled else (MANAGER, *SHORTCUTS):
-                (self.root / name).unlink(missing_ok=True)
             for folder in (self.releases,) if bundled else (self.releases, bootstrap):
                 try:
                     plain(folder, directory=True)
                 except FileNotFoundError:
                     continue
-                shutil.rmtree(folder)
+                patiently(shutil.rmtree, folder, seconds=PATIENCE)
+            for folder in self.root.glob('.probe-*'):
+                shutil.rmtree(folder, ignore_errors=True)
+            # Last, so that the link can be used again if something above is still held.
+            for name in SHORTCUTS if bundled else (MANAGER, *SHORTCUTS):
+                (self.root / name).unlink(missing_ok=True)
+            if (menu := self._start_menu()) is not None:
+                with suppress(OSError):
+                    link = menu / SHORTCUTS[0]
+                    # Without regard to case: Windows may spell the same path in several ways.
+                    if str(self.given / MANAGER).encode('utf-16-le').lower() in link.read_bytes().lower():
+                        link.unlink()
+
+
+def hidden(prompt):
+    """Read a key without showing it. The classic console hands Ctrl+V over as a character here."""
+    value = getpass(prompt)
+    if '\x16' in value:
+        value = value.replace('\x16', desktop.clipboard())
+    value = value.strip()
+    print(f'已收到 {len(value)} 个字符。')
+    return value
+
+
+def questions():
+    """Ask for the first configuration. Each answer is checked at once, with the rules that apply at start."""
+    # Fillers that pass those rules stand in for the answers still to come.
+    doc = dict(enabled=True, send=True, old_sender_stopped=True, owner='1', bot='2', rooms=['3'],
+               url='ws://127.0.0.1:1', provider=dict(lane='local', consent=True, model='model',
+                                                     base='http://127.0.0.1:2/v1'))
+
+    def ask(prompt, form, change):
+        nonlocal doc
+        while True:
+            try:
+                candidate = dict(doc, **change(input(prompt).strip()))
+                supervisor.binding_routes(candidate)
+                doc = candidate
+                return
+            except (KeyError, ValueError) as error:
+                # The checks of this program explain themselves in Chinese.
+                print(form if str(error).isascii() or isinstance(error, KeyError) else error)
+
+    def numeric(address):
+        return re.sub(r'(?i)^(ws|http)://localhost(?=[:/])', r'\1://127.0.0.1', address)
+
+    def provider(**fields):
+        return dict(provider=dict(doc['provider'], **fields))
+
+    def secret(prompt, optional):
+        while True:
+            value = hidden(prompt)
+            if not value and optional:
+                return value
+            try:
+                CredentialVault.validate(value)
+                return value
+            except ValueError:
+                print('密钥只能包含英文字母、数字和符号，中间不能有空格。请单击鼠标右键粘贴，再按回车键。')
+
+    print('大肥鱼首次设置。请先启动 OneBot 11，并停止旧端的发送功能。')
+    ask('你的 QQ 号：', '请只输入 QQ 号的数字，如 123456789。', lambda text: dict(owner=text))
+    ask('机器人 QQ 号：', '请只输入数字，且不能与你的 QQ 号相同。', lambda text: dict(bot=text))
+    ask('要授权的群号（多个群用逗号分开）：', '请只输入群号的数字，多个群用逗号分开，如 12345678,23456789。',
+        lambda text: dict(rooms=[room.strip() for room in text.replace('，', ',').split(',')]))
+    ask('OneBot WebSocket 地址（ws://127.0.0.1:端口）：', '请输入本机地址，如 ws://127.0.0.1:3001。',
+        lambda text: dict(url=numeric(text)))
+    key = {'file': 'model.secret'}
+    lanes = {
+        '1': dict(lane='terra', model=supervisor.liveconfig.MODELS['terra'], consent=True, key=key),
+        '2': dict(lane='claude', model=supervisor.liveconfig.MODELS['claude'], consent=True, key=key),
+        '3': doc['provider'],
+        '4': dict(lane='custom', model='model', consent=True, key=key, style='chat', base='https://example.com/v1'),
+        '5': dict(lane='subscription', model=supervisor.liveconfig.MODELS['terra'], consent=True),
+    }
+    ask('模型服务 [1 OpenAI / 2 Anthropic / 3 本机 / 4 其他 HTTPS 服务 / 5 ChatGPT 订阅]：',
+        '请输入 1、2、3、4 或 5。', lambda text: dict(provider=lanes[text]))
+    lane = doc['provider']['lane']
+    if lane == 'local':
+        ask('本机模型地址（http://127.0.0.1:端口/v1）：', '请输入本机地址，如 http://127.0.0.1:1234/v1。',
+            lambda text: provider(base=numeric(text)))
+        ask('本机模型名称：', '请输入模型服务中显示的名称，只能包含英文字母、数字和 _ . : / -。',
+            lambda text: provider(model=text))
+    elif lane == 'custom':
+        from luo.api_profiles import base_url
+
+        formats = {'1': 'chat', '2': 'responses', '3': 'messages'}
+        ask('接口格式 [1 Chat Completions / 2 Responses / 3 Messages]：', '请输入 1、2 或 3。',
+            lambda text: provider(style=formats[text]))
+        ask('模型服务 HTTPS 地址：', '请输入完整地址，如 https://api.example.com/v1。',
+            lambda text: provider(base=base_url(text)))
+        ask('模型名称：', '请输入模型服务提供的模型名称。', lambda text: provider(model=text))
+    credentials = {}
+    if lane != 'subscription' and (value := secret('模型密钥（本机服务无需密钥时可留空）：', lane == 'local')):
+        credentials['model'] = value
+        doc.update(provider(key=key))
+    if value := secret('OneBot 访问令牌（未设置时可留空）：', True):
+        credentials['qq'] = value
+        doc['access'] = {'file': 'snowluma.secret'}
+    if input('已停用旧端发送，并授权使用上述模型？[y/N]：').strip().lower() != 'y':
+        return None
+    return doc, credentials
+
+
+def workbench_open():
+    """Whether the copy that holds the lock already answers in the browser."""
+    try:
+        status, body = supervisor._fetch(supervisor.PORT, '/health')
+        health = json.loads(body) if status == 200 else {}
+        return health.get('app') == 'ALuo' and health.get('fenced') is True
+    except (OSError, HTTPException, ValueError):
+        return False
+
+
+def launch(installation, *, browser):
+    try:
+        if browser and desktop.interactive() and not installation.binding()['enabled']:
+            if not installation.setup():
+                return 0
+        return installation.start(browser=browser)
+    except Busy:
+        if not browser or not workbench_open():
+            raise
+        webbrowser.open(supervisor.ADDRESS)
+        return 0
+
+
+def run(args):
+    root = args.root or Path(os.environ['LOCALAPPDATA']) / 'Dafeiyu'
+    installation = Installation(root, create=args.command == 'install')
+    if args.command in ('install', 'upgrade'):
+        version = installation.install(args.package, args.sha256, upgrade=args.command == 'upgrade')
+        print(f'已安装版本 {version}。请在开始菜单中打开 Dafeiyu，或双击 {installation.given / SHORTCUTS[0]}')
+    elif args.command == 'rollback':
+        print(f'已恢复版本 {installation.rollback()}')
+    elif args.command == 'status':
+        state = installation._state()
+        print(json.dumps({key: value['version'] if value else None for key, value in state.items()}))
+    elif args.command == 'smoke':
+        with installation.running(probe=True) as (_, url):
+            print(url)
+    elif args.command in ('start', 'restart'):
+        if args.command == 'restart':
+            installation.stop()
+        return launch(installation, browser=not args.no_browser)
+    elif args.command == 'stop':
+        installation.stop()
+    elif args.command == 'setup':
+        installation.setup(from_stdin=args.stdin)
+    elif args.command == 'uninstall':
+        if desktop.interactive() and input(
+                '将删除大肥鱼的所有版本。聊天数据、设置和凭据会保留。确认卸载？[y/N]：').strip().lower() != 'y':
+            print('已取消')
+            return 1
+        installation.uninstall(launcher_cleanup=args.launcher_cleanup)
+        print(f'已卸载。聊天数据、设置和凭据保留在 {installation.given}')
+    else:
+        with locked(installation.operation), locked(installation.runtime):
+            try:
+                vault = installation.vault(create=args.command == 'credential-set')
+            except FileNotFoundError:
+                vault = None
+            if args.command == 'credential-set':
+                if not args.stdin and not desktop.interactive():
+                    raise ValueError('Use --stdin for non-interactive credential input')
+                value = (sys.stdin.readline(MAX_SECRET + 2).rstrip('\r\n') if args.stdin
+                         else hidden('访问令牌或密钥：'))
+                vault.set(args.name, value)
+            elif args.command == 'credential-status':
+                print('configured' if vault is not None and vault.contains(args.name) else 'missing')
+            elif vault is not None:
+                vault.delete(args.name)
+    return 0
+
+
+NAMED = {'install': '安装', 'upgrade': '升级', 'rollback': '回退', 'uninstall': '卸载', 'setup': '设置',
+         'start': '启动', 'restart': '启动', 'stop': '停止'}
 
 
 def command_line(argv=None):
     parser = argparse.ArgumentParser(description='大肥鱼 Windows 安装和后台管理')
     parser.add_argument('--root', type=Path)
+    parser.add_argument('--no-pause', action='store_true', help='结束时不等待按键')
     commands = parser.add_subparsers(dest='command', required=True)
     for action in ('install', 'upgrade'):
         sub = commands.add_parser(action)
@@ -465,53 +755,20 @@ def command_line(argv=None):
     args = parser.parse_args(argv)
     if sys.platform != 'win32':
         parser.error('Use this entry point on Windows')
-    root = args.root or Path(os.environ['LOCALAPPDATA']) / 'Dafeiyu'
     try:
-        installation = Installation(root, create=args.command == 'install')
-        if args.command in ('install', 'upgrade'):
-            print(installation.install(args.package, args.sha256, upgrade=args.command == 'upgrade'))
-        elif args.command == 'rollback':
-            print(installation.rollback())
-        elif args.command == 'status':
-            state = installation._state()
-            print(json.dumps({key: value['version'] if value else None for key, value in state.items()}))
-        elif args.command == 'smoke':
-            with installation.running(probe=True) as (_, url):
-                print(url)
-        elif args.command in ('start', 'restart'):
-            if args.command == 'restart':
-                installation.stop()
-            if not args.no_browser and sys.stdin.isatty() and not installation.binding()['enabled']:
-                if not installation.setup():
-                    return 0
-            return installation.start(browser=not args.no_browser)
-        elif args.command == 'stop':
-            installation.stop()
-        elif args.command == 'setup':
-            installation.setup(from_stdin=args.stdin)
-        elif args.command == 'uninstall':
-            installation.uninstall(launcher_cleanup=args.launcher_cleanup)
-        else:
-            with locked(installation.operation), locked(installation.runtime):
-                try:
-                    vault = installation.vault(create=args.command == 'credential-set')
-                except FileNotFoundError:
-                    vault = None
-                if args.command == 'credential-set':
-                    if not args.stdin and not sys.stdin.isatty():
-                        raise ValueError('Use --stdin for non-interactive credential input')
-                    value = (sys.stdin.readline(MAX_SECRET + 2).rstrip('\r\n') if args.stdin
-                             else getpass('Access token: '))
-                    vault.set(args.name, value)
-                elif args.command == 'credential-status':
-                    print('configured' if vault is not None and vault.contains(args.name) else 'missing')
-                elif vault is not None:
-                    vault.delete(args.name)
+        code = run(args)
     except (OSError, ValueError, EOFError, subprocess.TimeoutExpired, zipfile.BadZipFile) as error:
-        parser.exit(1, f'{error}\n')
+        action = NAMED.get(args.command)
+        print(f'{action}没有完成：{error}' if action else error, file=sys.stderr, flush=True)
+        code = 1
     except KeyboardInterrupt:
-        return 0
-    return 0
+        return int(args.command == 'uninstall')  # After 0 the script removes the manager.
+    # A double click opens a window that closes together with this program. The uninstall link waits by itself.
+    if (code or args.command in ('install', 'upgrade')) and args.command != 'uninstall' and not args.no_pause:
+        if desktop.interactive():
+            with suppress(EOFError, KeyboardInterrupt):
+                input('按回车键关闭窗口。')
+    return code
 
 
 if __name__ == '__main__':

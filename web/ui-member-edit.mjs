@@ -1,11 +1,18 @@
 // Changing what she thinks of a person: everywhere, or in one group. Drawn by ui-member.mjs.
 import {html, attr} from './ui-dom.mjs';
+import {spaced, unseen} from './ui-kit.mjs';
 import {openMember} from './ui-member.mjs';
 
 const LISTS = {into: ['爱好', 3, 10], jokes: ['群内梗', 2, 16]};
 const LINES = {with_her: ['和她的关系', 24], now: ['近况', 20], note: ['备注', 80]};
-const words = value => value.split(/[,，、\n]/).map(x => x.trim()).filter(Boolean);
-const oneLine = value => value.trim().replace(/\s*\n\s*/g, ' ');
+const words = value => value.split(/[,，、\n]/).map(spaced).filter(Boolean);
+const oneLine = value => spaced(value.trim().replace(/\s*\n\s*/g, ' '));
+/** Say it here: the service would blame the length. Names are cleaned by the service. */
+const refused = (app, key, {name, call, ...card}) => {
+  const error = unseen(Object.values(card).flat().join(''));
+  if (error) { app.notes.set(key, {error}); app.draw(); }
+  return error;
+};
 
 /** A change for the person everywhere. The answer is the whole person again. */
 const change = (app, key, body, done) => {
@@ -49,12 +56,14 @@ export const memberActions = {
   'person-edit': app => { app.notes.delete('person'); app.open(() => personEditor(app)); },
   'person-save': async (app, form) => {
     const s = app.ui.member.data.shared, old = {name: s.name, call: s.call, note: s.note.value}, card = {};
-    for (const k of Object.keys(old)) if (form.elements[k]) { const next = oneLine(form.elements[k].value); if (next !== (old[k] || '')) card[k] = next; }
-    const into = form.elements.into ? words(form.elements.into.value) : s.into.draft;
+    for (const k of Object.keys(old)) if (form.elements[k] && form.elements[k].value !== (old[k] || '')) { const next = oneLine(form.elements[k].value); if (next !== (old[k] || '')) card[k] = next; }
+    const into = form.elements.into && form.elements.into.value !== (s.into.draft || []).join('，') ? words(form.elements.into.value) : s.into.draft;
     // Saving also settles hobbies that were held back, even when the list itself is right. An empty list
     // is only sent when the owner emptied it: it would clear this person's hobbies in every group.
     if (s.into.held && into.length || JSON.stringify(into) !== JSON.stringify(s.into.draft)) card.into = into;
-    if (!Object.keys(card).length || await change(app, 'person', {op: 'edit', card}, '已保存')) app.close();
+    const {sheet} = app;
+    if (refused(app, 'person', card)) return;
+    if (!Object.keys(card).length || await change(app, 'person', {op: 'edit', card}, '已保存')) app.close(sheet);
   },
   'person-drop': async (app, el) => {
     const {arg: field, value} = el.dataset;
@@ -68,9 +77,11 @@ export const memberActions = {
   'card-edit': (app, el) => { const {arg: room} = el.dataset; app.notes.delete('card-' + room); app.open(() => cardEditor(app, room)); },
   'card-save': async (app, form) => {
     const {arg: room} = form.dataset, old = app.ui.member.data.groups.find(g => g.room === room)?.card || {}, card = {};
-    for (const k of Object.keys(LISTS)) { const next = words(form.elements[k].value); if (JSON.stringify(next) !== JSON.stringify(old[k] || [])) card[k] = next; }
-    for (const k of Object.keys(LINES)) { const next = oneLine(form.elements[k].value); if (next !== (old[k] || '')) card[k] = next; }
-    if (!Object.keys(card).length || await changeIn(app, 'card-' + room, 'card', room, {op: 'edit', card}, '已保存')) app.close();
+    for (const k of Object.keys(LISTS)) { if (form.elements[k].value === (old[k] || []).join('，')) continue; const next = words(form.elements[k].value); if (JSON.stringify(next) !== JSON.stringify(old[k] || [])) card[k] = next; }
+    for (const k of Object.keys(LINES)) { if (form.elements[k].value === (old[k] || '')) continue; const next = oneLine(form.elements[k].value); if (next !== (old[k] || '')) card[k] = next; }
+    const {sheet} = app;
+    if (refused(app, 'card-' + room, card)) return;
+    if (!Object.keys(card).length || await changeIn(app, 'card-' + room, 'card', room, {op: 'edit', card}, '已保存')) app.close(sheet);
   },
   'card-drop': async (app, el) => {
     const {arg: field, value, room} = el.dataset, wide = field === 'into' || field === 'note';

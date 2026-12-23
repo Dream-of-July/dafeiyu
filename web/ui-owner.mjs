@@ -11,7 +11,7 @@ const focus = what => queueMicrotask(() => document.querySelector('#sheet ' + wh
 export function block(app) {
   const S = app.S, o = S.owner;
   if (!o) return '';
-  const body = back(app) ? html`<div class="row">${picture(local(o.avatar), S.owner_name, 42)}<span class="main">${S.owner_name}<small>${o.tail ? `QQ 尾号 ${o.tail}，` : ''}仅凭 QQ 号识别，与昵称无关。${app.phone ? '请在 Mac 上更改。' : ''}</small></span></div>`
+  const body = back(app) ? html`<div class="row">${picture(local(o.avatar), S.owner_name, 42)}<span class="main">${S.owner_name}<small>${o.tail ? `QQ 尾号 ${o.tail}，` : ''}仅凭 QQ 号识别，与昵称无关。${app.phone ? '请在电脑上更改。' : ''}</small></span></div>`
     : html`<div class="row"><i class="spin"></i><span class="main">正在重新启动<small>约需 30 秒${app.ownerAway.same ? '，不一致的记录已修正' : '，完成后更改生效'}。</small></span></div>`;
   return html`<section class="group" data-key="owner"><header><h2>主人</h2>${back(app) ? said(app, 'owner') : ''}${back(app) && !app.phone ? button('更换', 'owner') : ''}</header><div class="block clear" data-lens>${body}</div></section>`;
 }

@@ -130,6 +130,10 @@ class OpenLab(unittest.TestCase):
         failed.update(code=p['code'],tests=failed['examples']+p['tests'])
         forge.note(failed,'failed','工具语法错误，未上线')
         self.assertTrue(self.f.detail(ident)['mend'])
+        with patch.object(forge.emoji_library,'_write',side_effect=OSError(28,'full')):
+            with self.assertRaises(forge.Refused):self.f.mend(ident)
+        self.assertFalse([j for j in self.f.data['jobs'] if j['status'] in forge.PENDING])
+        self.f._save()
         self.f.mend(ident)
         self.assertEqual(self.f._live(failed['key'])['tests'],failed['tests'])
         self.assertEqual(failed['status'],'failed')

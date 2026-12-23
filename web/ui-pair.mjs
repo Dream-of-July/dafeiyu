@@ -24,7 +24,7 @@ async function pair(body) {
     if (res.ok) { await keyboardGone(); return location.replace('/'); }
   } catch { out = null; }
   head.textContent = '无法连接';
-  line.textContent = out?.error || '找不到该 Mac。请确认手机与 Mac 连接到同一 Wi-Fi，且 Mac 未进入睡眠。';
+  line.textContent = out?.error || '找不到电脑。请确认手机与电脑连接到同一 Wi-Fi，且电脑未进入睡眠。';
   line.className = 'bad';
   form.hidden = false;
   go.disabled = false;

@@ -1,5 +1,7 @@
 """Self-update: temp roots only, no network, never the real ALuo directory."""
 import importlib.util
+import hashlib
+import threading
 import json
 import os
 from pathlib import Path
@@ -143,6 +145,109 @@ class Base(unittest.TestCase):
             return tests(staging) if tests else (True, 3, 0, 'OK')
         kw.setdefault('manager', FakeManager(self.root))
         return selfupdate.SelfUpdate(self.home, self.release, run_tests=run, **kw)
+
+
+class Order(Base):
+    """One patch at a time, and none that would undo what is already live."""
+    def based_on(self, text):
+        path = self.home / 'dev/patches/p1/meta.json'
+        meta = json.loads(path.read_text())
+        meta['files'][0]['base_sha256'] = hashlib.sha256(text.encode()).hexdigest()
+        path.write_text(json.dumps(meta))
+
+    def test_patch_made_against_an_older_file_is_refused(self):
+        live = (self.release / 'luo/pacing.py').read_text()
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 1\nMINE = 1\n'})
+        self.based_on(live)
+        self.assertIsNone(self.updater().evaluate('p1')['refused'])
+        (self.release / 'luo/pacing.py').write_text(live + 'SOMEBODY_ELSES = 1\n')
+        updater = self.updater()
+        self.assertEqual(updater.request('p1')['state'], 'refused')
+        self.assertFalse(self.runs)
+
+    def test_her_no_during_the_tests_is_final(self):
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 1\nMINE = 1\n'})
+        updater = None
+
+        def tests(_):
+            self.assertEqual(updater.approve('p1', False)['state'], 'rejected')
+            return True, 1, 0, 'OK'
+        updater = self.updater(tests)
+        self.assertEqual(updater.request('p1', ask=True)['state'], 'waiting_owner')
+        self.assertEqual(updater.approve('p1', True)['state'], 'rejected')
+        self.assertEqual(updater.status('p1')['state'], 'rejected')
+        self.assertFalse(self.runs[0].exists())
+
+    def test_a_failed_preparation_leaves_nothing_behind(self):
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n'})
+        updater, made = self.updater(), []
+        real = tempfile.mkdtemp
+
+        def mkdtemp(*args, **kw):
+            made.append(Path(real(*args, dir=self.temp, **kw)))
+            return str(made[-1])
+        with patch.object(selfupdate.tempfile, 'mkdtemp', mkdtemp), \
+                patch.object(selfupdate, 'copy_tree', side_effect=OSError(28, 'No space left on device')):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    updater.request('p1')
+        self.assertEqual((len(made), [path for path in made if path.exists()]), (3, []))
+
+    def test_an_install_that_was_not_written_down_still_restarts(self):
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n'})
+        updater = self.updater()
+        updater.request('p1')
+        real = updater._set
+        with patch.object(updater, '_set', side_effect=lambda pid, **fields: real(pid, **fields)
+                               if fields.get('state') != 'restarting' else (_ for _ in ()).throw(KeyboardInterrupt)):
+            with self.assertRaises(KeyboardInterrupt):
+                updater.deploy('p1')                              # the app died right after the install
+        self.assertEqual(updater.status('p1')['state'], 'ready')
+        marker = json.loads((self.root / 'pending_update.json').read_text())
+        updater = self.updater()
+        self.assertFalse(updater.tick())                          # installed over another release: not ours to say
+        updater.release_root = self.temp / marker['from_release']
+        self.assertTrue(updater.tick())
+        record = updater.status('p1')
+        self.assertEqual((record['state'], record['release'], record['asked']), ('restarting', marker['to_release'], True))
+        self.assertTrue((self.root / 'restart.request').exists())
+        self.assertFalse(updater.tick())
+        updater._set('p1', state='rejected')
+        updater.tick()
+        self.assertEqual(updater.status('p1')['state'], 'rejected')
+
+    def test_all_records(self):
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n'})
+        updater = self.updater()
+        self.assertEqual(updater.all_records(), {})
+        updater.request('p1', ask=True)
+        self.assertEqual(updater.all_records(), {'p1': updater.status('p1')})
+
+    def test_a_large_rewrite_is_counted_in_a_moment(self):
+        lines = ['x = %d\n' % (n % 7) for n in range(1500)]
+        (self.release / 'luo/pacing.py').write_text(''.join(lines))
+        self.patch('p1', {'luo/pacing.py': ''.join(lines[::-1]) + 'y = 1\n'})
+        started = time.process_time()
+        verdict = self.updater().evaluate('p1')
+        self.assertLess(time.process_time() - started, 1.5)
+        added, removed = verdict['files'][0]['added'], verdict['files'][0]['removed']
+        self.assertEqual(added - removed, 1)
+
+    def test_the_loop_leaves_a_patch_alone_while_it_is_tested(self):
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 1\nMINE = 1\n'})
+        updater = None
+
+        def tests(_):
+            found = []
+            loop = threading.Thread(target=lambda: found.append(updater.advance(lambda job: True)))
+            loop.start()
+            loop.join(5)
+            self.assertEqual(found, [None])
+            return True, 1, 0, 'OK'
+        updater = self.updater(tests)
+        updater.request('p1', ask=True)
+        self.assertEqual(updater.approve('p1', True)['state'], 'ready')
+        self.assertEqual(len(self.runs), 1)
 
 
 class Evaluate(Base):
@@ -645,6 +750,17 @@ class Watch(unittest.TestCase):
         self.child.code = 0
         self.assertEqual(self.run_watch(None), ('exit', ''))
 
+    def test_a_slow_start_without_marker_gets_the_same_two_minutes(self):
+        busy = dict(self.good, starting=True)
+        self.script = lambda t: busy if t < 60 else self.good
+        self.assertEqual(self.run_watch(None, lambda: self.t > 70), ('stop', ''))
+        self.assertEqual(self.notes, ['ready'])
+        self.t, self.notes = 0.0, []
+        self.script = lambda t: busy
+        self.assertEqual(self.run_watch(None), ('exit', ''))
+        self.assertTrue(120 < self.t < 122, self.t)
+        self.assertEqual(self.notes, [])
+
     def test_restart_request_only_outside_probation(self):
         self.script = lambda t: self.good
         self.assertEqual(self.run_watch(None, asked=lambda: self.t > 30), ('restart', ''))
@@ -726,6 +842,41 @@ class Supervisor(unittest.TestCase):
         self.assertFalse((self.root / 'restart.request').exists())
         return updater, record['release']
 
+    def test_restart_that_fails_once_is_tried_again(self):
+        # The second start of the same release ends at once, as when a file or a port is not free for a moment.
+        script = (STUB % 'good').replace("if MODE == 'exit':", '''import os
+runs = os.path.join(args.home, 'runs')
+count = int(open(runs).read()) + 1 if os.path.exists(runs) else 1
+open(runs, 'w').write(str(count))
+if count == 2:''')
+        (self.source / 'luo/studio.py').write_text(studio_script(script))
+        done = self.cli(self.source, 'install', '--no-open', '--port', str(self.port))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        supervisor = self.live()['nonce']
+        (self.root / 'restart.request').write_text(json.dumps(dict(at=time.time())))
+        runs = self.home / 'runs'
+        self.assertTrue(self.wait(lambda: runs.read_text() == '3' and self.live()['phase'] == 'ready' and self.mode()))
+        self.assertEqual(self.live()['nonce'], supervisor)
+
+    def test_restart_after_node_was_removed(self):
+        node = self.temp / 'node'
+        shutil.copyfile('/usr/bin/true', node)
+        node.chmod(0o700)
+        links = self.source / 'mac/links.py'
+        links.write_text(links.read_text() + f"""
+
+def find_node(configured=None):
+    return {str(node)!r} if os.path.exists({str(node)!r}) else None
+""")
+        done = self.cli(self.source, 'install', '--no-open', '--port', str(self.port))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        supervisor = self.live()['nonce']
+        node.unlink()
+        (self.root / 'restart.request').write_text(json.dumps(dict(at=time.time())))
+        self.assertTrue(self.wait(lambda: not (self.root / 'restart.request').exists()))
+        self.assertTrue(self.wait(lambda: self.live()['phase'] == 'ready' and self.mode()))
+        self.assertEqual(self.live()['nonce'], supervisor)
+
     def test_healthy_update_is_kept(self):
         supervisor = self.live()['nonce']
         updater, new = self.update('better')
@@ -773,6 +924,10 @@ class Supervisor(unittest.TestCase):
         self.assertEqual((entry['outcome'], entry['from_release']), ('rolled_back', self.first))
         self.assertIn('退出', entry['reason'])
         self.assertEqual(updater.status('p1')['state'], 'rolled_back')
+        # The next update clears away what this one left, and only that.
+        (self.source / 'luo/pacing.py').write_text('VALUE = 2\n')
+        another = self.manager.install_tree(self.source)
+        self.assertEqual({p.name for p in (self.root / 'releases').iterdir()}, {self.first, another})
 
     def test_release_that_never_gets_ready_is_rolled_back(self):
         updater, new = self.update('unwired')

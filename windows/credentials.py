@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 
 
 NAMES = ('qq', 'model')
@@ -27,6 +28,8 @@ def plain(path, *, directory):
 
 
 def atomic_write(path, data):
+    from platforms import native
+
     try:
         plain(path, directory=False)
     except FileNotFoundError:
@@ -38,9 +41,19 @@ def atomic_write(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(pending, path)
+        native.replace(pending, path)
     finally:
         pending.unlink(missing_ok=True)
+
+
+def reread(read, name):
+    """Read a stored secret, and try again for a moment: a virus scanner may be holding its file."""
+    for pause in (.2, .4, .8):
+        try:
+            return read(name)
+        except OSError:
+            time.sleep(pause)
+    return read(name)
 
 
 class _Blob(C.Structure):

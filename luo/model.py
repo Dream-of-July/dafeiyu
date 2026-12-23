@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -111,10 +112,26 @@ DEV_INPUT_BYTES = 262144
 DEV_RESPONSE_BYTES = 524288
 
 
+def _dial(address, timeout, source_address=None):
+    # One budget for all addresses of the host, not one each.
+    end, last = time.monotonic() + timeout, OSError()
+    for target in dict.fromkeys(row[4][:2] for row in socket.getaddrinfo(*address, type=socket.SOCK_STREAM)):
+        left = end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        try:
+            return socket.create_connection(target, left, source_address)
+        except OSError as error:
+            last = error
+    raise last
+
+
 def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, connection=None, auth=None, catalog=False):
     scheme, host, port, path = endpoint
     client = http.client.HTTPSConnection if scheme == 'https' else http.client.HTTPConnection
     conn = connection or client(host, port=port, timeout=timeout)
+    if connection is None:
+        conn._create_connection = _dial
     headers = {'Content-Type': 'application/json', 'Accept': 'application/json', 'Connection': 'close'}
     if auth is not None:
         headers.update(auth)
@@ -124,6 +141,9 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
         # No redirections, automatic proxies, retries, arbitrary tools or file references.
         start = time.monotonic()
         conn.request('GET' if catalog else 'POST', path, body=data, headers=headers)
+        sock = conn.sock  # getresponse() lets go of it on "Connection: close"
+        if sock:
+            sock.settimeout(max(.05, start + timeout - time.monotonic()))
         with conn.getresponse() as response:
             if response.status != 200:
                 # Only the Responses client needs to distinguish unsupported tools.
@@ -145,6 +165,8 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
             while True:
                 if time.monotonic() - start > timeout:
                     raise ModelError('timeout')
+                if sock and not response.isclosed():  # a finished body has closed the socket
+                    sock.settimeout(max(.05, start + timeout - time.monotonic()))
                 part = response.read1(16384)
                 if not part:
                     break
@@ -206,6 +228,10 @@ def _answer(result):
         return obj
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
         raise ModelError('invalid_output') from None
+
+
+# The provider turned the request away before generating anything.
+_REFUSED = frozenset('http_%d' % n for n in (400, 401, 402, 403, 404, 413, 422, 424, 429)) | {'unsupported_model'}
 
 
 class Model:
@@ -294,13 +320,14 @@ class Model:
         if update.rowcount != 1:
             raise ModelError('budget')
 
-    def _settle(self, day, reserve, failed, total, prompt, output):
-        charge = max(reserve, total) if failed or not total else total
+    def _settle(self, day, reserve, failed, total, prompt, output, *, code='', estimate=None):
+        # Known usage counts as reported. A refused request used nothing. Otherwise estimate.
+        charge = total or (0 if code in _REFUSED else reserve if estimate is None else min(estimate, reserve))
         self.db.execute("""UPDATE luo_model_usage SET failures=failures+?,
-            actual_tokens=actual_tokens+?, charged_tokens=charged_tokens+?,
+            reserved_tokens=max(0,reserved_tokens-?),actual_tokens=actual_tokens+?, charged_tokens=charged_tokens+?,
             metered_calls=metered_calls+?, prompt_tokens=prompt_tokens+?,
             completion_tokens=completion_tokens+? WHERE day=?""",
-            (failed, total, charge - reserve, int(total > 0), prompt, output, day))
+            (failed, reserve, total, charge - reserve, int(total > 0), prompt, output, day))
         return charge
 
     def _count_cached(self, day, result):
@@ -322,18 +349,21 @@ class Model:
         day = _day(now)
         endpoint, body, reserve = self._request(system, payload, images)
         self._reserve(day, reserve, len(images))
-        failed, total, prompt, output = 1, 0, 0, 0
+        failed, total, prompt, output, code = 1, 0, 0, 0, ''
+        pictures = 2048 * len(images)
         try:
             result = self._send(endpoint, body, self.timeout)
             total, prompt, output = _meter(result)
             self._count_cached(day, result)
-            if output > self.max_output:
-                raise ModelError('output_limit')
             answer = _answer(result)
             failed = 0
             return answer
+        except ModelError as error:
+            code = error.code
+            raise
         finally:
-            self._settle(day, reserve, failed, total, prompt, output)
+            self._settle(day, reserve, failed, total, prompt, output, code=code,
+                         estimate=(reserve - self.max_output - pictures) // 3 + pictures)
 
 
 def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX_TIMEOUT):

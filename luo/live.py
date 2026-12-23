@@ -21,8 +21,9 @@ from .model import ModelError
 from .engine import Config
 
 
-_MAX_PENDING = 64
-_ROOM_PENDING = 24
+_MAX_PENDING = 1000
+_ROOM_PENDING = 300
+_CONTROLS = 64
 _LIFETIME = limits.DEFAULTS['message_age_seconds']  # default; the live value comes from limits.json
 _IDLE_CHECK = 60
 _SHARE_GAP = 12 * 3600
@@ -93,6 +94,8 @@ class _Turn:
     share: dict | None = None
     mate_guard: object = None
     sequence: int = 0
+    loading: bool | None = None  # None until its pictures were asked for
+    parsed: dict | None = None
 
     @property
     def key(self):
@@ -101,8 +104,8 @@ class _Turn:
 
 class _TurnImages:
     """One deadline and one verified message refresh for all top-level images."""
-    def __init__(self, job, resolver, blocked):
-        self.job, self.resolver, self.blocked = job, resolver, blocked
+    def __init__(self, job, resolver, blocked, release=lambda: None):
+        self.job, self.resolver, self.blocked, self.release = job, resolver, blocked, release
         self.until = time.monotonic() + onebot.IMAGE_BUDGET
         self.refresh_until = self.until
         self.cache = {}
@@ -119,6 +122,7 @@ class _TurnImages:
                 qq_media.miss(group, 'budget_exhausted')
                 return b''
             self.cache[key] = b''
+            self.release()  # never hold the write lock during a download
             if isinstance(self.job.wire, onebot.OneBot):
                 self.cache[key] = self.resolver(group, key, until=self.until)
             else:
@@ -130,6 +134,7 @@ class _TurnImages:
         room, mid = job.key
         if time.monotonic() >= self.until or self.blocked(job):
             return b''
+        self.release()  # a picture without an ID comes here first
         if self.refs is None:
             self.refs = []
             body = job.event['message']
@@ -224,6 +229,9 @@ class _PreviewCall:
 
 def _init(db, bot):
     memory.init(db, bot)
+    # Older stores could restart their line numbers after a silent month.
+    last = db.execute('SELECT coalesce(max(seq),0) FROM lines').fetchone()[0]
+    db.execute('UPDATE room_cards SET cursor=? WHERE cursor>?', (last, last))
     learning.init(db)
     rhythm._schema(db)
     qq.gaps(db, '')
@@ -334,7 +342,7 @@ class Live:
         if room not in self.rooms or mode not in ('off', 'auto', 'rollback', 'frozen', 'cooldown'):
             return False
         with self._cv:
-            if self._stopped or not self._running or len(self._controls) >= _MAX_PENDING:
+            if self._stopped or not self._running or len(self._controls) >= _CONTROLS:
                 return False
             self._controls.append((room, mode))
             self._cv.notify()
@@ -514,6 +522,13 @@ class Live:
                     raise ValueError('unbound public item')
             return result
 
+    def _readable(self):
+        """The first room with a message to take. A loading picture holds back only its own room."""
+        return next((room for room, queue in self._queues.items() if not queue[0].loading), '')
+
+    def _loading(self):
+        return {room for room, queue in self._queues.items() if queue[0].loading}
+
     def _next(self, db=None):
         with self._cv:
             while not self._stopped:
@@ -522,15 +537,15 @@ class Live:
                         from .mate_live import MateLive
                         self.mate = MateLive(self, db)
                     self.mate.sync()
-                    if self._controls or self._queues and self._inbox_count < 12:
+                    if self._controls or self._readable() and self._inbox_count < 12:
                         break
                     self._inbox_count = 0
                     item, timeout = self.mate.pick()
                     if item:
-                        item.yield_inbox = bool(self._queues)
+                        item.yield_inbox = item.room in self._queues
                         self._active, self._phase = item.room, 'thinking'
                         return item.room, 'mate', item
-                    if self._queues:
+                    if self._readable():
                         break
                     if timeout is None:
                         return '', 'share', None
@@ -554,7 +569,8 @@ class Live:
                 self._active, self._phase = room, 'learning'
                 return room, mode, None
             # Round-robin between busy rooms without reordering any one chat.
-            room, queue = self._queues.popitem(last=False)
+            room = self._readable() or next(iter(self._queues))
+            queue = self._queues.pop(room)
             job = queue.popleft()
             if getattr(self, 'mate', None):
                 self._inbox_count += 1
@@ -564,21 +580,49 @@ class Live:
             return room, '', job
 
     def _worker(self):
+        failed = False
         try:
-            with closing(storage.connect(self.path)) as db:
-                db.execute('PRAGMA synchronous=FULL')
-                while (item := self._next(db)) is not None:
-                    self._process(db, *item)
-        except Exception:
-            # A broken database must fail closed, never fall through to QQ.
-            with self._cv:
-                self._phase = 'error'
+            while not self._stopped:
+                try:
+                    with closing(storage.connect(self.path)) as db:
+                        db.execute('PRAGMA synchronous=FULL')
+                        if failed:
+                            with db:
+                                _init(db, self.bot)
+                            failed = False
+                        pause = 0
+                        while True:
+                            try:
+                                item = self._next(db)
+                                if item is None:
+                                    return
+                                self._process(db, *item)
+                                pause = 0
+                            except sqlite3.OperationalError:
+                                # A full disk or a long lock. The connection and the waiting replies stay.
+                                db.rollback()
+                                if pause >= 30:
+                                    raise
+                                pause = pause*2 or 1
+                                with self._cv:
+                                    self._phase = 'error'
+                                    self._cv.wait_for(lambda: self._stopped, pause)
+                except Exception:
+                    # Fail closed: unfinished replies are dropped, then the database is tried again.
+                    failed = True
+                    with self._cv:
+                        self._phase = 'error'
+                        if self.mate and not self._stopped:
+                            self.mate.close()
+                            self.mate = None
+                        self._cv.wait_for(lambda: self._stopped, 5)
         finally:
             with self._cv:
                 self._running = False
                 self._cv.notify_all()
 
     def _process(self, db, room, mode, job):
+        parked = False
         try:
             if mode == 'share':
                 job = self._share_job(db)
@@ -597,20 +641,23 @@ class Live:
                 with db:
                     learning.control(db, room, mode, _now())
             else:
-                self._run(db, job)
+                parked = self._run(db, job)
         except Exception:
             db.rollback()
             with self._cv:
                 self._errors[room] = 'worker_error'
             row = job.row if mode == 'mate' else job
-            if row:
-                with db:
-                    self._interrupted(db, row)
+            try:
+                if row:
+                    with db:
+                        self._interrupted(db, row)
+            except sqlite3.OperationalError:
+                db.rollback()  # No space or a lock: startup reconciles the row, the worker goes on.
             if mode == 'mate':
                 self.mate.failed(job)
         finally:
             with self._cv:
-                if job and mode != 'mate':
+                if job and mode != 'mate' and not parked:
                     self._pending.pop(job.key, None)
                 self._active, self._phase = '', 'idle'
                 self._cv.notify_all()
@@ -636,12 +683,19 @@ class Live:
             self._record(db, job, 'unknown' if job.sending else 'failed', 'worker_error')
 
     def _run(self, db, job):
+        """True when the message went back to the head of its queue to wait for its pictures."""
         room, mid = job.key
+        mate = getattr(self, 'mate', None) if not job.history and not job.share else None
+        if mate and mate.fetch(job):
+            return True
         with db:
-            if job.received - self._sweep > 3600:
+            if abs(job.received - self._sweep) > 3600:
                 db.execute('DELETE FROM live_turns WHERE ts<?', (job.received - 30*86400,))
                 db.execute('DELETE FROM live_seen_previews WHERE ts<?', (job.received - _PREVIEW_WINDOW,))
                 self._sweep = job.received
+                for silent in self.rooms:
+                    if silent != room:
+                        memory.cleanup(db, silent, job.received)
             if memory.first(db, 'SELECT 1 FROM lines WHERE room=? AND mid=?', room, mid):
                 return
             if not db.execute("""INSERT OR IGNORE INTO live_turns(room,mid,ts,status)
@@ -650,8 +704,14 @@ class Live:
         with self._cv:
             self._errors.pop(room, None)
         blocked = '' if job.history else self._blocked(job)
-        if getattr(self, 'mate', None) and not job.history and not job.share:
-            self.mate.ingest(job, blocked)
+        retry = getattr(getattr(self.app, 'timeline', None), 'retry_recalls', None)
+        if retry:
+            try:
+                retry(db)
+            except sqlite3.OperationalError:
+                pass  # Still locked. The marker stays and the next message tries again.
+        if mate:
+            mate.ingest(job, blocked)
             return
         if blocked:
             self._record(db, job, 'skipped', blocked)
@@ -827,15 +887,15 @@ class Live:
         zone = getattr(self.app, 'settings', {}).get('timezone', localtime.DEFAULT)
         now = _now()
         today = localtime.day_start(localtime.day(now, zone), zone)
-        totals = self.reader.execute("""SELECT status,count(*),sum(mid LIKE 'share:%') FROM live_turns
+        totals = self.reader.execute("""SELECT status,count(*),sum(mid LIKE 'share:%'),sum(mid LIKE '%#%') FROM live_turns
             WHERE room=? AND ts>=? AND status<>'history' GROUP BY status""", (room, today)).fetchall()
-        counts = {status:n for status,n,_ in totals}
+        counts = {status:n for status,n,*_ in totals}
         start = self._failure_start(room, now)
         failures = dict(self.reader.execute("""SELECT status,count(*) FROM live_turns
             WHERE room=? AND (ts,rowid)>=(?,?) AND ts<=? AND status IN ('failed','unknown')
             GROUP BY status""", (room, *start, now)))
-        received = sum(n-public for _,n,public in totals)
-        shared = sum(public for status,_,public in totals if status == 'sent')
+        received = sum(n-public-extra for _,n,public,extra in totals)
+        shared = sum(public for status,_,public,_ in totals if status == 'sent')
         last = self.reader.execute("""SELECT max(ts) FROM live_turns
             WHERE room=? AND status<>'history' AND mid NOT LIKE 'share:%'""", (room,)).fetchone()[0]
         with self._cv:
@@ -885,5 +945,6 @@ class Live:
                     views=memory.rows(db, """SELECT topic,stance,revision,point,ts FROM notes
                           WHERE room=? AND stance<>'' ORDER BY seq DESC LIMIT 22""", room),
                     deliveries=memory.rows(db, """SELECT * FROM live_turns WHERE room=?
-                          ORDER BY ts DESC,rowid DESC LIMIT 80""", room))
+                          AND NOT (status IN ('failed','unknown') AND ts<=?)
+                          ORDER BY ts DESC,rowid DESC LIMIT 80""", room, getattr(self.app, 'failures_seen', {}).get(room, 0)))
         return member_details.annotate(db, room, data)

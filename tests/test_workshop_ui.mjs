@@ -453,12 +453,14 @@ await check('maintenance distinguishes observation, busy replies and idle restar
   const probation = upkeep(app);
   contains(probation, '新版本已安装，正在检查', '将自动恢复上一版本', 'data-do="restart"');
   omits(probation, '立即安装');
+  assert.match(probation, /<button[^>]*data-do="restart"[^>]*\sdisabled/);
   app.answer = false;
   await system.actions.restart(app);
   contains(prompts[0].text, '正在生成的回复将取消');
   assert.deepEqual(calls, []);
   app.S.restart = {waiting: null, probation: null, busy: false};
   contains(upkeep(app), '运行正常', 'data-do="restart"');
+  assert.doesNotMatch(upkeep(app), /<button[^>]*data-do="restart"[^>]*\sdisabled/);
   omits(upkeep(app), '正在观察', '立即安装');
 });
 
@@ -549,6 +551,110 @@ await check('saving daily amount, step count and round limit sends only the chos
     ['ws-dev-config', {dev_max_steps: 60, open: []}],
     ['ws-limits', {patch: {model_calls_per_turn: 12}, open: []}],
   ]);
+});
+
+/** The page about her, with a service that answers when it is told to. */
+function character(tastes = []) {
+  const calls = [], app = createApp({now: () => now * 1000, api: (route, body) => new Promise((yes, no) => calls.push({route, body: structuredClone(body), yes, no}))});
+  Object.assign(app, {S: structuredClone(sample), ws: {available: true, overlay: '旧要求', overlay_default: '旧要求'}, room: 'sample-room'});
+  Object.assign(app.S.settings, {persona: '旧性格', tastes: structuredClone(tastes)});
+  app.open = view => { app.sheet = {view}; };
+  app.close = only => { if (!only || only === app.sheet) app.sheet = null; };
+  return {app, calls, sheet: () => app.sheet ? String(app.sheet.view()) : '', act: (name, arg) => persona.actions[name](app, arg)};
+}
+const taste = (topic, stance) => ({elements: {topic: {value: topic}, stance: {value: stance}}});
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const saves = html => buttons(html).filter(tag => tag.includes('class="btn go"'));
+
+await check('a text about her is saved once, says so meanwhile, and stays open when it is refused', async () => {
+  for (const [id, route, sent] of [['overlay', 'ws-overlay', {text: '新的要求'}], ['persona', 'settings', {room: 'sample-room', patch: {persona: '新的要求'}}]]) {
+    const {app, calls, sheet, act} = character();
+    act('edit', el(id));
+    app.ui.draft.text = '新的要求';
+    assert(!saves(sheet())[0].includes('disabled'), id);
+    const first = act('text-save');
+    await settle();
+    assert(saves(sheet())[0].includes('disabled'), id + ' can be pressed again');
+    contains(sheet(), '正在保存');
+    act('text-save');
+    await settle();
+    assert.deepEqual(calls.map(c => [c.route, c.body]), [[route, sent]], id);
+    assert(app.sheet, id + ' closed before the answer came');
+    calls[0].no(Error('暂时不可用'));
+    await first;
+    contains(sheet(), '暂时不可用', '新的要求');
+    omits(sheet(), '正在保存');
+    const second = act('text-save');
+    await settle();
+    calls[1].yes({overlay: '新的要求'});
+    await second;
+    assert.equal(app.sheet, null);
+  }
+});
+
+await check('a like or dislike is added or removed once however often the button is pressed', async () => {
+  const list = [{topic: '甲', stance: '一'}, {topic: '乙', stance: '二'}, {topic: '丙', stance: '三'}];
+  for (const [open, name, form, expected] of [['-1', 'taste-save', taste('丁', '四'), [...list, {topic: '丁', stance: '四'}]], ['1', 'taste-drop', undefined, [list[0], list[2]]]]) {
+    const {app, calls, sheet, act} = character(list);
+    act('taste', el(open));
+    const first = act(name, form);
+    await settle();
+    assert(saves(sheet())[0].includes('disabled') && (open === '-1' || buttons(sheet()).find(tag => tag.includes('taste-drop')).includes('disabled')), name);
+    act(name, form);
+    await settle();
+    omits(sheet(), 'role="alert"');
+    calls[0].yes({});
+    await first;
+    await settle();
+    assert.deepEqual(calls.map(c => c.body.patch), [{tastes: expected}], name);
+    assert.deepEqual(app.S.settings.tastes, expected);
+  }
+});
+
+await check('a like is saved with plain spaces, and an emoji that cannot be stored is named', async () => {
+  const {calls, sheet, act} = character();
+  act('taste', el('-1'));
+  await act('taste-save', taste('全家福', '喜欢\u{1F468}\u200d\u{1F469}\u200d\u{1F467}'));
+  assert.deepEqual(calls, []);
+  contains(sheet(), '特殊字符或表情');
+  act('taste-save', taste('动画\u3000电影 ', '喜欢\u00a0画面'));
+  await settle();
+  assert.deepEqual(calls[0].body.patch, {tastes: [{topic: '动画 电影', stance: '喜欢 画面'}]});
+});
+
+await check('a list changed on another device never loses the wrong entry', async () => {
+  const [a, b, c] = ['甲', '乙', '丙'].map(topic => ({topic, stance: '喜欢'}));
+  const gone = async (now, name, form) => {
+    const {app, calls, sheet, act} = character([a, b, c]);
+    act('taste', el('1'));
+    app.S.settings.tastes = now; // what the next poll brings
+    act(name, form);
+    await settle();
+    return {sent: calls[0]?.body.patch.tastes, sheet: sheet()};
+  };
+  assert.deepEqual((await gone([b, c], 'taste-drop')).sent, [c]);
+  assert.deepEqual((await gone([b, c], 'taste-save', taste('乙', '讨厌'))).sent, [{topic: '乙', stance: '讨厌'}, c]);
+  for (const [name, form] of [['taste-drop'], ['taste-save', taste('乙', '讨厌')]]) {
+    const {sent, sheet} = await gone([a, c], name, form);
+    assert.equal(sent, undefined, name);
+    contains(sheet, '此项已更改，请重新打开。');
+  }
+});
+
+await check('a save that ends late leaves the sheet opened since', async () => {
+  const {app, calls, act} = character([{topic: '甲', stance: '一'}]);
+  for (const [first, name, form] of [['persona', 'text-save'], ['overlay', 'text-save'], ['0', 'taste-save', taste('甲', '二')], ['0', 'taste-drop']]) {
+    act(form || name === 'taste-drop' ? 'taste' : 'edit', el(first));
+    if (name === 'text-save') app.ui.draft.text = '新的要求';
+    const saving = act(name, form);
+    await settle();
+    app.close();
+    act('edit', el('relationship'));
+    const next = app.sheet;
+    calls.at(-1).yes({overlay: '新的要求'});
+    await saving;
+    assert.equal(app.sheet, next, first + ' ' + name);
+  }
 });
 
 if (failures.length) {

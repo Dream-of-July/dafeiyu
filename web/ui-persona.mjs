@@ -1,7 +1,7 @@
 // Who she is. It reads like a page about a person; every text opens in a sheet to change.
 import {html, attr} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {button, said, text, waiting} from './ui-kit.mjs';
+import {GONE, button, said, spaced, text, unseen, waiting} from './ui-kit.mjs';
 import {status} from './ui-status.mjs';
 import * as owner from './ui-owner.mjs';
 
@@ -15,20 +15,22 @@ const value = (app, id) => id === 'overlay' ? app.ws?.overlay || '' : app.get(te
 const original = (app, id) => id === 'overlay' ? app.ws?.overlay_default || '' : app.S.defaults?.[id] || '';
 
 function editor(app, id) {
-  const t = texts(app.S)[id], d = app.ui.draft, busy = app.note(id).busy, first = original(app, id);
+  const t = texts(app.S)[id], d = app.ui.draft, key = id === 'overlay' ? id : t.path, busy = app.note(key).busy, first = original(app, id);
   return html`<form data-submit="text-save"><h2>${t.title}</h2><p>${t.note}</p>
     <textarea class="area" name="text" rows="${t.rows}" data-input="text-type" aria-label="${t.title}"${attr('aria-invalid', d.error, 'true')} data-keep="${id}">${d.text}</textarea>
     <p class="count num ${d.text.length > t.max ? 'bad-text' : ''}">${d.text.length} / ${t.max}</p>
     ${d.error ? html`<p class="bad-text" role="alert">${d.error}</p>` : ''}
-    <div class="foot">${id !== 'overlay' && first && first !== d.text ? html`<span class="said">${text('恢复默认', 'text-first')}</span>` : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go"${attr('disabled', busy)}>保存</button></div></form>`;
+    <div class="foot">${id !== 'overlay' && first && first !== d.text ? html`<span class="said">${text('恢复默认', 'text-first')}</span>` : ''}${busy ? said(app, key) : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go"${attr('disabled', busy)}>保存</button></div></form>`;
 }
+/** Where the opened entry is now. Another device may have changed the list meanwhile, so its number in it says nothing. */
+const place = (app, d) => d.was ? app.S.settings.tastes.findIndex(t => t.topic === d.was.topic && t.stance === d.was.stance) : app.S.settings.tastes.length;
 function tasteEditor(app) {
-  const d = app.ui.draft;
-  return html`<form data-submit="taste-save"><h2>${d.at < 0 ? '添加喜好' : '编辑喜好'}</h2><p>谈到这些话题时，她会更积极，并表达相应的态度。</p>
+  const d = app.ui.draft, disabled = app.note('settings.tastes').busy;
+  return html`<form data-submit="taste-save"><h2>${d.was ? '编辑喜好' : '添加喜好'}</h2><p>谈到这些话题时，她会更积极，并表达相应的态度。</p>
     <label class="field"><span>话题</span><input class="input" name="topic" value="${d.topic}" maxlength="20" placeholder="例如：动画电影" autocomplete="off"></label>
     <label class="field"><span>态度</span><input class="input" name="stance" value="${d.stance}" maxlength="80" placeholder="例如：喜欢用画面讲故事" autocomplete="off"></label>
     ${d.error ? html`<p class="bad-text" style="margin-top:12px" role="alert">${d.error}</p>` : ''}
-    <div class="foot">${d.at >= 0 ? html`<span class="said">${text('删除', 'taste-drop', '', {cls: 'bad'})}</span>` : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go">保存</button></div></form>`;
+    <div class="foot">${d.was ? html`<span class="said">${text('删除', 'taste-drop', '', {cls: 'bad', disabled})}</span>` : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go"${attr('disabled', disabled)}>保存</button></div></form>`;
 }
 
 const block = (app, id, body, ready = true) => html`<section class="group" data-key="${id}"><header><h2>${texts(app.S)[id].title}</h2>${said(app, id === 'overlay' ? 'overlay' : texts(app.S)[id].path)}${ready ? html`<button type="button" class="btn" data-do="edit" data-arg="${id}">编辑</button>` : ''}</header><div class="block clear" data-lens>${body}</div></section>`;
@@ -62,26 +64,31 @@ export default {
     'text-type': (app, el) => { app.ui.draft.text = el.value; app.ui.draft.error = ''; app.draw(); },
     'text-first': app => { const d = app.ui.draft; d.text = original(app, d.id); document.querySelector('#sheet textarea').value = d.text; app.draw(); },
     'text-save': async app => {
-      const d = app.ui.draft, t = texts(app.S)[d.id], next = (t.tidy || (v => v))(d.text.trim());
+      const d = app.ui.draft, t = texts(app.S)[d.id], key = d.id === 'overlay' ? d.id : t.path;
+      if (app.note(key).busy) return;
+      const next = (t.tidy || (v => v))(d.text.trim());
       d.error = next.length > t.max ? `不能超过 ${t.max} 个字，请删减 ${next.length - t.max} 个字。` : t.check(next);
       if (d.error) return app.draw();
       if (next === (d.id === 'overlay' ? app.ws?.overlay : app.get(t.path))) return app.close();
       const ok = d.id === 'overlay' ? await app.run('overlay', async () => { app.ws = {...app.ws, ...await app.api('ws-overlay', {text: next})}; }, '已保存') : await app.save(t.path, next);
-      if (ok) return app.close();
+      if (ok) { if (app.ui.draft === d) app.close(); return; }
       d.error = app.note(d.id === 'overlay' ? 'overlay' : t.path).error || '无法保存。';
       app.draw();
     },
-    taste: (app, el) => { const at = Number(el.dataset.arg); app.ui.draft = {at, topic: '', stance: '', ...app.S.settings.tastes[at], error: ''}; app.open(() => tasteEditor(app)); },
+    taste: (app, el) => { const was = app.S.settings.tastes[Number(el.dataset.arg)]; app.ui.draft = {was, topic: '', stance: '', ...was, error: ''}; app.open(() => tasteEditor(app)); },
     'taste-save': async (app, form) => {
-      const d = app.ui.draft, list = [...app.S.settings.tastes], item = {topic: form.elements.topic.value.trim(), stance: form.elements.stance.value.trim()};
-      Object.assign(d, item, {error: item.topic && item.stance ? '' : '请填写话题和态度。'});
+      if (app.note('settings.tastes').busy) return;
+      const d = app.ui.draft, list = [...app.S.settings.tastes], at = place(app, d), item = {topic: spaced(form.elements.topic.value), stance: spaced(form.elements.stance.value)};
+      Object.assign(d, item, {error: item.topic && item.stance ? unseen(item.topic + item.stance) || (at < 0 ? GONE : '') : '请填写话题和态度。'});
       if (d.error) return app.draw();
-      if (d.at < 0) list.push(item); else list[d.at] = item;
-      if (await app.save('settings.tastes', list)) app.close(); else { d.error = app.note('settings.tastes').error; app.draw(); }
+      list[at] = item;
+      if (await app.save('settings.tastes', list)) { if (app.ui.draft === d) app.close(); } else { d.error = app.note('settings.tastes').error; app.draw(); }
     },
     'taste-drop': async app => {
-      const d = app.ui.draft;
-      if (await app.save('settings.tastes', app.S.settings.tastes.filter((_, i) => i !== d.at))) return app.close();
+      if (app.note('settings.tastes').busy) return;
+      const d = app.ui.draft, at = place(app, d);
+      if (at < 0) { d.error = GONE; return app.draw(); }
+      if (await app.save('settings.tastes', app.S.settings.tastes.filter((_, i) => i !== at))) { if (app.ui.draft === d) app.close(); return; }
       d.error = app.note('settings.tastes').error;
       app.draw();
     },

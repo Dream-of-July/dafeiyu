@@ -19,10 +19,20 @@ from . import bili_card, bridge, limits, preview_image, qq, qq_faces, qq_media
 
 LOGIN_TIMEOUT = 8.0
 RECEIPT_TIMEOUT = 12.0
+WRITE_TIMEOUT = 10.0
 IMAGE_TIMEOUT = 30.0
 IMAGE_BUDGET = 60.0
 PING_AFTER = 30.0
 DEAD_AFTER = 60.0
+ADMIN_WAIT = 13.0
+SLOW_TIMEOUT = 60.0
+_SLOW = re.compile(r'upload|portrait|avatar|album|qzone|ocr|ptt|record|get_file|get_image|download')
+
+
+def _admin_wait(action, extension):
+    # Short for the internal checks, for the card with its own budget and for gestures that hold up a turn.
+    if not extension or action=='send_packet' or re.search('poke|^set_msg_emoji_like',action):return 5.0
+    return SLOW_TIMEOUT if _SLOW.search(action) else RECEIPT_TIMEOUT
 _FAILED = ('failed', '')
 _UNKNOWN = ('unknown', '')
 
@@ -43,18 +53,19 @@ def _frame(data, opcode=1):
     else:
         size = b'\xff' + n.to_bytes(8, 'big')
     key = os.urandom(4)
-    masked = bytes(v ^ key[i % 4] for i, v in enumerate(data))
+    pad = (key * (n//4 + 1))[:n]
+    masked = (int.from_bytes(data,'big') ^ int.from_bytes(pad,'big')).to_bytes(n,'big')
     return bytes([128 | opcode]) + size + key + masked
 
 
-def _event_time(value, since, now):
+def _event_time(value, since, now, age=60):
     """Only messages from the current connection, with a real event time."""
     if type(value) not in (str,int) or not re.fullmatch(r'[0-9]{10}|[0-9]{13}',str(value)):
         return None
     stamp = int(value)
     if len(str(value))==13:
         stamp //= 1000
-    return stamp if max(since,now-60) <= stamp <= now+15 else None
+    return min(stamp,now) if max(since,now-age) <= stamp <= now+600 else None
 
 
 def _mid(value):
@@ -224,7 +235,7 @@ def _friend_result(packet,request,bot,uid,mid,source):
 class _Wire:
     """Share a write lock with the bridge's automatic Pong and Close replies."""
     def __init__(self, sock, halt):
-        self.sock = sock
+        self.sock = self.out = sock
         self.since = int(time.time())
         self.halt = halt
         self.lock = threading.RLock()
@@ -235,6 +246,7 @@ class _Wire:
         self.pending = None
         self.admin=None
         self.extension_pending=None
+        self.slow={}
         self.private_pending = None
         self.friend_fetch = None
         self.friend_gate = threading.Lock()
@@ -264,17 +276,22 @@ class _Wire:
         with self.lock:
             if self.closed or self.halt.is_set():
                 raise InterruptedError
-            self.sock.sendall(data)
+            self.out.sendall(data)
             if data[0] == 0x88:
                 self.closed = True
 
     def drop(self):
+        self.closed = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)  # A write that is still waiting ends now.
+        except OSError:
+            pass
         with self.lock:
-            self.closed = True
             if self.pending:
                 self.pending.ready.set()
             if self.admin:self.admin.ready.set()
             if self.extension_pending:self.extension_pending.ready.set()
+            for req in self.slow.values():req.ready.set()
             if self.private_pending:
                 self.private_pending.ready.set()
             if self.friend_fetch:
@@ -282,10 +299,10 @@ class _Wire:
             if self.fetch:
                 self.fetch.ready.set()
             if self.thumbnail:self.thumbnail.ready.set()
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+
+
+class Rejected(OSError):
+    """QQ answered no. The request had no effect."""
 
 
 class _Receipt:
@@ -484,25 +501,42 @@ class OneBot:
         req.peer=private_peer
         slot='extension_pending' if extension else 'admin'
         frame=_frame(bridge._encode(dict(action=action,params=params,echo=req.echo)))
-        with wire.lock:
-            if self._current is not wire or wire.closed or getattr(wire,slot,None) or not guard():
-                raise ValueError('revoked')
-            if self._current is not wire or wire.closed or self.halt.is_set():
-                raise ValueError('changed')
-            setattr(wire,slot,req)
-            try:wire.sendall(frame)
-            except OSError:
-                setattr(wire,slot,None)
-                wire.drop()
-                raise
+        wait=_admin_wait(action,extension)
+        # A gesture is made on the one thread for all groups. It waits no longer for its turn than for its answer.
+        until=time.monotonic()+(wait if extension and wait<RECEIPT_TIMEOUT else ADMIN_WAIT)
+        slow=wait>RECEIPT_TIMEOUT
+        while True:
+            with wire.lock:
+                if self._current is not wire or wire.closed or self.halt.is_set():
+                    raise ValueError('changed')
+                other=None if slow else getattr(wire,slot,None)
+                if not other:
+                    if not guard():raise ValueError('revoked')
+                    if self._current is not wire or wire.closed or self.halt.is_set():
+                        raise ValueError('changed')
+                    if slow:wire.slow[req.echo]=req
+                    else:setattr(wire,slot,req)
+                    try:wire.sendall(frame)
+                    except OSError:
+                        if slow:wire.slow.pop(req.echo,None)
+                        else:setattr(wire,slot,None)
+                        wire.drop()
+                        raise
+                    break
+            left=until-time.monotonic()
+            if left<=0:raise ValueError('busy')
+            # Another conversation is waiting for its answer. Its slot is freed just after ready is set.
+            if other.ready.wait(min(.25,left)):time.sleep(.005)
         try:
-            if not req.ready.wait(5):raise TimeoutError('unconfirmed')
+            if not req.ready.wait(wait):raise TimeoutError('unconfirmed')
             result=req.result
+            if isinstance(result,Rejected):raise result
             if not result or self._current is not wire:raise OSError('unconfirmed')
             return result[0]
         finally:
             with wire.lock:
-                if getattr(wire,slot,None) is req:setattr(wire,slot,None)
+                if slow:wire.slow.pop(req.echo,None)
+                elif getattr(wire,slot,None) is req:setattr(wire,slot,None)
 
     def directory(self,kind,guard):
         if kind=='groups':action,field,names='get_group_list','group_id',('group_name',)
@@ -585,10 +619,16 @@ class OneBot:
         request=_Receipt(room)
         request.result=None
         frame=_frame(bridge._encode(dict(action='get_msg',params={'message_id':int(mid)},echo=request.echo)))
-        with wire.lock:
-            if not self.connected or self._current is not wire or wire.thumbnail:return None
-            if until is not None and time.monotonic()>=until:return None
-            wire.thumbnail=request
+        patience=time.monotonic()+3 if until is None else until
+        while True:
+            with wire.lock:
+                if not self.connected or self._current is not wire:return None
+                if until is not None and time.monotonic()>=until:return None
+                if not wire.thumbnail:
+                    wire.thumbnail=request
+                    break
+            # another group's picture
+            if time.monotonic()>=patience or self.halt.wait(.05):return None
         try:
             wire.sendall(frame)
             wait=IMAGE_TIMEOUT if until is None else min(IMAGE_TIMEOUT,until-time.monotonic())
@@ -616,7 +656,7 @@ class OneBot:
                 or _event_time(event.get('time'),wire.since,int(time.time())) is None):
             return False
         body=event.get('message')
-        if type(body) is not list or len(body)>32:
+        if type(body) is not list or len(body)>128:
             return self.inbox.submit(event,gen)
         # Admit before reading image references. The consumer waits on this gate
         # for its grant, never on the websocket write lock.
@@ -633,8 +673,9 @@ class OneBot:
             if not grants:return True
             now=time.monotonic()
             wire.friend_files={k:v for k,v in wire.friend_files.items() if v[0]>now}
-            for slot,digest in grants[:2]:
-                wire.friend_files.setdefault(slot,(now+60,digest))
+            life=limits.RANGES['message_age_seconds'][2]  # No private message may wait longer than that.
+            for slot,digest in grants[:3]:
+                wire.friend_files.setdefault(slot,(now+life,digest))
             while len(wire.friend_files)>128:
                 del wire.friend_files[next(iter(wire.friend_files))]
         return True
@@ -674,7 +715,7 @@ class OneBot:
             result=_friend_result(req.result,req,self.bot,uid,mid,source)
             if isinstance(result,tuple):
                 if result==qq_media.private_reference(data) or not valid():return b''
-                result=qq_media.load(result,expires)
+                result=qq_media.load(result,min(expires,time.monotonic()+IMAGE_TIMEOUT))
             return result if valid() and expires>time.monotonic() else b''
         finally:
             with wire.lock:
@@ -706,16 +747,20 @@ class OneBot:
         req = _Receipt(room)
         req.result = b''
         frame = _frame(bridge._encode(dict(action='get_image',params={'file':source},echo=req.echo)))
-        with wire.lock:
-            if (self._current is not wire or wire.closed or self.halt.is_set() or wire.fetch
-                    or time.monotonic() >= until
-                    or wire.files.get((room,key),0) <= time.monotonic()):
-                return b''
-            wire.fetch = req
-            try:
-                wire.sendall(frame)
-            except OSError:
-                wire.drop()
+        while True:
+            with wire.lock:
+                if (self._current is not wire or wire.closed or self.halt.is_set()
+                        or time.monotonic() >= until
+                        or wire.files.get((room,key),0) <= time.monotonic()):
+                    return b''
+                if not wire.fetch:
+                    wire.fetch = req
+                    try:
+                        wire.sendall(frame)
+                    except OSError:
+                        wire.drop()
+                    break
+            self.halt.wait(.05)  # another group's picture
         deadline = min(time.monotonic() + IMAGE_TIMEOUT, until)
         while not self.halt.is_set():
             left = deadline - time.monotonic()
@@ -847,15 +892,39 @@ class OneBot:
         login = secrets.token_hex(16)
         wire.sendall(_frame(bridge._encode(dict(action='get_login_info',params={},echo=login))))
         deferred = []
+        faces_due = time.monotonic()+3600
+        refused, wrong_clock = [], False
+
+        def event_time(packet):
+            nonlocal wrong_clock
+            value = packet.get('time')
+            stamp = _event_time(value,wire.since,int(time.time()))
+            if stamp is not None:
+                refused.clear()
+                if wrong_clock:
+                    wrong_clock = False
+                    self._status('connected')
+            elif packet.get('post_type')=='message' and not wrong_clock and re.fullmatch(r'[0-9]{10}|[0-9]{13}',str(value)):
+                # A backlog arrives at once, and a recall may be late. Refusing every message for a minute means the local clock is wrong.
+                refused.append(time.monotonic())
+                if len(refused) >= 5 and refused[-1]-refused[0] >= 60:
+                    wrong_clock = True
+                    self._status('clock_wrong')
+            return stamp
+
         for packet in bridge._events(reader,envelope_limit=3*1024*1024):
             if self.halt.is_set():
                 return
+            if not wire.deadline and time.monotonic() >= faces_due:
+                faces_due = time.monotonic()+3600
+                self._refresh_qq_faces()
             if wire.deadline and time.monotonic() > wire.deadline:
                 raise bridge.BridgeError('identity_unverified')
             if type(packet) is not dict:
                 continue
             if 'self_id' in packet and str(packet['self_id']) != self.bot:
-                raise bridge.BridgeError('identity_mismatch')
+                # Before QQ has signed in there is no account yet: 0 or nothing is not somebody else's.
+                raise bridge.BridgeError('identity_mismatch' if str(packet['self_id'] or 0) != '0' else 'identity_unverified')
             if 'echo' in packet:
                 if 'post_type' in packet:
                     continue
@@ -865,7 +934,7 @@ class OneBot:
                             or packet['retcode'] != 0 or type(data) is not dict or 'user_id' not in data):
                         raise bridge.BridgeError('identity_unverified')
                     if str(data['user_id']) != self.bot:
-                        raise bridge.BridgeError('identity_mismatch')
+                        raise bridge.BridgeError('identity_mismatch' if str(data['user_id'] or 0) != '0' else 'identity_unverified')
                     wire.deadline = 0
                     self.generation += 1
                     self._current = wire
@@ -880,13 +949,17 @@ class OneBot:
                         if req and packet['echo'] == req.echo and not req.ready.is_set():
                             req.result = _ack(packet,req.room,self.bot)
                             req.ready.set()
-                        for admin in (wire.admin,getattr(wire,'extension_pending',None)):
+                        for admin in (wire.admin,getattr(wire,'extension_pending',None),*list(wire.slow.values())):
                             if not admin or packet['echo']!=admin.echo or admin.ready.is_set():continue
                             if (packet.get('status')=='ok' and type(packet.get('retcode')) is int
                                     and packet['retcode']==0 and str(packet.get('self_id',self.bot))==self.bot
                                     and (str(packet.get('group_id',admin.room))==admin.room if admin.room else
                                          'group_id' not in packet and str(packet.get('user_id',admin.peer))==admin.peer)):
                                 admin.result=(packet.get('data'),)
+                            elif (packet.get('status')=='failed' and type(packet.get('retcode')) is int
+                                    and packet['retcode'] not in (0,1) and packet.get('data') in (None,{},'')
+                                    and not re.search('time[ -]?out|timed[ -]?out|超时',str(packet.get('wording') or packet.get('message') or ''),re.I)):
+                                admin.result=Rejected('rejected')
                             admin.ready.set()
                         priv=wire.private_pending
                         if priv and packet['echo']==priv.echo and not priv.ready.is_set():
@@ -907,9 +980,17 @@ class OneBot:
                             photo.result = _image(packet,photo.room,self.bot)
                             photo.ready.set()
                 continue
+            wire.since = min(wire.since,int(time.time()))  # The local clock was ahead and has been set right.
             if (packet.get('post_type')=='notice' and not wire.deadline and self._current is wire
                 and self.connected and not any(k in packet for k in ('echo','action','retcode'))):
-                stamp=_event_time(packet.get('time'),wire.since,int(time.time()))
+                now=int(time.time())
+                stamp=_event_time(packet.get('time'),wire.since,now)
+                if stamp is None and packet.get('notice_type') in ('group_recall','friend_recall') and getattr(self,'timeline',None):
+                    # Late, so no reply. What was taken back still has to go.
+                    late=_event_time(packet.get('time'),0,now,86400)
+                    if late is not None:
+                        try:self.timeline.notice(dict(packet,time=late))
+                        except Exception:pass
                 if stamp is not None:
                     if getattr(self,'timeline',None):
                         try:self.timeline.notice(dict(packet,time=stamp))
@@ -926,7 +1007,7 @@ class OneBot:
             if packet.get('message_type')=='private':
                 if (self.inbox and not wire.deadline and self._current is wire and
                         packet.get('post_type')=='message' and packet.get('sub_type') in ('friend','other')):
-                    stamp=_event_time(packet.get('time'),wire.since,int(time.time()))
+                    stamp=event_time(packet)
                     if stamp is not None:
                         # An object-identity capability, never a field accepted from JSON.
                         wire.direct_event=dict(packet,time=stamp)
@@ -941,7 +1022,7 @@ class OneBot:
                 continue
             # A gateway may deliver a backlog after startup or reconnect.
             # Missing/broken timestamps must never become fresh triggers.
-            stamp = _event_time(packet.get('time'),wire.since,int(time.time()))
+            stamp = event_time(packet)
             if stamp is None:
                 continue
             packet['time'] = stamp
@@ -968,31 +1049,35 @@ class OneBot:
         self._status('starting')
         try:
             while not self.halt.is_set():
-                started = time.monotonic()
+                started, state = time.monotonic(), 'reconnecting'
                 try:
                     connect = self._connect or socket.create_connection
                     with connect(('127.0.0.1',self.port),timeout=2) as sock:
                         sock.settimeout(.4)
                         wire = _Wire(sock,self.halt)
                         try:
-                            self._read(wire)
+                            with sock.dup() as wire.out:
+                                wire.out.settimeout(WRITE_TIMEOUT)
+                                try:
+                                    self._read(wire)
+                                finally:
+                                    wire.drop()  # Before the copy closes. That would leave a waiting write holding the lock.
                         finally:
                             self._current = None
                             wire.drop()
                 except bridge.BridgeError as error:
                     code = str(error)
-                    if code in ('unauthorized','invalid_handshake','identity_mismatch','identity_unverified'):
+                    if code in ('unauthorized','identity_mismatch'):
                         terminal = code
                         break
-                    if code == 'overflow':
-                        self._status(code)
+                    state = code
                 except (OSError, EOFError):
                     pass
                 if self.halt.is_set():
                     break
                 if time.monotonic()-started >= 30:
                     delay = 1
-                self._status('reconnecting')
+                self._status(state)
                 self.halt.wait(delay)
                 delay = min(30,delay*2)
         finally:

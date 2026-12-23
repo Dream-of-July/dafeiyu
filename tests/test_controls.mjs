@@ -199,6 +199,41 @@ await check('custom model validates before confirmation and preserves the entere
   has(sheet(app), 'gpt-fixture-custom');
 });
 
+await check('a model that is refused late does not write into the sheet opened since', async () => {
+  const {app} = setup();
+  app.close = only => { if (!only || only === app.sheet) app.sheet = null; };
+  for (const refused of [true, false]) {
+    let answer;
+    app.respond = route => route === 'state' ? clone({...app.S}) : new Promise((yes, no) => { answer = refused ? () => no(Error(RAW)) : () => yes({saved: true, version: VERSION}); });
+    await act(app, 'channelModel', element(''));
+    const saving = act(app, 'model-name', {model: {value: 'gpt-fixture-custom'}});
+    await turn();
+    app.close();
+    await act(app, 'channelModel', element(''));
+    const next = app.sheet, before = sheet(app);
+    answer();
+    await saving;
+    assert.equal(app.sheet, next);
+    assert.equal(sheet(app), before);
+  }
+});
+
+await check('how she takes part in a group is chosen once at a time', async () => {
+  const {app, calls} = setup();
+  const radios = () => [...shown(groups, app).matchAll(/<input[^>]*data-change="mode"[^>]*>/g)].map(([tag]) => tag);
+  assert(radios().length === 3 && !radios().some(tag => tag.includes('disabled')));
+  let answer;
+  app.respond = route => route === 'mode' ? new Promise(yes => { answer = yes; }) : clone({...app.S});
+  const saving = groups.actions.mode(app, element('direct', ROOM));
+  await turn();
+  assert(radios().every(tag => tag.includes('disabled')), 'a second choice would be shown and never saved');
+  assert(radios()[1].includes('checked'));
+  answer({});
+  await saving;
+  assert(!radios().some(tag => tag.includes('disabled')));
+  assert.deepEqual(calls.filter(([route]) => route === 'mode'), [['mode', {room: ROOM, mode: 'direct'}]]);
+});
+
 await check('catalog reads once and filters the offered and informational model IDs', async () => {
   const {app, calls, apply} = setup();
   const listed = {
@@ -700,10 +735,17 @@ await check('the official sheet says who receives the chat and that saving count
 await check('advanced reply limit has an exact route and usage limits confirm before silencing', async () => {
   const {app, calls, asked, apply} = setup();
   app.ws = clone(responses['ws-state']);
+  app.ws.limits.ranges.push({name: 'message_age_seconds', default: 180, minimum: 30, maximum: 900});
   app.respond = (route, body) => route === 'ws-limits' ? {limits: app.ws.limits} : apply(route, body);
   const original = globalThis.location;
   globalThis.location = {origin: 'http://127.0.0.1:19090'};
-  try { has(advanced(app), '单条私聊长度上限'); }
+  try {
+    has(advanced(app), '单条私聊长度上限', '适用于群聊和私聊。私聊最短为 10 分钟。', '~/Library/Application Support/ALuo/data-live/live.json', '钥匙串');
+    app.S.windowsUnavailable = ['自我更新'];
+    has(advanced(app), '%LOCALAPPDATA%\\Dafeiyu\\data-live\\live.json', '当前 Windows 用户');
+    lacks(advanced(app), 'Library', '钥匙串');
+    delete app.S.windowsUnavailable;
+  }
   finally {
     if (original === undefined) delete globalThis.location;
     else globalThis.location = original;

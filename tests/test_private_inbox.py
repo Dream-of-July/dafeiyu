@@ -4,6 +4,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -203,7 +204,7 @@ class TestInbox(unittest.TestCase):
         self.feed()
         self.before=lambda:setattr(self.wire,'generation',2)
         self.feed(mid='2')
-        self.before=lambda:setattr(self,'now',self.now+185)
+        self.before=lambda:setattr(self,'now',self.now+605)
         self.feed(mid='3')
         self.before=lambda:None
         self.before_send=lambda:setattr(self,'allowed',False)
@@ -261,6 +262,15 @@ class TestInbox(unittest.TestCase):
         self.before = lambda:self.studio.stop.set()
         self.feed(A,'3')
         self.assertFalse(self.out)
+
+    def test_a_clock_that_is_set_back_does_not_close_the_chat(self):
+        self.now -= 3600
+        end = time.monotonic()+5
+        while self.inbox._since > self.now:  # The thread looks at the clock when it has nothing to do.
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.02)
+        self.feed()
+        self.assertEqual(self.out, [(A,'示例回复')])
 
     def test_no_reply_id_no_credit(self):
         self.wire.send_private=lambda uid,text,guard:('sent','')

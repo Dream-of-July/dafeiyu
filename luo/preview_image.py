@@ -75,11 +75,14 @@ def _windows_jpegs(result):
     return [] if result else pictures
 
 
-def preview(blob):
+def preview(blob,short=0):
+    """A JPEG of at most 1280 px. With `short`, one whose short side is that long, or b'' if it is not longer now."""
     if not native.IMAGE_TOOLS or not isinstance(blob,bytes) or not 24<=len(blob)<=MAX_FILE or not kind(blob):
         return b''
     decode = getattr(native, 'decode_media', None)
     if decode is not None:
+        if short:
+            return b''  # The Windows decoder limits the long side, which makes a tall screenshot unreadable.
         pictures = _windows_jpegs(decode('still', blob, 10))
         return pictures[0] if len(pictures) == 1 else b''
     try:
@@ -97,7 +100,11 @@ def preview(blob):
                 dimensions=run('-g','pixelWidth','-g','pixelHeight',str(src))
                 w,h=[int(n) for n in re.findall(rb'pixel(?:Width|Height):\s+([0-9]+)',dimensions)]
             if w*h>_PIXELS or max(w,h)>30000 or min(w,h)<=0:return b''
-            run('-s','format','jpeg','-s','formatOptions','78','-Z','1280',str(src),'--out',str(out))
+            size=('-Z','1280') if max(w,h)>1280 else ()
+            if short:
+                if min(w,h)<=short:return b''
+                size=('--resampleWidth' if w<h else '--resampleHeight',str(short))
+            run('-s','format','jpeg','-s','formatOptions','78',*size,str(src),'--out',str(out))
             result=out.read_bytes()
             qq._image_uri({'file_id':'preview'},'',lambda *_:result)
             return result
@@ -161,7 +168,7 @@ def moving(data):
             or kind(data) in ('heics','avifs'))
 
 def grid(data,seconds=_SECONDS):
-    """An animation as one JPEG of up to nine moments in order, or b''. The file itself says that it is one."""
+    """An animation as one JPEG of up to nine moments in order, or nothing. The file itself says that it is one."""
     seconds=min(seconds,_SECONDS)
     if not native.IMAGE_TOOLS or seconds<2 or not isinstance(data,bytes) or not 24<=len(data)<=MAX_FILE or not moving(data):return b''
     if hasattr(native, 'decode_media'):
@@ -178,7 +185,7 @@ def grid(data,seconds=_SECONDS):
             return _marked(out.read_bytes(),note)
     except (OSError,ValueError,AttributeError,subprocess.SubprocessError) as e:
         logging.getLogger(__name__).warning('动图没拼成，只能看第一帧：%s',type(e).__name__)
-        return b''
+        return None  # May work with more time. b'' is final, as for a file with one frame.
 
 _FILM = r"""
 ObjC.import('Foundation'); ObjC.import('AVFoundation'); ObjC.import('CoreMedia');
@@ -476,9 +483,29 @@ def explain(uris):
 @functools.lru_cache(maxsize=8)
 def _model_grid(uri):
     # One picture goes to the model several times within a turn and stays in view for the next ones.
-    made=grid(base64.b64decode(uri.split(',',1)[1],validate=True))
+    data=base64.b64decode(uri.split(',',1)[1],validate=True)
+    made=grid(data)
+    if made==b'':made=preview(data)
     if not made:raise LookupError  # Not kept: the next look may have more time.
     return 'data:image/jpeg;base64,'+base64.b64encode(made).decode('ascii')
+
+@functools.lru_cache(maxsize=8)
+def glimpse(uri):
+    """A photo as it is seen in passing. Grids and film sheets are read cell by cell, so they keep their size."""
+    data=base64.b64decode(uri.split(',',1)[1],validate=True)
+    made=b'' if moments(data) or moving(data) else preview(data,768)
+    return 'data:image/jpeg;base64,'+base64.b64encode(made).decode('ascii') if made else uri
+
+def _first_frame(data):
+    """A GIF cut off after its first picture. It takes no system tool, so it works when that one just failed."""
+    at=13+(3<<(data[10]&7)+1 if data[10]&128 else 0)
+    while data[at] in b'!,':
+        picture=data[at:at+1]==b','
+        at+=11+(3<<(data[at+9]&7)+1 if data[at+9]&128 else 0) if picture else 2
+        while data[at]:at+=data[at]+1
+        at+=1
+        if picture:return data[:at]+b';'
+    return data
 
 def model_image(uri):
     if uri.startswith(('data:image/gif;','data:image/webp;','data:image/png;')):
@@ -487,5 +514,8 @@ def model_image(uri):
             try:return _model_grid(uri)
             except LookupError:still=preview(data)
             if still:return 'data:image/jpeg;base64,'+base64.b64encode(still).decode('ascii')
+            if data.startswith(b'GIF8'):  # OpenAI refuses the whole request when a GIF moves.
+                try:return 'data:image/gif;base64,'+base64.b64encode(_first_frame(data)).decode('ascii')
+                except IndexError:pass
     return uri
 

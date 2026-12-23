@@ -21,8 +21,19 @@ function ask(op, payload, signal){
   })
 }
 
+const values=new Map();
+let writing=Promise.resolve();
+// The provider has already spent the old token when a new one arrives. Keep it in memory
+// whatever the disk says, and go on trying to write the latest value.
+function store(key,delay=500){
+  return writing=writing.then(async()=>{
+    try{await ask('store',{key,value:JSON.parse(values.get(key))})}
+    catch{setTimeout(store,delay,key,Math.min(delay*2,60000)).unref()}
+  })
+}
+
 function start(files){
-  const values=new Map(Object.entries(files).map(([key,value])=>[key,JSON.stringify(value)]));
+  for(const [key,value] of Object.entries(files))values.set(key,JSON.stringify(value));
   values.set('model.secret',files['model.secret']);
   handler=virtualGateway({
     exists:key=>values.has(key),
@@ -31,14 +42,12 @@ function start(files){
       return values.get(key)
     },
     save(key,value){
-      if(key!=='subscription.json'&&key!=='subscription-host.json'){
-        values.set(key,JSON.stringify(value));return
-      }
-      return ask('store',{key,value}).then(()=>{values.set(key,JSON.stringify(value))})
+      values.set(key,JSON.stringify(value));
+      if(key==='subscription.json'||key==='subscription-host.json')return store(key)
     },
     async fetch(url,opts){
       const {status,body}=await ask('fetch',{
-        url,method:opts.method||'GET',headers:opts.headers||{},
+        url,method:opts.method||'GET',headers:opts.headers||{},long:opts.long===true,
         body:opts.body instanceof URLSearchParams?opts.body.toString():opts.body||''
       },opts.signal);
       const bytes=Buffer.from(body,'base64');

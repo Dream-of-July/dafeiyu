@@ -228,7 +228,7 @@ def _run_tests(fence, snapshot, work, cancelled, marks, node):
     env = fence.env(scratch, scratch, ALUO_ROOT=str(scratch / 'ALuo'), PYTHONDONTWRITEBYTECODE='1',
                     **fence.port_helpers(scratch / 'ports', ports))
     env['PYTHONPATH'] = os.pathsep.join((env['PYTHONPATH'], str(tree), str(tests)))
-    prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports)]
+    prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports, marks)]
     deadline = time.monotonic() + TEST_SECONDS
 
     def run(*args):
@@ -252,7 +252,7 @@ def _run_tests(fence, snapshot, work, cancelled, marks, node):
         ports = fence.free_ports()
         env = fence.env(scratch, scratch, ALUO_ROOT=str(scratch / 'ALuo'),
                         **fence.port_helpers(scratch / 'ports', ports))
-        prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports, node=node)]
+        prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports, marks, node=node)]
     for test in cases:
         code, text = run(node, str(test.relative_to(snapshot)))
         if code:

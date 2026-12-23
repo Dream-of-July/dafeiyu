@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 from test_owner_name import use_legacy_owner as setUpModule
 from catalog_mode import EXTENDED, requires_sdk
@@ -80,6 +81,34 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.run_it(action,user_id=220003)['status'],'ok')
         self.assertEqual(len(self.calls),2)
 
+    def test_what_was_not_sent_is_not_counted(self):
+        poke=lambda:self.b.execute('group_poke',dict(user_id=220002),self.ctx())['status']
+        with patch.object(self.w,'_admin_call',side_effect=ValueError('busy')):
+            self.assertEqual([poke(),poke()],['not_sent','not_sent'])
+        self.assertEqual(poke(),'ok')
+        self.assertEqual(poke(),'rate_limited')
+        self.assertEqual(len(self.calls),1)
+
+    def test_an_unknown_result_still_counts(self):
+        poke=lambda:self.b.execute('group_poke',dict(user_id=220002),self.ctx())['status']
+        with patch.object(self.w,'_admin_call',side_effect=TimeoutError('unconfirmed')):
+            self.assertEqual([poke(),poke()],['unknown','rate_limited'])
+
+    def test_repeating_one_message_does_not_use_up_the_others(self):
+        say=lambda text:self.b.execute('send_group_msg',dict(message=text),self.ctx())['status']
+        self.assertEqual([say('一样') for _ in range(13)],['ok']+['duplicate']*12)
+        self.assertEqual(say('不一样'),'ok')
+
+    def test_every_private_chat_has_its_own_allowance(self):
+        rule=policy.DEFAULT_LIMITS['social']['per_room'][0]
+        private=lambda uid,n:self.b.execute('send_like',dict(user_id=uid),
+            dict(kind='private',room='',peer=str(uid),message=str(n),bot='100000'))['status']
+        with patch.object(self.w,'_admin_call',return_value={}):
+            self.assertEqual({private(220100+n,n) for n in range(rule+1)},{'ok'})
+
+    def ctx(self):
+        return dict(kind='group',room='110001',peer='220001',message='330001',bot='100000')
+
     def test_rich_message_to_current_room(self):
         self.reply=dict(message_id=777)
         message=[dict(type='music',data=dict(type='163',id='28949129')),dict(type='dice',data={})]
@@ -116,6 +145,15 @@ class Checks(unittest.TestCase):
         self.assertTrue(self.b.revoke('set_group_name','110002'))
         self.assertEqual(self.run_it('set_group_name',group_id=110002,group_name='第三次')['status'],'needs_grant')
         self.assertEqual(len(self.calls),2)
+
+    def test_a_full_disk_is_told_and_nothing_runs(self):
+        with patch.object(self.b.grants,'_save',side_effect=OSError(28,'full')):
+            out=self.run_it('set_group_name',group_id=110002,group_name='新群名')
+        self.assertEqual(out['status'],'unavailable')
+        self.assertIn('存不下来',out['message'])
+        self.assertFalse(self.calls)
+        self.assertFalse(self.b.snapshot()['requests'])
+        self.assertEqual(self.run_it('set_group_name',group_id=110002,group_name='再试一次')['status'],'needs_grant')
 
     def test_refused_grant(self):
         out=self.run_it('set_group_kick',user_id=220002)

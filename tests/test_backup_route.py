@@ -21,6 +21,15 @@ class Routing(unittest.TestCase):
         with patch.object(model,'_post',side_effect=[model.ModelError(code),self.success]) as post:
             self.post=post
             return self.pool.generate('sys',{},[],int(time.time()))
+    def test_a_picture_is_converted_before_the_line_is_taken(self):
+        busy=[]
+        def convert(uri):
+            busy.append(self.s.meter_gate.locked())
+            return uri
+        with patch.object(studio.preview_image,'model_image',convert),patch.object(model,'_post',return_value=self.success):
+            self.pool.client.vision_enabled=True
+            self.pool.generate('sys',{},['data:image/jpeg;base64,/9j/'],int(time.time()))
+        self.assertEqual(busy,[False])
     def test_bill_both(self):
         self.assertEqual(self.call(),{})
         self.assertEqual(self.pool.billed,2)
@@ -37,6 +46,17 @@ class Routing(unittest.TestCase):
         self.pool.guard=iter([True,False]).__next__
         with self.assertRaisesRegex(model.ModelError,'interrupted'):self.call()
         self.assertEqual(self.post.call_count,1)
+    def test_nothing_goes_to_a_stranger_on_the_gateway_port(self):
+        self.s.session['key']='fixture'
+        self.pool,down=studio.Pool(self.s),[True]
+        self.s.links.down=lambda:down[0]
+        with patch.object(model,'_post',return_value=self.success) as post:
+            with self.assertRaisesRegex(model.ModelError,'transport'):self.pool.generate('sys',{},[],int(time.time()))
+            with self.assertRaisesRegex(model.ModelError,'transport'):self.pool.develop('s',[dict(role='user',content='{}')])
+            post.assert_not_called()
+            self.assertEqual((self.pool.billed,self.pool.usage(time.time())['calls']),(0,0))
+            down[0]=False
+            self.assertEqual(self.pool.generate('sys',{},[],int(time.time())),{})
     def long_call(self,**kw):
         with patch.object(model,'_post',return_value=self.success) as post:
             self.pool.develop('只输出 JSON',[dict(role='user',content='{}')],**kw)

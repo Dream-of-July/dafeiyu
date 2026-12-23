@@ -15,11 +15,15 @@
 #include <cstdio>
 #include <cstdint>
 #include <cwchar>
+#include <utility>
 #include <vector>
 
+#include "picture.h"
+
 using Microsoft::WRL::ComPtr;
-constexpr DWORD MaxInput = 24 * 1024 * 1024;
+constexpr DWORD MaxInput = 48 * 1024 * 1024;
 constexpr DWORD MaxJpeg = 1024 * 1024;
+constexpr ULONGLONG ReadTime = 6000;  // Of the 8 seconds that media.py waits.
 constexpr DWORD FirstVideo = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
 constexpr DWORD AllStreams = static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS);
 constexpr DWORD MediaSource = static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
@@ -56,22 +60,41 @@ static ComPtr<IStream> input() {
     return stream;
 }
 
-static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source) {
+static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source, UINT orientation) {
     UINT width, height;
     check(source->GetSize(&width, &height));
-    require(width && height && width <= 20000 && height <= 20000 && uint64_t(width) * height <= 48'000'000);
-    UINT edge = (std::max)(width, height);
-    ComPtr<IWICBitmapScaler> scaler;
+    // As on macOS, see luo/preview_image.py.
+    require(width && height && width <= 30000 && height <= 30000 && uint64_t(width) * height <= 120'000'000);
+    WICPixelFormatGUID format;
+    check(source->GetPixelFormat(&format));
+    // Photos and video frames. Scaling them first lets the JPEG decoder skip most of the work. Any other format may
+    // have transparent pixels, and the colour hidden under those must not reach the scaler.
+    const bool opaque = format == GUID_WICPixelFormat24bppBGR || format == GUID_WICPixelFormat32bppBGR
+        || format == GUID_WICPixelFormat8bppGray || format == GUID_WICPixelFormat32bppCMYK;
+    const UINT channels = opaque ? 3 : 4;
+    ComPtr<IWICBitmapSource> picture = source;
+    const auto convert = [&] {
+        ComPtr<IWICFormatConverter> converter;
+        check(factory->CreateFormatConverter(&converter));
+        check(converter->Initialize(picture.Get(), opaque ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+        picture = converter;
+    };
+    if (!opaque) convert();
+    const UINT edge = (std::max)(width, height);
     if (edge > 1280) {
+        width = (std::max)(1u, width * 1280 / edge);
+        height = (std::max)(1u, height * 1280 / edge);
+        ComPtr<IWICBitmapScaler> scaler;
         check(factory->CreateBitmapScaler(&scaler));
-        check(scaler->Initialize(source, (std::max)(1u, width * 1280 / edge),
-            (std::max)(1u, height * 1280 / edge), WICBitmapInterpolationModeFant));
-        source = scaler.Get();
+        check(scaler->Initialize(picture.Get(), width, height, WICBitmapInterpolationModeFant));
+        picture = scaler;
     }
-    ComPtr<IWICFormatConverter> bgr;
-    check(factory->CreateFormatConverter(&bgr));
-    check(bgr->Initialize(source, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,
-        nullptr, 0, WICBitmapPaletteTypeCustom));
+    if (opaque) convert();
+    std::vector<BYTE> pixels(size_t(width) * height * channels);
+    check(picture->CopyPixels(nullptr, width * channels, UINT(pixels.size()), pixels.data()));
+    pixels = upright(pixels, width, height, channels, orientation);
+    if (orientation > 4) std::swap(width, height);
 
     ComPtr<IStream> output;
     check(CreateStreamOnHGlobal(nullptr, TRUE, &output));
@@ -82,12 +105,11 @@ static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source) {
     ComPtr<IPropertyBag2> properties;
     check(encoder->CreateNewFrame(&frame, &properties));
     check(frame->Initialize(properties.Get()));
-    check(bgr->GetSize(&width, &height));
     check(frame->SetSize(width, height));
     WICPixelFormatGUID target = GUID_WICPixelFormat24bppBGR;
     check(frame->SetPixelFormat(&target));
     require(target == GUID_WICPixelFormat24bppBGR);
-    check(frame->WriteSource(bgr.Get(), nullptr));
+    check(frame->WritePixels(height, width * 3, UINT(pixels.size()), pixels.data()));
     check(frame->Commit());
     check(encoder->Commit());
 
@@ -103,42 +125,50 @@ static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source) {
     write(bytes.data(), count);
 }
 
+static UINT photo_orientation(IWICBitmapDecoder* decoder, IWICBitmapFrameDecode* frame) {
+    // The HEIF decoder of Windows turns the pixels itself, so its tag must not turn them again.
+    GUID container;
+    ComPtr<IWICMetadataQueryReader> metadata;
+    if (FAILED(decoder->GetContainerFormat(&container))
+        || (container != GUID_ContainerFormatJpeg && container != GUID_ContainerFormatTiff)
+        || FAILED(frame->GetMetadataQueryReader(&metadata))) return 1;
+    PROPVARIANT value{};
+    UINT orientation = 1;
+    if (SUCCEEDED(metadata->GetMetadataByName(L"System.Photo.Orientation", &value)) && value.vt == VT_UI2
+        && value.uiVal >= 1 && value.uiVal <= 8) orientation = value.uiVal;
+    PropVariantClear(&value);
+    return orientation;
+}
+
 static void still(IWICImagingFactory* factory, IStream* stream) {
     ComPtr<IWICBitmapDecoder> decoder;
     check(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
     ComPtr<IWICBitmapFrameDecode> frame;
     check(decoder->GetFrame(0, &frame));
-    jpeg(factory, frame.Get());
+    jpeg(factory, frame.Get(), photo_orientation(decoder.Get(), frame.Get()));
 }
 
-static ComPtr<IMFSample> sample_at(IMFSourceReader* reader, LONGLONG tick) {
+static ComPtr<IMFSample> sample_at(IMFSourceReader* reader, LONGLONG tick, ULONGLONG until) {
     stage = "seek";
     PROPVARIANT time{};
     time.vt = VT_I8;
     time.hVal.QuadPart = tick;
     check(reader->SetCurrentPosition(GUID_NULL, time));
-    ComPtr<IMFSample> nearest;
     DWORD flags = 0;
     stage = "read sample";
-    for (unsigned attempt = 0; attempt < 60; ++attempt) {
-        LONGLONG timestamp;
-        ComPtr<IMFSample> sample;
+    // A seek can first deliver a media-type change without a sample.
+    auto nearest = read_on<ComPtr<IMFSample>>(tick, [&](ComPtr<IMFSample>& sample, LONGLONG& timestamp) {
         check(reader->ReadSample(FirstVideo, 0, nullptr, &flags, &timestamp, &sample));
         if (flags & MF_SOURCE_READERF_ERROR) throw E_FAIL;
-        // A seek can first deliver a media-type change and samples before the
-        // requested timestamp. Keep reading up to the requested frame.
-        if (sample) {
-            nearest = sample;
-            if (timestamp >= tick) return sample;
-        }
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
-    }
+        return (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+    }, [&] { return GetTickCount64() >= until; });
     if (!nearest) std::fprintf(stderr, "source reader flags=0x%08lX\n", flags);
     require(nearest.Get() != nullptr);
     return nearest;
 }
 
-static void video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 width, UINT32 height, LONG stride) {
+static void video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 width, UINT32 height, LONG stride,
+                        UINT orientation) {
     stage = "read bitmap layout";
     ComPtr<IMFMediaBuffer> buffer;
     check(sample->ConvertToContiguousBuffer(&buffer));
@@ -164,10 +194,24 @@ static void video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 w
     stage = "convert video frame";
     check(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR, width * 4,
         DWORD(pixels.size()), pixels.data(), &bitmap));
-    jpeg(factory, bitmap.Get());
+    jpeg(factory, bitmap.Get(), orientation);
 }
 
-static void video_frames(IWICImagingFactory* factory, IStream* stream) {
+// Phones store an upright clip lying on its side and note the turn, counted against the clock.
+static UINT video_orientation(IMFSourceReader* reader, UINT32 width, UINT32 height) {
+    ComPtr<IMFMediaType> native;
+    UINT32 turn, storedWidth, storedHeight;
+    if (FAILED(reader->GetNativeMediaType(FirstVideo, 0, &native))
+        || FAILED(native->GetUINT32(MF_MT_VIDEO_ROTATION, &turn))) return 1;
+    if (turn == MFVideoRotationFormat_180) return 3;
+    if (turn != MFVideoRotationFormat_90 && turn != MFVideoRotationFormat_270) return 1;
+    // Not needed any more if this version of Windows already turned the frame.
+    if (SUCCEEDED(MFGetAttributeSize(native.Get(), MF_MT_FRAME_SIZE, &storedWidth, &storedHeight))
+        && (storedWidth > storedHeight) != (width > height)) return 1;
+    return turn == MFVideoRotationFormat_90 ? 6 : 8;
+}
+
+static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG started) {
     stage = "create media reader";
     ComPtr<IMFByteStream> inputBytes;
     check(MFCreateMFByteStreamOnStream(stream, &inputBytes));
@@ -201,8 +245,10 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream) {
     PropVariantClear(&duration);
     require(ticks > 0 && ticks <= 3'600ULL * 10'000'000);
     number(DWORD((ticks + 9'999'999) / 10'000'000));
+    unsigned taken = 0;
     for (const unsigned position : {10, 50, 85}) {
-        auto sample = sample_at(reader.Get(), LONGLONG(ticks * position / 100));
+        // What one picture leaves of its share is there for the next.
+        auto sample = sample_at(reader.Get(), LONGLONG(ticks * position / 100), started + ReadTime * ++taken / 3);
         stage = "read frame format";
         type.Reset();
         check(reader->GetCurrentMediaType(FirstVideo, &type));
@@ -211,18 +257,19 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream) {
         require(format == MFVideoFormat_RGB32);
         UINT32 width, height, pitch;
         check(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height));
-        require(width && height && width <= 4096 && height <= 4096 && uint64_t(width) * height <= 4'200'000);
+        require(width && height && width <= 4096 && height <= 4096 && uint64_t(width) * height <= 4096 * 2304);
         LONG stride;
         if (SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &pitch))) {
             stride = LONG(pitch);
         } else {
             check(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, width, &stride));
         }
-        video_frame(factory, sample.Get(), width, height, stride);
+        video_frame(factory, sample.Get(), width, height, stride, video_orientation(reader.Get(), width, height));
     }
 }
 
 int wmain(int argc, wchar_t** argv) {
+    const ULONGLONG started = GetTickCount64();
     if (argc != 2) return 1;
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
     int result = 1;
@@ -236,7 +283,7 @@ int wmain(int argc, wchar_t** argv) {
         } else if (!wcscmp(argv[1], L"video")) {
             check(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
             try {
-                video_frames(factory.Get(), stream.Get());
+                video_frames(factory.Get(), stream.Get(), started);
             } catch (...) {
                 MFShutdown();
                 throw;

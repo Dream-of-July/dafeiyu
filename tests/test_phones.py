@@ -481,6 +481,9 @@ class Workbench(unittest.TestCase):
         for p in ({}, {'allow': True}, {'allow': 0}, {'allow': None}):
             self.request('/api/ws-update-approve', 403, p, **auth)
         self.request('/api/controls', 403, {'credentials': {'provider': ''}}, **auth)
+        with patch.object(self.manager, 'desktop', 'Windows'):
+            for route, p in (('authorize', {}), ('ws-update-approve', {}), ('controls', {'credentials': {'provider': ''}})):
+                self.assertEqual(self.request('/api/'+route, 403, p, **auth)[1], {'error': '请在 Windows 上完成此操作'})
         for path in ('/health', '/subscription-return'):
             self.request(path, 404, **auth)
         self.app.action.assert_not_called()
@@ -697,6 +700,17 @@ class Workbench(unittest.TestCase):
             worker.join(3)
             self.assertIn(answers, (['refused'], ['cut']))
             self.app.action.assert_not_called()
+
+    def test_a_phone_removed_during_a_slow_reconnect_gets_no_state(self):
+        auth = self.login()
+        ident = self.mac('phone-state')['phones'][0]['id']
+        self.app.action.side_effect = lambda route, p: self.manager.mac('phone-remove', {'id': ident}) and {'rooms': ['late']}
+        try:
+            body = self.request('/api/reconnect', 401, {}, **auth)[1]
+        except (OSError, HTTPException):
+            body = {}  # Removing a phone may also cut its connection.
+        self.app.action.assert_called_once()
+        self.assertNotIn('rooms', body)
 
     def test_persisted_devices_reload_and_pairing_does_not(self):
         auth = self.login()

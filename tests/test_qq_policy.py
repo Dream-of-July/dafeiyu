@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 from test_owner_name import use_legacy_owner as setUpModule
 from catalog_mode import COUNTS, EXTENDED, requires_sdk
@@ -168,6 +169,26 @@ class Scope(unittest.TestCase):
         if EXTENDED:
             self.assertEqual(self.decide('ocr_image', dict(image='file:///etc/hosts'))[0], 'refused')
 
+    def test_links_into_this_computer_or_the_home_network_are_not_sent(self):
+        def send(link):
+            return self.decide('send_group_msg', dict(message=[dict(type='image', data=dict(file=link))]))
+
+        for host in ('127.0.0.1:18767', '127.1', '2130706433', '0x7f000001', '0177.0.0.1', '0.0.0.0', '[::1]',
+                     '[::ffff:127.0.0.1]', 'localhost:3000', 'LOCALHOST.', '%6c%6f%63alhost', 'ⓛocalhost',
+                     '127。0。0。1', 'user@127.0.0.1', '192.168.1.1', '10.0.0.2', '172.16.3.4', '169.254.169.254',
+                     '100.64.1.1', '[fe80::1]', '[fd00::1]', 'router', 'nas.local', 'box.lan',
+                     'host.docker.internal:18765', 'router.home.arpa', '127.0.0.1.nip.io', 'a..b'):
+            with self.subTest(host=host):
+                verdict, detail = send(f'http://{host}/a.png')
+                self.assertEqual(verdict, 'refused')
+                self.assertIn('公网', json.dumps(detail, ensure_ascii=False))
+        for link in ('http://example.org:8080/a.png?from=127.0.0.1', 'HTTPS://I0.HDSLB.COM/bfs/a.jpg',
+                     'https://multimedia.nt.qq.com.cn/download?appid=1406&rkey=x', 'https://8.8.8.8/a.png',
+                     'https://[2606:4700:4700::1111]/a.png', 'https://例子.中国/图.png',
+                     'https://my_bucket.s3.amazonaws.com/a.jpg', 'https://localhost.example.org/a.png'):
+            with self.subTest(link=link):
+                self.assertEqual(send(link)[0], 'run')
+
     def test_moderation_is_never_direct(self):
         grants = policy.Grants()
         grants.grants['set_group_ban', 'all'] = grants.grants['delete_msg', 'all'] = 1
@@ -235,6 +256,40 @@ class Ledger(unittest.TestCase):
         self.assertFalse(g.revoke('set_group_name', 'all'))
         self.assertTrue(g.revoke('set_group_name', '42'))
         self.assertFalse(policy.Grants(self.path).allowed('set_group_name', '42'))
+
+    def test_a_request_that_was_not_saved_is_not_kept(self):
+        g = policy.Grants(self.path)
+        first = g.request('set_group_name', '42')
+        with patch.object(g, '_save', side_effect=OSError(28, 'full')):
+            with self.assertRaises(OSError):
+                g.request('set_group_name', '43')
+            self.assertEqual(g.request('set_group_name', '42'), first)   # that one is on disk
+        self.assertEqual([row['scope'] for row in g.pending()], ['42'])
+        self.assertTrue(g.request('set_group_name', '43'))
+
+    def test_a_decision_that_was_not_saved_did_not_happen(self):
+        full = patch.object(policy, 'atomic_write', side_effect=OSError(28, 'full'))
+        g = policy.Grants(self.path)
+        rid = g.request('set_group_kick', '42')
+        for allow in (True, False):
+            with full, self.assertRaises(OSError):
+                g.decide(rid, allow)
+            self.assertFalse(g.allowed('set_group_kick', '42'))
+            self.assertEqual([row['id'] for row in g.pending()], [rid])
+        self.assertTrue(g.decide(rid, True))
+        with full, self.assertRaises(OSError):
+            g.revoke('set_group_kick', '42')
+        self.assertTrue(g.allowed('set_group_kick', '42'))
+        self.assertTrue(g.revoke('set_group_kick', '42'))   # The second click really writes it.
+        self.assertFalse(policy.Grants(self.path).allowed('set_group_kick', '42'))
+
+    def test_allowing_everywhere_settles_the_other_requests_for_it(self):
+        g = policy.Grants(self.path)
+        rid, *_ = [g.request('set_group_kick', room) for room in ('42', '43', '44')]
+        other = g.request('set_group_name', '43')
+        self.assertTrue(g.decide(rid, True, scope='all'))
+        self.assertEqual([row['id'] for row in g.pending()], [other])
+        self.assertEqual([row['id'] for row in policy.Grants(self.path).pending()], [other])
 
     def test_scope_all_and_denial(self):
         now = [1000]

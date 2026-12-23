@@ -1,10 +1,11 @@
 """Start and inspect the installed workbench with no unsandboxed execution path."""
 from contextlib import ExitStack, closing, contextmanager, suppress
-from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
+import secrets
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -14,9 +15,15 @@ from urllib.parse import urlsplit
 
 from luo import bridge, liveconfig
 from platforms import native
+from platforms.base import patiently
 from . import gateway
+from .credentials import reread
 from .sandbox import AppContainer
-from .socket_broker import open_workbench, serve_sockets
+from .socket_broker import fetch_root, keep_roots, open_workbench, serve_sockets
+
+
+PORT = 8000
+ADDRESS = f'http://127.0.0.1:{PORT}/'
 
 
 class FailedStart(OSError):
@@ -46,7 +53,7 @@ def binding_routes(binding):
     else:
         target = hosts[endpoint['lane']]
     qq_target = ('127.0.0.1', bridge.parse_url(binding['url'])[0])
-    if any(host == '127.0.0.1' and port == 8000
+    if any(host == '127.0.0.1' and port == PORT
            for host, port in (qq_target, target)):
         raise ValueError('OneBot 和本机模型请使用各自的服务端口')
     if endpoint['lane'] == 'subscription' and qq_target == target:
@@ -66,11 +73,26 @@ def grant_read(folder, sid):
 
 
 def network_http(operation, value, timeout):
-    from luo import events, public_browse, public_reader, web_lookup
+    from luo.public_reader import _public_ip
 
     if type(timeout) not in (int, float) or not 0 < timeout <= 12:
         raise ValueError('invalid network deadline')
     end = time.monotonic() + timeout
+    try:
+        return _network_http(operation, value, end)
+    except ssl.SSLCertVerificationError:
+        if operation == 'search':  # Wikinews shares the certificate of Wikipedia.
+            host = {'cna': 'www.cna.com.tw', 'nasa': 'images-api.nasa.gov'}.get(value[0], 'zh.wikipedia.org')
+        else:
+            host = urlsplit(value).hostname
+        if not fetch_root((host, 443), _public_ip):
+            raise
+        return _network_http(operation, value, end)
+
+
+def _network_http(operation, value, end):
+    from luo import events, public_browse, public_reader, web_lookup
+
     if operation == 'page':
         return public_reader._request(value, end, lambda: True)
     if operation == 'feed':
@@ -101,9 +123,9 @@ def _fetch(port, path):
         client.close()
 
 
-def _ready(port, wait, *, offline):
-    deadline = time.monotonic() + 24
-    while time.monotonic() < deadline:
+def _ready(port, wait, *, offline, stopping=lambda: False):
+    began, patience = time.monotonic(), 40
+    while time.monotonic() - began < patience and not stopping():
         try:
             code = wait(.05)
         except subprocess.TimeoutExpired:
@@ -114,6 +136,7 @@ def _ready(port, wait, *, offline):
             status, body = _fetch(port, '/health')
             health = json.loads(body) if status == 200 else {}
             if health.get('starting'):
+                patience = 120  # It works on it. A large database or a slow disk takes this long.
                 continue
             if health.get('app') == 'ALuo' and health.get('fenced') is True:
                 if offline and (health.get('wiring') != 'disabled' or health.get('connected')):
@@ -129,20 +152,51 @@ def _ready(port, wait, *, offline):
     raise SlowStart('大肥鱼启动超时。当前版本已保留，请查看启动日志并重试')
 
 
-class Process:
-    def __init__(self, wait):
-        self._wait = wait
+@contextmanager
+def keep_open(gateway, *, stopping=lambda: False):
+    """Open the gateway and try again until it works. Without it the page still opens and says what is missing."""
+    finished, tried = threading.Event(), threading.Event()
 
-    def wait(self):
-        while True:
+    def keep():
+        while not finished.is_set():
             try:
-                return self._wait(1)
-            except subprocess.TimeoutExpired:
-                pass
+                with gateway():
+                    tried.set()
+                    finished.wait()
+            except Exception as error:
+                if not tried.is_set():
+                    print(f'ChatGPT 订阅网关没有启动：{error}。她暂时无法回复，之后会自动重试', file=sys.stderr, flush=True)
+                tried.set()
+                finished.wait(60)
+
+    keeper = threading.Thread(target=keep, daemon=True)
+    keeper.start()
+    try:
+        while not tried.wait(.2):  # A wait without a limit would hold back Ctrl+C.
+            if stopping():
+                raise SlowStart('启动已取消')
+        yield
+    finally:
+        finished.set()
+        keeper.join(12)
+
+
+class Process:
+    """The running worker."""
+
+    def __init__(self, wait):
+        self.wait = wait
+        self._restart = None
+
+    def ask_restart(self):
+        self._restart = time.monotonic() + .75  # The page still gets its answer.
+
+    def restarting(self):
+        return self._restart is not None and time.monotonic() >= self._restart
 
 
 @contextmanager
-def workbench(folder, installation, *, probe=False, port=8000, stop_requested=lambda: False):
+def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=lambda: False):
     binding = {'enabled': False} if probe else installation.binding()
     routes = binding_routes(binding)
     credentials = {}
@@ -150,14 +204,18 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
         model, qq = liveconfig._validate(binding, native_provider=True)
         for ref, name in ((model, 'model'), (qq, 'qq')):
             if ref is not None and ref != 'gateway.secret':
-                credentials[name] = installation.vault().get(name)
+                try:
+                    credentials[name] = reread(installation.vault().get, name)
+                except (OSError, ValueError) as error:
+                    label = {'model': '模型密钥', 'qq': 'OneBot 访问令牌'}[name]
+                    raise OSError(f'读不出已保存的{label}，请运行 Manage-Dafeiyu.cmd setup 重新填写') from error
     media = ()
     if routes:
         from luo import qq_media
 
         media = tuple(qq_media._FRIEND)
     executable = folder / 'runtime' / 'python.exe'
-    profile = sha256(os.fsencode(str(installation.root).casefold())).hexdigest()[:32]
+    profile = installation.profile
     with ExitStack() as services, AppContainer(profile) as container, open_workbench(0 if probe else port) as listener:
         port = listener.getsockname()[1]
         sid = container.sid_string()
@@ -172,21 +230,32 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
             from . import media as native_media
 
             decode = services.enter_context(native_media.serve(folder, profile, grant_read))
+        if routes:
+            hosts = [(host, 443) for host in media]
+            if binding['provider']['lane'] == 'subscription':
+                hosts = [(host, 443) for host, _ in gateway.ENDPOINTS] + hosts
+            elif routes['model'][0] != '127.0.0.1':
+                hosts.insert(0, routes['model'])
+            finished = threading.Event()
+            services.callback(finished.set)
+            threading.Thread(target=keep_roots, args=(dict.fromkeys(hosts), finished), daemon=True).start()
         if routes and binding['provider']['lane'] == 'subscription':
             node = folder / 'runtime' / 'node' / 'node.exe'
             if not node.is_file():
                 raise FailedStart('此安装包缺少订阅网关运行时，请重新安装')
             log = services.enter_context(tempfile.TemporaryFile())
-            key = services.enter_context(gateway.serve(node, folder, folder, profile,
-                                                       installation.vault(create=True), log, grant_read=grant_read))
-            credentials['gateway'] = key
+            key = credentials['gateway'] = secrets.token_urlsafe(32)
+            services.enter_context(keep_open(lambda: gateway.serve(
+                node, folder, folder, profile, installation.vault(create=True), log, grant_read=grant_read, key=key),
+                stopping=stop_requested))
         payload = json.dumps([binding, credentials, routes], ensure_ascii=False).encode('utf-8')
         errors = installation.root / ('probe.log' if probe else 'startup.log')
         if errors.exists():
             previous = errors.with_suffix('.previous.log')
-            os.replace(errors, previous)
+            patiently(os.replace, errors, previous, seconds=10)
         error_fd = native.open_file(errors, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with tempfile.TemporaryDirectory(prefix='.probe-', dir=installation.root) if probe else _persistent_home(installation) as location:
+        with (tempfile.TemporaryDirectory(prefix='.probe-', dir=installation.root, ignore_cleanup_errors=True)
+              if probe else _persistent_home(installation)) as location:
             home = Path(location) / 'data-live'
             native.private_mkdir(home, app_sid=sid)
             read_request, write_request = os.pipe()
@@ -203,13 +272,27 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
                     child_input.close()
                     child_output.close()
                     stopping = threading.Event()
+                    process = Process(wait)
+
+                    def choose(argument):
+                        """Groups or the owner from the workbench. Without them it asks for the restart."""
+                        try:
+                            if argument:
+                                installation.choose(json.loads(argument))
+                            else:
+                                process.ask_restart()
+                            return True
+                        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+                            return False
 
                     def broker():
                         try:
                             responses.write(len(payload).to_bytes(4, 'big') + payload)
                             responses.flush()
                             serve_sockets(requests, responses, pid, routes, listener=listener,
-                                          stopping=lambda: stopping.is_set() or stop_requested(),
+                                          stopping=lambda: (stopping.is_set() or process.restarting()
+                                                            or stop_requested()),
+                                          choose=choose if routes else None,
                                           http=network_http if routes else None, media=media, decode=decode,
                                           phones=phones)
                         except (OSError, KeyError):
@@ -222,8 +305,8 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
                     server = threading.Thread(target=broker, daemon=True)
                     server.start()
                     try:
-                        _ready(port, wait, offline=probe)
-                        yield Process(wait), f'http://127.0.0.1:{port}/'
+                        _ready(port, wait, offline=probe, stopping=stop_requested)
+                        yield process, f'http://127.0.0.1:{port}/'
                     finally:
                         stopping.set()
                         try:

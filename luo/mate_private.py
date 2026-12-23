@@ -10,7 +10,7 @@ import threading
 from types import SimpleNamespace
 
 from . import storage, owner as owner_info
-from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, timeline, turns, video, voice
+from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, selfupdate, timeline, turns, video, voice
 from . import private_inbox as base
 from .quote import request_quote
 
@@ -36,9 +36,13 @@ def init(box):
         box.db.execute("""CREATE TABLE IF NOT EXISTS inbox_receipts(
             uid TEXT,mid TEXT,receipt TEXT,PRIMARY KEY(uid,receipt))""")
         box.db.execute('CREATE INDEX IF NOT EXISTS inbox_receipts_mid ON inbox_receipts(uid,mid)')
+        # Apart, so that an older release can still insert its three receipt columns.
+        box.db.execute("""CREATE TABLE IF NOT EXISTS inbox_receipt_times(
+            uid TEXT,receipt TEXT,ts INTEGER,PRIMARY KEY(uid,receipt))""")
         box.db.execute("""DELETE FROM inbox_receipts AS r WHERE NOT EXISTS
             (SELECT 1 FROM inbox i WHERE i.uid=r.uid AND i.mid=r.mid AND i.ts>=?)""",
             (base._now()-14*86400,))
+        box.db.execute('DELETE FROM inbox_receipt_times WHERE ts<?', (base._now()-14*86400,))
         box._receipts_ready = True
 
 
@@ -65,8 +69,9 @@ def quoted(box, j, matches):
     # Legacy rows have only inbox.receipt. Reject ambiguous incoming/outgoing ids.
     with box._sql:
         row = box.db.execute("""SELECT i.mid,i.receipt,i.answer FROM inbox_receipts r
-            JOIN inbox i USING(uid,mid) WHERE r.uid=? AND r.receipt=? AND i.mid<>?
-            AND i.ts BETWEEN ? AND ? AND i.sent_at<=?""",
+            JOIN inbox i USING(uid,mid) LEFT JOIN inbox_receipt_times s USING(uid,receipt)
+            WHERE r.uid=? AND r.receipt=? AND i.mid<>?
+            AND i.ts BETWEEN ? AND ? AND coalesce(s.ts,i.sent_at)<=?""",
             (j.uid, j.quoted, j.mid, max(j.ts-14*86400, box._cutoff(j.uid)+1), j.ts, j.ts)).fetchone()
     if row is None:
         return matches
@@ -109,6 +114,7 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT):
         rows = box.db.execute("""SELECT rowid,mid,ts,text,answer,sent_at,receipt,status
             FROM inbox WHERE uid=? AND ts BETWEEN ? AND ? ORDER BY ts,rowid""",
             (uid, now-86400, now+15)).fetchall()
+        times = dict(box.db.execute('SELECT receipt,ts FROM inbox_receipt_times WHERE uid=? AND ts>=?', (uid, now-86400)))
     lines, own, photos = [], [], []
     for seq, mid, ts, text, answer, sent, receipt, status in rows:
         job = current.get(mid)
@@ -126,7 +132,7 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT):
                         body += '[图]'
             lines.append(scene.Line(0, seq*8, mid, 'p1', name, ts, body, (), None, '', bool(job)))
         for i, (rid, bubble) in enumerate(_bubbles(box, uid, mid, receipt, answer), 1):
-            lines.append(scene.Line(0, seq*8+i, rid, 'self', '你', sent, _clean(bubble), (), None, '', False))
+            lines.append(scene.Line(0, seq*8+i, rid, 'self', '你', times.get(rid, sent), _clean(bubble), (), None, '', False))
             if sent >= now-7200 and len(bubble) > 4 and not re.fullmatch(r'[哈啊呵嘿嘻笑]+', turns.norm(bubble)):
                 own.append(bubble)
 
@@ -198,7 +204,7 @@ def _jobs(dev, uid, now, cutoff=-1):
     if dev is None:
         return
     try:
-        snapshot = dev.snapshot()
+        snapshot = dev.snapshot(())
         jobs = snapshot['jobs']
         proposals = {p['job_id']: p['id'] for p in snapshot.get('patches', ()) if p.get('job_id')}
     except (AttributeError, OSError, KeyError, TypeError):
@@ -215,9 +221,8 @@ def _jobs(dev, uid, now, cutoff=-1):
         updates = getattr(dev, 'updates', None)
         if state == 'done' and updates and job.get('id') in proposals:
             try:
-                patch = updates.status(proposals[job['id']])
-                label = {'ready':f'写好了，等{owner_info.name}装','kept':'已上线','waiting_owner':f'等{owner_info.name}授权',
-                         'tests_failed':'没写成：测试没通过','rolled_back':'已回滚'}.get(patch.get('state'), label)
+                patch = updates.status(proposals[job['id']]).get('state')
+                label = f'等{owner_info.name}授权' if patch == 'waiting_owner' else selfupdate.label(patch) or label
             except (OSError, ValueError):
                 pass
         if state == 'failed':
@@ -373,6 +378,7 @@ class Turn:
                             continue
                         box.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                             VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,j.text+'[图片]'*len(j.images)))
+                        box._keep_person(j)
                 continue
             if self.burst:
                 self._move(self.last, j, 'silent')
@@ -583,6 +589,7 @@ class Turn:
         self.sent_at = base._now()
         with self.box._sql, self.box.db:
             self.box.db.execute('INSERT INTO inbox_receipts VALUES(?,?,?)', (self.uid, self.last.mid, rid))
+            self.box.db.execute('INSERT OR REPLACE INTO inbox_receipt_times VALUES(?,?,?)', (self.uid, rid, self.sent_at))
             self.box.db.execute("""UPDATE inbox SET answer=?,sent_at=?,receipt=? WHERE uid=? AND mid=?""",
                                 (self._saved_answer(self.last.mid, self.sent+[message]), self.sent_at, self.first_id, self.uid, self.last.mid))
         self.sent.append(message)

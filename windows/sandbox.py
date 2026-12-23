@@ -74,7 +74,8 @@ class AppContainer:
                           W.LPCWSTR, C.POINTER(C.c_void_p))
             result = derive(self.name, C.byref(self.sid))
         if result != 0:
-            raise OSError(f'CreateAppContainerProfile failed: 0x{result & 0xffffffff:08x}')
+            raise OSError('Windows 无法创建隔离环境，大肥鱼因此没有启动。请安装最新的 Windows 更新，并确认 '
+                          f'Windows 防火墙服务（mpssvc）正在运行，然后重试（错误代码 0x{result & 0xffffffff:08x}）')
         return self
 
     def __exit__(self, exc_type, exc, traceback):
@@ -153,7 +154,7 @@ class AppContainer:
             delete(attributes)
 
     @contextmanager
-    def start(self, executable, args, *, directory, stdio=None, service=False):
+    def start(self, executable, args, *, directory, stdio=None, service=False, memory=None):
         executable = Path(executable)
         directory = Path(directory)
         if not executable.is_absolute() or not directory.is_absolute():
@@ -199,7 +200,7 @@ class AppContainer:
         try:
             from luo.tool_runtime import _windows_job
             # Assign while suspended so no child code can run before the process limit.
-            with _windows_job(proc.process, kill_on_close=True, service=service):
+            with _windows_job(proc.process, kill_on_close=True, service=service, memory=memory):
                 _check(resume(proc.thread) != 0xffffffff)
 
                 def wait_for_exit(timeout):
@@ -221,6 +222,6 @@ class AppContainer:
             self.close(proc.thread)
             self.close(proc.process)
 
-    def run(self, executable, args, *, directory, timeout=10, stdio=None):
-        with self.start(executable, args, directory=directory, stdio=stdio) as (_, wait):
+    def run(self, executable, args, *, directory, timeout=10, stdio=None, **limits):
+        with self.start(executable, args, directory=directory, stdio=stdio, **limits) as (_, wait):
             return wait(timeout)

@@ -21,11 +21,12 @@ export function spoken(room, lines) {
 
 /** Other groups come one by one, and again only when something was said there. */
 async function peek(app) {
+  if (!app.S) return;
   app.peeks ||= new Map();
   for (const r of app.S.rooms) {
-    const version = [r.latest, r.sent].join();
-    if (r.room === app.S.current?.room || app.peeks.get(r.room)?.version === version) continue;
-    try { app.peeks.set(r.room, {version, lines: (await app.api('state', {room: r.room})).current?.lines || []}); } catch { return; }
+    const version = [r.latest, r.sent, r.preview].join(), had = app.peeks.get(r.room);
+    if (r.room === app.S.current?.room || had?.version === version && app.now - had.at < 60) continue;
+    try { app.peeks.set(r.room, {version, at: app.now, lines: (await app.api('state', {room: r.room})).current?.lines || []}); } catch { return; }
     app.draw();
   }
 }

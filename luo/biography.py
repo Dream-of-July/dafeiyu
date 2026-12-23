@@ -213,6 +213,18 @@ def forget(db,room,uid,id):
         WHERE room=? AND uid=? AND id=? AND hidden=0 AND summary<>''""",(room,uid,id)).rowcount==1
 
 
+def withdraw(db,room,mid):
+    """Drop what was taken from a recalled message. The seen marker stays, so it cannot come back."""
+    row=db.execute("""SELECT h.user FROM lines l JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
+        WHERE l.room=? AND l.mid=?""",(room,mid)).fetchone()
+    if not row:return
+    event=hashlib.sha256(json.dumps([room,row[0],mid],separators=(',',':')).encode()).hexdigest()
+    for (slot,) in db.execute('SELECT slot FROM biography WHERE room=? AND uid=?',(room,row[0])).fetchall():
+        # The slot itself can name the fact, so the row goes. What the owner hid stays hidden.
+        db.execute('DELETE FROM biography WHERE room=? AND uid=? AND id=? AND hidden=0',
+                   (room,row[0],hashlib.sha256((event+':'+slot).encode()).hexdigest()[:32]))
+
+
 def _stopped(halt):
     return bool(halt and (halt.is_set() if hasattr(halt,'is_set') else halt()))
 

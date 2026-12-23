@@ -1,6 +1,7 @@
 """Temporary-only offline checks. No generated test event reaches a service."""
 from pathlib import Path
 import base64,hashlib,os,sqlite3,struct,sys,tempfile,unittest,zlib
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from private_permissions import assert_private_file
@@ -124,6 +125,23 @@ class Checks(unittest.TestCase):
             return good(uri)
         self.assertFalse(self.gallery.auto_review('10',key,disable)['usable'])
         self.assertEqual(self.gallery.stats()['disabled'],1)
+
+    def test_removing_makes_room_in_a_full_album(self):
+        for limit in (dict(_LIMIT=2),dict(_BYTES=len(png(1))+len(png(2)))):
+            with self.subTest(limit=limit),patch.multiple(lib,**limit):
+                self.gallery.doc['entries'].clear()
+                self.gallery._save()
+                first,=self.observe(data=png(1))
+                second,=self.observe(data=png(2))
+                self.assertFalse(self.observe(data=png(3)))
+                self.gallery.review('10',first,'disabled')
+                self.assertFalse(self.observe(data=png(3)))
+                self.gallery.review('10',first,'removed')
+                self.reload()
+                self.assertFalse(self.observe(data=png(1)))
+                self.assertTrue(self.observe(data=png(3)))
+                self.assertFalse(self.observe(data=png(4)))
+                self.assertTrue(self.gallery.preview('10',second))
 
     def test_strict_tags_and_provenance(self):
         self.assertEqual(intent_for('笑，得意'),'')

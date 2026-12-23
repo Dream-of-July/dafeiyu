@@ -75,6 +75,7 @@ class CapabilityCheck(unittest.TestCase):
         self.enterContext(patch.object(public_reader,'_send',side_effect=check._fake_page))
         post = self.enterContext(patch.object(model,'_post',side_effect=check._fake_post))
         socket = self.enterContext(patch.object(onebot.socket,'create_connection')).return_value.__enter__.return_value
+        socket.dup.return_value.__enter__.return_value = socket
         self.enterContext(patch.object(bridge,'_handshake'))
         actions = []
         def events(reader,**kwargs):

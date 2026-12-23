@@ -432,6 +432,170 @@ class JobLoopTest(Base):
         self.assertEqual(self.ledger.daily_tokens, 123)
         self.assertEqual(agent.run_once(), job_id)
 
+    def test_half_an_emoji_does_not_poison_the_job_list(self):
+        agent = self.agent(['{"tool": "note", "args": {"text": "昵称 \\ud83d 开头"}}', finish("好了 \ud83d")])
+        job_id = agent.submit("看看 \ud83d 这个人", origin={"kind": "group", "name": "\udc1f"})
+        self.assertEqual(agent.run_once(), job_id)
+        self.assertEqual(self.one(agent, job_id)["state"], "done")
+        json.dumps([agent.snapshot(), agent.status()], ensure_ascii=False).encode("utf-8")
+        later = agent.submit("下一件", origin={})
+        self.assertEqual([job["id"] for job in json.loads((self.home / "dev/jobs.json").read_text("utf-8"))], [job_id, later])
+
+    def broken_disk(self, agent, times=1):
+        real, left = agent._save, [times]
+
+        def save():
+            if left[0]:
+                left[0] -= 1
+                raise OSError(28, "No space left on device")
+            real()
+        return unittest.mock.patch.object(agent, "_save", save)
+
+    def test_a_job_that_was_not_saved_does_not_run_later(self):
+        agent = self.agent([finish()])
+        with self.broken_disk(agent), self.assertRaises(OSError):
+            agent.submit("x", origin={})
+        self.assertEqual(agent.status(), [])
+        self.assertIsNone(agent.run_once())
+
+    def test_one_failed_write_at_the_start_does_not_leave_a_job_running(self):
+        agent = self.agent([finish()])
+        job_id = agent.submit("x", origin={})
+        with self.broken_disk(agent):
+            try:
+                agent.run_once()
+            except OSError:
+                pass
+        self.assertEqual(self.one(agent, job_id)["state"], "queued")
+        self.clock.now += 61
+        self.assertEqual(agent.run_once(), job_id)
+        self.assertEqual(self.one(agent, job_id)["state"], "done")
+
+    def test_cancel_survives_a_failed_model_call_and_a_restart(self):
+        def fail():
+            agent.cancel(job_id)
+            return ModelError("http_503")
+        agent = self.agent([fail])
+        job_id = agent.submit("x", origin={})
+        agent.run_once()
+        self.assertEqual(self.one(agent, job_id)["state"], "cancelled")
+        self.clock.now += 3600
+        self.assertIsNone(agent.run_once())
+
+        def die():
+            agent.cancel(job_id)
+            return Crash()
+        agent = self.agent([die])
+        job_id = agent.submit("y", origin={})
+        with self.assertRaises(Crash), unittest.mock.patch.object(agent, "_end", side_effect=Crash):
+            agent.run_once()                                    # nothing after the crash gets written
+        agent = self.agent([finish()])
+        self.assertEqual(self.one(agent, job_id)["label"], "已取消")
+        self.assertIsNone(agent.run_once())
+
+        agent._find(job_id)["cancel_requested"] = True          # an older release leaves the mark in place
+        self.assertTrue(agent.retry(job_id))
+        self.assertEqual(self.one(self.agent(), job_id)["state"], "queued")
+
+    def ask_ban(self, after):
+        def wait():
+            after()
+            return finish("只差授权", waiting_grant="set_group_ban")
+        return [step("qq", action="set_group_ban", params={}), wait]
+
+    def test_a_grant_given_before_the_job_stops_to_wait_is_not_lost(self):
+        def grant():
+            self.granted.add("set_group_ban")
+            agent.notify_grant("set_group_ban")
+        agent = self.agent(self.ask_ban(grant) + [step("qq", action="set_group_ban", params={}), finish("禁言做完了")])
+        job_id = agent.submit("禁言", origin={})
+        agent.run_once()
+        self.assertEqual(self.one(agent, job_id)["state"], "queued")
+        self.assertEqual(agent.run_once(), job_id)
+        self.assertEqual(self.one(agent, job_id)["summary"], "禁言做完了")
+        self.assertIn("已经授权 QQ 动作 set_group_ban", self.script.calls[2]["messages"][0]["content"])
+
+    def test_a_refused_grant_ends_the_job_and_retry_works(self):
+        agent = self.agent(self.ask_ban(lambda: None) + self.ask_ban(lambda: agent.deny_grant("set_group_ban"))
+                           + self.ask_ban(lambda: None) + [finish("换个办法做完了")])
+        job_id = agent.submit("禁言", origin={})
+        agent.run_once()
+        self.assertEqual(self.one(agent, job_id)["state"], "waiting_grant")
+        self.assertEqual(agent.deny_grant("other"), 0)
+        self.assertEqual(agent.deny_grant("set_group_ban"), 1)
+        row = self.one(agent, job_id)
+        self.assertEqual((row["state"], row["needs"]), ("failed", "小满没有同意 QQ 动作：set_group_ban"))
+        self.assertTrue(agent.retry(job_id))
+        agent.run_once()                                        # this time the no comes before the finish
+        self.assertEqual(self.one(agent, job_id)["state"], "failed")
+        agent.retry(job_id)
+        agent.run_once()                                        # asked again: the old no does not count
+        self.assertEqual(self.one(agent, job_id)["state"], "waiting_grant")
+        self.assertTrue(agent.retry(job_id))                    # no answer at all: she can still be told to go on
+        agent.run_once()
+        self.assertEqual(self.one(agent, job_id)["summary"], "换个办法做完了")
+
+    def test_a_grant_given_before_a_restart_is_not_lost(self):
+        def granted_then_died():
+            agent.notify_grant("set_group_ban")
+            return Crash()
+        agent = self.agent(self.ask_ban(None)[:1] + [granted_then_died])
+        job_id = agent.submit("禁言", origin={})
+        with self.assertRaises(Crash), unittest.mock.patch.object(agent, "_end", side_effect=Crash):
+            agent.run_once()
+        agent = self.agent([finish("只差授权", waiting_grant="set_group_ban")])
+        agent.run_once()
+        self.assertEqual(self.one(agent, job_id)["state"], "queued")
+
+    def test_a_larger_budget_wakes_parked_jobs(self):
+        agent = self.agent([step("note", text="a"), finish("够了")], budget=50)
+        job_id = agent.submit("x", origin={})
+        agent.run_once()
+        self.assertEqual(self.one(agent, job_id)["needs"], BUDGET_NEEDS)
+        agent.configure({"dev_tokens": 60})                     # still used up
+        self.assertIsNone(agent.run_once())
+        agent.configure({"dev_tokens": 5000})
+        self.assertEqual(agent.run_once(), job_id)
+        self.assertEqual(self.one(agent, job_id)["state"], "done")
+
+    def test_the_dev_log_keeps_working_when_it_is_long(self):
+        agent = self.agent()
+        run = devagent._Run(agent._find(agent.submit("x", origin={})), [])
+        for number in range(60):
+            self.assertTrue(agent._tool_note(run, {"text": f"第{number}条" + "记" * 3990})["ok"])
+        shutil.rmtree(self.home / "workshop/notes")
+        self.assertTrue(agent._tool_note(run, {"text": "重新开始"})["ok"])   # she may have removed the folder
+        for number in range(60):
+            agent._tool_note(run, {"text": f"第{number}条" + "记" * 3990})
+        log = self.shop.read_file("notes/devlog.md")
+        self.assertLessEqual(len(log.encode()), devagent.NOTES_BYTES)
+        self.assertTrue(log.startswith("\n## "))
+        self.assertIn("第59条", log)
+        (self.home / "workshop/notes/devlog.md").write_bytes(b"\xff" * 600_000)
+        with self.assertRaises(DevError):                       # never replaced by one new line
+            agent._tool_note(run, {"text": "新的"})
+        self.assertEqual((self.home / "workshop/notes/devlog.md").stat().st_size, 600_000)
+
+    def test_most_steps_send_an_unchanged_beginning(self):
+        self.shop.write_file("notes/big.txt", "x" * 1000)
+        agent = self.agent([step("read_file", path="notes/big.txt") for _ in range(40)] + [finish()],
+                           settings={"dev_transcript_bytes": 24000})
+        agent.submit("读很多次", origin={})
+        agent.run_once()
+        sent = [[message["content"] for message in call["messages"]] for call in self.script.calls]
+        changed = sum(after[:len(before)] != before for before, after in zip(sent, sent[1:]))
+        self.assertGreater(changed, 0)
+        self.assertLess(changed, 10, changed)
+
+    def test_only_opened_jobs_carry_their_steps(self):
+        agent = self.agent([step("note", text="a"), finish(), finish()])
+        first, second = agent.submit("x", origin={}), agent.submit("y", origin={})
+        agent.run_once(), agent.run_once()
+        jobs = agent.snapshot([second])["jobs"]
+        self.assertEqual([(job["steps_total"], len(job["steps"])) for job in jobs], [(2, 0), (1, 1)])
+        self.assertEqual([len(job["steps"]) for job in agent.snapshot()["jobs"]], [2, 1])
+        self.assertEqual(first, jobs[0]["id"])
+
 
 class LedgerTest(unittest.TestCase):
     def test_daily_budget_in_utc_days(self):
@@ -819,6 +983,103 @@ class BuildAndRepairTest(Base):
         self.assertEqual(self.one(agent, job_id)["state"], "failed")
         self.assertEqual(len(self.shop.incidents()), 1)
 
+    def test_another_tools_failure_during_the_check_does_not_undo_the_fix(self):
+        incident = self.break_div()
+        agent = self.agent([step("write_file", path="tools/div.py", text=DIV_FIXED),
+                            step("write_file", path="tests/test_div.py", text=DIV_TEST_ZERO),
+                            step("publish_tool", name="div"), finish("修好了", published=["div"])])
+        (job_id,) = agent.scan_incidents()
+        real = self.shop.call
+
+        def call(name, *args, **kw):
+            if not kw.get("preview", True):
+                self.shop._record_incident("other", 1, {}, {}, "boom")
+            return real(name, *args, **kw)
+        with unittest.mock.patch.object(self.shop, "call", call):
+            agent.run_once()
+        self.assertEqual(self.one(agent, job_id)["state"], "published")
+        self.assertEqual([item["version"] for item in self.shop.history("div") if item["active"]], [2])
+        self.assertEqual([item["tool"] for item in self.shop.incidents()], ["other"])   # still open
+        self.assertNotIn(incident["id"], [item["id"] for item in self.shop.incidents()])
+
+    def test_a_cancelled_repair_stays_cancelled_until_retry(self):
+        self.break_div()
+        agent = self.agent([lambda: agent.cancel(second) and step("list_files")])
+        (first,) = agent.scan_incidents()
+        self.assertTrue(agent.cancel(first))
+        self.assertEqual(agent.scan_incidents(), [])
+        (record,) = agent.snapshot()["needs_human"]
+        self.assertEqual((record["needs_human"], record["attempts"]), ("你取消了自动修复", 0))
+        self.assertEqual(len(self.shop.incidents()), 1)          # the failure itself is still there
+        self.assertTrue(agent.reset_repair(record["signature"]))
+        (second,) = agent.scan_incidents()
+        agent.run_once()                                         # cancelled while it was running
+        self.assertEqual(self.one(agent, second)["state"], "cancelled")
+        self.assertEqual(agent.scan_incidents(), [])
+        self.assertTrue(agent.retry(second))
+        self.assertEqual(agent.snapshot()["needs_human"], [])
+
+    def test_a_repair_cancelled_in_its_last_step_is_not_queued_again(self):
+        self.break_div()
+        for last in ([finish("没修好")], ["不是 JSON"] * 3):
+            def cancelled(text=last[0]):
+                agent.cancel(job_id)
+                return text
+            agent = self.agent([cancelled] + last[1:])
+            (job_id,) = agent.scan_incidents()
+            agent.run_once()
+            self.assertEqual(self.one(agent, job_id)["state"], "failed")   # how it really ended
+            self.assertEqual(agent.scan_incidents(), [])
+            (record,) = agent.snapshot()["needs_human"]
+            self.assertEqual((record["needs_human"], record["attempts"]), ("你取消了自动修复", 0))
+            agent.reset_repair(record["signature"])
+
+    def test_a_cancelled_repair_stays_cancelled_after_a_restart(self):
+        self.break_div()
+
+        def die():
+            agent.cancel(job_id)
+            return Crash()
+        agent = self.agent([die])
+        (job_id,) = agent.scan_incidents()
+        with self.assertRaises(Crash), unittest.mock.patch.object(agent, "_end", side_effect=Crash):
+            agent.run_once()
+        agent = self.agent()
+        self.assertEqual(self.one(agent, job_id)["state"], "cancelled")
+        self.assertEqual(agent.scan_incidents(), [])
+
+    def test_a_queued_repair_is_cancelled_on_a_full_disk_too(self):
+        self.break_div()
+        agent = self.agent()
+        (job_id,) = agent.scan_incidents()
+        with unittest.mock.patch.object(devagent, "atomic_write", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                agent.cancel(job_id)
+        self.assertIsNone(agent.run_once())
+        self.assertEqual(self.one(agent, job_id)["state"], "cancelled")
+
+    def test_a_refused_grant_is_not_a_failed_repair(self):
+        self.break_div()
+        agent = self.agent([step("qq", action="set_group_ban", params={}), finish("只差授权", waiting_grant="set_group_ban")])
+        agent.scan_incidents()
+        agent.run_once()
+        self.assertEqual(agent.deny_grant("set_group_ban"), 1)
+        self.assertEqual(agent.scan_incidents(), [])
+        (record,) = agent.snapshot()["needs_human"]
+        self.assertEqual((record["needs_human"], record["attempts"]), ("小满没有同意 QQ 动作：set_group_ban", 0))
+
+    def test_a_model_outage_keeps_one_repair_job_and_costs_nothing(self):
+        self.break_div()
+        agent = self.agent([ModelError("http_503")] * 200, settings={"dev_model_failures": 2})
+        (job_id,) = agent.scan_incidents()
+        for _ in range(48):
+            agent.run_once()
+            self.assertEqual(agent.scan_incidents(), [])
+            self.clock.now += 1800
+        self.assertEqual([row["id"] for row in agent.status()], [job_id])
+        self.assertEqual(self.ledger.usage()["used"], 0)
+        self.assertLess(len(self.script.calls), 35)
+
 
 class _Completions(http.server.BaseHTTPRequestHandler):
     requests = []
@@ -904,6 +1165,22 @@ class ParseTest(unittest.TestCase):
             self.assertIsNone(call, text)
             self.assertTrue(why)
 
+    def test_a_broken_page_is_read_in_a_moment(self):
+        size = 200_000
+        for text in ("<script>" * (size // 8), "<" * size, "<a href=x>" * (size // 10), "<!--" * (size // 4),
+                     "<title>" * (size // 7), "<a " + "href " * (size // 5), "<svg>" * (size // 5) + "<a href='/x'>"):
+            started = time.process_time()
+            devagent.html_to_text(text)
+            devagent.html_links(text, "https://example.com/")
+            self.assertLess(time.process_time() - started, 2, text[:20])
+        page = ("<title>标题 &amp; 副题</title><style>p{}</style><p>第一段</p><script>var a='<p>不要</p>'</script>"
+                "<div>第二段<br>第三行</div><!-- 注释 --><a href='/x?a=1&amp;b=2'>链接 <b>文字</b></a>")
+        text = str(devagent.html_to_text(page))
+        for word in ("标题 & 副题", "第一段", "第二段", "第三行", "链接 文字"):
+            self.assertIn(word, text)
+        self.assertNotRegex(text, "不要|注释|p\\{")
+        self.assertIn("https://example.com/x?a=1&b=2", str(devagent.html_links(page, "https://example.com/")))
+
     def test_compact_drops_oldest_exchanges_when_summaries_are_not_enough(self):
         entries = [{"role": "user", "kind": "task", "content": "TASK"}]
         for n in range(30):
@@ -922,6 +1199,9 @@ if __name__ == "__main__":
 
 
 class FakeUpdates:
+    def all_records(self):
+        return {patch_id: dict(state=self.state) for patch_id in self.requested}
+
     def __init__(self, state, **extra):
         self.state, self.extra, self.requested, self.deployed = state, extra, [], []
 
@@ -952,6 +1232,22 @@ class PatchUpdateFlowTest(Base):
         self.assertIs(result["ok"], False)
         self.assertIn("FAIL: test_limit", result["tests"])
         self.assertEqual(updates.deployed, [])
+
+    def test_a_patch_turned_down_during_its_tests_is_reported_as_such(self):
+        updates = FakeUpdates("rejected")
+        result = self.propose(updates)
+        self.assertIs(result["ok"], False)
+        self.assertIn("不同意", result["note"])
+        self.assertEqual(updates.deployed, [])
+
+    def test_an_install_that_failed_is_not_reported_as_live(self):
+        updates = FakeUpdates("ready")
+        updates.deploy = lambda patch_id: dict(id=patch_id, state="install_failed", reason="磁盘满了")
+        result = self.propose(updates)
+        self.assertIs(result["ok"], False)
+        self.assertEqual(result["state"], "install_failed")
+        self.assertIn("磁盘满了", result["note"])
+        self.assertNotIn("已装成", result["note"])
 
     def test_waiting_owner_is_not_deployed(self):
         updates = FakeUpdates("waiting_owner")
@@ -1022,6 +1318,36 @@ class PatchUpdateFlowTest(Base):
         result = self.propose(Broken("ready"))
         self.assertIs(result["ok"], False)
         self.assertIn("disk full", result["note"])
+
+    def test_a_finished_patch_job_says_what_became_of_the_patch(self):
+        updates = FakeUpdates("ready")
+        agent = self.agent([step("propose_patch", reason="调大", files={"luo/engine.py": "LIMIT = 8\n"}), finish(), finish()])
+        agent.updates = updates
+        job_id, plain = agent.submit("改上限", origin={}), agent.submit("别的", origin={})
+        agent.run_once(), agent.run_once()
+        for state, label in (("restarting", "已装好，等重启"), ("kept", "已上线"), ("rolled_back", "已回滚"),
+                             ("waiting_owner", "写好了，等小满装"), ("rejected", "没装：小满没有同意"),
+                             ("tests_failed", "没写成：测试没通过"), ("strange", "已结束（没有上线改动）")):
+            updates.state = state
+            self.assertEqual(self.one(agent, job_id)["label"], label)
+            self.assertEqual(self.one(agent, plain)["label"], "已结束（没有上线改动）")
+
+    def test_a_stale_patch_goes_back_to_its_job(self):
+        agent = self.agent([step("propose_patch", reason="调大", files={"luo/engine.py": "LIMIT = 8\n"}), finish(), finish()])
+        agent.updates = FakeUpdates("waiting_owner")
+        job_id = agent.submit("改上限", origin={})
+        agent.run_once()
+        (patch,) = agent.patches()
+        self.assertTrue(agent.redo_patch(patch["id"]))
+        self.assertFalse(agent.redo_patch(patch["id"]))         # already queued
+        self.assertEqual(agent.run_once(), job_id)
+        brief = self.script.calls[2]["messages"][0]["content"]
+        self.assertIn(patch["id"], brief)
+        self.assertIn("重新 read_harness", brief)
+        self.clock.now += 5                                     # it has made a newer one since
+        agent._execute(devagent._Run(agent._find(job_id), []), "propose_patch",
+                       {"reason": "再调", "files": {"luo/engine.py": "LIMIT = 9\n"}})
+        self.assertFalse(agent.redo_patch(patch["id"]))
 
 
 class PatchEditsTest(Base):

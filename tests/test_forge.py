@@ -83,6 +83,16 @@ class Lifecycle(unittest.TestCase):
         self.f.configure(False,3)
         self.assertNotIn(KEY,session().tools)
         self.assertNotIn('request_tool',session().tools)
+    def test_windows_takes_no_order_that_it_could_never_finish(self):
+        def tools():
+            return research.Tools(self.app,'101',int(time.time()),'fake',lambda:True,room='42').tools
+        orders={'request_tool','learn_extension','design_extension'}
+        self.assertLessEqual(orders|{'snow_docs'},set(tools()))
+        self.app.native_runtime=object()
+        self.assertFalse(orders&set(tools()))
+        self.assertIn('snow_docs',tools())
+        with self.assertRaisesRegex(forge.Refused,'Windows'):self.f.request(**BASE)
+        self.assertFalse(self.f.snapshot()['jobs'])
     def test_autonomous_pick_to_invocation(self):
         self.f.discover()
         self.pool.responses.extend([dict(**BASE,tests=cases('ab','','aa')),draft()])
@@ -162,6 +172,98 @@ class Lifecycle(unittest.TestCase):
         with patch.object(forge.tool_runtime,'run',side_effect=[forge.tool_runtime.RuntimeFault('工具运行超时'),'x']):
             with self.assertRaises(forge.Refused):self.f.invoke(KEY,1,'x')
         self.assertEqual(self.f.invoke(KEY,1,'abc'),'cba')
+    def test_a_busy_mac_does_not_take_a_good_tool_down(self):
+        for fault in (forge.tool_runtime._TIMEOUT,forge.tool_runtime._FAILED):
+            self.setUp();self.build()
+            slow=patch.object(forge.tool_runtime,'check',side_effect=forge.tool_runtime.RuntimeFault(fault))
+            with slow as run:
+                self.f.audit()
+                self.assertGreater(run.call_count,1)               # tried again at once
+                self.f.audit()
+                with self.assertRaises(forge.Refused) as caught:self.f.invoke(KEY,1,'abc')
+            self.assertNotIn('撤回',str(caught.exception))
+            self.assertEqual(self.f.snapshot()['tools'][0]['version'],1)
+            self.assertEqual(len(self.f.snapshot()['jobs']),1)
+            self.assertEqual(self.f.invoke(KEY,1,'abc'),'cba')
+            self.f.audit()
+            with slow:
+                for left in (1,1,0):                               # really stuck: three audits in a row
+                    self.f.audit()
+                    self.assertEqual(len(self.f.snapshot()['tools']),left)
+    def test_an_audit_still_takes_a_wrong_tool_down_at_once(self):
+        self.build()
+        self.f.data['jobs'][0]['code']='def solve(text):\n    return "broken"'
+        self.f.audit()
+        self.assertFalse(self.f.snapshot()['tools'])
+    def test_a_full_disk_stops_tools_only_until_it_can_save_again(self):
+        self.build()
+        with patch.object(forge.emoji_library,'_write',side_effect=OSError(28,'full')):
+            with self.assertRaises(forge.Refused):self.f.request(**BASE,examples=cases('ab',''))
+            self.assertEqual(len(self.f.snapshot()['jobs']),1)
+            self.assertFalse(self.f.enabled())
+            self.assertFalse(self.f.snapshot()['enabled'])
+            self.assertIn('保存失败',self.f.snapshot()['reason'])
+        waits=iter([False,True])
+        self.app.halt.wait=lambda seconds:next(waits)
+        self.app.meter_gate=threading.Lock()
+        with patch.object(self.f,'work_one'):self.f.run()
+        self.assertTrue(self.f.snapshot()['enabled'])
+        self.assertEqual(self.f.invoke(KEY,1,'abc'),'cba')
+    def test_one_failed_write_does_not_strand_the_build_in_progress(self):
+        real=forge.emoji_library._write
+        for bad in range(1,5):
+            self.setUp()
+            self.app.meter_gate=threading.Lock()
+            self.f.request(**BASE,examples=cases('ab',''))
+            self.pool.responses.extend([draft(),draft()])
+            writes=iter(range(1,99))
+            def write(*args):
+                if next(writes)==bad:raise OSError(28,'full')
+                return real(*args)
+            rounds=iter([False]*5+[True])
+            self.app.halt.wait=lambda seconds:next(rounds)
+            with patch.object(forge.emoji_library,'_write',write):self.f.run()
+            job=self.f.snapshot()['jobs'][0]
+            self.assertEqual((bad,job['status'],job['attempts']),(bad,'live',1))
+            self.assertEqual(self.f.invoke(KEY,1,'abc'),'cba')
+    def test_failed_writes_never_end_the_worker(self):
+        self.build()
+        self.app.meter_gate=threading.Lock()
+        rounds=iter([False]*30+[True])
+        self.app.halt.wait=lambda seconds:next(rounds)
+        def work():
+            with patch.object(forge.emoji_library,'_write',side_effect=OSError(28,'full')):self.f._save()
+        with patch.object(self.f,'work_one',work):self.f.run()
+        self.assertEqual(self.f.problem,'')
+        self.f.configure(True,4)
+        self.assertEqual(self.f.invoke(KEY,1,'abc'),'cba')
+    def test_a_retest_that_was_not_saved_is_not_left_testing(self):
+        self.build(draft('return text'))
+        self.pool.responses.append(draft('return text'))
+        self.f.work_one()
+        row=self.f.data['jobs'][0]
+        row['kind']='adapter'
+        with patch.object(forge,'combined',side_effect=lambda first,last:last),patch.object(forge.emoji_library,'_write',side_effect=OSError(28,'full')):
+            with self.assertRaises(forge.Refused):self.f.retest(row['id'])
+        self.assertEqual((row['status'],row['note']),('failed','保存失败，未上线'))
+    def test_half_an_emoji_from_the_model_does_not_stop_every_tool(self):
+        self.build()
+        self.f.request(**dict(BASE,key='custom_other',title='另一个'),examples=cases('ab',''))
+        self.pool.responses.append(draft('return text[::-1] + ("\ud83d" if text == "zz" else "")'))
+        self.f.work_one()
+        self.assertTrue(self.f.enabled())
+        self.assertEqual(self.f.invoke(KEY,1,'abc'),'cba')
+        self.reload()
+        self.assertTrue(self.f.enabled())
+    def test_one_fault_in_the_worker_does_not_end_it(self):
+        self.build()
+        self.app.meter_gate=threading.Lock()
+        for faults,left in ((3,True),(20,False)):
+            rounds=iter([False]*(faults+1)+[True])
+            self.app.halt.wait=lambda seconds:next(rounds)
+            with patch.object(self.f,'work_one',side_effect=[RuntimeError('x')]*faults+[None]) as work:self.f.run()
+            self.assertGreaterEqual(work.call_count,faults)
+            self.assertEqual(self.f.snapshot()['enabled'],left)
     def test_audit_and_restart_do_not_run_untested_revision(self):
         self.build()
         self.build()

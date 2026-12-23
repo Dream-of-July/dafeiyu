@@ -1,8 +1,9 @@
 from pathlib import Path
-import json,sys,unittest
+import json,socket,sqlite3,sys,tempfile,threading,time,unittest
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
-from luo import public_browse as pb
+from luo import events, public_browse as pb, public_feed, public_reader
 
 BV='BV1a12345678'
 NOTE='123456abcdef123456abcdef'
@@ -142,6 +143,175 @@ class Browse(unittest.TestCase):
         self.assertEqual([r.args[0] for r in read.call_args_list],[pb._HOME,pb._SPECIAL,pb._SPECIAL])
         self.assertLessEqual(read.call_args_list[-1].args[1]-time.monotonic(),5.0)
         self.assertLessEqual(max(r.args[1] for r in read.call_args_list)-before,8.0)
+
+class Polling(unittest.TestCase):
+    def poll(self,*rounds,active=('bilibili','ithome')):
+        """Run the hourly loop over what the sources answer in each round. Returns the feed and the time between rounds."""
+        home=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        clock,asked,halt=[1_900_000_000],[],threading.Event()
+        feed=public_feed.Feed(NS(home=home,halt=halt,path=home/'chat.sqlite',live=NS(revoke=lambda:None)))
+        feed.active=set(active)
+        def wait(_):
+            if len(asked)==len(rounds) and not feed.running and clock[0]-asked[-1]>10:return True
+            clock[0]+=60
+            return False
+        halt.wait=wait
+        def fetch(k):
+            if k==min(active):asked.append(clock[0])
+            return rounds[len(asked)-1][k]
+        with patch.object(pb,'fetch',fetch),patch.object(public_feed,'time',NS(time=lambda:clock[0])):
+            feed.run()
+        return feed,[b-a for a,b in zip(asked,asked[1:])]
+
+    def row(self,k,url):
+        return [dict(title='一只猫午睡',url=url,summary='午后的院子',source=pb.CHANNELS[k])]
+
+    def states(self,feed):
+        return {c['id']:c['status'] for c in feed.status()['channels'] if c['enabled']}
+
+    def test_no_network_keeps_what_was_read_and_asks_again_soon(self):
+        good=dict(bilibili=self.row('bilibili','https://www.bilibili.com/video/'+BV),
+                  ithome=self.row('ithome','https://www.ithome.com/0/123/456.htm'))
+        gone=dict(bilibili=None,ithome=None)
+        feed,gaps=self.poll(good,gone)
+        self.assertEqual(self.states(feed),dict(bilibili='failed',ithome='failed'))
+        self.assertEqual(len(feed.status()['items']),2)
+        self.assertEqual(len(feed.choices('B站有什么好看的')),1)
+        feed,gaps=self.poll(good,gone,good)
+        self.assertEqual(self.states(feed),dict(bilibili='ok',ithome='ok'))
+        self.assertGreaterEqual(gaps[0],3600)
+        self.assertLessEqual(gaps[1],360)
+
+    def test_one_source_down_or_empty_does_not_hurry_the_others(self):
+        good=dict(bilibili=self.row('bilibili','https://www.bilibili.com/video/'+BV),
+                  ithome=self.row('ithome','https://www.ithome.com/0/123/456.htm'))
+        feed,gaps=self.poll(good,dict(good,bilibili=None),dict(good,bilibili=[]))
+        self.assertEqual(self.states(feed),dict(bilibili='empty',ithome='ok'))
+        self.assertEqual(len(feed.status()['items']),1)
+        self.assertGreaterEqual(min(gaps),3600)
+
+    def test_a_closed_list_still_says_that_notes_can_be_read(self):
+        feed,_=self.poll(dict(xiaohongshu=None),active=('xiaohongshu',))
+        self.assertEqual(self.states(feed),dict(xiaohongshu='仅公开笔记链接'))
+
+    @patch.object(pb,'_request')
+    def test_failure_is_not_an_empty_list(self,read):
+        read.side_effect=socket.gaierror(8,'no network')
+        for k in pb.CHANNELS:self.assertIsNone(pb.fetch(k),k)
+        read.side_effect=None
+        read.return_value=(200,'',json.dumps({'code':-412,'data':None}).encode())
+        self.assertIsNone(pb.fetch('bilibili'))
+        read.return_value=(200,'',json.dumps({'code':0,'data':{'list':[]}}).encode())
+        self.assertEqual(pb.fetch('bilibili'),[])
+
+
+class Index(unittest.TestCase):
+    DAY=86400
+
+    def setUp(self):
+        self.db=sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+
+    def item(self,n,day,word):
+        return dict(title=word+'的消息',summary=word+'今天有新的进展',url=f'https://news.example.org/{n}',
+                    source='合成来源',published=day*self.DAY,tags=['合成'])
+
+    def test_old_items_leave_the_index_and_the_rest_keeps_working(self):
+        words=['天文馆','植物园','滑雪场','图书馆','水族箱']
+        now=100*self.DAY
+        old,liked,shared=self.item(1,100,words[0]),self.item(2,100,words[1]),self.item(3,100,words[2])
+        self.assertEqual(events.ingest(self.db,[old,liked,shared],now),3)
+        key=events._item(shared,now)[0]
+        events.mark_shared(self.db,'1',key,now)
+        now=113*self.DAY
+        self.assertEqual(len(events.observe(self.db,'1',words[1],now)),1)
+        for day in (115,116):
+            # A feed that still lists the old items does not bring them back.
+            now=day*self.DAY
+            self.assertEqual(events.ingest(self.db,[old,liked,shared,self.item(4,115,words[3])],now),int(day==115))
+        found=lambda word:[e['url'] for e in events.lookup(self.db,word,now)]
+        self.assertEqual([found(w) for w in words[:4]],[[],[liked['url']],[],[self.item(4,0,'')['url']]])
+        terms=lambda:self.db.execute('SELECT count(DISTINCT event) FROM public_terms').fetchone()[0]
+        self.assertEqual(terms(),2)
+        # The same news under another address still counts as shared.
+        events.observe(self.db,'1',words[3],now)
+        events.ingest(self.db,[dict(shared,url='https://news.example.org/9',published=now)],now)
+        self.assertIsNone(events.suggest(self.db,'1',now))
+        events.ingest(self.db,[dict(self.item(5,0,words[4]),published=now)],now)
+        self.assertEqual(events.suggest(self.db,'1',now)['title'],words[4]+'的消息')
+
+    def test_a_large_backlog_goes_in_small_steps(self):
+        now=100*self.DAY
+        events.ingest(self.db,[self.item(n,100,'天文馆') for n in range(250)],now)
+        left=[]
+        for _ in range(3):
+            now=130*self.DAY
+            events.ingest(self.db,[],now)
+            left.append(self.db.execute('SELECT count(DISTINCT event) FROM public_terms').fetchone()[0])
+        self.assertEqual(left,[150,50,0])
+
+    def test_old_items_and_interests_do_not_multiply(self):
+        now=100*self.DAY
+        events.ingest(self.db,[],now)
+        keys=[f'e{n}' for n in range(2000)]
+        self.db.executemany("INSERT INTO public_versions VALUES(?,1,'','','','',?,'[]',?,NULL,NULL)",((k,now,k) for k in keys))
+        self.db.executemany('INSERT INTO public_head VALUES(?,1)',((k,) for k in keys))
+        self.db.executemany("INSERT INTO event_interest VALUES('1',?,1,?,1)",((k,now) for k in keys[:500]))
+        steps=[]
+        self.db.set_progress_handler(lambda:steps.append(1),1000)
+        events.ingest(self.db,[],now)
+        self.assertLess(len(steps),200)  # In thousands. It holds the write lock of the chat database.
+
+
+class Dripping(unittest.TestCase):
+    def test_a_server_that_drips_gives_its_slot_back(self):
+        server=socket.create_server(('127.0.0.1',0))
+        self.addCleanup(server.close)
+        port,halt=server.getsockname()[1],threading.Event()
+        self.addCleanup(halt.set)
+        def drip(peer):
+            with peer:
+                try:
+                    peer.recv(4096)
+                    peer.sendall(b'HTTP/1.1 200 OK\r\nX-A: ')
+                    while not halt.wait(.05):peer.sendall(b'a')
+                except OSError:pass
+        def serve():
+            while True:
+                try:threading.Thread(target=drip,args=(server.accept()[0],),daemon=True).start()
+                except OSError:return
+        threading.Thread(target=serve,daemon=True).start()
+        connect=socket.socket.connect
+        dns=[(socket.AF_INET,socket.SOCK_STREAM,0,'',('93.184.216.34',443))]
+        plain=lambda ctx,sock,**kw:sock
+        slots=threading.BoundedSemaphore(3)
+        with (patch.object(pb,'_TIME',.5),patch.object(pb,'_SLOTS',slots),
+              patch.object(socket,'getaddrinfo',return_value=dns),
+              patch.object(socket,'create_connection',lambda *a,**k:self.connected(connect,port)),
+              patch.object(socket.socket,'connect',lambda sock,_:connect(sock,('127.0.0.1',port))),
+              patch.object(pb.ssl.SSLContext,'wrap_socket',plain)):
+            item=public_reader._item('https://slow.example.org/a')
+            self.assertFalse(public_reader.read_article(item,lambda:True)['available'])
+            self.assertIsNone(pb.fetch('bilibili'))
+            until=time.monotonic()+3
+            while slots._value<3 and time.monotonic()<until:time.sleep(.02)
+        self.assertEqual(slots._value,3)
+
+    @staticmethod
+    def connected(connect,port):
+        sock=socket.socket()
+        connect(sock,('127.0.0.1',port))
+        return sock
+
+    def test_a_cut_answer_is_a_timeout_and_never_a_short_page(self):
+        near,far=socket.socketpair()
+        with near,far:
+            far.sendall(b'half')
+            with self.assertRaises(TimeoutError):
+                with pb._cut(near,time.monotonic()+.1):
+                    self.assertEqual(near.recv(9),b'half')
+                    self.assertEqual(near.recv(9),b'')
+
 
 if __name__=='__main__':
     unittest.main()

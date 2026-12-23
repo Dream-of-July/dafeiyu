@@ -41,6 +41,45 @@ class Display(unittest.TestCase):
         self.assertTrue(other.withdrawn('10',None,'20'))
         self.assertFalse(other.withdrawn('11',None,'20'))
         self.assertFalse(other.has_clip('10','20'))
+    def test_labels_are_written_together_and_a_recall_at_once(self):
+        t,e=self.t,self.e
+        with patch.object(timeline.emoji_library,'_write',wraps=timeline.emoji_library._write) as write:
+            for mid in range(100,150):t.capture(dict(e,message_id=mid))
+            self.assertLessEqual(write.call_count,3)
+            t.notice(dict(e,post_type='notice',notice_type='group_recall',message_id=100))
+            on_disk=json.loads(t.path.read_text())
+            self.assertEqual(on_disk,t.rows)
+            self.assertTrue(on_disk[timeline.key(timeline.channel('10',None),100)]['deleted'])
+            done=write.call_count
+            t.flush()
+            self.assertEqual(write.call_count,done)
+            t.capture(dict(e,message_id=150))
+            self.assertNotEqual(json.loads(t.path.read_text()),t.rows)
+            with patch.object(timeline.time,'monotonic',return_value=timeline.time.monotonic()+6):
+                t.capture(dict(e,message_id=151))
+            self.assertEqual(json.loads(t.path.read_text()),t.rows)
+    def test_a_recall_that_could_not_be_written_is_written_on_stop(self):
+        t,e=self.t,self.e
+        t.capture(e)
+        for shown,mid in ((True,20),(False,21)):
+            self.app.live_allowed=lambda r:shown
+            with patch.object(timeline.emoji_library,'_write',side_effect=OSError(28,'full')):
+                self.assertRaises(OSError,t.notice,dict(e,post_type='notice',notice_type='group_recall',message_id=mid))
+            t.flush()
+            self.assertTrue(timeline.Timeline(self.app).withdrawn('10',None,str(mid)))
+    def test_a_recall_counts_while_the_group_is_paused(self):
+        t,e=self.t,self.e
+        t.capture(e)
+        self.app.live_allowed=lambda r:False
+        with patch.object(t,'_redact') as redact:
+            t.notice(dict(e,post_type='notice',notice_type='notify',sub_type='poke',target_id=900))
+            t.notice(dict(e,post_type='notice',notice_type='group_recall',group_id=12))
+            t.notice(dict(e,post_type='notice',notice_type='group_recall'))
+        redact.assert_called_once_with('10','20',e['time'])
+        self.assertTrue(t.withdrawn('10',None,'20'))
+        self.assertTrue(timeline.Timeline(self.app).withdrawn('10',None,'20'))
+        # Nothing new is shown for the time she was away.
+        self.assertEqual([r for r in t.rows.values() if r.get('parts') and r['parts'][0]['kind'] in ('recall','poke')],[])
     def test_reactions_show_which_face(self):
         t,e=self.t,self.e
         def react(*ids,kind='add',**more):

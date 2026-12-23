@@ -18,7 +18,7 @@ function lines(S, now) {
 }
 function fix(app, now) {
   const busy = app.note(now.fix).busy;
-  if (app.phone && ['key', 'authorize'].includes(now.fix)) return html`<span class="value">请在 Mac 上处理</span>`;
+  if (app.phone && ['key', 'authorize'].includes(now.fix)) return html`<span class="value">请在电脑上处理</span>`;
   return !now.fix ? '' : html`${now.fix === 'restart' ? html`<a class="btn go" href="#settings/system">前往重新启动</a>`
     : now.fix === 'key' ? button('添加密钥', 'official', app.S.controls.apiProvider, {cls: 'go'})
     : now.fix === 'reconnect' ? button('重新连接', 'reconnect', '', {cls: 'go', busy}) : button('登录 ChatGPT', 'authorize', '', {cls: 'go', busy})}${said(app, now.fix)}`;
@@ -42,7 +42,7 @@ function plan(app) {
   if (m.status === 'node_missing') return group('ChatGPT 订阅', row('未找到 Node.js', '', {sub: '请安装 Node.js，然后重新打开工作台。'}));
   const state = m.available === false ? '连接模型服务后才能登录。' : status || (m.authorized ? '已登录。' : '登录后即可使用订阅额度。');
   const act = app.phone ? '' : m.authorized && !m.status ? text('重新登录', 'authorize', '', {disabled: app.note('authorize').busy}) : button('登录 ChatGPT', 'authorize', '', {disabled: m.available === false, busy: app.note('authorize').busy});
-  return group('ChatGPT 订阅', html`${row('登录', html`${said(app, 'authorize')}${act}`, {sub: app.phone ? `${state}请在 Mac 上登录。` : state, key: 'signin'})}
+  return group('ChatGPT 订阅', html`${row('登录', html`${said(app, 'authorize')}${act}`, {sub: app.phone ? `${state}请在电脑上登录。` : state, key: 'signin'})}
     ${m.subscriptionOnly ? row('模型', m.activeModel || S.session.model) : models(app, 'channelModel', '模型', '仅用于 ChatGPT 订阅。')}
     ${issue?.at ? row('最近的错误', '', {sub: `${when(issue.at, app.now, app.zone)}，${trouble(issue)}${issue.started ? '，回复中断且未重试' : ''}。`, key: 'issue'}) : ''}`);
 }
@@ -88,7 +88,7 @@ export default {
       ${lead(now.tone, now.head, now.line, fix(app, now), lines(S, now))}
       ${way(app)}
       ${plan(app)}
-      ${group('付费接口', profiles(app), {note: S.controls.route === 'subscription' ? '当前仅使用订阅，此处的选择暂不生效。' : '聊天内容将发送给选中的服务。密钥仅存储在这台 Mac 上，保存后不再显示。'})}
+      ${group('付费接口', profiles(app), {note: S.controls.route === 'subscription' ? '当前仅使用订阅，此处的选择暂不生效。' : '聊天内容将发送给选中的服务。密钥仅存储在这台电脑上，保存后不再显示。'})}
       ${directory(app)}
       ${details(app)}
     </div>`};
@@ -107,12 +107,12 @@ export default {
     },
     channelModel: (app, el) => setModel(app, el, 'channelModel'),
     async 'model-name'(app, form) {
-      const {key} = app.ui.name, value = form.model.value.trim();
-      if (!fits(key, value)) { Object.assign(app.ui.name, {value, error: '请输入以 gpt- 开头的模型名称。'}); return app.draw(); }
+      const {sheet, ui: {name}} = app, {key} = name, value = form.model.value.trim();
+      if (!fits(key, value)) { Object.assign(name, {value, error: '请输入以 gpt- 开头的模型名称。'}); return app.draw(); }
       if (value === app.S.controls[key]) return app.close();
       const ok = await change(app, 'controls.' + key, `要切换到 ${value} 吗？`, {[key]: value});
-      if (ok) return app.close();
-      Object.assign(app.ui.name, {value, error: ok === false ? '' : app.note('controls.' + key).error || '无法保存。请重试。'});
+      if (ok) return app.close(sheet);
+      Object.assign(name, {value, error: ok === false ? '' : app.note('controls.' + key).error || '无法保存。请重试。'});
       app.draw();
     },
     reconnect: app => app.run('reconnect', async () => {

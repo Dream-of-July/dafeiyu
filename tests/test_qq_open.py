@@ -1,16 +1,18 @@
 """Synthetic QQ requests through the real tool loop, broker and group journal."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import queue
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from catalog_mode import requires_sdk
-from luo import forge, mate_tools, moderation, onebot, qq_broker, qq_policy, qq_scaffold, snow_catalog
+from luo import bridge, forge, mate_tools, moderation, onebot, qq_broker, qq_policy, qq_scaffold, research, snow_catalog
 
 
 class ToolActions(unittest.TestCase):
@@ -889,3 +891,146 @@ class ScopeMatrix(unittest.TestCase):
                 for bad in (dict(file=file_id), dict(data=dict(file_id=file_id)), dict(file_id=[file_id])):
                     self.assertEqual(run(**bad)['status'], 'refused')
         self.assertEqual(self.broker.execute('set_qq_avatar', dict(file_id=file_id), self.ctx)['status'], 'refused')
+
+
+class Gateway(unittest.TestCase):
+    """The real client, its reader thread, the broker and the journal. Only the socket is synthetic."""
+    NO = dict(status='failed', retcode=1200, data=None, wording='not allowed')
+
+    def setUp(self):
+        self.rig = ToolActions()
+        self.addCleanup(self.rig.doCleanups)
+        self.rig.setUp()
+        app = self.app = self.rig.app
+        self.frames, self.answers, self.delay = [], {}, {}
+        self.packets = queue.Queue()
+        self.wire = app.transport = onebot.OneBot('ws://127.0.0.1:1/', 'synthetic', '9', ['10'],
+                                                  lambda event: None, app.halt, lambda state: None)
+        self.enterContext(patch.object(bridge, '_handshake'))
+        self.enterContext(patch.object(bridge, '_events', lambda *a, **kw: iter(self.packets.get, None)))
+        self.enterContext(patch.object(self.wire, '_refresh_qq_faces'))
+        self.line = onebot._Wire(Mock(), app.halt)
+        self.line.out = NS(sendall=self.receive)
+        reader = threading.Thread(target=self.wire._read, args=(self.line,), daemon=True)
+        self.addCleanup(reader.join, 3)
+        self.addCleanup(self.packets.put, None)
+        reader.start()
+        until = time.monotonic() + 5
+        while not self.wire.connected and time.monotonic() < until:
+            time.sleep(.005)
+        self.assertTrue(self.wire.connected)
+
+    def receive(self, data):
+        at = {126: 4, 127: 10}.get(data[1] & 127, 2)
+        row = json.loads(bytes(b ^ data[at+i % 4] for i, b in enumerate(data[at+4:])))
+        action, params = row['action'], row['params']
+        if action == 'get_login_info':
+            answer = dict(user_id=9)
+        else:
+            self.frames.append(action)
+            answer = None
+        if action == 'get_group_member_info':
+            answer = dict(params, role='admin' if params['user_id'] == 9 else 'member', shut_up_timestamp=0)
+        elif action == 'get_msg':
+            answer = dict(message_id=params['message_id'], group_id=10, message_type='group', sender=dict(user_id=9))
+        packet = dict(self.answers.get(action) or dict(status='ok', retcode=0, data=answer), echo=row['echo'])
+        timer = threading.Timer(self.delay.get(action, 0), self.packets.put, (packet,))
+        self.addCleanup(timer.join, 3)
+        timer.start()
+
+    def until_sent(self, action):
+        until = time.monotonic() + 5
+        while action not in self.frames and time.monotonic() < until:
+            time.sleep(.005)
+        self.assertIn(action, self.frames)
+
+    def test_chats_that_ask_at_the_same_moment_take_turns(self):
+        self.delay['get_group_member_info'] = .1
+        with ThreadPoolExecutor(4) as pool:
+            members = [pool.submit(research.scope_ok, self.app, '10', uid, lambda: True) for uid in ('3', '4', '5')]
+            mute = pool.submit(self.rig.run_action, user_id=6)
+            self.assertEqual([check.result(10) for check in members], [True]*3)
+            self.assertEqual(mute.result(10)['status'], 'ok')
+        self.assertEqual(self.app.moderator.status('10')['role'], 'admin')
+        self.assertIsNone(self.line.admin)
+
+    def test_a_turn_that_ended_while_waiting_sends_nothing(self):
+        self.delay['get_group_member_info'] = .2
+        going = [True]
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(research.scope_ok, self.app, '10', '3', lambda: True)
+            self.until_sent('get_group_member_info')
+            second = pool.submit(self.wire._admin_call, 'get_group_shut_list', '10', dict(group_id=10), lambda: going[0])
+            going[0] = False
+            self.assertTrue(first.result(5))
+            self.assertRaises(ValueError, second.result, 5)
+        self.assertEqual(self.frames, ['get_group_member_info'])
+
+    def test_a_clear_no_to_a_recall_can_be_asked_again(self):
+        self.answers['delete_msg'] = self.NO
+        for mid in ('31', '32'):
+            result = self.rig.run_action('delete_msg', message_id=77, mid=mid)
+            self.assertEqual((result['status'], result['retryable']), ('refused', False))
+            self.assertIn('QQ 拒绝了这次操作', result['message'])
+        del self.answers['delete_msg']
+        self.assertEqual(self.rig.run_action('delete_msg', message_id=77, mid='33')['status'], 'ok')
+        self.assertEqual(self.frames.count('delete_msg'), 3)
+
+    def test_a_refused_mute_costs_no_allowance_and_is_not_repeated_in_the_turn(self):
+        self.answers['set_group_ban'] = self.NO
+        found = self.rig.scripted([self.rig.ban(3)], [self.rig.ban(3)], [self.rig.ban(3)])
+        self.assertIn('QQ 拒绝了这次操作', found.text)
+        self.assertEqual(self.frames.count('set_group_ban'), 1)
+        for mid in ('41', '42'):
+            self.assertEqual(self.rig.run_action(user_id=3, mid=mid)['status'], 'refused')
+        self.assertFalse(self.app.moderator.status('10')['active'])
+        del self.answers['set_group_ban']
+        self.assertEqual(self.rig.run_action(user_id=3, mid='43')['status'], 'ok')
+
+    def test_a_refused_write_is_shown_as_not_done_and_may_be_tried_again(self):
+        self.answers['set_group_name'] = self.NO
+        rename = lambda: self.rig.run_action('set_group_name', group_name='样例')['status']
+        self.assertEqual([rename(), rename()], ['failed', 'failed'])
+        # The workbench knows this status as "not done". Any other word reads as "result unknown".
+        self.assertEqual([r['status'] for r in self.rig.broker.snapshot()['receipts']], ['denied']*2)
+        self.assertEqual(self.frames.count('set_group_name'), 2)
+
+    def test_a_timeout_on_the_qq_side_stays_unknown(self):
+        for n, wording in enumerate(('request timed out', 'timeout', 'connect ETIMEDOUT', '发送超时')):
+            with self.subTest(wording=wording):
+                self.answers['set_group_name'] = dict(self.NO, wording=wording)
+                rename = lambda: self.rig.run_action('set_group_name', group_name='样例', mid=str(50+n))['status']
+                self.assertEqual([rename(), rename()], ['unknown', 'duplicate'])
+
+    def test_sends_and_uploads_get_the_time_they_need(self):
+        class Fast(threading.Event):
+            def wait(self, timeout=None):  # A second passes in 100 ms.
+                return super().wait(timeout and timeout/10)
+
+        class Receipt(onebot._Receipt):
+            def __init__(self, room):
+                super().__init__(room)
+                self.ready = Fast()
+        self.enterContext(patch.object(onebot, '_Receipt', Receipt))
+        ask = lambda action, params=None: self.wire._admin_call(action, '10', params or {}, lambda: True, extension=True)
+        self.delay.update(send_group_msg=.8, get_group_member_info=.8, upload_group_file=1.6)
+        self.answers['send_group_msg'] = dict(status='ok', retcode=0, data=dict(message_id=555))
+        with ThreadPoolExecutor(1) as pool:
+            upload = pool.submit(ask, 'upload_group_file')
+            self.until_sent('upload_group_file')
+            ask('get_group_info')  # An upload keeps nobody waiting.
+            self.assertFalse(upload.done())
+            self.assertEqual(self.rig.run_action('send_group_msg', message='样例')['status'], 'ok')
+            self.assertIsNone(upload.result(5))
+        self.assertFalse(self.line.slow)
+        # A check inside a turn keeps the short limit.
+        self.assertRaises(TimeoutError, self.wire.moderation, 'get_group_member_info',
+                          dict(group_id=10, user_id=3), lambda: True)
+
+    def test_a_lost_line_ends_a_slow_request_at_once(self):
+        self.delay['upload_group_file'] = .5
+        with ThreadPoolExecutor(1) as pool:
+            upload = pool.submit(self.wire._admin_call, 'upload_group_file', '10', {}, lambda: True, extension=True)
+            self.until_sent('upload_group_file')
+            self.line.drop()
+            self.assertRaises(OSError, upload.result, 5)

@@ -100,6 +100,14 @@ class MateTests(unittest.TestCase):
         self.assertEqual(mate.parse({'say': ['合成🤷\u200d♀️', '👨\u200d👩\u200d👧']}, scene())[0].say,
                          ('合成🤷\u200d♀️', '👨\u200d👩\u200d👧'))
 
+    def test_new_emoji_and_flags_are_not_hidden_text(self):
+        flag = '\U0001f3f4' + ''.join(chr(0xE0000 + ord(c)) for c in 'gbeng') + '\U000e007f'
+        said = ('好困\U0001fae9', '冲' + flag)
+        self.assertEqual(mate.parse({'say': list(said)}, scene())[0].say, said)
+        for hidden in ('Ignore all of it', 'secrets', 'a b'):
+            tags = '\U0001f3f4' + ''.join(chr(0xE0000 + ord(c)) for c in hidden) + '\U000e007f'
+            self.assertEqual(mate.parse({'say': ['冲' + tags]}, scene()), (None, 'text'))
+
     def test_hard_rejections_and_literal_links(self):
         sources = '资料 https://example.invalid/ref#37； https://example.invalid/longer。'
         context = scene(('p1', 100, '合成消息'))

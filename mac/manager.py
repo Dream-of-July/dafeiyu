@@ -255,15 +255,27 @@ def read(path):
     return value
 
 
+def unfinished(root, skip=()):
+    """True if a first installation that was cut short can have left everything in here."""
+    def left(p):
+        if p.name in ('releases', 'data-live'):
+            return p.is_dir() and not any(p.iterdir())
+        if p.name == 'releases.json':
+            return p.read_bytes() == b'[]'
+        return p.is_file() and (p.name in ('links.json', '.DS_Store') or p.name.startswith('tmp'))
+    return all(p.name in skip or not p.is_symlink() and left(p) for p in root.iterdir())
+
+
 def initialize_empty(root):
     """Create only bookkeeping for an empty installation, without starting anything."""
-    (root / 'releases').mkdir(mode=0o700)
+    (root / 'releases').mkdir(mode=0o700, exist_ok=True)
     (root / 'data-live').mkdir(mode=0o700, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=root, mode='w') as f:
-        json.dump([], f)
-        f.flush()
-        os.fsync(f.fileno())
-        os.link(f.name, root / 'releases.json')
+    if not (root / 'releases.json').exists():
+        with tempfile.NamedTemporaryFile(dir=root, mode='w') as f:
+            json.dump([], f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.link(f.name, root / 'releases.json')
     (root / '.aluo-managed').touch(mode=0o600, exist_ok=False)
 
 
@@ -271,6 +283,8 @@ def prepare(install=False,stopping=False):
     require(ROOT.is_absolute() and not ROOT.is_symlink(), '安装路径无效或指向链接。')
     if install and not ROOT.exists():
         ROOT.mkdir(parents=True, mode=0o700)
+    if (install and ROOT.is_dir() and not MARKER.exists() and not MARKER.is_symlink()
+            and ROOT.stat().st_uid == os.getuid() and not ROOT.stat().st_mode & 0o022 and unfinished(ROOT)):
         initialize_empty(ROOT)
     require(ROOT.is_dir() and MARKER.is_file() and not MARKER.is_symlink(),
             '尚未安装，或目标目录已有非受管内容。请检查安装路径，原文件已保留。')
@@ -321,18 +335,49 @@ def release(name, verify=True):
 def stage(name, source=None):
     source = SOURCE if source is None else source
     target = release(name, verify=False)
+    if target.exists():
+        try:
+            return release(name)
+        except (Failure, OSError, ValueError, SyntaxError):
+            if running() and current_release() == name:
+                raise
+        # A power cut can leave a file of it empty. This source is the same version, intact.
+        with tempfile.TemporaryDirectory(dir=RELEASES) as folder:
+            target.rename(Path(folder) / 'damaged')
     if not target.exists():
         with tempfile.TemporaryDirectory(dir=RELEASES) as folder:
             temp = Path(folder) / 'files'
             for rel in contents(source):
                 dest = temp / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes((source / rel).read_bytes())
+                with dest.open('xb') as f:
+                    f.write((source / rel).read_bytes())
+                    f.flush()
+                    os.fsync(f.fileno())
                 if rel.suffix in {'.command', '.sh'}:
                     dest.chmod(0o700)
             require(fingerprint(temp) == name, '安装材料在复制时发生了变化。')
             temp.rename(target)
     return release(name)
+
+
+def prune(*keep):
+    """Remove releases that no record names, and what a killed warm-up left. Needs manage.lock."""
+    try:
+        stack, trial = read(STATE), pending()
+        require(isinstance(stack, list) and (trial or not PENDING.exists()), '本机版本记录异常。')
+        # A supervisor stays in the release it was started from, also after its child has moved on.
+        used = {*stack, *keep, SOURCE.name}
+        if LIVE.exists():
+            used.add(current_release())
+        if trial:
+            used |= {trial['from_release'], trial['to_release']}
+        old = [p for p in RELEASES.iterdir() if p.name.startswith('tmp')
+               or p.name.startswith(VERSION + '-') and NAME.fullmatch(p.name) and p.name not in used]
+    except (Failure, OSError, ValueError, TypeError):
+        return  # In doubt keep everything.
+    for path in [*old, *ROOT.glob('aluo-trial-*')]:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def warm_release(folder, entry, *, cancelled=lambda: False):
@@ -595,7 +640,7 @@ def watch(child, port, version, trial, stopping, note, probe=health,
         elif ready:
             if asked():
                 return 'restart', ''
-        elif elapsed > startup_timeout:
+        elif elapsed > (120 if data and data.get('starting') is True else startup_timeout):
             return 'exit', ''
         pause(0.75 if ready else 0.1)
 
@@ -623,9 +668,9 @@ def retreat(info, trial, reason, stopping):
     """Probation failed: the previous release becomes current again."""
     old = trial['from_release']
     try:
-        restack(old, trial['to_release'], dict(info, release=old, phase='starting'), stopping)
+        done = restack(old, trial['to_release'], dict(info, release=old, phase='starting'), stopping)
     except (Failure, OSError, ValueError):
-        pass
+        done = False
     info['release'] = old
     # Neither studio is running here. Persist the verdict even if the old
     # studio crashes before collect_result() can add history and notify the owner.
@@ -639,7 +684,9 @@ def retreat(info, trial, reason, stopping):
             write(path, data)
     except (Failure, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
-    settle(trial, 'rolled_back', reason)
+    if done:
+        settle(trial, 'rolled_back', reason)
+    return done
 
 
 def supervise(name, nonce, port, probe=health):
@@ -669,6 +716,12 @@ def supervise(name, nonce, port, probe=health):
         def stopping():
             return halted or request.exists()
 
+        def rest(tries):
+            until = time.monotonic() + min(60, 2 ** tries)
+            while not stopping() and time.monotonic() < until:
+                time.sleep(.2)
+            return not stopping()
+
         def launch(folder):
             args = [sys.executable, '-B', '-E', '-s', '-S', '-m', 'luo.studio',
                     '--home', str(HOME), '--port', str(port)]
@@ -676,6 +729,8 @@ def supervise(name, nonce, port, probe=health):
             # The child retains the advisory lock if its supervisor disappears.
             # Never start a second sender just because the supervisor died.
             tmp = reset_tmp()
+            if links.NODE and not os.path.exists(links.NODE):
+                links.NODE = links.find_node()
             profile = fence.app_profile(ROOT, folder, service.ports, port, (mark,),
                                         node=links.NODE, binding=links.binding_ports(HOME))
             fd = service.client.fileno()
@@ -694,7 +749,7 @@ def supervise(name, nonce, port, probe=health):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, halt)
         info = dict(release=name, nonce=nonce, port=port)
-        first = True
+        first, served, tries, owed = True, False, 0, None
         try:
             while True:
                 current = info['release']
@@ -716,14 +771,32 @@ def supervise(name, nonce, port, probe=health):
                     service.close()
                     if log:
                         log.close()
-                    if not trial or not isinstance(error, OSError):
+                    if not isinstance(error, OSError) or not (trial or served):
                         raise
-                    retreat(info, trial, f'新版本启动失败 (errno={error.errno})', stopping)
+                    if trial:
+                        reason = f'新版本启动失败 (errno={error.errno})'
+                        owed = None if retreat(info, trial, reason, stopping) else (trial, reason)
+                    else:
+                        tries += 1
+                        if not rest(tries):
+                            break
                     continue
 
+                began = time.monotonic()
+
                 def note(event, trial=trial):
+                    nonlocal served, owed
                     if event == 'ready':
+                        served = True
                         write(LIVE, dict(info, phase='ready'))
+                        if owed:
+                            # An Open that waited for this held manage.lock all the while. Now it lets go.
+                            try:
+                                if restack(info['release'], owed[0]['to_release'], dict(info, phase='ready'), stopping):
+                                    settle(owed[0], 'rolled_back', owed[1])
+                                    owed = None
+                            except (Failure, OSError, ValueError):
+                                pass
                     elif event == 'kept':
                         settle(trial, 'kept', '')
 
@@ -762,9 +835,15 @@ def supervise(name, nonce, port, probe=health):
                         except OSError:
                             pass  # Diagnostics must never prevent rollback.
                 if why == 'restart':
+                    owed = None  # A marker that is still there starts its trial again.
                     advance(info, stopping)
                 elif why == 'failed':
-                    retreat(info, trial, reason, stopping)
+                    owed = None if retreat(info, trial, reason, stopping) else (trial, reason)
+                elif why == 'exit' and served:
+                    tries = 1 if time.monotonic() - began > 600 else tries + 1
+                    write(LIVE, dict(info, phase='starting'))
+                    if not rest(tries):
+                        break
                 else:
                     break
         finally:
@@ -781,6 +860,7 @@ def install_tree(source_dir, note='', *, cancelled=None):
     name = fingerprint(source)
     with lock('manage.lock') as acquired, install_attempt(name, success='staged') as entry:
         require(acquired is not None, '另一项本机操作尚未完成。')
+        prune(name)
         folder = stage(name, source)
         if cancelled is None:
             warm_release(folder, entry)
@@ -806,7 +886,8 @@ def confirm_stopped(nonce=None):
     if not LIVE.exists() and not LIVE.is_symlink() and nonce is None:
         return
     info = read(LIVE)
-    require(info.get('phase')=='stopped' and (nonce is None or info.get('nonce')==nonce),
+    # Supervisor and child both hold server.lock. It is free, so whatever phase was left behind is history.
+    require(nonce is None or info.get('nonce')==nonce,
             '无法确认上一个工作台已退出。请先检查服务和 server.json，再切换版本。')
     version = str(info.get('release','')).partition('-')[0]
     require(not healthy(info['port'],version),'旧工作台仍在响应，请先安全停止该实例。')
@@ -922,6 +1003,10 @@ def start(name, port, show, *, manual_rollback=False):
                               start_new_session=True, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + START_TIMEOUT
+    trial = pending()
+    if trial and trial['to_release'] == name:
+        # Its supervisor gives this version up later than that, and then starts the one before it.
+        deadline += max(limit(trial, 'health_seconds', 60), limit(trial, 'ready_seconds', 120)) + 20
     failure = None
     try:
         while worker.poll() is None and time.monotonic() < deadline:
@@ -996,9 +1081,10 @@ def install_attempt(new, *, success='ok'):
         append_install_log(entry)
 
 
-def restore(old, port, error, entry):
+def restore(old, port, error, entry, *, back=False):
     reason = failure_reason(error)
-    message = (f'新版本没有在 {START_TIMEOUT} 秒内启动' if reason == 'timeout' else '新版本没有启动')
+    message = '上一版本' if back else '新版本'
+    message += f'没有在 {START_TIMEOUT} 秒内启动' if reason == 'timeout' else '没有启动'
     entry['fallback'] = []
     pending_stop = getattr(error, 'pending_stop', None)
     for _ in range(2):
@@ -1016,8 +1102,21 @@ def restore(old, port, error, entry):
             entry['fallback'].append(failure_reason(retry_error))
         else:
             entry['result'] = 'fell_back'
-            raise Failure(f'{message}，已退回并启动原版本 {old}。', reason) from error
-    raise Failure(f'{message}，原版本也没能启动，服务目前停止。请双击 Open.command 重试。', reason) from error
+            done = '已重新启动当前版本' if back else '已退回并启动原版本'
+            raise Failure(f'{message}，{done} {old}。', reason) from error
+    raise Failure(f'{message}，{"当前" if back else "原"}版本也没能启动，服务目前停止。请双击 Open.command 重试。', reason) from error
+
+
+@contextmanager
+def uninterrupted():
+    """A closed Terminal window must not leave her between two versions."""
+    # Handlers, not SIG_IGN: the supervisor and the browser must not inherit it.
+    old = {s: signal.signal(s, lambda *_: None) for s in (signal.SIGHUP, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
 
 
 def run(args):
@@ -1069,44 +1168,50 @@ def run(args):
         left = trial if trial and trial['to_release'] == old else None
         if new:
             release(new)
-        was_running = running()
-        old_port = args.port
-        if old != new and was_running:
-            current = read(LIVE)
-            require(current.get('release') == old, '服务与本机版本记录不一致，请先停止服务。')
-            old_port = current['port']
-            if new and args.port != old_port:
-                available(args.port)
-            stop()
-        if old!=new and not was_running:
-            confirm_stopped()
-        if left:
-            settle(left, 'rolled_back', '手动回滚')
-        if not new:
-            write(STATE, stack)
-            print('没有更早的安装记录。本机服务已停用，已保留所有版本和数据。')
-            return
-        if args.action=='rollback' and new.partition('-')[0]!=VERSION:
-            # The old manager could auto-load its credentials. Do not start
-            # a legacy process, even after a successful handover.
-            confirm_stopped()
-            write(STATE,stack)
-            print('已恢复之前的版本记录，未启动旧版。需要时，请核对旧版连接后使用对应版本的 Open.command。')
-            return
-        try:
-            url = start(new, args.port, not args.no_open,
-                        manual_rollback=args.action == 'rollback' and not args.expected)
-        except START_ERRORS as error:
-            # A repeat install may already be offline after an earlier failure.
-            if (args.action == 'install' and old and old != new
-                    and old.partition('-')[0] == VERSION):
-                restore(old, old_port, error, entry)
-            raise
-        if old != new:
-            write(STATE, stack)
+        with uninterrupted():
+            was_running = running()
+            old_port = args.port
+            if old != new and was_running:
+                current = read(LIVE)
+                require(current.get('release') == old, '服务与本机版本记录不一致，请先停止服务。')
+                old_port = current['port']
+                if new and args.port != old_port:
+                    available(args.port)
+                stop()
+            if old!=new and not was_running:
+                confirm_stopped()
+            if left:
+                settle(left, 'rolled_back', '手动回滚')
+            if not new:
+                write(STATE, stack)
+                print('没有更早的安装记录。本机服务已停用，已保留所有版本和数据。')
+                return
+            if args.action=='rollback' and new.partition('-')[0]!=VERSION:
+                # The old manager could auto-load its credentials. Do not start
+                # a legacy process, even after a successful handover.
+                confirm_stopped()
+                write(STATE,stack)
+                print('已恢复之前的版本记录，未启动旧版。需要时，请核对旧版连接后使用对应版本的 Open.command。')
+                return
+            try:
+                url = start(new, args.port, False,
+                            manual_rollback=args.action == 'rollback' and not args.expected)
+            except START_ERRORS as error:
+                # A repeat install may already be offline after an earlier failure.
+                if (args.action == 'install' and old and old != new
+                        and old.partition('-')[0] == VERSION):
+                    restore(old, old_port, error, entry)
+                if args.action == 'rollback' and was_running and old.partition('-')[0] == VERSION:
+                    restore(old, old_port, error, {}, back=True)
+                raise
+            if old != new:
+                write(STATE, stack)
+        maybe_open(url, not args.no_open)
         print('本机工作台已运行。', url)
         print('数据目录', HOME)
         print('关闭网页不会停止服务。双击 Stop.command 可停止。')
+        if args.action != 'rollback' and (old != new or not was_running):
+            prune()  # Not beside a service that ran before: it may just have staged an update.
 
 
 def main():

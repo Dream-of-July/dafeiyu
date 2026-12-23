@@ -237,7 +237,8 @@ def _card(data):
             s = part.get(k)
             if _plain(s) and s not in labels:
                 labels.append(s)
-    return " · ".join(labels[:3])
+    # A title cut inside an emoji leaves half of it, which cannot be stored.
+    return " · ".join(labels[:3]).encode("utf-8", "replace").decode()
 
 
 def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,

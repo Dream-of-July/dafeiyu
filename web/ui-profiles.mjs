@@ -18,7 +18,7 @@ export function profiles(app) {
     ${Object.entries(OFFICIAL).map(([id, o]) => line(id, o.name, `${c[o.key]}，${S.providers ? S.providers[id] ? '密钥已保存' : '未添加密钥' : '密钥状态未知'}`, !c.apiProfile && c.apiProvider === id, app.phone ? '' : text('设置', 'official', id)))}
     ${(S.apiProfiles || []).map(p => line(p.id, p.name, `${p.model}，${hostOf(p.base)}${p.configured ? '' : '，密钥已失效'}`, c.apiProfile === p.id,
       app.phone ? '' : html`${text('测试', 'profile-test', p.id, {disabled: app.note('test').busy})}${text('设置', 'profile', p.id)}`))}</div>
-    ${app.phone ? html`<div class="row"><span class="main"><small>请在 Mac 上设置密钥和其他服务商。</small></span></div>` : S.apiProfiles && S.providers ? html`<div class="row"><span class="main">${text('添加服务商', 'profile')}</span></div>` : html`<div class="row"><span class="main"><small>当前版本不支持添加服务商，请更新后再试。</small></span></div>`}`;
+    ${app.phone ? html`<div class="row"><span class="main"><small>请在电脑上设置密钥和其他服务商。</small></span></div>` : S.apiProfiles && S.providers ? html`<div class="row"><span class="main">${text('添加服务商', 'profile')}</span></div>` : html`<div class="row"><span class="main"><small>当前版本不支持添加服务商，请更新后再试。</small></span></div>`}`;
 }
 
 const kept = d => Boolean(d.prior?.configured && d.prior.base === canonicalBase(d.base) && d.format.startsWith(d.prior.format + ':'));
@@ -42,7 +42,7 @@ export const profileActions = {
   profile: (app, el) => openProfile(app, app.S.apiProfiles.find(p => p.id === el.dataset.arg)),
   async pay(app, el) {
     const id = el.value, S = app.S, own = S.apiProfiles?.find(p => p.id === id);
-    if (app.phone && !(own ? own.configured : S.providers?.[id])) { app.notes.set('pay-' + id, {error: '请先在 Mac 上添加密钥。'}); return app.draw(); }
+    if (app.phone && !(own ? own.configured : S.providers?.[id])) { app.notes.set('pay-' + id, {error: '请先在电脑上添加密钥。'}); return app.draw(); }
     if (own && !own.configured) { app.draw(); return openProfile(app, own, {at: 'key', text: '密钥已失效。请重新输入后再选用。'}); }
     if (!own && !S.providers?.[id]) { app.draw(); return openOfficial(app, id, true); }
     await change(app, 'pay-' + id, `要将付费接口切换到${own ? own.name : ' ' + OFFICIAL[id].name}吗？`, own ? {apiProfile: id} : {apiProvider: id, apiProfile: ''});
@@ -73,7 +73,7 @@ export const profileActions = {
   async 'profile-remove'(app) {
     const {prior} = app.ui.draft;
     if (app.S.controls.apiProfile === prior.id) { app.notes.set('profile', {error: '正在使用此服务商。请先切换到其他服务商，再删除。'}); return app.draw(); }
-    if (!await app.confirm({title: `要删除“${prior.name}”吗？`, text: '地址和密钥将从这台 Mac 上删除。此操作无法撤销。', yes: '删除', bad: true})) return;
+    if (!await app.confirm({title: `要删除“${prior.name}”吗？`, text: '地址和密钥将从这台电脑上删除。此操作无法撤销。', yes: '删除', bad: true})) return;
     app.close();
     app.run('pay-' + prior.id, async () => {
       const out = await patient(app, 'pay-' + prior.id, () => app.api('api-profile', {version: app.S.controlVersion, op: 'remove', id: prior.id}));

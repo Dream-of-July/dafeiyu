@@ -11,8 +11,9 @@ const FIRST = 6;
 
 /** The state only carries one group in full, so the others are read one by one and kept while the page is open. */
 async function scan(app) {
-  const ui = app.ui, seen = ui.seen ||= {};
-  if (ui.scanning) return;
+  const ui = app.ui;
+  if (ui.scanning || !app.S) return;
+  const seen = ui.seen ||= {};
   ui.scanning = true;
   for (const r of app.S.rooms) {
     if (r.room === app.S.current?.room) continue;
@@ -74,7 +75,7 @@ function places(app, on) {
   return group('各群聊的参与方式', app.S.rooms.map(r => {
     const key = 'mode-' + r.room, [words, tone] = standing(app, r, on) || [];
     return html`<div class="row place-row" data-key="${r.room}">${picture(local(r.avatar), r.alias, 38)}<span class="main"><b class="cut">${r.alias}</b>${words ? html`<small class="${tone}">${words}</small>` : ''}${said(app, key)}</span>
-      <span class="seg" role="radiogroup" aria-label="在“${r.alias}”中的参与方式">${MODES.map(([v, name]) => html`<label><input type="radio" name="${key}" value="${v}" data-change="mode" data-arg="${r.room}"${attr('checked', r.mode === v)}><span>${name}</span></label>`)}</span></div>`;
+      <span class="seg" role="radiogroup" aria-label="在“${r.alias}”中的参与方式">${MODES.map(([v, name]) => html`<label><input type="radio" name="${key}" value="${v}" data-change="mode" data-arg="${r.room}"${attr('checked', r.mode === v)}${attr('disabled', app.note(key).busy)}><span>${name}</span></label>`)}</span></div>`;
   }), {key: 'places', note: html`自然参与：由她自行决定何时发言。点名回复：仅在提到她或回复她时发言。暂停：不读取新消息，也不发言。`, aside: html`<a class="text" href="#settings/chats">选择群聊</a>`});
 }
 
@@ -93,7 +94,7 @@ function lately(app, on) {
 export default {
   title: '群管理',
   enter: scan,
-  tick(app, beat) { if (beat % 6 === 0) scan(app); },
+  tick(app, beat) { if (beat % 6 === 0 || !app.ui.seen) scan(app); },
   view(app) {
     const S = app.S, on = !!S.current?.moderation?.enabled;
     if (!S.rooms.length) return {body: html`<div class="page">${S.connected ? empty('暂无群聊', '请先将她的账号加入 QQ 群，再选择要参与的群聊。', html`<a class="btn" href="#settings/chats">选择群聊</a>`) : empty('暂无群聊', '未连接 QQ，无法获取群聊列表。', html`<a class="btn" href="#settings/system">查看 QQ 状态</a>`)}</div>`};

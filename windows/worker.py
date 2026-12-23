@@ -28,8 +28,9 @@ def main():
     reset_tzpath([str(root / 'runtime' / 'tzdb')])
     from zoneinfo import ZoneInfo
     ZoneInfo('Asia/Shanghai')
-    from luo import studio
+    from luo import liveconfig, studio
 
+    binding = liveconfig.with_own_model(binding)
     client = SocketClient(requests, responses)
     native.set_network_broker(client)
     native.enable_image_tools((root / 'runtime' / 'media' / 'decode.exe').is_file() and binding['enabled'])
@@ -42,6 +43,7 @@ def main():
 
         gateway = gateway_link
         phones = client if routes else None
+        choose = staticmethod(client.choose)
 
         @staticmethod
         def secret(_directory, reference):

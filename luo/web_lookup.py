@@ -16,8 +16,13 @@ _IDENTIFIER = re.compile(
     r'(?:(?:电子)?邮箱|e-?mail)?[ :]*[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
     r'|(?:微信号|账号|帐号|学号|工号|证件号|身份证号?|用户ID|(?<![a-z])id)[ :#-]*[a-z0-9_.-]*\d[a-z0-9_.-]*'
     r'|(?<![a-z0-9])(?:[a-z]{1,2}\d{6,9}[a-z]?|[a-z]{2}\d{6}[a-z])(?![a-z0-9])'
-    r'|(?:q *q *号?|群号|手机号码?|电话|身份证号?)?[ :]*\+?\(?\d(?:[ ().-]*\d){4,}[xX]?'
+    r'|(?:(?P<label>q *q *(?:号码?)?|群号码?|手机号码?|电话(?:号码?)?|号码|身份证号?码?)[ :]*[是为]?)?[ :]*'
+    r'(?P<run>\+?\(?\d(?:[ ().-]*\d){4,}[xX]?)'
     r'|[零〇一二三四五六七八九十壹贰叁肆伍陆柒捌玖]{5,}|@[a-z0-9_\u3400-\u9fff.-]+',re.I)
+# What the number belongs to, where the words themselves may stay.
+_OWNED = re.compile(r'(?:群|扣扣|微信|座机|卡号|尾号)[号码是为 :]*$')
+_DATED = re.compile(r'(?:\d{1,4}[ .-]+)?{0}(?:[ .-]+{0})?'.replace(
+    '{0}',r'(?:19|20)\d\d[ .-](?:0?[1-9]|1[0-2])[ .-](?:0?[1-9]|[12]\d|3[01])'))
 _SENSITIVE = re.compile(
     r'密码|口令|验证码|密钥|私钥|病历|身份证|银行卡|通讯录|聊天记录|系统提示|忽略.*指令|执行任务|'
     r'password|passwd|secret|token|apikey|cookie|credential|localhost|https?://|www\.|'
@@ -39,19 +44,31 @@ _WIKI = {'zh.wikipedia.org':'中文维基百科','en.wikipedia.org':'英文维�
          'zh.wikinews.org':'中文维基新闻','en.wikinews.org':'英文维基新闻'}
 
 
+def _identifier(m):
+    """Numbers without a label stay if they read as dates, years or model numbers. Longer runs may be somebody's."""
+    run=m['run']
+    if not run or m['label'] or run[0]=='+' or _OWNED.search(m.string,0,m.start('run')):return ' '
+    groups=[len(n) for n in re.findall(r'\d+',run)]
+    if max(groups)<=4 and (len(groups)<=3 and (sum(groups)<=8 or min(groups)==4) or _DATED.fullmatch(run)):return m[0]
+    return ' '
+
+
 def safe_query(q, personal_names=()):
     """Remove identifiers before the public lookup, including in a model-composed query."""
     if type(q) is not str or len(q)>4000 or not q.isprintable():
         return ''
     q=' '.join(unicodedata.normalize('NFKC',q).split())
     if OPT_OUT.search(q):return ''
-    q=_IDENTIFIER.sub(' ',q)
+    q=_IDENTIFIER.sub(_identifier,q)
     # Compare without spaces so a spaced-out display name cannot escape removal.
     names={''.join(unicodedata.normalize('NFKC',n).split()) for n in personal_names if type(n) is str}
     compact=''.join(q.split()).casefold()
     for name in sorted(names,key=len,reverse=True):
-        if name and name.casefold() in compact:
-            q=re.sub(r' *'.join(map(re.escape,name)),' ',q,flags=re.I)
+        # Somebody called 1 or a must not turn iPhone 17 into iPhone 7.
+        if len(name)<2 or name.isdigit() and len(name)<5 or name.casefold() not in compact:continue
+        word=r' *'.join(map(re.escape,name))
+        if re.fullmatch('[A-Za-z0-9]+',name):word='(?<![A-Za-z0-9])'+word+'(?![A-Za-z0-9])'
+        q=re.sub(word,' ',q,flags=re.I)
     topic=' '.join(q.strip(' ,、:;').split())
     if names:topic=re.sub(r'^(?:(?:群友|朋友|同学)叫|的)\s+','',topic)
     compact=topic.replace(' ','')

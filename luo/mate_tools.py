@@ -200,7 +200,8 @@ class _Model:
             # Standalone clients own a thread-bound SQLite ledger.
             with writer.limited(self.model, seconds=self.clock.end - time.monotonic()):
                 return self.model.generate(*args)
-        return self.clock.call(self.model.generate, *args)
+        limit = dict(seconds=max(.01, self.clock.end - time.monotonic())) if getattr(self.model, 'bounded', False) is True else {}
+        return self.clock.call(self.model.generate, *args, **limit)
 
 
 def _links(value):

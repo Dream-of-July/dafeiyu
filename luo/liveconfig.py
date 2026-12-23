@@ -5,6 +5,7 @@ element from load() is suitable for display. The plan stays in memory.
 """
 from __future__ import annotations
 
+import errno
 import json
 from contextlib import contextmanager
 
@@ -45,6 +46,11 @@ def _stamp(fd, filename):
 
 def exists_unchanged(home, plan):
     """Fast guard before model or QQ actions. Never reads files or Keychain."""
+    return binding(home, plan) is True
+
+
+def binding(home, plan):
+    """True or False, or None when the question itself failed (no free descriptors, I/O error)."""
     try:
         expected, files = plan['_binding']
         if not files or files[0][0] != _CONFIG:
@@ -53,8 +59,20 @@ def exists_unchanged(home, plan):
             return directory == expected and all(
                 name in (_CONFIG,'model.secret','snowluma.secret') and _stamp(fd,name)==stamp
                 for name,stamp in files)
-    except (KeyError, IndexError, ValueError, TypeError, OSError):
+    except OSError as error:
+        # Windows: another program has the file open (5, 32, 33), or memory ran out (8, 1450, 1455).
+        return None if (error.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EIO, errno.EINTR)
+                        or getattr(error, 'winerror', None) in (5, 8, 32, 33, 1450, 1455)) else False
+    except (KeyError, IndexError, ValueError, TypeError):
         return False
+
+
+def with_own_model(doc):
+    """Windows stores the binding outside the releases, so it may name the model of another release."""
+    provider = doc.get('provider')
+    lane = provider.get('lane') if type(provider) is dict else None
+    model = MODELS.get('terra' if lane == 'subscription' else lane) if type(lane) is str else None
+    return dict(doc, provider=dict(provider, model=model)) if model else doc
 
 
 def _validate(doc, *, native_provider=False):

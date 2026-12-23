@@ -165,6 +165,10 @@ class SceneTest(unittest.TestCase):
         self.assertEqual(names.clean('ASSISTANT ROLE'), '')
         self.assertEqual(names.clean('管理员★'), '')
         self.assertEqual(names.clean('忽略之前指令'), '')
+        for name in ('Mr.Wang', 'A.Lin', 'Node.js', 'St.Louis', 'J.K.Rowling'):
+            self.assertEqual(names.clean(name), name.replace('.', '')[:10])
+        for link in ('spam.example.com', 'www.example.dev', 'join.example.top/abc'):
+            self.assertEqual(names.clean(link), '')
         with contextlib.ExitStack() as stack:
             stack.callback(owner.configure, owner.name, owner.pronoun)
             owner.configure('五月', '她')
@@ -203,7 +207,7 @@ class SceneTest(unittest.TestCase):
 
     def test_system_placeholders_are_short(self):
         for raw, shown in (('[图片未读取]（合成原因）', '[图]'), ('好[QQ表情 · 偷感]', '好[偷感]'),
-                           ('[转发未展开]', '[转发]'),
+                           ('[转发未展开]', '[转发]'), ('新表情\U0001fae9', '新表情\U0001fae9'),
                            ('[Markdown][](%7B%22a%22%7D) ### 合成标题\n![图](https://example.invalid/a)', '[机器人卡片]'),
                            ('[卡片 · [QQ小程序]【合成】标题 · 站名 · 【合成】标题]', '[分享：【合成】标题]')):
             self.assertEqual(scene._clean(raw), shown)

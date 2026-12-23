@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from test_owner_name import use_legacy_owner as setUpModule
-from luo import cards, memory
+from luo import cards, live, memory
 
 
 DAY = 86400
@@ -252,6 +252,7 @@ class CardsTest(unittest.TestCase):
         def ask(system, payload):
             data = json.loads(payload)
             calls.append(data)
+            data["lines"] = [dict(line, day=part["day"]) for part in data["lines"] for line in part["lines"]]
             self.assertIn("聊天", system)
             self.assertIn("指令", system)
             self.assertNotIn("fixture", payload)
@@ -274,6 +275,49 @@ class CardsTest(unittest.TestCase):
         self.assertEqual(cards.people(self.db, "r-a", ["fixture-a"], NOW), ["和你的梗：纸艺"])
         self.assertNotIn("纸片", cards.room(self.db, "r-a", NOW))
         self.assertIn("做拼图", cards.room(self.db, "r-a", NOW))
+
+    def test_pictures_without_words_cost_nothing_and_numbers_still_fit(self):
+        self.line("[图片未读取]")
+        who = self.line("在做积木")
+        self.line("[图片未读取]")
+        self.line("明天接着做", ts=NOW + 86400)
+
+        def ask(system, payload):
+            days = json.loads(payload)["lines"]
+            self.assertEqual([part["day"] for part in days], ["2026-12-22", "2026-12-23"])
+            self.assertEqual([[(line["n"], line["text"]) for line in part["lines"]] for part in days],
+                             [[(2, "在做积木")], [(4, "明天接着做")]])
+            return answer({who: {"into": ["积木"], "ev": [2]}})
+        self.assertEqual(cards.compose(self.db, "r-a", NOW + 86400, ask)["status"], "ok")
+        self.assertEqual(cards.listing(self.db, "r-a")[0]["into"], ["积木"])
+
+    def test_a_silent_month_does_not_end_the_notes(self):
+        for n in range(40):
+            self.line(f"第{n}句")
+        self.assertEqual(self.run_compose(answer())["status"], "ok")
+        later = NOW + 31 * DAY
+        with self.db:
+            memory.cleanup(self.db, "r-a", later)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines").fetchone(), (1,))
+        for n in range(30):
+            self.line(f"回来后第{n}句", ts=later)
+        self.assertTrue(cards.pending(self.db, "r-a", later))
+        seen = []
+        self.assertEqual(cards.compose(self.db, "r-a", later, lambda _, payload: seen.append(payload) or answer())["status"], "ok")
+        self.assertIn("回来后第0句", seen[0])
+        self.assertNotIn('"第39句"', seen[0])
+
+    def test_a_store_whose_numbers_started_again_is_repaired_once(self):
+        for room in ("r-a", "r-b"):
+            for n in range(30):
+                self.line(f"第{n}句", room=room)
+        with self.db:
+            self.db.execute("INSERT INTO room_cards(room,cursor) VALUES('r-a',60000)")
+            self.db.execute("INSERT INTO room_cards(room,cursor) VALUES('r-b',35)")
+            live._init(self.db, "bot-fixture")
+        self.assertEqual((self.cursor("r-a"), self.cursor("r-b")), (60, 35))  # Nothing old is read again.
+        self.line("后来的一句")
+        self.assertEqual(self.run_compose(answer())["status"], "ok")
 
     def test_new_hobbies_require_own_words_and_instructions_are_not_evidence(self):
         who = self.line("在做积木")

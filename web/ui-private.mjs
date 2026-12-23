@@ -13,7 +13,8 @@ const settings = pressed => glass('gear', '私聊设置', 'side', 'set', pressed
 /** Names and times only. Kept while the window is open so the list is there at once next time. */
 export async function readInbox(app) {
   const dm = app.dm ||= {q: '', box: null, error: ''};
-  try { dm.box = await app.api('inbox'); dm.error = ''; } catch (e) { dm.error = e.message; }
+  const turn = dm.turn;
+  try { const box = await app.api('inbox'); if (dm.turn === turn) dm.box = box; dm.error = ''; } catch (e) { dm.error = e.message; }
   app.draw();
   return dm;
 }
@@ -127,6 +128,6 @@ export default {
     'find-person': (app, el) => { app.dm.q = el.value; app.draw(); },
     'again-record': app => { app.ui.error = ''; app.draw(); readRecord(app); },
     'again-inbox': app => { app.dm.error = ''; app.draw(); readInbox(app); },
-    switch: (app, el) => app.run('dm-switch', async () => { app.dm.box = await app.api('private-switch', {enabled: el.checked}); }, el.checked ? '已打开' : '已关闭'),
+    switch: (app, el) => app.run('dm-switch', async () => { const dm = app.dm, on = el.checked; dm.turn = (dm.turn || 0) + 1; try { dm.box = await app.api('private-switch', {enabled: on}); } finally { dm.turn++; } }, el.checked ? '已打开' : '已关闭'),
   },
 };

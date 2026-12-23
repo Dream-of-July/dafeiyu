@@ -7,7 +7,8 @@ import tempfile
 from .sandbox import AppContainer
 from .socket_broker import _read
 
-INPUT_LIMIT = 24 * 1024 * 1024
+INPUT_LIMIT = 48 * 1024 * 1024  # As in media.cpp, and as long a clip as luo.qq_clips accepts.
+MEMORY = 1024  # MiB, for the reference frames of a 4K clip and the input held twice.
 JPEG_LIMIT = 1024 * 1024
 OUTPUT_LIMIT = 4 + 3 * (4 + JPEG_LIMIT)
 OPERATIONS = ('still', 'video')
@@ -32,7 +33,8 @@ def convert(container, executable, operation, data, timeout=8):
         source.seek(0)
         try:
             status = container.run(executable, [operation], directory=executable.parent,
-                                   timeout=timeout, stdio=(source, output, errors))
+                                   timeout=timeout, stdio=(source, output, errors),
+                                   service=True, memory=MEMORY)
         except (OSError, subprocess.TimeoutExpired):
             return b''
         if status:

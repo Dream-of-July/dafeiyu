@@ -397,7 +397,7 @@ class Library:
             rec=entries.get(digest)
             if rec and room in rec['groups']:return ''
             if rec and (rec['source']=='legacy' or rec.get('origin_only')):return ''
-            if not rec and (len(entries)>=_LIMIT or self._size()+len(data)>_BYTES):return ''
+            if not rec and (len(self._kept())>=_LIMIT or self._size()+len(data)>_BYTES):return ''
             name=_filename(data,digest)
             if not rec:
                 _write(self.root/name,data)
@@ -417,8 +417,12 @@ class Library:
                 raise
             return key
 
+    def _kept(self):
+        # A removed sticker stays on record, so it is not collected again, but takes no place from a new one.
+        return [x for x in self.doc['entries'].values() if not all(g.get('removed') for g in x['groups'].values())]
+
     def _size(self):
-        return sum(x['size']+x.get('frame_size',0) for x in self.doc['entries'].values())
+        return sum(x['size']+x.get('frame_size',0) for x in self._kept())
 
     def _claimable(self,room,key):
         with self._lock:

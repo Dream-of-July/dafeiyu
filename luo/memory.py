@@ -67,7 +67,7 @@ def handle(db,room,uid):
 
 def cleanup(db, room, now):
     prev = first(db,'SELECT ts FROM sweep WHERE room=?',room)
-    if prev and now - prev['ts'] < 3600:
+    if prev and 0 <= now - prev['ts'] < 3600:
         return
     db.execute('INSERT OR REPLACE INTO sweep VALUES(?,?)',(room,now))
     db.execute('DELETE FROM withdrawn WHERE room=? AND ts<?',(room,now-60*86400))
@@ -75,7 +75,7 @@ def cleanup(db, room, now):
     db.execute('DELETE FROM drafts WHERE room=? AND ts<?',(room,now-86400))
     db.execute('DELETE FROM pause WHERE room=? AND until_ts<?',(room,now))
     for table, days, cap in [('lines',30,30000),('notes',60,4000)]:
-        db.execute(f'DELETE FROM {table} WHERE room=? AND ts<?',(room,now-days*86400))
+        db.execute(f'DELETE FROM {table} WHERE room=? AND ts<? AND seq<(SELECT max(seq) FROM {table})',(room,now-days*86400))
         db.execute(f'''DELETE FROM {table} WHERE room=? AND seq IN (
            SELECT seq FROM {table} WHERE room=? ORDER BY ts DESC,seq DESC LIMIT -1 OFFSET ?)''',
            (room,room,cap))
@@ -98,6 +98,9 @@ def withdraw(db, room, mid, ts):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='display_media'").fetchone():
         db.execute('DELETE FROM display_media WHERE room=? AND mid=?', (room, mid))
     cards.withdraw(db, room, mid, body)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='biography'").fetchone():
+        from . import biography
+        biography.withdraw(db, room, mid)
 
 
 def recent(db,room,now):

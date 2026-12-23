@@ -283,6 +283,7 @@ class Directory:
                     line['basis'].append('从本群已启用的表情中选图，随这条回复一起发出。')
         lines.sort(key=lambda x:x['ts'])
         current['lines']=lines[-180:]
+        return people,byuid,members
 
     def media(self,db,album,token):
         room,kind,key,idx=self.links[token]

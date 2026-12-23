@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import test_private_inbox as fixture
 from test_owner_name import use_legacy_owner as setUpModule
-from luo import mate, model, private_inbox as inbox
+from luo import mate, mate_private, model, private_inbox as inbox
 
 A, B, OWNER = fixture.A, fixture.B, fixture.OWNER
 
@@ -210,7 +210,7 @@ class PrivateTurns(unittest.TestCase):
         def job(goal, state, peer=A, age=0):
             return dict(goal=goal, state=state, origin=dict(kind='private', peer=peer),
                         created_at=self.now-age)
-        self.studio.dev = NS(snapshot=lambda: dict(jobs=[job('别人的任务','running', B),
+        self.studio.dev = NS(snapshot=lambda *_: dict(jobs=[job('别人的任务','running', B),
             job('过期任务','queued',age=8*86400), job('演示一','running'), job('演示二','done')]))
         self.script = [dict(say=[]), dict(say=['完成'])]
         self.feed(1)
@@ -472,7 +472,7 @@ class PrivateTurns(unittest.TestCase):
 
     def test_proposal_does_not_imply_pending_install(self):
         job = dict(id='job',goal='演示任务',state='done',created_at=self.now,origin=dict(kind='private',peer=A))
-        self.studio.dev = NS(snapshot=lambda: dict(jobs=[job], patches=[dict(id='patch',job_id='job',status='proposed')]),
+        self.studio.dev = NS(snapshot=lambda *_: dict(jobs=[job], patches=[dict(id='patch',job_id='job',status='proposed')]),
                              updates=NS(status=lambda key:dict(state='kept')))
         self.script = [dict(say=[]),dict(say=[])]
         self.feed(1)
@@ -480,6 +480,9 @@ class PrivateTurns(unittest.TestCase):
         self.studio.dev.updates.status = lambda key:dict(state='ready')
         self.feed(2)
         self.assertIn('演示任务：写好了，等小满装', self.prompt())
+        for state, label in (('restarting','已装好，等重启'), ('rejected','没装：小满没有同意'), ('waiting_owner','等小满授权')):
+            self.studio.dev.updates.status = lambda key:dict(state=state)
+            self.assertIn('演示任务：'+label, str(list(mate_private._jobs(self.studio.dev, A, self.now))))
 
     def _timed_tool(self, duration, reply):
         from luo import mate_tools
@@ -634,7 +637,7 @@ class PrivateTurns(unittest.TestCase):
 
     def test_expired_waiter_retained_except_recall(self):
         def slow():
-            self.advance(181)
+            self.advance(601)
             return dict(say=['太迟了'])
         self.script = [slow, dict(say=['现在回答'])]
         self.events = [(1, lambda: self.submit(2, '排队过期的内容', B)),
@@ -645,6 +648,106 @@ class PrivateTurns(unittest.TestCase):
                          [('2','skipped','排队过期的内容')])
         self.feed(4, uid=B)
         self.assertIn('排队过期的内容', self.prompt())
+
+    def test_a_burst_during_one_slow_call_is_kept_whole(self):
+        def slow():
+            for i in range(2, 12):
+                self.advance(4)
+                self.submit(i, f'第{i}句补充内容')
+            return dict(say=['好'])
+        self.script = [slow] + [dict(say=['嗯嗯'])]*5
+        self.feed(1, '我跟你说个事')
+        self.assertEqual([row[0] for row in self.rows()], [str(i) for i in range(1, 12)])
+        self.assertIn('第11句补充内容', self.prompt())
+
+    def test_two_chatty_people_leave_room_for_a_third(self):
+        took = {}
+        def slow():
+            for uid in (A, B):
+                took[uid] = sum(self.inbox.submit(self.packet(uid, f'{uid}{i}', f'第{i}句'), 1) for i in range(25))
+            took[OWNER] = self.inbox.submit(self.packet(OWNER, 'z', '你好吗在不在'), 1)
+            return dict(say=['好'])
+        self.script = [slow] + [dict(say=['嗯'])]*12
+        self.feed(1, '我跟你说个事')
+        # A turn shows at most 30 lines, so one person stays well below that.
+        self.assertEqual(took, {A: 19, B: 20, OWNER: True})
+        self.assertNotIn('failed', [row[1] for row in self.rows()])
+
+    def test_everybody_who_waited_through_an_outage_is_answered(self):
+        for people, outage in ((5, 60), (7, 190)):
+            with self.subTest(people=people, outage=outage):
+                start, before = self.seconds, len(self.rows())
+                self.studio.private_allowed = lambda uid: True
+                others = [str(880000000+100*people+i) for i in range(people-1)]
+                for uid in others:
+                    self.inbox._add(uid, '友')
+                    self.inbox._legacy.add(self.inbox._key(uid))
+                def call():
+                    if self.seconds < start+outage:
+                        self.advance(40.5)  # when the gateway gives up
+                        raise model.ModelError('http_502')
+                    self.advance(6)
+                    return dict(say=['好'])
+                self.script = [call]*200
+                self.events = [(start+1+i*.1, lambda uid=uid: self.submit(f'{people}.{uid}', '在吗？', uid)) for i, uid in enumerate(others)]
+                self.feed(f'{people}.1', '嗨')
+                self.assertEqual([row[1] for row in self.rows()[before:]], ['sent']*people)
+
+    def test_each_bubble_keeps_the_time_it_was_sent(self):
+        self.script = [dict(say=['第一泡内容','第二泡内容','第三泡内容']), dict(say=['好'])]
+        answer = [dict(type='reply', data=dict(id='8001')), dict(type='text', data=dict(text='为什么这么说'))]
+        def between():
+            self.before_send = lambda: None
+            self.events.append((self.seconds+1, lambda: self.submit(2, answer)))
+        self.before_send = between
+        self.feed(1, '帮我想想这个怎么办')
+        lines = [line for line in self.prompt().splitlines() if line.startswith(('#','——'))]
+        order = [next(i for i, line in enumerate(lines) if text in line)
+                 for text in ('帮我想想', '第一泡内容', '下面是你没看过的', '为什么这么说', '第三泡内容')]
+        self.assertEqual(order, sorted(order))
+        self.assertRegex(self.prompt(), r'#(\d+) \d\d:\d\d 你：第一泡内容[\s\S]*（回#\1）：为什么这么说')
+        ts = self.inbox.db.execute("SELECT ts FROM inbox WHERE mid='2'").fetchone()[0]
+        self.assertEqual(self.inbox._quoted(NS(uid=A, mid='2', ts=ts, quoted='8001'))['text'], '第一泡内容')
+
+    def test_a_wish_outlives_a_failed_turn_and_many_newer_lines(self):
+        self.script = [model.ModelError('timeout')]*2
+        self.feed(1, '以后别开我玩笑')
+        self.assertEqual(self.rows()[0][1], 'failed')
+        def add(who, count, status):
+            with self.inbox.db:
+                self.inbox.db.executemany('INSERT INTO inbox(uid,mid,ts,text,status) VALUES(?,?,?,?,?)',
+                    [(who, f'{status}{i}', self.now, '普通一句', status) for i in range(count)])
+        add(A, 200, 'silent')
+        self.assertEqual(self.inbox._preferences(A)['style'][0], '不调侃')
+        # Nobody answered this one in time. It was said all the same.
+        with self.inbox.db:
+            self.inbox.db.execute("INSERT INTO inbox(uid,mid,ts,text,status) VALUES(?,'late',?,'以后叫我阿青','skipped')", (A, self.now))
+        self.assertEqual(self.inbox._preferences(A)['address'][0], '阿青')
+
+    def test_a_nickname_that_cannot_be_used_is_no_name(self):
+        for i, name in enumerate(('', '快乐20081225号', '私聊用户')):
+            uid = str(880000100+i)
+            self.inbox._add(uid, name)
+            self.inbox._legacy.add(self.inbox._key(uid))
+            self.studio.private_allowed = lambda uid: True
+            self.script = [dict(say=[])]
+            self.feed(f'n{i}', '你好', uid)
+            self.assertIn('对方', self.prompt())
+            self.assertNotIn('私聊用户', self.prompt())
+
+    def test_a_long_text_and_a_row_of_faces_are_read(self):
+        faces = [dict(type='face', data=dict(id='14'))]*40
+        self.script = [dict(say=[])]*3
+        self.feed(1, '头' + '字'*3000 + '尾')
+        text = self.inbox.db.execute("SELECT text FROM inbox WHERE mid='1'").fetchone()[0]
+        self.assertEqual((len(text), text[0], text[-1]), (3000, '头', '尾'))
+        self.assertIn('中间省略', self.prompt())
+        self.feed(2, faces)
+        self.feed(3, '[CQ:face,id=14]'*40)
+        self.assertEqual(len(self.rows()), 3)
+        # Something broken is still refused as a whole.
+        for bad in (faces+[dict(type='text')], faces+[None], []):
+            self.assertFalse(self.inbox.submit(self.packet(A, 'bad', bad), 1))
 
     def test_disabled_after_restart_filters_receipts(self):
         self.script = [dict(say=['第一段','撤回此段','保留此段']), dict(move='answer', text='旧路径')]

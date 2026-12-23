@@ -33,7 +33,7 @@ _NAME = re.compile('大肥鱼|肥鱼|笨鱼|死鱼|这鱼')
 _COMPLAINT = re.compile('唉|哎|累|烦|😭|呜呜|难受|不行了|完蛋|要死|困|倒霉|哭|噩梦|焦虑')
 _GAME = re.compile('来不来|来玩|能来|开黑|联机|组队|邀请|语音|加速器|上线|来一把|来两把')
 _CRUDE = re.compile('拉屎|痔|黄片|色情|屁股|变态')
-_FACE = re.compile(r'\[CQ:(?:face|mface|market_face)[^\]]*\]|\[(?:商城)?表情(?: *[·:：][^\]]*)?\]', re.I)
+_FACE = re.compile(r'\[CQ:(?:face|mface|market_face)[^\]]*\]|\[(?:商城|QQ)?表情(?: *[·:：][^\]]*)?\]', re.I)
 _KEYCAP = re.compile(r'[0-9#*]\ufe0f?\u20e3')
 _IMAGE = re.compile(r'\[(?:图[A-Z]|图片(?:未读取)?|原图[^\]]*)\](?:（[^）]*）)?', re.I)
 
@@ -110,7 +110,8 @@ def _face_only(text):
     return bool(text) and all(
         char.isspace() or char in '\u200d\u20e3\ufe0e\ufe0f'
         or '\U000e0020' <= char <= '\U000e007f'
-        or unicodedata.category(char) in ('So', 'Sk') for char in plain
+        or unicodedata.category(char) in ('So', 'Sk')
+        or '\U0001f000' <= char <= '\U0001faff' for char in plain
     )
 
 
@@ -484,7 +485,7 @@ class Attention:
             state.missed.pop(peer, None)
             state.pending.pop(('missed', peer), None)
 
-    def looked(self, room, at, outcome, *, look=None, seen=0, answered=(), held=False):
+    def looked(self, room, at, outcome, *, look=None, seen=0, answered=(), held=False, lost=()):
         """Finish a look. `seen` is the newest line the model saw, `answered` whom she dealt with."""
         state = self._rooms.get(room)
         if state is None or state.active is None or look is not None and look != state.active:
@@ -519,7 +520,12 @@ class Attention:
                     if pending.seq <= seen and (pending.reason not in ('addressed', 'missed')
                                                 or pending.peer in answered):
                         self._clear(state, key, pending)
-        if outcome == 'failed' and not current.optional and trigger.retry_peers is None:
+        if lost and trigger.retry_peers is None and current.reason in ('addressed', 'missed'):
+            for peer, mid in lost:
+                state.retries[current.reason, mid, peer] = _Pending(
+                    current.reason, mid, peer, trigger.at, trigger.seq, at + 25, current.since,
+                    retry_peers=(peer,), called=current.called)
+        elif outcome == 'failed' and not current.optional and trigger.retry_peers is None:
             person = state.people.get(trigger.peer)
             if current.reason != 'addressed' and (at < state.stopped or person and at < person.stopped):
                 return
@@ -622,25 +628,30 @@ class Attention:
         return True
 
     def _limit(self, room, mode):
-        """Forget what a restricted room must not act on: 'direct' keeps calls to her, 'off' nothing."""
+        """Forget what a restricted room must not act on: 'direct' keeps calls to her, 'off' nothing.
+
+        'calm' is a member's wish for quiet. She stays out of it, but does not drop those she is talking with."""
         for table in (room.pending, room.retries):
             for key, pending in tuple(table.items()):
-                if mode == 'off' or not pending.crisis and pending.reason not in ('addressed', 'missed'):
+                if mode == 'off' or (not pending.crisis and pending.reason not in ('addressed', 'missed')
+                                     and not (mode == 'calm' and pending.reason == 'talk' and pending.dialogue)):
                     self._clear(room, key, pending)
         room.lull = None
         if mode == 'off':
             room.missed.clear()
 
-    def due(self, now, *, awake=True, optional_ok=True, modes=None) -> list[Look]:
+    def due(self, now, *, awake=True, optional_ok=True, modes=None, held=()) -> list[Look]:
         self._update_clock(now, awake)
         self._optional_ok = optional_ok
         for name, mode in (modes or {}).items():
-            if name in self._rooms and mode in ('direct', 'off'):
+            if name in self._rooms and mode in ('direct', 'calm', 'off'):
                 self._limit(self._rooms[name], mode)
         if not awake:
             return []
         looks = []
         for name, room in self._rooms.items():
+            if name in held:
+                continue
             if room.active is not None:
                 if now < room.busy_until:
                     continue
@@ -740,12 +751,14 @@ class Attention:
                 low = middle
         return high
 
-    def next_at(self) -> float | None:
+    def next_at(self, held=()) -> float | None:
         if not self._awake or self._clock is None:
             return None
         now = self._clock
         times = []
-        for room in self._rooms.values():
+        for name, room in self._rooms.items():
+            if name in held:
+                continue
             candidates = list(room.pending.values())
             candidates.extend(room.retries.values())
             if room.lull is not None:

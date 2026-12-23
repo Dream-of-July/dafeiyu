@@ -202,7 +202,7 @@ def _send(p,target,end,guard):
         with ctx.wrap_socket(raw,server_hostname=p.hostname) as tls:
             tls.settimeout(_check(guard,end))
             tls.sendall(wire)
-            with http.client.HTTPResponse(tls) as resp:
+            with public._cut(tls,end),http.client.HTTPResponse(tls) as resp:
                 resp.begin()
                 _check(guard,end)
                 if resp.status in _STATUS:
@@ -245,16 +245,19 @@ _WALL = re.compile(r'验证访问|访问受限|安全验证|验证码|登录后|
                    r'access denied|sign in|log in|captcha|just a moment|^登录[\s｜|_-]*$',re.I)
 
 
-def _clean(value,size):
+def _clean(value,size,secret=_SECRET):
     if type(value) is not str:
         return ''
     s=unicodedata.normalize('NFKC',value[:3000])
     s=public._clean(s,3000)
     s=''.join(c if not unicodedata.category(c).startswith('C') else ' ' for c in s)
-    if _SECRET.search(s):
+    if secret.search(s):
         return ''
     s=re.sub(r'(?:https?://|www\.|//)\S+|[^\s|]+@[^\s|]+|@[A-Za-z0-9_]+|'
-             r'(?:\+?\d[ \-()]*){7,}|\b[A-Za-z0-9_-]{30,}\b',' ',s,flags=re.I)
+             # Phone numbers in their real shapes. Dates, prices, seasons and scores are what she came to read.
+             r'\+?\d{8,}|(?<!\d)(?:\+?86[ -]?)?1[3-9]\d(?:[ -]?\d{4}){2}(?!\d)|'
+             r'(?<!\d)\(?0\d{2,3}\)?[ -]*\d{3,4}[ -]?\d{4}(?!\d)|\+\d{1,3}(?:[ \-()]*\d){7,12}|'
+             r'\b[A-Za-z0-9_-]{30,}\b',' ',s,flags=re.I)
     s=re.sub(r'[|;=<>\\]',' ',s)
     return ' '.join(s.split())[:size]
 
@@ -400,11 +403,20 @@ def _page(content_type,data,*,url='',links_out=None):
         return ''
     m=re.search(r'charset\s*=\s*["\x27]?([a-z0-9_-]+)',content_type,re.I)
     encoding=m[1].lower() if m else 'utf-8'
+    if not m and 'html' in mime:
+        # Older Chinese sites name it only in the page. Some still do after moving to UTF-8.
+        m=re.search(br'<meta\b[^>]{0,200}?charset\s*=\s*["\x27]?(gb18030|gbk|gb2312)\b',data[:1024],re.I)
+        if m:
+            try:codecs.getincrementaldecoder('utf-8')().decode(data)
+            except UnicodeDecodeError:encoding=m[1].decode('ascii').lower()
     if encoding not in ('utf-8','utf8','gb18030','gbk','gb2312','us-ascii','ascii'):
         return ''
-    decoder=codecs.getincrementaldecoder('utf-8-sig' if encoding in ('utf-8','utf8') else encoding)()
+    # Browsers read all three GB names as the largest of them.
+    decoder=codecs.getincrementaldecoder('utf-8-sig' if encoding in ('utf-8','utf8') else
+        'gb18030' if encoding.startswith('gb') else encoding)('strict' if 'json' in mime else 'replace')
     raw=decoder.decode(data,final=len(data)!=_MAX or 'html' not in mime)
-    if '\0' in raw:
+    # A few bad bytes are a slip. More mean that the page is in another encoding.
+    if '\0' in raw or raw.count('\ufffd')>min(10,1+len(raw)//100):
         return ''
     if 'json' in mime:
         return _json_page(raw)

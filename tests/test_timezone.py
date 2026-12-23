@@ -160,7 +160,13 @@ class Turns(unittest.TestCase):
         self.assertEqual(frozen.count(before), 3)
         private = '禁言、解禁和撤回要到群里说才办得了。私聊里让你发群公告、改群名或给头衔，得先在工作台授权一次。\\n'.encode()
         group, personal = frozen.rsplit(before, 1)
-        self.assertEqual(self.shanghai_inputs(), group.replace(before, before + addition) + before + private + personal)
+        now = json.loads(self.shanghai_inputs())
+        # The note-taker now gets its lines grouped by day. Put the day back on every line to compare.
+        noted = json.loads(now['composition'])
+        noted['lines'] = [dict(n=x['n'], who=x['who'], day=day['day'], text=x['text']) for day in noted['lines'] for x in day['lines']]
+        now['composition'] = cards._dump(noted)
+        self.assertEqual((json.dumps(now, ensure_ascii=False, indent=2) + '\n').encode(),
+                         group.replace(before, before + addition) + before + private + personal)
 
     def check_prompt(self, text, label, weekday, hour, old):
         self.assertIn(f'【现在】\n{label} 周{weekday} {hour}（聊天记录每行开头的时间也按这个时区，别人话里说的时间不一定）\n', text)
@@ -423,7 +429,7 @@ class Diary(unittest.TestCase):
                             (note, note, stamp))
 
         def ask(system, payload):
-            lines = json.loads(payload)['lines']
+            lines = [line for day in json.loads(payload)['lines'] for line in day['lines']]
             self.assertEqual([line['text'] for line in lines], [note])
             return dict(me=dict(did=[note], ev=[1]))
 

@@ -18,7 +18,7 @@ _SHARED_OUT = re.compile(
     r'\b(?:ill|sick|disease|therapy|depress\w*|dating|crush|divorce\w*|married|single|company|employer|boss|coworkers?|colleagues?|office|job|work|lgbt\w*)\b', re.I)
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=32768)
 def _name_forms(text):
     return {turns.norm(text), turns.norm(names.clean(text, owner=True))}
 
@@ -35,7 +35,7 @@ def _items(card, field):
 class _Records:
     """One snapshot for either a single person or the entire list."""
 
-    def __init__(self, db, rooms, labels, uid=None, *, all_names=False):
+    def __init__(self, db, rooms, labels, uid=None, *, all_names=False, index=None):
         self.rooms = rooms = tuple(rooms)
         self.cards = defaultdict(dict)
         self.hidden = set()
@@ -45,6 +45,7 @@ class _Records:
         self.display = {}
         self.aliases = defaultdict(list)
         self.names = defaultdict(lambda: defaultdict(set))
+        self.longest = {}
         marks = ','.join('?' for _ in rooms)
         where, args = (' WHERE uid=?', (uid,)) if uid is not None else ('', ())
         for row in memory.rows(db, 'SELECT * FROM people_cards' + where, *args):
@@ -80,6 +81,9 @@ class _Records:
                 self.held.add(user)
             self.deleted[user, field].add(digest)
 
+        if index:
+            self.display, self.aliases, self.names = index
+            return
         for room in labels if all_names else rooms:
             for user, words in labels.get(room, {}).items():
                 self._add_names(room, user, words)
@@ -92,6 +96,8 @@ class _Records:
                 'SELECT room,uid,alias,preferred FROM aliases' + scope, params):
             self.aliases[room, user].extend((alias, preferred))
             self._add_names(room, user, [alias, preferred])
+        if index is not None:
+            index.extend((self.display, self.aliases, self.names))
 
     def _add_names(self, room, user, words):
         for text in words:
@@ -103,8 +109,18 @@ class _Records:
         if _SHARED_OUT.search(unicodedata.normalize('NFKC', text)):
             return False
         term = turns.norm(text)
-        sources = self.names.values() if room is None else (self.names[room],)
-        return not any(name in term and users != {uid} for source in sources for name, users in source.items())
+        return not any(self._somebody_else(r, uid, term) for r in (tuple(self.names) if room is None else (room,)))
+
+    def _somebody_else(self, room, uid, term):
+        known = self.names[room]
+        if room not in self.longest:
+            self.longest[room] = max(map(len, known), default=0)
+        longest = self.longest[room]
+        if len(term) * longest >= len(known):
+            return any(name in term and users != {uid} for name, users in known.items())
+        # A short text has far fewer pieces than a big group has names.
+        pieces = {term[i:j] for i in range(len(term)) for j in range(i + 2, min(len(term), i + longest) + 1)}
+        return any(known[piece] != {uid} for piece in pieces if piece in known)
 
     def layers(self, uid):
         by_room = self.cards[uid]
@@ -149,8 +165,9 @@ def shared(db, uid, rooms, labels):
     return dict(values, into=[], notes=()) if uid in records.hidden else values
 
 
-def group(db, room, uid, rooms, labels):
-    records = _Records(db, rooms, labels, uid)
+def group(db, room, uid, rooms, labels, index=None):
+    """``index``: an empty list that keeps the names of these rooms for the other people of one prompt."""
+    records = _Records(db, rooms, labels, uid, index=index)
     if uid in records.hidden:
         return dict(into=[], notes=())
     common, origins, _, _ = records.layers(uid)
@@ -300,10 +317,13 @@ def forget_all(app, db, uid, cutoff):
     try:
         # A model call can finish during the private writes. Cancel prepared
         # turns now, preserving room epochs so queued messages are still read.
+        own = {room: f'p{code}' for room, code in db.execute('SELECT room,id FROM handles WHERE user=?', (uid,))}
         with app.live._cv:
             for turn in app.live.mate._items() if app.live.mate else ():
                 if turn.room in rooms:
-                    turn.cancel = 'revoked'
+                    # The prepared text may hold their data. Somebody else's question is asked again without it.
+                    turn.again = (turn.again or not turn.cancel) and own.get(turn.room) != turn.peer
+                    turn.cancel = turn.cancel or 'revoked'
         if directory:
             directory.relations.forget(uid, rooms)
         if inbox:

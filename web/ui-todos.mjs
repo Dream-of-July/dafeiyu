@@ -84,7 +84,7 @@ export function todos(app) {
   if (!app.S) return [];
   const workshop = !app.S.windowsUnavailable?.includes('工具工坊');
   const pending = app.S.windowsUnavailable?.includes('自我更新') ? [] : updates(app);
-  return [...(workshop ? [...permissions(app), ...tools(app)] : []), ...pending,
+  return [...permissions(app), ...(workshop ? tools(app) : []), ...pending,
     ...(workshop ? repairs(app) : []), ...unsent(app)].filter(t => !answered(app).has(t.key));
 }
 
@@ -105,7 +105,7 @@ export const todoList = app => todos(app).map(t => {
       ${choosing ? html`<select class="pick" data-target data-change="todo-pick" data-arg="${t.key}" aria-label="选择群聊"${attr('disabled', busy)}><option value="-1">选择群聊</option>${t.targets.map((g, i) => html`<option value="${i}"${attr('selected', picked === String(i))}>${g.label}</option>`)}</select>` : ''}
       ${tech(t.detail, t.id ? changes(app, t.id, t.diff) : '')}
     </div>
-    <div class="todo-acts">${said(app, t.key)}${t.no ? button(t.no, 'todo-no', t.key, {disabled: busy}) : ''}${t.mac ? html`<span class="sub">请在 Mac 上批准</span>` : button(t.yes, 'todo-yes', t.key, {cls: t.key.startsWith('lost') ? '' : 'go', disabled: !t.ready || choosing && picked === '-1', busy})}</div>
+    <div class="todo-acts">${said(app, t.key)}${t.no ? button(t.no, 'todo-no', t.key, {disabled: busy}) : ''}${t.mac ? html`<span class="sub">请在电脑上批准</span>` : button(t.yes, 'todo-yes', t.key, {cls: t.key.startsWith('lost') ? '' : 'go', disabled: !t.ready || choosing && picked === '-1', busy})}</div>
     ${t.ready ? '' : html`<p class="sub">请求信息不完整，无法批准。</p>`}
   </article>`;
 });

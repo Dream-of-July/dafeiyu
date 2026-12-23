@@ -7,6 +7,8 @@ import os
 from pathlib import Path, PureWindowsPath
 import stat
 
+from .base import patiently
+
 
 _kernel = C.WinDLL('kernel32', use_last_error=True)
 _advapi = C.WinDLL('advapi32', use_last_error=True)
@@ -289,7 +291,8 @@ def _private_acl(fd, app_sid=None):
     try:
         if result:
             raise C.WinError(result)
-        if not owner.value or _sid(owner) != user_sid or not dacl.value:
+        # With a full administrator token Windows makes that group the owner, for example of an SQLite journal.
+        if not owner.value or _sid(owner) not in (user_sid, 'S-1-5-32-544') or not dacl.value:
             return False
         for index in range(_Acl.from_address(dacl.value).count):
             ace = C.c_void_p()
@@ -360,7 +363,8 @@ def lock_exclusive(fd):
 def replace(source, target, *, parent=None):
     if parent is not None:
         source, target = _child(parent, source), _child(parent, target)
-    os.replace(source, target)
+    # Short, because the workbench holds its locks meanwhile.
+    patiently(os.replace, source, target, seconds=1.5)
 
 
 def unlink(path, *, parent=None):
@@ -392,6 +396,55 @@ def decode_media(operation, data, seconds):
                 return _read(response, size) if 0 < size <= OUTPUT_LIMIT else b''
     except OSError:
         return b''
+
+
+class _UsageNames(C.Structure):
+    _fields_ = [('count', W.DWORD), ('names', C.c_void_p)]
+
+
+class _UsageMatch(C.Structure):
+    _fields_ = [('kind', W.DWORD), ('usage', _UsageNames)]
+
+
+class _ChainPara(C.Structure):
+    _fields_ = [('size', W.DWORD), ('usage', _UsageMatch)]
+
+
+class _ChainContext(C.Structure):  # Only its beginning. Windows allocates the whole of it.
+    _fields_ = [('size', W.DWORD), ('error', W.DWORD), ('info', W.DWORD)]
+
+
+def trusted_chain(chain):
+    """Let Windows judge server certificates (DER, the server's own first).
+
+    Building the chain makes it download a trusted root that the certificate store lacks."""
+    if not chain:
+        return False
+    crypt = C.WinDLL('crypt32', use_last_error=True)
+    open_store = _api(crypt, 'CertOpenStore', C.c_void_p, C.c_char_p, W.DWORD, C.c_void_p, W.DWORD, C.c_void_p)
+    close_store = _api(crypt, 'CertCloseStore', W.BOOL, C.c_void_p, W.DWORD)
+    add = _api(crypt, 'CertAddEncodedCertificateToStore', W.BOOL,
+               C.c_void_p, W.DWORD, C.c_char_p, W.DWORD, W.DWORD, _POINTER)
+    free_certificate = _api(crypt, 'CertFreeCertificateContext', W.BOOL, C.c_void_p)
+    build = _api(crypt, 'CertGetCertificateChain', W.BOOL, C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p,
+                 C.POINTER(_ChainPara), W.DWORD, C.c_void_p, C.POINTER(C.POINTER(_ChainContext)))
+    free_chain = _api(crypt, 'CertFreeCertificateChain', None, C.c_void_p)
+    with ExitStack() as stack:
+        store = open_store(b'Memory', 0, None, 0, None)
+        _check(store)
+        stack.callback(close_store, store, 0)
+        for data in chain[1:]:
+            _check(add(store, 1, data, len(data), 2, None))  # X509_ASN_ENCODING, CERT_STORE_ADD_USE_EXISTING
+        server = C.c_void_p()
+        _check(add(store, 1, chain[0], len(chain[0]), 2, C.byref(server)))
+        stack.callback(free_certificate, server)
+        para = _ChainPara(size=C.sizeof(_ChainPara))
+        result = C.POINTER(_ChainContext)()
+        # CERT_CHAIN_DISABLE_AIA: never open an address that the server's certificate names.
+        _check(build(None, server, None, store, C.byref(para), 0x2000, None, C.byref(result)))
+        stack.callback(free_chain, result)
+        # Not valid at this time, a false signature, an untrusted root, or no root at all
+        return not result.contents.error & (0x1 | 0x8 | 0x20 | 0x10000)
 
 
 def data_home():

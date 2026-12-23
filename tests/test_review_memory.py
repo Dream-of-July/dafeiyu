@@ -6,10 +6,11 @@ from unittest.mock import patch
 import json
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 
-from luo import directory, engine, memory, research, rhythm, timeline
+from luo import biography, bridge, directory, engine, memory, onebot, research, rhythm, timeline
 
 
 class Store(unittest.TestCase):
@@ -72,6 +73,64 @@ class Store(unittest.TestCase):
         self.assertIn('海岸', self.db.execute('SELECT "into" FROM people_cards').fetchone()[0])
         self.assertIn('休息', self.db.execute('SELECT did FROM self_diary').fetchone()[0])
         self.assertNotIn('12', [x['mid'] for x in memory.recent(self.db, '42', self.now)])
+
+    def test_a_recall_takes_the_early_record_with_it(self):
+        biography.init(self.db)
+        def say(mid, text):
+            with self.db as db:
+                db.execute("INSERT INTO lines VALUES(NULL,'42',?,?,?,?,'s','human','direct')", (mid, self.peer, text, self.now))
+                biography.observe(db, '42', '73', mid, text, self.now)
+        def shown():
+            return [x['text'] for part in biography.profile(self.db, '42', '73', self.now).values() for x in part]
+        say('21', '我喜欢爬山')
+        say('22', '我是设计师')
+        say('23', '我喜欢摄影')
+        self.assertEqual(len(shown()), 3)
+        photos, = self.db.execute("SELECT id FROM biography WHERE slot='hobby:摄影'").fetchone()
+        with self.db as db:  # The owner hid this one. A recall does not undo that.
+            self.assertTrue(biography.forget(db, '42', '73', photos))
+        self.notice('21')
+        self.notice('23')
+        self.assertEqual(self.db.execute("SELECT hidden FROM biography WHERE slot='hobby:摄影'").fetchall(), [(1,)])
+        self.assertEqual(len(shown()), 1)
+        self.assertNotIn('爬山', str(self.db.execute('SELECT * FROM biography').fetchall()))
+        self.assertIn('设计师', str(shown()))
+        with self.db as db:  # The archive import may bring the message again.
+            biography.observe(db, '42', '73', '21', '我喜欢爬山', self.now)
+        self.assertEqual(len(shown()), 1)
+
+    def test_a_late_recall_still_removes_but_starts_no_reply(self):
+        heard = []
+        bot = onebot.OneBot('ws://127.0.0.1:1/', 'synthetic', '55', ['42', '43'], heard.append,
+                            threading.Event(), lambda state: None)
+        bot.timeline = self.log
+        def deliver(age, connected, **kw):
+            packets = [dict(status='ok', retcode=0, echo='e', data=dict(user_id=55)),
+                       dict(dict(post_type='notice', notice_type='group_recall', self_id=55, group_id=42, user_id=73,
+                                 operator_id=73, message_id=12, time=self.now-age), **kw)]
+            link = NS(deadline=0, since=self.now-connected, closed=False, sendall=lambda data: None, lock=threading.RLock())
+            with (patch.object(bridge, '_handshake'), patch.object(onebot.secrets, 'token_hex', return_value='e'),
+                  patch.object(bot, '_refresh_qq_faces'),
+                  patch.object(bridge, '_events', side_effect=lambda *a, **k: iter(packets))):
+                bot._read(link)
+            return self.db.execute("SELECT body FROM lines WHERE room='42' AND mid='12'").fetchone()[0]
+        self.seed()
+        self.assertTrue(deliver(2*86400, 3*86400))
+        self.assertTrue(deliver(600, 3600, notice_type='notify', sub_type='poke', target_id=55))
+        self.assertEqual(deliver(600, 3600), '')          # late on a line that was up all the time
+        self.db.execute("UPDATE lines SET body='水晶灯塔'")
+        self.db.commit()
+        self.assertEqual(deliver(20, 5), '')              # from just before this connection
+        self.assertEqual(heard, [])
+
+    def test_a_clock_that_was_set_right_does_not_stop_the_cleanup(self):
+        self.seed()
+        with self.db as db:
+            memory.cleanup(db, '42', self.now+3*86400)
+            db.execute("UPDATE lines SET ts=? WHERE mid='13'", (self.now-40*86400,))
+            memory.cleanup(db, '42', self.now)
+        self.assertFalse(self.db.execute("SELECT 1 FROM lines WHERE mid='13'").fetchall())
+        self.assertEqual(self.db.execute("SELECT ts FROM sweep WHERE room='42'").fetchone(), (self.now,))
 
     def test_recall_of_common_words_leaves_other_cards_alone(self):
         self.seed()

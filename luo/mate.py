@@ -91,11 +91,14 @@ def _urls(text):
 def _hidden(text):
     # A joiner between two emoji parts is part of one visible emoji.
     joined = re.sub(rf'(?<=[{_EMOJI}])\u200d(?=[{_EMOJI}])', '', text)
+    joined = re.sub('\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{3,6}\U000e007f', '\U0001f3f4', joined)
     return any(_invisible(char) for char in joined)
 
 
 def _invisible(char):
     kind = unicodedata.category(char)
+    if kind == 'Cn' and '\U0001f000' <= char <= '\U0001faff':
+        return False  # an emoji newer than this Python's tables
     return kind.startswith('C') or kind in ('Zl', 'Zp') or char in _INVISIBLE
 
 

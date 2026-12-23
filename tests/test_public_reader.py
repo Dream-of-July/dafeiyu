@@ -183,6 +183,31 @@ class Reader(unittest.TestCase):
             self.reply(**kw)
             self.assertFalse(self.read(),str(kw)[:50])
 
+    def test_one_bad_byte_or_a_charset_named_in_the_page(self):
+        body='<title>标题</title><p>正常的一段正文，讲的是今天的天气，镕字也在。</p>'
+        item=rd._item('https://old.example.org/a')
+        utf8='text/html; charset=utf-8'
+        for mime,page in ((utf8,body.encode()+b'\xff<p>x</p>'),(utf8,body.encode()+'字'.encode()[:2]+b'<p>x</p>'),
+                          ('text/html',b'<html><meta charset="gbk">'+body.encode('gbk')),
+                          ('text/html',b'<meta http-equiv="Content-Type" content="text/html; charset=gb2312">'+body.encode('gbk')),
+                          ('text/html',b'<meta charset="iso-8859-1">'+body.encode()),
+                          ('text/html',b'<meta charset="gbk">'+body.encode())):
+            self.reply(page,mime)
+            result=rd.read_article(item,lambda:True)
+            self.assertEqual((result['available'],result.get('title')),(True,'标题'),page)
+            self.assertTrue(result['excerpt'].startswith('正常的一段正文'))
+
+    def test_a_page_in_an_unknown_encoding_is_not_read_as_noise(self):
+        body='<title>标题</title><p>正常的一段正文，讲的是今天的天气。</p>'
+        item=rd._item('https://old.example.org/a')
+        for mime,page in (('text/html',body.encode('gbk')),('text/html; charset=utf-8',b'<meta charset="gbk">'+body.encode('gbk')),
+                          ('text/html',b'<!--'+b'-x'*550+b'--><meta charset="gbk">'+body.encode('gbk')),
+                          ('text/html',b'<meta charset="big5">'+'<title>標題</title><p>一段正文</p>'.encode('big5')),
+                          ('text/html; charset=big5',b'<title>a</title><p>plain words</p>'),
+                          ('text/plain','路边野花'.encode('gbk')),('application/json',b'{"title":"a\xff"}')):
+            self.reply(page,mime)
+            self.assertEqual(rd.read_article(item,lambda:True),dict(available=False,reason='no_content'),page)
+
     def test_redirects(self):
         for target in ('https://other.org/item','https://news.example.org:443/item','/login',
                        'http://news.example.org/item','//other.org/a','/story?x=123','/path#abc'):

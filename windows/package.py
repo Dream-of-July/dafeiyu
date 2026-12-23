@@ -20,6 +20,8 @@ MAX_NODE = 120 * 1024 * 1024
 MAX_FILE = 64 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
 MAX_FILES = 4096
+# Virus scanners distrust this small program that few PCs have seen. Without it only some pictures are missing.
+OPTIONAL = {'runtime/media/decode.exe'}
 REQUIRED = {'windows/worker.py', 'platforms/windows.py', 'luo/studio.py', 'web/index.html', 'LICENSE'}
 INSTALLED_TESTS = ('test_backup_route', 'test_image_reason', 'test_qq_clips')
 TEST_FILES = frozenset(f'tests/{name}.py' for name in INSTALLED_TESTS)
@@ -156,9 +158,16 @@ def extract(package, expected, destination):
                     raise ValueError('Invalid archive member')
                 target = destination.joinpath(*safe_name(name))
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(info) as read, target.open('xb') as write:
-                    shutil.copyfileobj(read, write)
-                if target.stat().st_size != entry['size'] or digest_file(target) != entry['sha256']:
+                try:
+                    with archive.open(info) as read, target.open('xb') as write:
+                        shutil.copyfileobj(read, write)
+                    intact = target.stat().st_size == entry['size'] and digest_file(target) == entry['sha256']
+                except OSError:
+                    if name not in OPTIONAL:
+                        raise
+                    target.unlink(missing_ok=True)
+                    continue
+                if not intact:
                     raise ValueError('Release file checksum mismatch')
             (destination / MANIFEST).write_bytes(raw)
     return {'version': manifest['version'], 'manifest': hashlib.sha256(raw).hexdigest()}
@@ -175,8 +184,15 @@ def verify(folder, release):
     manifest = read_manifest(raw)
     if manifest['version'] != release['version']:
         raise ValueError('Installed release version mismatch')
+    expected = manifest['files'].keys() | {MANIFEST}
     for name, entry in manifest['files'].items():
-        path = source_file(folder, name)
+        try:
+            path = source_file(folder, name)
+        except FileNotFoundError:
+            if name not in OPTIONAL:
+                raise
+            expected.discard(name)
+            continue
         if path.stat().st_size != entry['size'] or digest_file(path) != entry['sha256']:
             raise ValueError('Installed release file checksum mismatch')
     # A new Python file can shadow a verified import even if it is not listed.
@@ -187,7 +203,7 @@ def verify(folder, release):
             plain(directory / name, directory=True)
         for name in files:
             found.add((directory / name).relative_to(folder).as_posix())
-    if found != manifest['files'].keys() | {MANIFEST}:
+    if found != expected:
         raise ValueError('Unexpected files in the installed release')
 
 

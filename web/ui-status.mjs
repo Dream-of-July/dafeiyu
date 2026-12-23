@@ -44,6 +44,7 @@ export function status(S) {
   if (S.paused) add('warn', '已暂停发言', '群聊和私聊均不回复。恢复后只处理新消息。');
   if (S.wiring && S.wiring !== 'ready') add('bad', ...(WIRE[S.wiring] || ['未连接 QQ', '无法接收消息。']), 'system');
   else if (!S.connected) add('bad', 'QQ 连接已断开', NET[S.connection] || '无法接收消息。', 'system');
+  else if (S.connection === 'clock_wrong') add('bad', '电脑时间不准', '收到的消息被当作旧消息，不会回复。请在系统设置中校准时间。', 'system');
   if (link?.status === 'node_missing' && link.selected === 'api') add('warn', '正在使用付费接口', '未找到 Node.js，ChatGPT 订阅不可用。', 'model');
   else if (link?.status === 'node_missing') add('bad', 'ChatGPT 订阅不可用', link.message, 'model');
   else if (link && link.available === false) add('bad', '模型未连接', '可以接收消息，但无法生成回复。请在“模型”中检查。', 'model');

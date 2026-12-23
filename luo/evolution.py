@@ -22,6 +22,8 @@ def init(db):
     learning.init(db)
     db.execute("""CREATE TABLE IF NOT EXISTS lookup_log(
         room TEXT,mid TEXT,ts INTEGER,summary TEXT,PRIMARY KEY(room,mid))""")
+    db.execute('CREATE INDEX IF NOT EXISTS lookup_log_room ON lookup_log(room,ts)')
+    db.execute('CREATE INDEX IF NOT EXISTS lookup_log_time ON lookup_log(ts)')
     db.execute("""CREATE TABLE IF NOT EXISTS local_tools(
       id TEXT PRIMARY KEY,room TEXT,trigger TEXT,program TEXT,created INTEGER,origin TEXT,
       state TEXT,hits INTEGER,checks INTEGER,changed INTEGER,why TEXT,used INTEGER DEFAULT 0)""")

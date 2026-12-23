@@ -225,10 +225,10 @@ class Engine:
         with self.db:
             return self._hear(raw,now,backfill)
 
-    def ingest(self, raw, now, **context):
+    def ingest(self, raw, now, *, parsed=None, **context):
         """Commit a live line without invoking the conversation model."""
         with self.db:
-            return self._store(raw, now, False, member=context)
+            return self._store(raw, now, False, parsed=parsed, member=context)
 
     def _store(self, raw, now, backfill, *, parsed=None, flow=(), member=None):
         db,cfg = self.db,self.cfg
@@ -807,6 +807,7 @@ class Engine:
             db.execute("INSERT OR REPLACE INTO idle VALUES(?,'share',?)",(room,now+1800))
             if self.controls.get('mate'):
                 from .mate_live import share
+                db.commit()  # never hold the write lock across a model call
                 packet,err = share(self,room,event,now)
             else:
                 self._reflect(event,now)

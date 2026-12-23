@@ -37,6 +37,21 @@ class ImageRetry(unittest.TestCase):
         self.assertIn('ok after 2 retries', text)
         self.assertNotIn('offpic_new', text)
 
+    def cut(self):
+        reply = self.good()
+        reply.read1 = io.BytesIO(PIXELS[:-20]).read
+        return reply
+
+    def test_a_download_cut_half_way_is_fetched_again(self):
+        self.net.return_value.getresponse.side_effect = [self.cut(), self.good()]
+        with self.assertLogs('luo.qq_media', 'WARNING'):
+            self.assertEqual(qq_media.load(self.ref), PIXELS)
+        self.assertEqual(self.net.call_count, 2)
+        self.net.return_value.getresponse.side_effect = lambda: self.cut()
+        with self.assertLogs('luo.qq_media', 'WARNING'):
+            self.assertEqual(qq_media.load(self.ref, room='12348'), b'')
+        self.assertEqual(qq_media.misses('12348'), {'reference_http': 1})
+
     def test_all_retries_fail_reports_reason(self):
         self.net.return_value.getresponse.side_effect = OSError('down')
         with self.assertLogs('luo.qq_media', 'WARNING') as logs:

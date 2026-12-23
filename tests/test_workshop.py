@@ -137,6 +137,30 @@ print("curl", subprocess.run(["/usr/bin/curl", "-sm3", "http://127.0.0.1:%d/"]).
         self.assertEqual(active["tools"]["add"]["version"], 1)
         self.assertEqual(len(active["tools"]["add"]["sha256"]), 64)
 
+    def test_a_listed_tool_is_parsed_again_only_when_it_changed(self):
+        self.publish_add()
+        workshop_module._described.cache_clear()
+        with unittest.mock.patch.object(workshop_module.ast, "parse", wraps=workshop_module.ast.parse) as parse:
+            first = self.shop.list_tools()
+            read = parse.call_count
+            self.assertGreater(read, 0)
+            first[0]["params"]["c"] = "mine"
+            second = self.shop.list_tools()
+            self.assertEqual(parse.call_count, read)
+        self.assertEqual(second[0]["params"], {"a": "number", "b": "number"})
+        self.assertEqual(second[0]["title"], "Add")
+        self.shop.write_file("tools/add.py", ADD_TOOL.replace('"title": "Add"', '"title": "Sum"'))
+        self.assertTrue(self.shop.list_tools()[0]["dirty"])
+        self.assertTrue(self.shop.publish("add")["ok"])
+        self.assertEqual(self.shop.list_tools()[0]["title"], "Sum")
+        entry = json.loads((self.home / "workshop" / "active.json").read_text())["tools"]["add"]
+        snapshot = self.home / "workshop" / self.shop._snapshot_source("tools", "add", entry)[0]
+        snapshot.chmod(0o600)
+        snapshot.write_text(ADD_TOOL)
+        listed = self.shop.list_tools()[0]
+        self.assertFalse(listed["active"])
+        self.assertIn("does not match", listed["error"])
+
     def test_full_python_tool(self):
         answer = self.preview("wordstats", '''
             import collections, dataclasses, json, re, statistics
@@ -471,6 +495,70 @@ print("curl", subprocess.run(["/usr/bin/curl", "-sm3", "http://127.0.0.1:%d/"]).
             for number in range(8):
                 self.shop._record_incident("x", 1, {"n": number}, {}, "boom")
         self.assertEqual([item["args"]["n"] for item in self.shop.incidents()], [3, 4, 5, 6, 7])
+
+    def test_failures_that_are_not_the_tools_fault_are_not_recorded(self):
+        self.publish_add()
+        bad = {"a": "x", "b": 1}
+        seen = []
+        out = self.shop.call("add", bad, {}, {}, record=lambda error: seen.append(error))
+        self.assertEqual((out["ok"], out["recorded"]), (False, False))
+        self.assertIn("TypeError", seen[0])
+        with unittest.mock.patch.object(workshop_module.subprocess, "Popen", side_effect=BlockingIOError(35, "busy")):
+            out = self.shop.call("add", {"a": 1, "b": 1}, {}, {})
+        self.assertIn("cannot start the sandbox", out["error"])
+        self.assertIs(out["recorded"], False)
+        self.assertEqual(self.shop.incidents(), [])
+        self.assertIs(self.shop.call("add", bad, {}, {}, record=lambda error: True)["recorded"], True)
+        self.assertEqual(len(self.shop.incidents()), 1)
+
+    def test_nan_is_a_failure_not_a_result(self):
+        for value in ("float('nan')", "[1, float('inf')]"):
+            out = self.preview("odd", f"""
+                TOOL = {{"title": "Odd", "description": "d", "params": {{}}}}
+
+                def run(args, host):
+                    return {{"value": {value}}}
+            """)
+            self.assertFalse(out["ok"], out)
+            self.assertIn("NaN", out["error"])
+
+    def test_half_an_emoji_goes_in_and_out(self):
+        out = self.preview("same", """
+            TOOL = {"title": "Same", "description": "d", "params": {"text": "t"}}
+
+            def run(args, host):
+                return {"text": args["text"], "own": "a\\ud83d", "name": host.recall("find", q="x\\ud83d")["name"]}
+        """, {"text": "昵称\ud83d"}, {"recall": lambda op, kw: {"name": "\udc1f群友"}})
+        self.assertTrue(out["ok"], out)
+        json.dumps(out, ensure_ascii=False).encode("utf-8")
+        self.assertTrue(out["result"]["text"].startswith("昵称"))
+        self.assertTrue(out["result"]["name"].endswith("群友"))
+        self.shop._record_incident("same", 1, {"text": "\ud83d"}, {}, "boom \ud83d")
+        self.assertEqual(len(self.shop.incidents()), 1)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_a_lock_left_by_a_killed_git_does_not_end_the_history(self):
+        git = self.home / "workshop" / ".git"
+        def commits():
+            return len(self.shop._run_git("log", "--oneline")[1].splitlines())
+        def lock(name, age):
+            (git / name).write_text("")
+            os.utime(git / name, (time.time() - age,) * 2)
+        before = commits()
+        for name in ("index.lock", "HEAD.lock"):
+            lock(name, 300)
+            self.assertNotIn("failed", self.shop._commit("later"))
+        self.assertEqual(commits(), before + 2)
+        lock("index.lock", 0)                                    # may still be at work
+        self.assertIn("failed", self.shop._commit("now"))
+        self.assertTrue((git / "index.lock").exists())
+        Workshop(self.home)                                      # after a restart nobody holds it
+        self.assertFalse((git / "index.lock").exists())
+        with unittest.mock.patch.object(workshop_module.subprocess, "run",
+                                        side_effect=workshop_module.subprocess.TimeoutExpired("git", 1)):
+            lock("index.lock", 0)
+            self.shop._run_git("add", "-A")
+        self.assertFalse((git / "index.lock").exists())
 
     # --- hooks --------------------------------------------------------
 

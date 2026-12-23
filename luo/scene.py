@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from itertools import count
 
 from . import localtime, memory, names
 from .timeline import channel, key
@@ -48,8 +49,9 @@ _WINDOW = '''SELECT l.seq,l.mid,l.speaker,l.ts,l.body,k.mid AS linked,k.reply_to
     WHERE l.room=? AND l.ts BETWEEN ? AND ? ORDER BY l.ts DESC,l.seq DESC'''
 
 
+_UNREAD = re.compile(r'\[图片未读取\](?:（[^）]{0,40}）)?')
 _PLACEHOLDERS = (
-    (re.compile(r'\[图片未读取\](?:（[^）]{0,40}）)?'), '[图]'),
+    (_UNREAD, '[图]'),
     (re.compile(r'\[QQ表情 · ([^\]\s]{1,12})\]'), r'[\1]'),
     (re.compile(r'\[转发未展开\]'), '[转发]'),
     (re.compile(r'\[Markdown\].*', re.S), '[机器人卡片]'),
@@ -58,12 +60,20 @@ _PLACEHOLDERS = (
 
 
 def _clean(text):
-    text = ''.join(c for c in _BREAK.sub(' ', text) if unicodedata.category(c)[0] != 'C').strip()
+    text = ''.join(c for c in _BREAK.sub(' ', text) if unicodedata.category(c)[0] != 'C' or '\U0001f000' <= c <= '\U0001faff').strip()
     for pattern, short in _PLACEHOLDERS:
         text = pattern.sub(short, text)
     text = re.sub(r'\[视频：(?:图[A-D]){1,3}\]', '[视频]', text)
     text = _HEADER.sub('＃ ', text)
     return _MARKER.sub(lambda m: '〔' + m[0].strip('—（） ') + '〕', text)
+
+
+def _recovered(text):
+    """Pictures fetched after the line had arrived take the places it kept for them."""
+    if '[原图' in text:
+        return text
+    number = count(1)
+    return _UNREAD.sub(lambda _: f'[原图{next(number)}]', text)
 
 
 def _short(text, size):
@@ -240,13 +250,13 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
     if not rows:
         return Scene(room, (), '', {}, (), None)
     targets = _links(db, room, rows, bot, timeline, now, withdrawn)
+    image_mids = set(image_mids)
     for row in rows:
-        row['clean'] = _clean(row['body'])
+        row['clean'] = _clean(_recovered(row['body']) if row['mid'] in image_mids else row['body'])
     mentioned = names.mentioned(db, room, '\n'.join(row['clean'] for row in rows))
     called = {row['mid']: [code for alias, code in mentioned.items()
                           if names._alias_key(alias) in names._alias_key(row['clean'])] for row in rows}
     numbers = _numbers(rows)
-    image_mids = set(image_mids)
     while True:
         codes = []
         for row in rows:

@@ -5,6 +5,7 @@ import {button, group, row, said, text, waiting, empty} from './ui-kit.mjs';
 import {lead} from './ui-settings-kit.mjs';
 
 const MAC_ONLY = '添加密钥、登录 ChatGPT 和批准代码更改仅可在 Mac 上操作。';
+const FIREWALL = '如果手机无法打开工作台，请在“Windows 安全中心 → 防火墙和网络保护 → 允许应用通过防火墙”中为 Python 勾选“专用”。需要管理员权限，更新后可能需要重新勾选。';
 
 /** Rows of 0 and 1 as one path. White tile and quiet zone in every appearance: cameras need them. */
 export function drawn(rows) {
@@ -60,6 +61,8 @@ const HEADS = {
   open: p => { const n = p.phones.filter(x => !x.stale).length; return ['ok', n ? `${n} 台手机已配对` : '等待手机配对', n ? html`在手机浏览器打开 <b class="copy">${p.address}</b>` : '将手机连接到同一 Wi-Fi，然后扫码配对。']; },
   away: () => ['warn', 'Wi-Fi 已更改，访问已暂停', '当前 Wi-Fi 与打开手机访问时不同。如果信任此网络，请重新打开。'],
   offline: p => ['warn', `这台 ${p.desktop || 'Mac'} 未连接 Wi-Fi`, '重新连接原来的 Wi-Fi 后，手机访问将自动恢复。'],
+  public: () => ['warn', '当前 Wi-Fi 是公用网络', '请先在 Windows 设置中将此 Wi-Fi 设为专用网络，手机访问将自动恢复。如果 Windows 询问防火墙权限，请允许专用网络。'],
+  unknown: () => ['warn', '无法识别当前 Wi-Fi', '稍后将自动重试。'],
   busy: () => ['warn', '暂时无法打开', '所需端口被其他程序占用，稍后将自动重试。'],
 };
 
@@ -91,14 +94,15 @@ function mac(app, p) {
   const act = html`<label class="tap"><input class="switch" type="checkbox" role="switch" data-change="phone-on" aria-label="手机访问"${attr('checked', p.on)}${attr('disabled', busy)}></label>${said(app, 'phone-on')}`;
   return html`${lead(tone, head, line, act, p.state === 'away' ? html`<p class="again">${button('在此 Wi-Fi 下打开', 'phone-here', '', {cls: 'go', busy})}</p>` : '')}
     ${p.state === 'open' ? code(app, p) : ''}
+    ${p.state === 'open' && p.reached === false ? html`<p class="quiet" data-key="wall">${FIREWALL}</p>` : ''}
     ${devices(app, p)}
     <p class="quiet" data-key="care">连接未加密，请仅在家庭网络等可信的 Wi-Fi 下打开。更换 Wi-Fi 后将自动暂停，${p.desktop || 'Mac'} 睡眠时不可用。${p.desktop ? MAC_ONLY.replaceAll('Mac', p.desktop) : MAC_ONLY}</p>`;
 }
 
 export default {
   title: '手机',
-  enter: app => { if (!app.S.windowsUnavailable?.includes('手机访问')) quietly(app); },
-  tick: (app, beat) => { if (beat % 2 === 0 && !app.ui.watching && !app.S.windowsUnavailable?.includes('手机访问')) quietly(app); },
+  enter: app => { if (!app.S?.windowsUnavailable?.includes('手机访问')) quietly(app); },
+  tick: (app, beat) => { if (beat % 2 === 0 && !app.ui.watching && !app.S?.windowsUnavailable?.includes('手机访问')) quietly(app); },
   view(app) {
     if (app.S.windowsUnavailable?.includes('手机访问')) {
       return {body: html`<div class="page phone"><p class="quiet">Windows 暂不支持手机访问。</p></div>`};

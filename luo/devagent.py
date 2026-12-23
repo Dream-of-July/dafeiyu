@@ -39,7 +39,7 @@ import zlib
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
-from . import owner as owner_info
+from . import owner as owner_info, selfupdate
 from .dev_ledger import DevLedger, atomic_write, next_utc_midnight, read_json
 from .model import development_prompt as flatten
 from .workshop import WorkshopError
@@ -78,6 +78,7 @@ DEFAULTS = {
 MAX_GOAL_CHARS = 4000
 MAX_JOBS = 200
 MAX_STEP_LOG = 120
+NOTES_BYTES = 400 * 1024  # below the workshop's limit for one file
 MAX_PATCH_FILES = 20
 MAX_PATCH_BYTES = 1024 * 1024
 MALFORMED_RETRIES = 2
@@ -112,6 +113,12 @@ def _json(value) -> str:
 
 def _size(text: str) -> int:
     return len(text.encode("utf-8", "replace"))
+
+
+def _whole(value):
+    """``value`` without half emoji (lone surrogates): they can be neither stored nor sent."""
+    text = _json(value)
+    return json.loads(text.encode("utf-8", "replace")) if re.search(r"[\ud800-\udfff]", text) else value
 
 
 def clip(text: str, limit: int) -> str:
@@ -170,10 +177,11 @@ def parse_step(text) -> tuple[dict | None, str]:
         args = {}
     if not isinstance(args, dict):
         return None, '"args" 必须是对象'
-    return {"thought": _short(str(found.get("thought") or ""), 400), "tool": tool.strip(), "args": args}, ""
+    thought, tool, args = _whole([found.get("thought"), tool, args])
+    return {"thought": _short(str(thought or ""), 400), "tool": tool.strip(), "args": args}, ""
 
 
-def compact(entries: list[dict], cap: int, keep_recent: int = 6) -> int:
+def compact(entries: list[dict], cap: int, keep_recent: int = 6, goal: int | None = None) -> int:
     """Shrink the conversation in place to about ``cap`` bytes.
 
     Oldest tool results (and the big arguments of old calls) become their
@@ -184,9 +192,12 @@ def compact(entries: list[dict], cap: int, keep_recent: int = 6) -> int:
         return sum(_size(entry["content"]) for entry in entries)
 
     size = total()
+    if size <= cap:
+        return size
+    goal = cap if goal is None else min(goal, cap)
     for wanted in ("result", "call"):
         for index, entry in enumerate(entries):
-            if size <= cap:
+            if size <= goal:
                 return size
             if index == 0 or index >= len(entries) - keep_recent:
                 continue
@@ -241,27 +252,94 @@ class _PinnedHTTPS(_PinnedHTTP):
         self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.host)
 
 
+_TAG_NAME = re.compile(r"/?[a-z][a-z0-9:-]*", re.I)
+_HREF = re.compile(r"""href\s*=\s*["']([^"'#][^"']*)["']""", re.I)
+_ENDS = {name: re.compile(rf"</{name}\s*>", re.I) for name in ("title", "script", "style")}
+_HIDDEN = ("noscript", "svg", "template", "head")
+_BREAKS = ("br", "/p", "/div", "/li", "/tr", "/section", "/article", "/pre", "/blockquote",
+           "/h1", "/h2", "/h3", "/h4", "/h5", "/h6")
+
+
+def _scan_html(markup: str) -> tuple[str, str, list[list[str]]]:
+    """(title, text, [[href, label], ...]) in one pass over the page.
+
+    A page can be hostile or cut off in the middle, so nothing here searches the
+    rest of the page again for an end that was not there the first time."""
+    title, out, links = "", [], []
+    hidden = []        # [tag, length of out when it opened]: dropped once the end tag shows up
+    link = None        # [href, length of out when it opened]
+    seek_title = seek_comment = True
+    at = end = 0
+
+    def close_link():
+        links.append([link[0], html.unescape("".join(out[link[1]:]))])
+
+    while True:
+        start = markup.find("<", at)
+        if start >= 0 and end <= start:
+            end = markup.find(">", start + 1)
+        if start < 0 or end < 0:
+            out.append(markup[at:])
+            break
+        out.append(markup[at:start])
+        if markup.startswith("<!--", start) and seek_comment:
+            close = markup.find("-->", start + 4)
+            seek_comment = close >= 0
+            if seek_comment:
+                at = close + 3
+                out.append(" ")
+                continue
+        found = _TAG_NAME.match(markup, start + 1)
+        if not found and markup[start + 1] not in "!?/":  # a bare "<" in the text
+            out.append("<")
+            at = start + 1
+            continue
+        at = end + 1
+        name = found.group().lower() if found else ""
+        out.append("\n" if name in _BREAKS else " ")
+        if name in ("script", "style"):
+            close = _ENDS[name].search(markup, at)
+            if not close:
+                break
+            at = close.end()
+        elif name == "title" and seek_title:
+            close = _ENDS[name].search(markup, at)
+            seek_title = False
+            if close:
+                title = _plain(markup[at:min(close.start(), at + 2000)])
+        elif name in _HIDDEN:
+            if name not in [entry[0] for entry in hidden]:
+                hidden.append([name, len(out)])
+        elif name[1:] in _HIDDEN and name[0] == "/":
+            opened = next((n for n, entry in enumerate(hidden) if entry[0] == name[1:]), None)
+            if opened is not None:
+                del out[hidden[opened][1]:]
+                del hidden[opened:]
+        elif name == "a" or name == "/a":
+            if link:
+                close_link()
+            href = _HREF.search(markup, found.end(), end) if name == "a" else None
+            link = [href.group(1), len(out)] if href else None
+    if link:
+        close_link()
+    return title, html.unescape("".join(out)), links
+
+
 def html_to_text(markup: str) -> tuple[str, str]:
     """(title, readable text) of an HTML page, without a parser dependency."""
-    found = re.search(r"(?is)<title[^>]*>(.*?)</title>", markup)
-    title = " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", found.group(1))).split()) if found else ""
-    text = re.sub(r"(?is)<(script|style|noscript|svg|template|head)\b.*?</\1\s*>", " ", markup)
-    text = re.sub(r"(?s)<!--.*?-->", " ", text)
-    text = re.sub(r"(?i)<(?:br|/p|/div|/li|/h[1-6]|/tr|/section|/article|/pre|/blockquote)\b[^>]*>", "\n", text)
-    text = html.unescape(re.sub(r"(?s)<[^>]+>", " ", text))
+    title, text, _ = _scan_html(markup)
     lines = [" ".join(line.split()) for line in text.splitlines()]
     return title, "\n".join(line for line in lines if line)
 
 
 def html_links(markup: str, base: str, limit: int = 80) -> list[dict]:
     links, seen = [], set()
-    for match in re.finditer(r'(?is)<a\b[^>]*?href\s*=\s*["\']([^"\'#][^"\']*)["\'][^>]*>(.*?)</a>', markup):
-        url = urljoin(base, html.unescape(match.group(1)).strip())
+    for href, label in _scan_html(markup)[2]:
+        url = urljoin(base, html.unescape(href).strip())
         if not url.startswith(("http://", "https://")) or url in seen:
             continue
         seen.add(url)
-        label = " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", match.group(2))).split())
-        links.append({"url": url, "text": label[:120]})
+        links.append({"url": url, "text": " ".join(label.split())[:120]})
         if len(links) >= limit:
             break
     return links
@@ -541,7 +619,6 @@ class DevAgent:
         self.workshop = workshop
         self.ledger = ledger
         self.settings = dict(DEFAULTS)
-        self.configure(settings or {})
         self._generate = generate
         self._services = services
         self._docs = docs
@@ -577,12 +654,15 @@ class DevAgent:
         self._repairs: dict = read_json(self.dir / "repairs.json", {})
         recovered = False
         for job in self._jobs:
-            if job.get("state") == "running":  # the process died mid-job
+            if job.get("cancel_requested") and job.get("state") in ACTIVE:
+                self._end(job, "cancelled", job.get("summary", ""), "已取消")
+            elif job.get("state") == "running":  # the process died mid-job
                 job.update(state="queued", needs="", not_before=0,
                            resume_note="上次做到一半进程重启了，从工作区现在的状态接着做。")
                 recovered = True
         if recovered:
             self._save()
+        self.configure(settings or {})
 
     # ------------------------------------------------------------------
     # configuration and persistence
@@ -596,15 +676,17 @@ class DevAgent:
             elif key in DEFAULTS:
                 kind = type(DEFAULTS[key])
                 self.settings[key] = kind(value)
+        if "dev_tokens" in (patch or {}):
+            self._wake_budget()
         return dict(self.settings, dev_tokens=self.ledger.daily_tokens)
 
     def _save(self) -> None:
         with self._lock:
-            atomic_write(self.dir / "jobs.json", _json(self._jobs).encode("utf-8"))
+            atomic_write(self.dir / "jobs.json", _json(self._jobs).encode("utf-8", "replace"))
 
     def _save_repairs(self) -> None:
         with self._lock:
-            atomic_write(self.dir / "repairs.json", _json(self._repairs).encode("utf-8"))
+            atomic_write(self.dir / "repairs.json", _json(self._repairs).encode("utf-8", "replace"))
 
     def _now(self) -> int:
         return int(self._clock())
@@ -650,6 +732,7 @@ class DevAgent:
             raise DevError(f"kind 只能是 {' / '.join(KINDS)}")
         if not isinstance(origin, dict):
             raise DevError("origin 必须是对象")
+        goal, origin = _whole([goal, origin])
         incident = None
         if incident_id is not None:
             incident = next((item for item in self.workshop.incidents(open_only=False)
@@ -674,7 +757,11 @@ class DevAgent:
                 for old in finished[: len(self._jobs) - MAX_JOBS + 1]:
                     self._jobs.remove(old)
             self._jobs.append(job)
-            self._save()
+            try:
+                self._save()
+            except BaseException:  # the caller is told it failed, so it must not run later
+                self._jobs.remove(job)
+                raise
         self._wake.set()
         return job["id"]
 
@@ -685,8 +772,12 @@ class DevAgent:
                 return False
             if job["state"] == "running":
                 self._cancel.add(job_id)  # the worker stops after the current step
+                try:
+                    self._set(job, cancel_requested=True)  # also when the app restarts before that
+                except OSError:
+                    pass
                 return True
-            self._set(job, state="cancelled", needs="已取消", not_before=0)
+            self._end(job, "cancelled", job.get("summary", ""), "已取消")
             return True
 
     def retry(self, job_id: str) -> bool:
@@ -700,9 +791,13 @@ class DevAgent:
             state = job.get("state")
             if state == "queued":
                 job.update(not_before=0, updated_at=self._now())
-            elif state in ("failed", "cancelled", "done"):
+            elif state in ("failed", "cancelled", "done", "waiting_grant"):
                 self._cancel.discard(job_id)
-                job.update(state="queued", needs="", not_before=0, model_errors=0,
+                job.pop("cancel_requested", None)
+                if self._repairs.get(job.get("signature"), {}).get("needs_human"):
+                    self._repairs[job["signature"]]["needs_human"] = ""
+                    self._save_repairs()
+                job.update(state="queued", needs="", not_before=0, model_errors=0, grant_action="",
                            step_start=int(job.get("step") or 0), updated_at=self._now(),
                            resume_note=f"{owner_info.name}让你再试一次：先看看上次停在哪、为什么没做成，从工作区现在的状态接着做。")
             else:
@@ -714,14 +809,19 @@ class DevAgent:
     def add_bonus(self, tokens: int) -> dict:
         """Today's extra allowance from the owner; jobs parked for the budget start again."""
         usage = self.ledger.set_bonus(tokens)
-        if usage["remaining"] > 0:
-            with self._lock:
-                for job in self._jobs:
-                    if job.get("state") == "queued" and job.get("needs") == BUDGET_NEEDS:
-                        job.update(not_before=0, needs="", updated_at=self._now())
-                self._save()
-            self._wake.set()
+        self._wake_budget()
         return usage
+
+    def _wake_budget(self) -> None:
+        if self.ledger.remaining() <= 0:
+            return
+        with self._lock:
+            parked = [job for job in self._jobs if job.get("state") == "queued" and job.get("needs") == BUDGET_NEEDS]
+            for job in parked:
+                job.update(not_before=0, needs="", updated_at=self._now())
+            if parked:
+                self._save()
+        self._wake.set()
 
     def reset_repair(self, signature: str) -> bool:
         """The owner's \"try again\" on a repair that gave up: attempts start over."""
@@ -752,17 +852,59 @@ class DevAgent:
         """The owner granted ``action``: every job waiting for it goes back in the queue."""
         resumed = 0
         with self._lock:
+            answered = self._answer(action, "granted")
             for job in self._jobs:
                 if job.get("state") == "waiting_grant" and job.get("grant_action") == action:
-                    job.update(state="queued", needs="", grant_action="", not_before=0,
-                               resume_note=f"{owner_info.name}已经授权 QQ 动作 {action}，现在可以调用了，把剩下的做完。",
-                               updated_at=self._now())
+                    self._granted(job, action)
                     resumed += 1
-            if resumed:
+            if resumed or answered:
                 self._save()
         if resumed:
             self._wake.set()
         return resumed
+
+    def deny_grant(self, action: str) -> int:
+        """The owner said no to ``action``: every job waiting for it ends here."""
+        with self._lock:
+            if self._answer(action, "denied"):
+                self._save()
+            waiting = [job for job in self._jobs
+                       if job.get("state") == "waiting_grant" and job.get("grant_action") == action]
+            for job in waiting:
+                self._end(job, "failed", job.get("summary", ""), self._refusal(action), stopped=True)
+        return len(waiting)
+
+    def _answer(self, action: str, answer: str) -> bool:
+        """Keep an answer that came before the job that asked stopped to wait for it (see _end)."""
+        asked = [job for job in self._jobs
+                 if job.get("state") in ("queued", "running") and action in job.get("grants_seen", ())]
+        for job in asked:
+            job.setdefault("grant_answers", {})[action] = answer
+        return bool(asked)
+
+    def _granted(self, job: dict, action: str) -> None:
+        job.update(state="queued", needs="", grant_action="", not_before=0,
+                   resume_note=f"{owner_info.name}已经授权 QQ 动作 {action}，现在可以调用了，把剩下的做完。",
+                   updated_at=self._now())
+
+    @staticmethod
+    def _refusal(action: str) -> str:
+        return f"{owner_info.name}没有同意 QQ 动作：{action}"
+
+    def redo_patch(self, patch_id: str) -> bool:
+        """The files under a stored patch changed before it was installed: its job makes it again."""
+        with self._lock:
+            patches = self.patches()
+            job = self._find(next((meta.get("job_id") for meta in patches if meta["id"] == patch_id), None))
+            if not job or job.get("state") not in ("done", "published", "failed") \
+                    or any(meta.get("job_id") == job["id"] and meta["id"] > patch_id for meta in patches):
+                return False
+            self._set(job, state="queued", needs="", not_before=0, model_errors=0,
+                      step_start=int(job.get("step") or 0),
+                      resume_note=f"你提交的补丁 {patch_id} 没有装上：它要改的文件后来又变过。"
+                                  "对着现在的源码重新 read_harness，再 propose_patch 一次。")
+        self._wake.set()
+        return True
 
     def _needs(self, job: dict, ahead: int) -> str:
         """The real reason a job is where it is."""
@@ -793,14 +935,23 @@ class DevAgent:
                     })
                 if state in ("queued", "running"):
                     ahead += 1
-            return rows
+        if self.updates is not None and any(row["state"] == "done" for row in rows):
+            latest, records = {meta.get("job_id"): meta["id"] for meta in self.patches()}, self.updates.all_records()
+            for row in rows:
+                if row["state"] == "done" and row["id"] in latest:
+                    row["label"] = selfupdate.label((records.get(latest[row["id"]]) or {}).get("state")) or row["label"]
+        return rows
 
-    def snapshot(self) -> dict:
-        """Everything the workbench shows: jobs with step logs, budget, repairs, patches."""
+    def snapshot(self, opened=None) -> dict:
+        """Everything the workbench shows: jobs with step logs, budget, repairs, patches.
+        With ``opened`` only those jobs carry their steps; ``steps_total`` counts them all."""
         with self._lock:
             jobs, ahead = [], 0
             for job in self._jobs:
-                item = {key: copy.deepcopy(value) for key, value in job.items() if key != "incident"}
+                shut = opened is not None and job["id"] not in opened
+                item = {key: [] if shut and key == "steps" else copy.deepcopy(value)
+                        for key, value in job.items() if key != "incident"}
+                item["steps_total"] = len(job.get("steps") or ())
                 item["label"] = LABELS.get(job.get("state"), job.get("state"))
                 item["needs"] = self._needs(job, ahead)
                 if job.get("incident"):
@@ -871,16 +1022,22 @@ class DevAgent:
             if job is None:
                 return None
             self._current = job["id"]
-            self._set(job, state="running", needs="", not_before=0)
         try:
+            self._set(job, state="running", needs="", not_before=0)
             run = _Run(job, self._open_conversation(job))
             try:
                 self._work(run)
             except Exception as error:
                 self._end(job, "failed", job.get("summary", ""), f"开发线程内部出错：{type(error).__name__}: {error}")
         finally:
-            self._current = ""
-            self._cancel.discard(job["id"])
+            with self._lock:
+                self._current = ""
+                cancelled = job["id"] in self._cancel
+                self._cancel.discard(job["id"])
+                if job.get("state") == "running":  # the end of the job could not be written
+                    job.update(state="queued", not_before=self._now() + 60)
+                if cancelled and job.get("state") in ACTIVE:  # the step in flight ended another way
+                    self._end(job, "cancelled", job.get("summary", ""), "已取消")
         return job["id"]
 
     # ------------------------------------------------------------------
@@ -937,7 +1094,7 @@ class DevAgent:
                               f"模型连续 {MALFORMED_RETRIES + 1} 次没有按协议输出一步：{problem}")
                 return
             result = self._execute(run, call["tool"], call["args"])
-            shown = clip(_json(result), int(self.settings["dev_result_bytes"]))
+            shown = _whole(clip(_json(result), int(self.settings["dev_result_bytes"])))
             ok = not (isinstance(result, dict) and result.get("ok") is False)
             with self._lock:
                 job["step"] += 1
@@ -958,7 +1115,8 @@ class DevAgent:
                 "content": f"第 {job['step']} 步 {call['tool']} 的结果：\n{shown}",
                 "brief": f"第 {job['step']} 步 {call['tool']} 的结果（已压缩）：{_short(shown, 200)}",
             })
-            compact(run.entries, int(self.settings["dev_transcript_bytes"]))
+            cap = int(self.settings["dev_transcript_bytes"])
+            compact(run.entries, cap, goal=cap * 6 // 10)  # room for several steps with an unchanged beginning
             if run.ending:
                 self._end(job, *run.ending)
                 return
@@ -981,9 +1139,10 @@ class DevAgent:
                     timeout=float(self.settings["dev_model_timeout"]),
                 )
             except Exception as error:  # the provider path raises ModelError(code)
-                self.ledger.charge(estimate)
-                return None, spent + estimate, "model:" + str(getattr(error, "code", "") or type(error).__name__)
-            text = text if isinstance(text, str) else _json(text)
+                if getattr(error, 'code', '') in ('invalid_output','incomplete','output_limit','timeout','bad_response','response_too_large'):
+                    self.ledger.charge(estimate); spent += estimate
+                return None, spent, "model:" + str(getattr(error, "code", "") or type(error).__name__)
+            text = _whole(text if isinstance(text, str) else _json(text))
             used = tokens if isinstance(tokens, int) and tokens > 0 else estimate + len(text) // 3
             self.ledger.charge(used)
             spent += used
@@ -1003,6 +1162,9 @@ class DevAgent:
     def _model_trouble(self, job: dict, code: str) -> None:
         failures = int(job.get("model_errors") or 0) + 1
         limit = int(self.settings["dev_model_failures"])
+        if failures >= limit and job.get('kind') == 'repair':
+            self._set(job, state='queued', model_errors=failures, not_before=self._now() + min(3600, 300 * 2 ** min(4, failures - limit + 1)), needs=f'模型调用失败（{code}），稍后自动重试')
+            return
         if failures >= limit:
             job["model_errors"] = failures
             self._end(job, "failed", job.get("summary", ""), f"模型线路连续 {failures} 次调用失败（{code}）", infra=True)
@@ -1012,12 +1174,28 @@ class DevAgent:
                   needs=f"模型调用失败（{code}），约 {max(1, wait // 60)} 分钟后自动重试（第 {failures}/{limit} 次）",
                   resume_note="上次因为模型线路出错停下了，从工作区现在的状态接着做。")
 
-    def _end(self, job: dict, state: str, summary: str, needs: str, *, infra: bool = False) -> None:
+    def _end(self, job: dict, state: str, summary: str, needs: str, *, infra: bool = False,
+             stopped: bool = False) -> None:
         """Close a stretch of work.  A repair job that fails without having
         fixed its incident counts as one attempt, unless the failure was the
-        model line being down (``infra``), which says nothing about the bug."""
+        model line being down (``infra``), which says nothing about the bug, or
+        the owner's own decision (``stopped``): then scan_incidents must not
+        queue the same repair again."""
         with self._lock:
-            if job.get("kind") == "repair" and state == "failed" and not job.get("resolved") and not infra:
+            if state == "waiting_grant":  # she may have answered while the job was still at work
+                action = job["grant_action"]
+                answer = job.get("grant_answers", {}).pop(action, None)
+                if answer == "granted":
+                    job["summary"] = summary or job.get("summary", "")
+                    self._granted(job, action)
+                    self._save()
+                    return
+                if answer == "denied":
+                    state, needs, stopped = "failed", self._refusal(action), True
+            # A cancel may come in the very step that ends the job by itself.
+            cancelled = state == "cancelled" or state == "failed" and job["id"] in self._cancel
+            stopped = stopped or cancelled
+            if job.get("kind") == "repair" and state == "failed" and not job.get("resolved") and not infra and not stopped:
                 if not job.get("attempt_counted"):
                     job["attempt_counted"] = True
                     self._count_attempt(job, needs or summary)
@@ -1025,6 +1203,11 @@ class DevAgent:
                        not_before=0, updated_at=self._now())
             if state != "waiting_grant":
                 job["grant_action"] = ""
+                job.pop("cancel_requested", None)
+            if stopped and job.get("signature") and not job.get("resolved"):
+                self._repair_record(job["signature"], job.get("incident") or {}).update(
+                    needs_human="你取消了自动修复" if cancelled else needs, updated_at=self._now())
+                self._save_repairs()
             self._save()
 
     def _execute(self, run: _Run, tool: str, args: dict):
@@ -1056,6 +1239,7 @@ class DevAgent:
                     with self._lock:
                         if action not in job["grants_seen"]:
                             job["grants_seen"].append(action)
+                        job.get("grant_answers", {}).pop(action, None)  # it is asked again
                 return result
             services["qq"] = recorded
         services.setdefault("ask_model", self.ask_model)
@@ -1143,10 +1327,15 @@ class DevAgent:
             raise DevError("text 不能为空")
         try:
             old = self.workshop.read_file("notes/devlog.md")
-        except WorkshopError:
+        except WorkshopError as error:
+            if os.path.lexists(self.workshop.workspace / "notes" / "devlog.md"):
+                raise DevError(f"notes/devlog.md 读不了（{error}），先把它整理到 {NOTES_BYTES // 1024} KB 以内再记") from None
             old = ""
         stamp = time.strftime("%Y-%m-%d %H:%M", time.gmtime(self._clock()))
-        new = (old + f"\n## {stamp} UTC · 任务 {run.job['id']}\n{text[:4000]}\n")[-200_000:]
+        new = old + f"\n## {stamp} UTC · 任务 {run.job['id']}\n{text[:4000]}\n"
+        if _size(new) > NOTES_BYTES:
+            new = new.encode("utf-8", "replace")[-NOTES_BYTES:].decode("utf-8", "ignore")
+            new = new[max(0, new.find("\n## ")):]
         self.workshop.write_file("notes/devlog.md", new)
         return {"ok": True, "path": "notes/devlog.md"}
 
@@ -1208,19 +1397,15 @@ class DevAgent:
         services = self._job_services(run)
 
         def attempt(item: dict) -> tuple[bool, str]:
-            known = {entry.get("id") for entry in self.workshop.incidents(open_only=False)}
+            failures = []  # kept here: a failure of this check is not a new live failure
             if hook:
-                self.workshop.run_hook(name, item.get("args"), services=services)
-                outcome = {"ok": True, "error": ""}
+                self.workshop.run_hook(name, item.get("args"), services=services, record=failures.append)
             else:
                 outcome = self.workshop.call(name, item.get("args"), {"kind": str(item.get("ctx_kind") or "repair")},
-                                             services, preview=False)
-            fresh = [entry for entry in self.workshop.incidents(open_only=False) if entry.get("id") not in known]
-            for entry in fresh:  # failures of this check are not new live failures
-                self.workshop.resolve_incident(entry["id"])
-            if fresh or not outcome.get("ok"):
-                return False, str(outcome.get("error") or (fresh[0].get("error") if fresh else "") or "failed")
-            return True, ""
+                                             services, preview=False, record=failures.append)
+                if not outcome.get("ok"):
+                    failures.append(str(outcome.get("error") or "failed"))
+            return not failures, failures[0] if failures else ""
 
         ok, error = attempt(incident)
         if not ok:
@@ -1507,6 +1692,8 @@ class DevAgent:
                         note="全量测试没过，线上没变。读输出、改好再 propose_patch 一次。")
         if state == "refused":
             return dict(result, ok=False, note="这个补丁不能应用：" + str(record.get("reason") or ""))
+        if state == "rejected":
+            return dict(result, ok=False, note=f"{owner_info.name}不同意这个补丁，没有安装，线上没变。别再提同样的。")
         if state == "waiting_owner" and self.from_phone(job_id):
             return dict(result, note=f"这个任务是{owner_info.name}从手机上交代的。改自己的代码要等{owner_info.name}在 Mac 的工作台上同意，同意后才跑测试，现在线上没变。")
         if state == "waiting_owner":
@@ -1518,6 +1705,9 @@ class DevAgent:
                 return dict(result, ok=False, note=f"测试通过但安装失败：{exc}")
             if deployed.get("busy"):
                 return dict(result, state="ready", note="测试通过；上一次更新还在观察期，结束后再装。")
+            if deployed.get("state") in ("install_failed", "tests_failed", "kept"):
+                return dict(result, ok=False, state=deployed["state"],
+                            note="测试通过但没装上，线上没变：" + str(deployed.get("reason") or "原因不明"))
             return dict(result, state=deployed.get("state", "restarting"),
                         note="测试全部通过，已装成新版本，空闲时重启进入观察期 10 分钟；不健康会自动退回旧版本。")
         return result

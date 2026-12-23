@@ -47,6 +47,7 @@ class Links:
         self.key=key
         self.compose=compose
         self.model=self.qq=None
+        self.cleared=False
         self.lock=threading.RLock()
         self.closed=False
         self._valid=True
@@ -60,6 +61,9 @@ class Links:
                 pass
             return self._valid
         return _local.REPO is None or (_local.REPO/'runtime/supervisor.owner-stop').is_file()
+    def down(self):
+        """Her own gateway is not running, so whatever answers on its port is another program."""
+        return self.key is not None and (self.model is None or self.model.poll() is not None)
     def rpc(self,route='health'):
         need(self.model is not None and self.model.poll() is None)
         c=http.client.HTTPConnection('127.0.0.1',18766,timeout=10 if route=='model-options' or route.startswith('profile-models/') else 1)
@@ -92,6 +96,17 @@ class Links:
             elif live and (self.qq is None or self.qq.poll() is not None):
                 _local.check_cutover()
                 self.qq=_local.tunnel()
+            self.cleared=self.cleared or live
+    def renew(self):
+        """Look up QQ's address again. This cuts the tunnel, so only call it while disconnected."""
+        with self.lock:
+            self.ensure(False)  # Without her model gateway the tunnel would not come back.
+            if self.compose and outside.enabled():
+                outside.call('qq', action='close')
+            else:
+                stop(self.qq)
+                self.qq=None
+            self.ensure(True)
     def close(self):
         with self.lock:
             self.closed=True

@@ -51,6 +51,32 @@ class Search(unittest.TestCase):
         self.assertTrue(web._matches('GPT 5','GPT-5 is now available'))
         self.assertFalse(web._matches('GPT 5','GPT-4 is now available'))
 
+    def test_years_dates_and_model_numbers_are_searched_whole(self):
+        for q in ('RTX 5090 5080 对比','RTX 5090 24GB 价格','NBA 2025-2026 赛季 赛程','2026-01-05 演唱会 北京',
+                  '2024 2025 票房 排行','2024 2025 2026 票房','iPhone 17 16 15 对比','iPhone 17 2025-09-19 发售',
+                  '2025-12-31 2026-01-01 跨年','手机 1200-1500 推荐'):
+            self.assertEqual(web.safe_query(q),q)
+
+    def test_numbers_that_may_be_somebodys_never_leave(self):
+        for number in ('123456789','138 0013 8000','138-2013-8000','1380 013 8000','+86 138 0013 8000','+1 555 0100',
+                       '010-88886666','(021) 8888 6666','415-555-0100','(415) 555-2013','123 456 789','1 2 3 4 5',
+                       '1 3 8 0 0 1 3 8 0 0 0','192 168 1 1','10.0.0.1','6222 0212 3456 7890','110101 1990 0101 1234',
+                       '11010119900101123X','QQ 123 45','QQ号码 1234 5678','群号 1234 5678','电话号码 8888 6666',
+                       '电话是 8888 6666'):
+            self.assertEqual(web.safe_query('北京 '+number),'北京',number)
+        for q,sent in (('QQ群 1234 5678 介绍','QQ群 介绍'),('加群:1234-5678 游戏','加群 游戏'),('座机 8888 6666 北京','座机 北京'),
+                       ('卡号 6222 0212 3456 北京','卡号 北京')):
+            self.assertEqual(web.safe_query(q),sent)
+
+    def test_short_nicknames_do_not_change_other_words(self):
+        for name,q in (('1','iPhone 17 评测'),('17','iPhone 17 评测'),('a','nvidia 显卡 价格'),('gpt','ChatGPT 新模型'),
+                       ('猫','猫粮 推荐')):
+            self.assertEqual(web.safe_query(q,[name]),q,name)
+        for name,q,sent in (('Lee','Lee 的 演唱会','演唱会'),('Lee','找lee北京','找 北京'),('Lee','L e e 北京','北京'),
+                            ('John Smith','johnsmith 北京','北京'),('张三','群友张三',''),('小满','小满北京','北京'),
+                            ('12345678','1234 5678 北京','北京')):
+            self.assertEqual(web.safe_query(q,[name]),sent,q)
+
     def test_chinese_and_guard(self):
         self.reply(dict(WIKI,title='水豚',extract='水豚是一种大型半水生啮齿动物。'))
         self.reply(news(('世界杯','一个卡和皮巴拉'),('动画片','卡皮巴拉的最新故事及角色简介')))

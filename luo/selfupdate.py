@@ -41,6 +41,7 @@ PROTECTED = ('mac/**', 'platforms/**', 'windows/**', 'luo/tool_runtime.py', '*.c
              'luo/phones.py', 'web/profile_gateway.mjs')
 # Everything outside these is protected as well (tests, launchers, new top-level files).
 OPEN = ('luo/', 'web/', 'README.md')
+STALE = '补丁基于旧版本'      # start of the reason; the job then makes the patch again
 MAX_FILES = 60
 MAX_BYTES = 1024 * 1024
 PROBATION_SECONDS = 600
@@ -113,6 +114,7 @@ def load_patch(home, patch_id):
     try:
         meta = json.loads(source.read_bytes()[:MAX_BYTES].decode('utf8'))
         listed = [item['path'] for item in meta['files']]
+        base = {item['path']: item['base_sha256'] for item in meta['files'] if type(item.get('base_sha256')) is str}
     except (ValueError, TypeError, KeyError, AttributeError):
         raise ValueError('补丁文件无法解析') from None
     if not listed or meta.get('id') != patch_id:
@@ -133,7 +135,7 @@ def load_patch(home, patch_id):
         digest.update(repr(path).encode() + b'\0' + hashlib.sha256(text.encode('utf8')).digest())
     if len(listed) > MAX_FILES:
         files.update({'#%d' % n: '' for n in range(len(listed) - len(files))})
-    return dict(id=patch_id, reason=meta.get('reason'), job=meta.get('job_id'), files=files), \
+    return dict(id=patch_id, reason=meta.get('reason'), job=meta.get('job_id'), files=files, base=base), \
         digest.hexdigest()
 
 
@@ -142,6 +144,14 @@ def tree_digest(base):
     for path in walk(base):
         digest.update(path.encode() + b'\0' + hashlib.sha256((Path(base) / path).read_bytes()).digest())
     return digest.hexdigest()
+
+
+def label(state):
+    """What became of a finished job that changed her own code, in words; None when unknown."""
+    return dict(waiting_owner=f'写好了，等{owner_info.name}装', ready=f'写好了，等{owner_info.name}装',
+                restarting='已装好，等重启', kept='已上线', rolled_back='已回滚',
+                tests_failed='没写成：测试没通过', rejected=f'没装：{owner_info.name}没有同意',
+                refused='没装上', install_failed='没装上', aborted='没装上').get(state)
 
 
 def walk(base):
@@ -286,6 +296,7 @@ class SelfUpdate:
                            ready_seconds=ready_seconds)
         self.path = self.home / 'selfupdate.json'
         self.lock = threading.RLock()
+        self.work = threading.RLock()  # one patch is tested or installed at a time
 
     # ---- storage -------------------------------------------------------
 
@@ -331,6 +342,10 @@ class SelfUpdate:
         """The stored record of a patch ({} when unknown)."""
         return self._record(patch_id)
 
+    def all_records(self):
+        """Every stored record by patch id, read once."""
+        return self._load()['patches']
+
     # ---- judging a patch ------------------------------------------------
 
     def _diff(self, patch):
@@ -348,6 +363,16 @@ class SelfUpdate:
             return (self.release_root / path).read_text(encoding='utf8')
         except (OSError, ValueError):
             return None
+
+    def _stale(self, patch, path, text):
+        base = patch.get('base', {}).get(path)
+        if base is None:
+            return False                    # stored before base hashes were recorded
+        try:
+            now = (self.release_root / path).read_bytes().decode('utf8', 'replace')
+        except OSError:
+            now = None
+        return now != text and (hashlib.sha256(now.encode('utf8')).hexdigest() if now is not None else '') != base
 
     def evaluate(self, patch_id):
         """Classify a patch without touching anything."""
@@ -372,10 +397,12 @@ class SelfUpdate:
             current = self._current(path)
             old = (current or '').splitlines()
             new = (text or '').splitlines()
-            ops = [line for line in difflib.ndiff(old, new) if line[:1] in '+-']
+            if refused is None and self._stale(patch, path, text):
+                refused = STALE + '，这个文件后来改过，需要对着现在的版本重新提：' + path
+            ops = [op for op in difflib.SequenceMatcher(None, old, new).get_opcodes() if op[0] != 'equal']
             files.append(dict(path=path, protected=is_protected(path, current is not None),
-                              added=sum(o[0] == '+' for o in ops),
-                              removed=sum(o[0] == '-' for o in ops)))
+                              added=sum(op[4] - op[3] for op in ops),
+                              removed=sum(op[2] - op[1] for op in ops)))
         return dict(id=patch_id, files=files, refused=refused, digest=digest,
                     needs_owner=any(f['protected'] for f in files))
 
@@ -389,6 +416,14 @@ class SelfUpdate:
             return dict(ok=False, staging_dir=None,
                         test=dict(ok=False, passed=0, failed=0, output_tail=verdict['refused'] or '补丁内容已变化'))
         base = Path(tempfile.mkdtemp(prefix='aluo-selfupdate-')).resolve()
+        try:
+            return self._build(patch, digest, base)
+        except BaseException:           # a full disk, for one: advance() comes back every 30 s
+            self._tickets.pop(str(base / 'files'), None)
+            shutil.rmtree(base, ignore_errors=True)
+            raise
+
+    def _build(self, patch, digest, base):
         staging, trial = base / 'files', base / 'run'
         staging.mkdir(mode=0o700)
         copy_tree(self.release_root, staging)
@@ -460,6 +495,10 @@ class SelfUpdate:
     # ---- the workflow ----------------------------------------------------
 
     def request(self, patch_id, ask=False):
+        with self.work:
+            return self._request(patch_id, ask)
+
+    def _request(self, patch_id, ask):
         """Take a proposed patch as far as it can go without the owner. Returns the record.
         With ask it waits for her whatever it touches: not even its tests run before that."""
         verdict = self.evaluate(patch_id)
@@ -474,13 +513,18 @@ class SelfUpdate:
             return self._set(patch_id, state='waiting_owner', approved=None, **base)
         self._drop_staging(old)
         built = self.prepare(patch_id)
-        if not built['ok']:
-            return self._set(patch_id, state='tests_failed',
-                             **dict(base, test=built['test'],
-                                    reason=built['test']['output_tail'][-600:]))
-        return self._set(patch_id, state='ready', **dict(
-            base, test=built['test'], staging_dir=built['staging_dir'], tree=built['tree'],
-            digest=built['digest']))
+        with self.lock:
+            now = self._record(patch_id)
+            if now.get('state') == 'rejected' != old.get('state'):   # she said no while the tests ran
+                self._drop_staging(built)
+                return now
+            if not built['ok']:
+                return self._set(patch_id, state='tests_failed',
+                                 **dict(base, test=built['test'],
+                                        reason=built['test']['output_tail'][-600:]))
+            return self._set(patch_id, state='ready', **dict(
+                base, test=built['test'], staging_dir=built['staging_dir'], tree=built['tree'],
+                digest=built['digest']))
 
     def pending(self):
         """Patches waiting for the owner, with the diff computed here (not the agent's)."""
@@ -500,13 +544,18 @@ class SelfUpdate:
     def approve(self, patch_id, allow, by='workbench'):
         """The owner's answer. Approval is bound to the patch content she was shown.
         by='owner_request' means she started the job herself, which counts as her yes."""
-        record = self._record(patch_id)
-        if record.get('state') != 'waiting_owner':
-            return record
-        if not allow:
-            return self._set(patch_id, state='rejected', approved=None, reason=f'{owner_info.name}没有同意')
-        self._set(patch_id, approved=self.evaluate(patch_id)['digest'], approved_by=str(by)[:40])
-        return self.request(patch_id)
+        with self.lock:
+            record = self._record(patch_id)
+            if record.get('state') != 'waiting_owner':
+                return record
+            if not allow:
+                return self._set(patch_id, state='rejected', approved=None, reason=f'{owner_info.name}没有同意')
+        with self.work:
+            record = self._record(patch_id)
+            if record.get('state') != 'waiting_owner':
+                return record
+            self._set(patch_id, approved=self.evaluate(patch_id)['digest'], approved_by=str(by)[:40])
+            return self.request(patch_id)
 
     def _busy(self):
         if outside.enabled():
@@ -514,6 +563,14 @@ class SelfUpdate:
         return (Path(self.manager.ROOT) / 'pending_update.json').exists()
 
     def advance(self, owner_asked=None):
+        if not self.work.acquire(blocking=False):
+            return None
+        try:
+            return self._advance(owner_asked)
+        finally:
+            self.work.release()
+
+    def _advance(self, owner_asked=None):
         """Move one left-behind patch forward; call from the periodic loop.
 
         A patch whose job the owner started is approved here (her ask is her yes),
@@ -547,7 +604,7 @@ class SelfUpdate:
 
     def deploy(self, patch_id):
         """Install the tested tree as a release and ask for a restart into it."""
-        with self.lock:
+        with self.work, self.lock:
             record = self._record(patch_id)
             if record.get('state') != 'ready':
                 return record or dict(id=patch_id, state='unknown')
@@ -602,7 +659,16 @@ class SelfUpdate:
     def tick(self, force=False):
         """Ask for the restart once she is idle. Call this from a periodic loop."""
         with self.lock:
-            for patch_id, record in self._load()['patches'].items():
+            patches = self._load()['patches']
+            if any(record.get('state') == 'ready' for record in patches.values()):
+                marker = self._marker() or {}
+                patch_id = marker.get('patch_id')
+                if marker.get('from_release') == self.release_root.name \
+                        and patches.get(patch_id, {}).get('state') == 'ready':
+                    # The app ended after the install and before it could write this down.
+                    patches[patch_id] = self._set(patch_id, state='restarting', staging_dir=None, asked=False,
+                                                  release=marker.get('to_release'), from_release=marker['from_release'])
+            for patch_id, record in patches.items():
                 if record.get('state') == 'restarting' and not record.get('asked'):
                     waited = self.now() - record.get('updated', 0)
                     if force or self.idle is None or self.idle() or waited > 900:

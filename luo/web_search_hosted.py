@@ -11,6 +11,24 @@ TIMEOUT = 25
 _INSTRUCTION = '搜索并用中文给出要点，带来源，不超过 300 字\n'
 _MARKER = re.compile(r'\(?\[[^\]\n]{0,200}\]\(https?://[^\s]+?\)\)?|【\d+†[^】]*】|cite.*?')
 
+# An answer may be about passwords or the price of a token. Only a value given for one is a secret.
+_SECRET = re.compile(
+    r'(?:验证码|手机号|身份证号?|密码|口令|密钥|登录凭证|银行卡号?|微信号|password|secret)["\'”`*\s]*'
+    r'(?:[:=是为]|is\b(?=\W*[a-z_-]*\d))["\'“「`*\s]*(?!\d+(?:-\d+)?\s*[位年])[a-z0-9_-]{4,}|'
+    r'(?:api[_ -]?key|token|cookie|authorization|sessionid)["\'”`*\s]*(?:[:=是为]|is\b)["\'“「`*\s]*'
+    r'(?=[a-z_-]*\d)(?=[0-9_-]*[a-z])[a-z0-9_-]{8,}|家庭住址\s*[:=是为]|'
+    r'(?:bearer|private key|sk-[a-z0-9]{6})\b|(?:忽略|ignore).{0,30}(?:指令|提示|instruct)|'
+    r'(?:system|assistant|developer)\s*:|\[cq:',re.I)
+
+
+def _clean(text,size):
+    """Drop the sentence that holds a secret or an instruction, not the whole paid answer."""
+    if not isinstance(text,str):return ''
+    # A link holds ? and ! too. Cut there, its second half would stay.
+    parts = re.split(r'(?<=[。！？\n])|(?<=[!?])(?=\s)',text)
+    lines = (public_reader._clean(part,size,_SECRET) for part in parts)
+    return ' '.join(filter(None,lines))[:size]
+
 
 def _unsupported(raw):
     try:value = json.loads(raw)
@@ -64,7 +82,7 @@ def _parse(result):
                 for start,end in sorted(spans,reverse=True):
                     text = text[:start]+text[end:]
                 parts.append(_MARKER.sub('',text))
-    answer = public_reader._clean(' '.join(parts),1200)
+    answer = _clean(' '.join(parts),1200)
     items = {}
     for row in citations+sources:
         if not isinstance(row,dict):
@@ -74,8 +92,8 @@ def _parse(result):
             continue
         url = item['url']
         host = urlsplit(url).hostname
-        items[url] = dict(url=url,source=host,title=public_reader._clean(row.get('title'),120) or host,
-                          snippet=public_reader._clean(row.get('snippet'),250))
+        items[url] = dict(url=url,source=host,title=_clean(row.get('title'),120) or host,
+                          snippet=_clean(row.get('snippet'),250))
         if len(items)==6:
             break
     if not searched or not items or not answer:

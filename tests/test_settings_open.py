@@ -288,6 +288,8 @@ class Settings(unittest.TestCase):
             state = self.post('failures-seen')
             self.assertEqual(state['current']['failed'], 0)
             self.assertEqual([r['mid'] for r in state['recent']], ['ok','other'])
+            # The home page makes a card out of every failed row it gets here.
+            self.assertEqual([(r['mid'],r['status']) for r in state['current']['deliveries']], [('ok','sent')])
 
 
 class PromptAndLimits(unittest.TestCase):
