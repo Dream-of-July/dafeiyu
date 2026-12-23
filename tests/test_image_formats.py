@@ -1,6 +1,7 @@
 """Files as phones and chat apps really send them, made here by the system. No network."""
 import base64
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,11 +31,13 @@ def shown(blob):
 
 
 class Formats(unittest.TestCase):
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS sips image conversion fixture')
     def test_an_ordinary_picture_is_not_touched(self):
         for kind in ('jpeg', 'png', 'gif'):
             blob = picture(kind)
             self.assertIs(preview_image.readable(blob), blob)
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS sips image conversion fixture')
     def test_formats_a_phone_sends(self):
         for kind, name in (('heic', 'heic'), ('avif', 'avif'), ('tiff', 'tiff'), ('bmp', 'bmp'), ('jp2', 'jp2')):
             with self.subTest(kind=kind):
@@ -42,6 +45,7 @@ class Formats(unittest.TestCase):
                 self.assertEqual(preview_image.kind(blob), name)
                 self.assertEqual(shown(preview_image.readable(blob)), 'data:image/jpeg')
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS sips image conversion fixture')
     def test_bytes_after_the_end_and_a_missing_end(self):
         for kind in ('jpeg', 'png', 'gif'):
             blob = picture(kind)
@@ -51,6 +55,7 @@ class Formats(unittest.TestCase):
                         shown(odd)
                     self.assertEqual(shown(preview_image.readable(odd)), 'data:image/jpeg')
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS sips image conversion fixture')
     def test_a_large_photo(self):
         blob = picture('jpeg', 9000, 6000)
         with self.assertRaises(ValueError):
@@ -64,6 +69,7 @@ class Formats(unittest.TestCase):
                 self.assertEqual(preview_image.readable(blob), b'')
             self.assertNotIn('private', ''.join(log.output))
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS sips image conversion fixture')
     def test_download_and_gateway_use_it(self):
         blob = picture('heic')
         with patch.object(qq_media.http.client, 'HTTPSConnection') as net:

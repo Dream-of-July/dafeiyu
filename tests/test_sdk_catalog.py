@@ -1,6 +1,7 @@
 """Offline checks for the public API and private release content."""
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -99,6 +100,7 @@ class Catalog(unittest.TestCase):
                 _sdk_file.load(local)
 
 
+@unittest.skipIf(sys.platform == 'win32', 'Packages and rolls back releases with the macOS manager')
 class Release(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

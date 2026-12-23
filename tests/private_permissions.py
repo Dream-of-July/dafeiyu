@@ -9,6 +9,7 @@ from platforms import native
 
 
 def assert_private_file(test, path):
+    path = Path(path)
     if sys.platform == 'win32':
         test.assertTrue(native.private_path(path), f'{path.name} is not owner-only')
     else:

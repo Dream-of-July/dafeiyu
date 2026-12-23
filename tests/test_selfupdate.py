@@ -403,6 +403,7 @@ class Workflow(Base):
         self.assertEqual(len(manager.installed), 1)
         shutil.rmtree(Path(updater.status('p2')['staging_dir']).parent, True)
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS self-update trial supervisor')
     def test_deploy_warms_staged_release_before_request(self):
         self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n'})
         manager = load_manager(self.root)
@@ -431,6 +432,7 @@ class Workflow(Base):
         entry = json.loads((self.root / 'install.log').read_text())
         self.assertEqual(entry['warm_ms'], 12)
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS self-update trial supervisor')
     def test_prepare_runs_node_tests_in_private_trial_copy(self):
         self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n'})
         (self.release / 'tests/test_a.mjs').write_text(
@@ -487,6 +489,7 @@ class Workflow(Base):
         (self.root / 'pending_update.json').unlink()
         self.assertFalse(new.report_unhealthy('later'))
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the macOS self-update trial supervisor')
     def test_default_runner_uses_release_tests_and_private_home(self):
         ok, passed, failed, output = selfupdate.unittest_runner(self.release, timeout=60)
         self.assertEqual((ok, passed, failed), (True, 1, 0), output)

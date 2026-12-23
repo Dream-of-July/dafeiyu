@@ -429,7 +429,7 @@ class Installation:
             self.state_path.unlink(missing_ok=True)
             # A profile's data and vault deliberately stay available for a reinstall.
             bootstrap = self.root / 'bootstrap'
-            bundled = Path(sys.executable).is_relative_to(bootstrap)
+            bundled = Path(sys.executable).resolve().is_relative_to(bootstrap.resolve())
             for name in SHORTCUTS if bundled else (MANAGER, *SHORTCUTS):
                 (self.root / name).unlink(missing_ok=True)
             for folder in (self.releases,) if bundled else (self.releases, bootstrap):

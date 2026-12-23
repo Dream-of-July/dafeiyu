@@ -29,6 +29,7 @@ from luo.model import Model, ModelError, complete  # noqa: E402
 from luo.workshop import Workshop  # noqa: E402
 
 from mac import fence
+from private_permissions import assert_private_file
 
 HAS_SANDBOX = fence.check()
 DAY = 86400
@@ -128,6 +129,7 @@ DIV_TEST_ZERO = DIV_TEST + '''
 '''
 
 
+@unittest.skipIf(sys.platform == 'win32', 'The dev agent fixture starts the POSIX tool workshop')
 class Base(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="dev test "))
@@ -446,7 +448,7 @@ class LedgerTest(unittest.TestCase):
         clock.now += 11
         self.assertEqual(again.remaining(), 1000)
         self.assertEqual(again.usage()["used"], 0)
-        self.assertEqual(os.stat(folder / "dev" / "ledger.json").st_mode & 0o777, 0o600)
+        assert_private_file(self, folder / "dev" / "ledger.json")
         self.assertEqual(DevLedger(folder / "x.json").daily_tokens, 2_000_000)
 
 

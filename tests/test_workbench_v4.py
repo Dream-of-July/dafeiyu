@@ -209,6 +209,7 @@ class Workbench(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    @unittest.skipIf(sys.platform == 'win32', 'Packages a release with mac/manager.py')
     def test_imports_without_scripts(self):
         from mac import manager
         with TemporaryDirectory() as folder:

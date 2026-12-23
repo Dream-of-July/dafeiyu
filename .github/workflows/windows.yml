@@ -53,6 +53,10 @@ jobs:
   windows-shared:
     runs-on: windows-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     env:
       PYTHONPATH: ".;tests;windows/tests"
       PYTHONUTF8: "1"
@@ -75,10 +79,14 @@ jobs:
             test_manager_start = 'Starts the macOS manager under sandbox-exec'
             test_orphan_gateway = 'Uses macOS process inspection, identities and signals'
             test_setup = 'Runs the macOS setup wizard and Setup.command'
+            test_studio_workshop = 'Initializes the POSIX workshop for every route fixture'
           }
           $failures = @()
           $tests = Get-ChildItem tests,windows/tests -Filter 'test_*.py' | Sort-Object BaseName -Unique
+          $index = -1
           foreach ($test in $tests) {
+            $index++
+            if ($index % 3 -ne ${{ matrix.shard }}) { continue }
             $module = $test.BaseName
             if ($module -in @("test_windows_install", "test_windows_sandbox", "test_platform_files")) { continue }
             if ($excluded.ContainsKey($module)) {
@@ -98,7 +106,7 @@ jobs:
             exit 1
           }
       - name: Workbench unit tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 0 }}
         run: |
           $excluded = @{
             'test_model_providers.mjs' = 'Starts plan.mjs with POSIX private credential files'

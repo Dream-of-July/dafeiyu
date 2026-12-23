@@ -210,6 +210,11 @@ class NativeInstallation(unittest.TestCase):
         self.state('1.0.0')
         self.cli('upgrade', self.next, '--sha256', self.next_digest)
         self.state('1.0.2', '1.0.0')
+        (staged / 'web' / 'index.html').unlink()
+        self.batch(self.upgrade_bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        installation = lifecycle.Installation(self.root)
+        self.assertTrue((installation._release(installation._state()['active']) / 'web' / 'index.html').is_file())
+        self.state('1.0.2', '1.0.0')
 
     def test_foreign_directory_keeps_its_contents(self):
         self.root.mkdir()
