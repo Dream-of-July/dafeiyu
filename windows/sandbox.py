@@ -143,11 +143,12 @@ class AppContainer:
         finally:
             delete(attributes)
 
-    def run(self, executable, args, *, directory, timeout=10, stdio=None):
+    @contextmanager
+    def start(self, executable, args, *, directory, stdio=None):
         executable = Path(executable)
         directory = Path(directory)
-        if not executable.is_absolute() or not directory.is_absolute() or not 0 < timeout <= 120:
-            raise ValueError('absolute paths and a bounded timeout are required')
+        if not executable.is_absolute() or not directory.is_absolute():
+            raise ValueError('absolute paths are required')
         # Windows uses the account profile paths to initialize an AppContainer.
         # Pass only these OS paths and an explicit system search path.
         root = os.environ['SystemRoot']
@@ -191,16 +192,26 @@ class AppContainer:
             # Assign while suspended so no child code can run before the process limit.
             with _windows_job(proc.process, kill_on_close=True):
                 _check(resume(proc.thread) != 0xffffffff)
-                result = wait(proc.process, int(timeout * 1000))
-                if result == 0x102:
-                    raise subprocess.TimeoutExpired(str(executable), timeout)
-                _check(result == 0)
-                code = W.DWORD()
-                _check(exit_code(proc.process, C.byref(code)))
-                return code.value
+
+                def wait_for_exit(timeout):
+                    if not 0 < timeout <= 120:
+                        raise ValueError('a bounded timeout is required')
+                    result = wait(proc.process, int(timeout * 1000))
+                    if result == 0x102:
+                        raise subprocess.TimeoutExpired(str(executable), timeout)
+                    _check(result == 0)
+                    code = W.DWORD()
+                    _check(exit_code(proc.process, C.byref(code)))
+                    return code.value
+
+                yield proc.pid, wait_for_exit
         finally:
             if wait(proc.process, 0) == 0x102:
                 terminate(proc.process, 1)
                 wait(proc.process, 5000)
             self.close(proc.thread)
             self.close(proc.process)
+
+    def run(self, executable, args, *, directory, timeout=10, stdio=None):
+        with self.start(executable, args, directory=directory, stdio=stdio) as (_, wait):
+            return wait(timeout)

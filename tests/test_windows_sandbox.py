@@ -1,6 +1,7 @@
 """Windows native smoke tests using only disposable files and processes."""
 from pathlib import Path
 import os
+import base64
 import shutil
 import socket
 import subprocess
@@ -101,3 +102,37 @@ class NativeIsolation(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             self.container.run(executable, ['-I', '-S', '-B', '-c', 'import time; time.sleep(30)'],
                                directory=self.work, timeout=2)
+
+        # The host can hand off one already connected socket. The sandbox
+        # still cannot create a direct connection to the loopback listener.
+        probe = (
+            'import base64, socket, sys\n'
+            'with socket.fromshare(base64.b64decode(sys.stdin.buffer.readline())) as peer:\n'
+            '    peer.settimeout(2)\n'
+            '    peer.sendall(b"fixture request")\n'
+            '    sys.stdout.buffer.write(peer.recv(64))\n'
+        )
+        read_shared, write_shared = os.pipe()
+        with (
+            socket.create_server(('127.0.0.1', 0)) as listener,
+            socket.create_connection(listener.getsockname(), timeout=3) as approved,
+            listener.accept()[0] as peer,
+            os.fdopen(read_shared, 'rb') as request,
+            os.fdopen(write_shared, 'wb') as sender,
+            tempfile.TemporaryFile() as response,
+            tempfile.TemporaryFile() as errors,
+        ):
+            peer.settimeout(4)
+            with self.container.start(
+                executable, ['-I', '-S', '-B', '-c', probe], directory=self.work,
+                stdio=(request, response, errors),
+            ) as (pid, wait):
+                sender.write(base64.b64encode(approved.share(pid)) + b'\n')
+                sender.flush()
+                self.assertEqual(peer.makefile('rb', buffering=0).read(15), b'fixture request')
+                peer.sendall(b'fixture reply')
+                code = wait(5)
+            errors.seek(0)
+            self.assertEqual(code, 0, errors.read().decode('utf-8', errors='replace'))
+            response.seek(0)
+            self.assertEqual(response.read(), b'fixture reply')

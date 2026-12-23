@@ -1,7 +1,7 @@
 name: Windows native checks
 on:
   push:
-    branches: [windows]
+    branches: [windows, 'codex/windows-native-port']
   pull_request:
     branches: [windows]
   workflow_dispatch:
