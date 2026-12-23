@@ -19,7 +19,7 @@ $sha = py -3 -B -m windows.package 1.0.0 dafeiyu-1.0.0.zip
 py -3 -B -m windows.lifecycle install dafeiyu-1.0.0.zip --sha256 $sha
 ```
 
-默认安装在 `%LOCALAPPDATA%\Dafeiyu`，使用当前用户权限。双击 `Dafeiyu.cmd` 打开工作台，结束启动窗口可停止服务。用同目录的 `Manage-Dafeiyu.cmd` 管理已安装版本。安装外部提供的包时，使用发布方通过可信途径提供的 SHA-256。
+默认安装在 `%LOCALAPPDATA%\Dafeiyu`，使用当前用户权限。双击 `Dafeiyu.lnk` 打开工作台，结束启动窗口可停止服务。用同目录的 `Manage-Dafeiyu.cmd` 管理已安装版本。安装外部提供的包时，使用发布方通过可信途径提供的 SHA-256。
 
 ```powershell
 $manager = "$env:LOCALAPPDATA\Dafeiyu\Manage-Dafeiyu.cmd"
@@ -41,7 +41,7 @@ $sha = py -3 -B -m windows.package 1.0.1 dafeiyu-1.0.1.zip
 & $manager rollback
 ```
 
-双击 `Uninstall-Dafeiyu.cmd` 可移除程序、启动入口和版本目录。卸载保留 `data` 中的用户数据和凭据，重装到同一目录后可继续使用。
+双击 `Uninstall-Dafeiyu.lnk` 可移除程序、启动入口和版本目录。卸载保留 `data` 中的用户数据和凭据，重装到同一目录后可继续使用。
 
 ## 正式版验收
 

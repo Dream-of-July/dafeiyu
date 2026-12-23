@@ -85,8 +85,10 @@ class NativeInstallation(unittest.TestCase):
         cls.checksum = package.digest_file(cls.initial)
         cls.bad = root / 'bad.zip'
         cls.bad_digest = fixture_package(cls.initial, cls.bad, '1.0.1', broken_entry=True)
-        cls.next = root / 'next.zip'
-        cls.next_digest = fixture_package(cls.initial, cls.next, '1.0.2')
+        cls.upgrade_bundle = root / 'upgrade files'
+        distribution.build(ROOT, '1.0.2', cls.upgrade_bundle)
+        cls.next = cls.upgrade_bundle / 'release.zip'
+        cls.next_digest = package.digest_file(cls.next)
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -114,6 +116,18 @@ class NativeInstallation(unittest.TestCase):
     def state(self, active, previous=None):
         self.assertEqual(json.loads(self.cli('status').stdout), {'active': active, 'previous': previous})
 
+    def shortcut(self, name):
+        powershell = (Path(os.environ['SystemRoot']) /
+                      'System32/WindowsPowerShell/v1.0/powershell.exe')
+        result = subprocess.run(
+            [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+             '$shell = New-Object -ComObject WScript.Shell; '
+             'exit $shell.Run(([string][char]34 + $env:DAFEIYU_TEST_LINK + [string][char]34), 0, $true)'],
+            env={**os.environ, 'DAFEIYU_TEST_LINK': str(self.root / name)},
+            capture_output=True, encoding='utf-8', errors='replace', timeout=35,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_user_install_upgrade_rollback_and_default_uninstall(self):
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
@@ -135,7 +149,7 @@ class NativeInstallation(unittest.TestCase):
             self.cli('uninstall', expected=1)
         self.state('1.0.0')
 
-        self.cli('upgrade', self.next, '--sha256', self.next_digest)
+        self.batch(self.upgrade_bundle / 'Upgrade-Dafeiyu.cmd', '--root', str(self.root))
         self.state('1.0.2', '1.0.0')
         self.cli('rollback')
         self.state('1.0.0', '1.0.2')
@@ -145,10 +159,11 @@ class NativeInstallation(unittest.TestCase):
         self.cli('smoke')
         self.state('1.0.0')
         self.assertEqual(installation.vault().get('qq'), token)
-        self.batch('Uninstall-Dafeiyu.cmd')
+        self.shortcut('Uninstall-Dafeiyu.lnk')
         self.assertFalse((self.root / 'bootstrap').exists())
         self.assertFalse((self.root / 'releases').exists())
-        self.assertFalse((self.root / 'Dafeiyu.cmd').exists())
+        self.assertFalse((self.root / 'Dafeiyu.lnk').exists())
+        self.assertFalse((self.root / 'Uninstall-Dafeiyu.lnk').exists())
         self.assertEqual((self.root / 'data' / 'kept.txt').read_bytes(), b'keep me')
         self.assertEqual(installation.vault().get('qq'), token)
         self.cli('install', self.initial, '--sha256', self.checksum)

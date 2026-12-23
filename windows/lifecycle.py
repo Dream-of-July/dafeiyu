@@ -21,7 +21,8 @@ from .credentials import CredentialVault, MAX_SECRET, NAMES, atomic_write, plain
 
 
 OWNER = b'Dafeiyu Windows installation v1\n'
-COMMANDS = {'Dafeiyu.cmd': 'start', 'Manage-Dafeiyu.cmd': '', 'Uninstall-Dafeiyu.cmd': 'uninstall'}
+MANAGER = 'Manage-Dafeiyu.cmd'
+SHORTCUTS = ('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')
 BOOTSTRAP = ('lifecycle.py', 'package.py', 'credentials.py')
 
 
@@ -155,13 +156,46 @@ class Installation:
         atomic_write(bootstrap / 'run.py',
                      b'from windows.lifecycle import command_line\nraise SystemExit(command_line())\n')
         executable = sys.executable.replace('%', '%%')
-        for name, action in COMMANDS.items():
-            script = (
-                '@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
-                f'"{executable}" -E -s -B "%~dp0bootstrap/run.py" --root "%~dp0." {action} %* & exit /b\r\n'
-            )
-            # cmd.exe uses the system code page for a batch file.
-            atomic_write(self.root / name, script.encode('mbcs'))
+        script = (
+            '@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
+            'if /i "%~1"=="uninstall" (echo Open Uninstall-Dafeiyu.lnk to uninstall. & exit /b 1)\r\n'
+            f'"{executable}" -E -s -B "%~dp0bootstrap/run.py" --root "%~dp0." %*\r\n'
+            'exit /b %errorlevel%\r\n'
+        )
+        # cmd.exe uses the system code page for a batch file.
+        atomic_write(self.root / MANAGER, script.encode('mbcs'))
+        self._shortcuts(bootstrap / 'run.py')
+
+    def _shortcuts(self, entry):
+        # A shortcut is resolved before the target runs, so the uninstaller
+        # can remove it without deleting a batch file still being interpreted.
+        powershell = (Path(os.environ['SystemRoot']) /
+                      'System32/WindowsPowerShell/v1.0/powershell.exe')
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$shell = New-Object -ComObject WScript.Shell; "
+            "foreach ($name in @('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')) { "
+            "$action = if ($name -eq 'Dafeiyu.lnk') { 'start' } else { 'uninstall' }; "
+            "$link = $shell.CreateShortcut((Join-Path $env:DAFEIYU_LINK_ROOT $name)); "
+            "$link.TargetPath = $env:DAFEIYU_LINK_PYTHON; "
+            "$link.Arguments = $env:DAFEIYU_LINK_ARGS + ' ' + $action; "
+            "$link.WorkingDirectory = $env:DAFEIYU_LINK_ROOT; $link.Save() }"
+        )
+        for name in SHORTCUTS:
+            try:
+                plain(self.root / name, directory=False)
+            except FileNotFoundError:
+                pass
+        result = subprocess.run(
+            [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+            env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root), 'DAFEIYU_LINK_PYTHON': sys.executable,
+                 'DAFEIYU_LINK_ARGS': subprocess.list2cmdline(
+                     ['-E', '-s', '-B', str(entry), '--root', str(self.root)]
+                 )},
+            capture_output=True, timeout=15,
+        )
+        if result.returncode:
+            raise OSError('Windows could not create the Dafeiyu shortcuts')
 
     def install(self, archive, checksum, *, upgrade=False):
         with locked(self.operation), locked(self.runtime):
@@ -250,7 +284,7 @@ class Installation:
             self._state()
             self.state_path.unlink(missing_ok=True)
             # A profile's data and vault deliberately stay available for a reinstall.
-            for name in COMMANDS:
+            for name in (MANAGER, *SHORTCUTS):
                 (self.root / name).unlink(missing_ok=True)
             for folder in (self.releases, self.root / 'bootstrap'):
                 try:
