@@ -1,7 +1,7 @@
 """Windows native smoke tests using only disposable files and processes."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
-import base64
 import shutil
 import socket
 import subprocess
@@ -11,6 +11,10 @@ import unittest
 from unittest.mock import patch
 
 from windows.sandbox import AppContainer
+from windows.socket_broker import serve_sockets
+
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'requires native Windows AppContainer')
@@ -103,36 +107,49 @@ class NativeIsolation(unittest.TestCase):
             self.container.run(executable, ['-I', '-S', '-B', '-c', 'import time; time.sleep(30)'],
                                directory=self.work, timeout=2)
 
-        # The host can hand off one already connected socket. The sandbox
-        # still cannot create a direct connection to the loopback listener.
+        # Give the child a named route over its private streams, without an
+        # address or a way to open an arbitrary socket.
+        shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
         probe = (
-            'import base64, socket, sys\n'
-            'with socket.fromshare(base64.b64decode(sys.stdin.buffer.readline())) as peer:\n'
+            'import runpy, sys\n'
+            'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
+            'try:\n'
+            '    client.connect("model")\n'
+            'except ConnectionError:\n'
+            '    pass\n'
+            'else:\n'
+            '    sys.exit(1)\n'
+            'with client.connect("qq") as peer:\n'
             '    peer.settimeout(2)\n'
             '    peer.sendall(b"fixture request")\n'
-            '    sys.stdout.buffer.write(peer.recv(64))\n'
+            '    with peer.makefile("rb") as reply:\n'
+            '        if reply.read(13) != b"fixture reply":\n'
+            '            sys.exit(2)\n'
         )
-        read_shared, write_shared = os.pipe()
+        read_request, write_request = os.pipe()
+        read_response, write_response = os.pipe()
         with (
             socket.create_server(('127.0.0.1', 0)) as listener,
-            socket.create_connection(listener.getsockname(), timeout=3) as approved,
-            listener.accept()[0] as peer,
-            os.fdopen(read_shared, 'rb') as request,
-            os.fdopen(write_shared, 'wb') as sender,
-            tempfile.TemporaryFile() as response,
+            ThreadPoolExecutor(max_workers=1) as workers,
+            os.fdopen(read_request, 'rb') as requests,
+            os.fdopen(write_request, 'wb') as child_output,
+            os.fdopen(read_response, 'rb') as child_input,
+            os.fdopen(write_response, 'wb') as responses,
             tempfile.TemporaryFile() as errors,
         ):
-            peer.settimeout(4)
+            listener.settimeout(8)
             with self.container.start(
                 executable, ['-I', '-S', '-B', '-c', probe], directory=self.work,
-                stdio=(request, response, errors),
+                stdio=(child_input, child_output, errors),
             ) as (pid, wait):
-                sender.write(base64.b64encode(approved.share(pid)) + b'\n')
-                sender.flush()
-                self.assertEqual(peer.makefile('rb', buffering=0).read(15), b'fixture request')
-                peer.sendall(b'fixture reply')
+                child_input.close()
+                child_output.close()
+                broker = workers.submit(serve_sockets, requests, responses, pid, {'qq': listener.getsockname()})
+                with listener.accept()[0] as peer, peer.makefile('rb') as incoming:
+                    peer.settimeout(4)
+                    self.assertEqual(incoming.read(15), b'fixture request')
+                    peer.sendall(b'fixture reply')
                 code = wait(5)
+            broker.result(timeout=5)
             errors.seek(0)
             self.assertEqual(code, 0, errors.read().decode('utf-8', errors='replace'))
-            response.seek(0)
-            self.assertEqual(response.read(), b'fixture reply')
