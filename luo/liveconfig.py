@@ -84,7 +84,7 @@ def _validate(doc):
     return key, access
 
 
-def _load(home, *, history, display):
+def _load(home, *, history, display, secret_reader=None):
     with _directory(home) as (fd, directory):
         try:
             files = [(_CONFIG,_stamp(fd,_CONFIG))]
@@ -111,15 +111,16 @@ def _load(home, *, history, display):
             return 'ready', plan
         try:
             for ref in (key,access):
-                if type(ref) is str:
+                if secret_reader is None and type(ref) is str:
                     files.append((ref,_stamp(fd,ref)))
         except (OSError, ValueError):
             raise private._Unavailable() from None
         p = doc['provider']
-        session = _Private(lane=p['lane'], model=p['model'], key=private._secret(fd,key))
+        read = private._secret if secret_reader is None else secret_reader
+        session = _Private(lane=p['lane'], model=p['model'], key=read(fd,key))
         if session['lane']=='local':
             session['base'] = p['base'].rstrip('/')
-        token = private._secret(fd,access)
+        token = read(fd,access)
         _require(not token or token != session['key'])
         plan = _Private(bot=doc['bot'], owner=doc['owner'], rooms=doc['rooms'],
                         owner_name=doc.get('owner_name', owner_info.DEFAULT_NAME),
@@ -132,18 +133,18 @@ def _load(home, *, history, display):
     return 'ready', plan
 
 
-def _read(home, *, history, display=None):
+def _read(home, *, history, display=None, secret_reader=None):
     try:
-        return _load(home,history=history,display=display)
+        return _load(home,history=history,display=display,secret_reader=secret_reader)
     except private._Unavailable:
         return 'secret_unavailable', None
     except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         return 'invalid', None
 
 
-def load(home, *, display=None):
+def load(home, *, display=None, secret_reader=None):
     """Return (state, plan or None). Ready means configured, not connected."""
-    return _read(home,history=False,display=display)
+    return _read(home,history=False,display=display,secret_reader=secret_reader)
 
 
 def history_binding(home):

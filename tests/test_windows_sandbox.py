@@ -181,6 +181,7 @@ class NativeIsolation(unittest.TestCase):
 
         executable = self._python()
         shutil.copytree(ROOT / 'luo', self.work / 'luo', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(ROOT / 'platforms', self.work / 'platforms', ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
         code = (
             'from http.server import BaseHTTPRequestHandler\n'

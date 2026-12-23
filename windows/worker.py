@@ -1,0 +1,75 @@
+"""Isolated entry point for the installed Windows workbench."""
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from zoneinfo import reset_tzpath
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from platforms import native
+    from platforms.base import atomic_write
+    from windows.socket_broker import SocketClient, _read
+
+    if not native.fenced():
+        raise PermissionError('AppContainer is required')
+    requests, responses = sys.stdout.buffer, sys.stdin.buffer
+    sys.stdout = sys.stderr
+    size = int.from_bytes(_read(responses, 4), 'big')
+    if not 0 < size <= 73728:
+        raise ValueError('invalid startup configuration')
+    binding, credentials, routes = json.loads(_read(responses, size))
+    reset_tzpath([str(root / 'runtime' / 'tzdb')])
+    from zoneinfo import ZoneInfo
+    ZoneInfo('Asia/Shanghai')
+    from luo import studio
+
+    client = SocketClient(requests, responses)
+
+    class Runtime:
+        qq = staticmethod(client.connector('qq', tuple(routes.get('qq', ()))))
+        model = staticmethod(client.connector('model', tuple(routes.get('model', ()))))
+
+        @staticmethod
+        def secret(_directory, reference):
+            if reference is None:
+                return ''
+            name = {'model.secret': 'model', 'snowluma.secret': 'qq'}[reference]
+            return credentials[name]
+
+    home = Path.cwd()
+    atomic_write(native, home / 'live.json', json.dumps(binding, ensure_ascii=False).encode('utf-8'))
+    with studio.start(home, 0, listener=client.connect('workbench'), native_runtime=Runtime()) as server:
+        def monitor():
+            while True:
+                time.sleep(.2)
+                try:
+                    if not client.stopping():
+                        continue
+                except OSError:
+                    pass
+                break
+            server.shutdown()
+
+        threading.Thread(target=monitor, daemon=True).start()
+        try:
+            server.serve_forever(poll_interval=.2)
+        finally:
+            server.studio.shutdown()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        import traceback
+
+        # Source text, exceptions from providers and command arguments can contain
+        # user data. Log only the exception class and installed code locations.
+        locations = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}'
+                               for frame in traceback.extract_tb(error.__traceback__))
+        sys.stderr.write(f'{type(error).__name__}: {locations}\n')
+        raise SystemExit(1) from None

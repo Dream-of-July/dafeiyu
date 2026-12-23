@@ -193,12 +193,17 @@ def _identities():
 
 
 @contextmanager
-def _private_attributes(is_dir):
+def _private_attributes(is_dir, app_sid=None):
     owner, identities = _identities()
+    if app_sid is not None:
+        if not app_sid.startswith('S-1-15-2-') or not all(part.isdecimal() for part in app_sid.split('-')[1:]):
+            raise ValueError('invalid application identity')
+        identities.add(app_sid)
     flags = 'OICI' if is_dir else ''
     aces = ''.join(f'(A;{flags};FA;;;{sid})' for sid in sorted(identities))
     descriptor = C.c_void_p()
-    _check(_security_descriptor(f'O:{owner}D:P{aces}', 1, C.byref(descriptor), None))
+    label = f'S:({";".join(("ML", flags, "NW", "", "", "LW"))})' if app_sid else ''
+    _check(_security_descriptor(f'O:{owner}D:P{aces}{label}', 1, C.byref(descriptor), None))
     attributes = _SecurityAttributes(C.sizeof(_SecurityAttributes), descriptor, False)
     try:
         yield C.byref(attributes)
@@ -206,16 +211,16 @@ def _private_attributes(is_dir):
         _local_free(descriptor)
 
 
-def private_mkdir(path, *, parents=False):
+def private_mkdir(path, *, parents=False, app_sid=None):
     path = Path(path)
     if parents and not path.parent.exists():
         private_mkdir(path.parent, parents=True)
-    with _ancestors(path) as target, _private_attributes(True) as attributes:
+    with _ancestors(path) as target, _private_attributes(True, app_sid) as attributes:
         if not _mkdir(str(target), attributes):
             error = C.get_last_error()
             if error != 183:
                 raise C.WinError(error)
-    if not private_directory(path):
+    if not private_directory(path, app_sid=app_sid):
         raise PermissionError('directory is not private to the Windows account')
 
 
@@ -227,9 +232,11 @@ def prepare_database(path):
         os.close(fd)
 
 
-def _private_acl(fd):
+def _private_acl(fd, app_sid=None):
     user_sid, permitted = _identities()
     permitted.add('S-1-3-4')
+    if app_sid:
+        permitted.add(app_sid)
     owner, dacl, descriptor = C.c_void_p(), C.c_void_p(), C.c_void_p()
     result = _security(msvcrt.get_osfhandle(fd), 1, 5, C.byref(owner), None,
                        C.byref(dacl), None, C.byref(descriptor))
@@ -282,11 +289,11 @@ def private_permissions(path):
     return private_path(path)
 
 
-def private_directory(path, *, mask=0o077, handle=None):
+def private_directory(path, *, mask=0o077, handle=None, app_sid=None):
     if handle is not None:
-        return _private_acl(handle.fd)
+        return _private_acl(handle.fd, app_sid)
     with directory(path) as pinned:
-        return _private_acl(pinned.fd)
+        return _private_acl(pinned.fd, app_sid)
 
 
 def enforce_private(fd):

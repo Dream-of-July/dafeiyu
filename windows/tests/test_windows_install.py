@@ -22,7 +22,7 @@ def fixture_package(source, output, version, *, broken_entry=False):
         with zipfile.ZipFile(output, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
             for name in manifest['files']:
                 data = original.read(name)
-                if broken_entry and name == 'scripts/ui_preview.py':
+                if broken_entry and name == 'windows/worker.py':
                     data = b"raise SystemExit(17)\n"
                 manifest['files'][name] = package.record(data)
                 archive.writestr(name, data)

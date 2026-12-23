@@ -1,36 +1,27 @@
 name: Windows native checks
 on:
   push:
-    branches: [windows, 'codex/windows-native-port']
+    branches: [main, windows, 'codex/windows-native-port']
   pull_request:
-    branches: [windows]
+    branches: [main, windows]
   workflow_dispatch:
-    inputs:
-      windows_10:
-        description: Run on a self-hosted Windows 10 22H2 x64 machine
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   windows-native:
-    runs-on: ${{ fromJSON((inputs.windows_10 || vars.DAFEIYU_WINDOWS_10_RUNNER == 'true') && '["self-hosted","Windows","X64","windows-10"]' || '"windows-latest"') }}
-    timeout-minutes: 10
+    runs-on: windows-latest
+    timeout-minutes: 35
     env:
       PYTHONPATH: ".;tests;windows/tests"
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v7
       - name: Record the Windows kernel and edition
-        env:
-          EXPECT_WINDOWS_10: ${{ inputs.windows_10 || vars.DAFEIYU_WINDOWS_10_RUNNER == 'true' }}
         run: |
           $os = Get-CimInstance Win32_OperatingSystem
           Write-Output "::notice::$($os.Caption), build $($os.BuildNumber)"
-          if ($env:EXPECT_WINDOWS_10 -eq 'true' -and ($os.ProductType -ne 1 -or $os.BuildNumber -ne '19045')) {
-            throw "Expected Windows 10 22H2 workstation build 19045"
-          }
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -40,19 +31,36 @@ jobs:
           node-version: "22"
       - name: Install IANA time zone data for conversation tests
         run: python -m pip install tzdata
-      - name: Preview, text worker and offline conversation
+      - name: Native installer and AppContainer
         run: |
-          python -B -m unittest test_windows_install test_windows_sandbox test_ui_preview test_tool_runtime test_sdk_file test_commands test_chat_style test_conversation_flow test_local_connection 2>&1 | Tee-Object -Variable output
+          $tests = @("test_windows_install", "test_windows_sandbox", "test_platform_files")
+          python -B -m unittest -v @tests 2>&1 | Tee-Object -Variable output
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $message = $output -join "`n"
-            for ($i = 0; $i -lt $message.Length; $i += 3000) {
-              $chunk = $message.Substring($i, [Math]::Min(3000, $message.Length - $i))
+            for ($i = 0; $i -lt $message.Length; $i += 2500) {
+              $chunk = $message.Substring($i, [Math]::Min(2500, $message.Length - $i))
               $escaped = $chunk.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
               Write-Output "::error::$escaped"
             }
             exit $code
           }
+      - name: Shared Python suite
+        if: ${{ !cancelled() }}
+        run: |
+          $failed = $false
+          $tests = Get-ChildItem tests,windows/tests -Filter 'test_*.py' | Sort-Object BaseName -Unique
+          foreach ($test in $tests) {
+            if ($test.BaseName -in @("test_windows_install", "test_windows_sandbox", "test_platform_files")) { continue }
+            python -B -m unittest $test.BaseName 2>&1 | Tee-Object -Variable output
+            if ($LASTEXITCODE -ne 0) {
+              $message = ($output | Select-Object -Last 30) -join "`n"
+              $escaped = $message.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+              Write-Output "::error title=$($test.BaseName)::$escaped"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
       - name: Workbench unit tests
         if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
@@ -68,10 +76,10 @@ jobs:
             node $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Assemble the Windows workbench installer
+      - name: Assemble the self-contained Windows installer
         run: python -B -m windows.distribution "1.0.$env:GITHUB_RUN_NUMBER" "$env:RUNNER_TEMP/Dafeiyu-Windows"
       - uses: actions/upload-artifact@v7
         with:
-          name: Dafeiyu-Windows-workbench
+          name: Dafeiyu-Windows-x64
           path: ${{ runner.temp }}/Dafeiyu-Windows
           if-no-files-found: error

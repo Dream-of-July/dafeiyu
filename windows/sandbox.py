@@ -50,6 +50,10 @@ def _check(ok):
 
 
 class AppContainer:
+    def __init__(self, name=None):
+        self.persistent = name is not None
+        self.name = 'Dafeiyu.' + (name if name is not None else uuid.uuid4().hex)
+
     def __enter__(self):
         if sys.platform != 'win32':
             raise OSError('AppContainer requires Windows')
@@ -63,15 +67,20 @@ class AppContainer:
             userenv, 'CreateAppContainerProfile', C.c_long,
             W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, C.c_void_p, W.DWORD, C.POINTER(C.c_void_p),
         )
-        self.name = 'Dafeiyu.' + uuid.uuid4().hex
         self.sid = C.c_void_p()
         result = create(self.name, 'Dafeiyu isolation', 'Dafeiyu AppContainer', None, 0, C.byref(self.sid))
+        if self.persistent and result & 0xffffffff == 0x800700b7:
+            derive = _api(userenv, 'DeriveAppContainerSidFromAppContainerName', C.c_long,
+                          W.LPCWSTR, C.POINTER(C.c_void_p))
+            result = derive(self.name, C.byref(self.sid))
         if result != 0:
             raise OSError(f'CreateAppContainerProfile failed: 0x{result & 0xffffffff:08x}')
         return self
 
     def __exit__(self, exc_type, exc, traceback):
         self.free_sid(self.sid)
+        if self.persistent:
+            return
         result = self.delete_profile(self.name)
         if result != 0 and exc is None:
             raise OSError(f'DeleteAppContainerProfile failed: 0x{result & 0xffffffff:08x}')
@@ -144,7 +153,7 @@ class AppContainer:
             delete(attributes)
 
     @contextmanager
-    def start(self, executable, args, *, directory, stdio=None):
+    def start(self, executable, args, *, directory, stdio=None, service=False):
         executable = Path(executable)
         directory = Path(directory)
         if not executable.is_absolute() or not directory.is_absolute():
@@ -190,7 +199,7 @@ class AppContainer:
         try:
             from luo.tool_runtime import _windows_job
             # Assign while suspended so no child code can run before the process limit.
-            with _windows_job(proc.process, kill_on_close=True):
+            with _windows_job(proc.process, kill_on_close=True, service=service):
                 _check(resume(proc.thread) != 0xffffffff)
 
                 def wait_for_exit(timeout):

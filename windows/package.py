@@ -18,7 +18,7 @@ MAX_MANIFEST = 1024 * 1024
 MAX_FILE = 64 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
 MAX_FILES = 4096
-REQUIRED = {'scripts/ui_preview.py', 'web/index.html', 'tests/fixtures/ui_state.json', 'LICENSE'}
+REQUIRED = {'windows/worker.py', 'platforms/windows.py', 'luo/studio.py', 'web/index.html', 'LICENSE'}
 DIGEST = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})')
 RESERVED = re.compile(r'(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[0-9¹²³])')
@@ -32,8 +32,9 @@ def version_parts(version):
 
 def included(name):
     return (
-        name in {'LICENSE', 'NOTICE.md', 'scripts/ui_preview.py', 'windows/sandbox.py', 'windows/socket_broker.py'}
-        or name.startswith(('luo/', 'web/', 'tests/fixtures/'))
+        name in {'LICENSE', 'NOTICE.md'}
+        or name.startswith(('luo/', 'web/', 'platforms/', 'runtime/'))
+        or name.startswith('windows/') and name.count('/') == 1 and name.endswith('.py')
     ) and name != 'luo/_sdk_local.json' and not name.lower().endswith(('.secret', '.dpapi', '.pyc'))
 
 
@@ -66,15 +67,23 @@ def digest_file(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def build(source, version, output):
+def build(source, version, output, *, runtime=None):
     version_parts(version)
     entries = subprocess.run(
         ['git', '-C', str(source), 'ls-files', '-z'], capture_output=True, check=True,
     ).stdout.decode('utf-8').split('\0')
     files = {}
     with zipfile.ZipFile(output, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in sorted(set(filter(included, entries))):
-            data = source_file(source, name).read_bytes()
+        sources = {name: source_file(source, name) for name in set(filter(included, entries))}
+        if runtime is not None:
+            for file in runtime.rglob('*'):
+                if file.is_file():
+                    name = 'runtime/' + file.relative_to(runtime).as_posix()
+                    safe_name(name)
+                    plain(file, directory=False)
+                    sources[name] = file
+        for name, file in sorted(sources.items()):
+            data = file.read_bytes()
             files[name] = record(data)
             archive.writestr(name, data)
         manifest = {'version': version, 'files': files}

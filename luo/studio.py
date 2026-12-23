@@ -14,6 +14,7 @@ import re
 import secrets
 import signal
 import sqlite3
+import sys
 import threading
 import time
 import webbrowser
@@ -174,7 +175,9 @@ class Pool:
             self.key=''
             self.client=api_profiles.PaidModel(studio, options)
         else:
-            self.client=cls(studio.meter,env=options)
+            runtime=getattr(studio,'native_runtime',None)
+            connect={'connect': runtime.model} if runtime is not None else {}
+            self.client=cls(studio.meter,env=options,**connect)
 
     def usage(self,now):
         return self.client.usage(now)
@@ -292,7 +295,8 @@ def atomic(path,data):
 
 
 class Studio:
-    def __init__(self,home):
+    def __init__(self,home,*,native_runtime=None):
+        self.native_runtime=native_runtime
         self.phones=None
         self.links=self.directory=self.inbox=self.browse=self.moderator=None
         self.workshop=self.dev=None  # W2: her workshop and dev agent, set by _open_dev()
@@ -324,7 +328,8 @@ class Studio:
         from .chats import Chats
         self.chats=Chats(self)
         display={}
-        self.wiring,self.plan=liveconfig.load(self.home,display=display)
+        read=getattr(self.native_runtime,'secret',None)
+        self.wiring,self.plan=liveconfig.load(self.home,display=display,secret_reader=read)
         p=self.plan or {}
         display=self.plan or display
         owner_info.configure(display.get('owner_name', owner_info.DEFAULT_NAME),
@@ -377,7 +382,7 @@ class Studio:
         # Initialise metering even if the console has no QQ binding yet.
         Pool(self)
         from . import macos_link as platform
-        if self.plan and (outside.enabled() or self.home.name == 'data-live'):
+        if self.native_runtime is None and self.plan and (outside.enabled() or self.home.name == 'data-live'):
             self.links=platform.for_binding(self.home,self.session)
             if self.links:
                 self.links.ensure(True)
@@ -410,8 +415,9 @@ class Studio:
         from . import qq_faces
         qq_faces.configure(self.home/'qq-faces.json')
         qq_faces.load()
+        connect={'connect': self.native_runtime.qq} if self.native_runtime is not None else {}
         self.transport=onebot.OneBot(p['url'],p['access'],self.bot,self.rooms,
-                                      self.live.submit,self.halt,self._status)
+                                      self.live.submit,self.halt,self._status,**connect)
         self.live.transport=self.transport
         self.transport.timeline=self.timeline
         self.moderator=moderation.Moderator(self)
@@ -434,7 +440,8 @@ class Studio:
                 self.timeline.forget(uid,ts)
         self.inbox.start()
         self.live.start()
-        self._open_dev()
+        if self.native_runtime is None:
+            self._open_dev()
         for target in (self.transport.run,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run):
             t=threading.Thread(target=target,daemon=True)
             t.start()
@@ -979,9 +986,12 @@ class Studio:
         if self.plan and not liveconfig.exists_unchanged(self.home,self.plan):
             code='changed'
         connected=bool(self.transport and self.transport.connected and code=='ready')
+        details={} if self.native_runtime is None else {
+            'windowsUnavailable': ['工具工坊', '自我更新', '手机访问', '特殊图片格式'],
+        }
         return dict(app='ALuo',version=VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
-                    enabled=sum(self.modes.get(r)!='mute' for r in self.rooms))
+                    enabled=sum(self.modes.get(r)!='mute' for r in self.rooms),**details)
 
     def state(self,room):
         now=int(time.time())
@@ -1641,7 +1651,9 @@ class Handler(BaseHTTPRequestHandler):
         self.serve(True)
 
 
-def start(home,port,*,listener=None):
+def start(home,port,*,listener=None,native_runtime=None):
+    if native_runtime is not None and (listener is None or not fenced()):
+        raise PermissionError('Native runtime requires isolation and an exclusive supervisor listener')
     srv = (ThreadingHTTPServer(('127.0.0.1',port),Handler) if listener is None
            else ThreadingHTTPServer.from_listener(listener, Handler))
     if listener is not None:
@@ -1652,19 +1664,20 @@ def start(home,port,*,listener=None):
     early=threading.Thread(target=srv.serve_forever,kwargs=dict(poll_interval=.2),daemon=True)
     early.start()
     try:
-        studio=Studio(home)
+        studio=Studio(home, native_runtime=native_runtime) if native_runtime is not None else Studio(home)
     except BaseException:
         srv.shutdown()
         early.join(5)
         srv.server_close()
         raise
-    try:
-        from .phones import Phones
-        studio.phones=Phones(home,port+3 if port else 0)
-        studio.phones.start(studio)
-    except Exception:
-        # LAN access is optional. The local console and readiness probe stay up.
-        studio.phones=None
+    if native_runtime is None:
+        try:
+            from .phones import Phones
+            studio.phones=Phones(home,port+3 if port else 0)
+            studio.phones.start(studio)
+        except Exception:
+            # LAN access is optional. The local console and readiness probe stay up.
+            studio.phones=None
     srv.studio=studio
     srv.shutdown()
     early.join(5)
@@ -1677,6 +1690,8 @@ def main():
     parser.add_argument('--port',type=int,default=18765)
     parser.add_argument('--open',action='store_true')
     args=parser.parse_args()
+    if sys.platform == 'win32':
+        parser.error('请从大肥鱼 Windows 安装目录启动工作台')
     os.umask(0o077)
     if not 1024<=args.port<=65535:
         parser.error('请使用 1024 到 65535 的端口')

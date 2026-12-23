@@ -364,7 +364,8 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
         else:
             # Messages shape: ClaudeModel returns (body, reserve).
             from . import anthropic
-            result = anthropic._post(clone.key, body, timeout)
+            options = {'connect': clone._connect} if clone._connect is not None else {}
+            result = anthropic._post(clone.key, body, timeout, **options)
             tokens = sum(anthropic._meter(result))
             if result.get('type') != 'message' or result.get('stop_reason') not in ('end_turn', 'max_tokens'):
                 raise ModelError('incomplete')

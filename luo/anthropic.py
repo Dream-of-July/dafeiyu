@@ -12,9 +12,11 @@ from .model import Model, ModelError, _content, _day, _encode, _check_image, _wi
 DEFAULT_MODEL = 'claude-sonnet-5-5'
 
 
-def _post(key, body, timeout):
+def _post(key, body, timeout, *, connect=None):
     # A fixed TLS destination. http.client does not use proxy env vars or follow redirects.
     conn = http.client.HTTPSConnection('api.anthropic.com', timeout=timeout)
+    if connect is not None:
+        conn._create_connection = connect
     headers = {'x-api-key': key, 'anthropic-version': '2026-10-21',
                'Content-Type': 'application/json', 'Accept': 'application/json',
                'Connection': 'close'}
@@ -95,11 +97,11 @@ def _answer(result):
 class ClaudeModel(Model):
     """Share Model's UTC ledger and limits, but never inherit its host or key."""
 
-    def __init__(self, db, *, env=None):
+    def __init__(self, db, *, env=None, connect=None):
         config = os.environ if env is None else env
         names = ('LUO_ALLOW_REMOTE', 'LUO_DAILY_CALLS', 'LUO_DAILY_TOKENS',
                  'LUO_MAX_OUTPUT', 'LUO_TIMEOUT')
-        super().__init__(db, env={k: config[k] for k in names if k in config})
+        super().__init__(db, env={k: config[k] for k in names if k in config}, connect=connect)
         self.model = config.get('LUO_CLAUDE_MODEL', DEFAULT_MODEL).strip()
         self.key = config.get('ANTHROPIC_API_KEY', '')
         self.vision_enabled = config.get('LUO_INLINE_IMAGES')=='1'
@@ -151,7 +153,8 @@ class ClaudeModel(Model):
             raise ModelError('budget')
         failed, prompt, output = 1, 0, 0
         try:
-            result = _post(self.key, body, self.timeout)
+            options = {'connect': self._connect} if self._connect is not None else {}
+            result = _post(self.key, body, self.timeout, **options)
             prompt, output = _meter(result)
             self._count_cached(day, result)
             if output > self.max_output:

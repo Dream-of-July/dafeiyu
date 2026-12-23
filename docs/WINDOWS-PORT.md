@@ -6,7 +6,7 @@
 
 `Windows native checks` 在 Windows 上启动无网络能力的 AppContainer，检查外部测试文件、环境变量和直接回环连接。后台只通过明确传入的管道移交已允许的套接字。测试覆盖合成 QQ WebSocket 的登录校验与发送回执、模型 HTTP 调用，以及工作台回环端口。Linux 上执行同一测试文件时会跳过 AppContainer 用例。
 
-GitHub 托管环境为 Windows Server。接入 Windows 10 22H2 x64 自托管 runner 后，可使用 `windows-10` 标签，并设置仓库 Actions 变量 `DAFEIYU_WINDOWS_10_RUNNER=true`，让同一套检查在 Windows 10 工作站版 build 19045 执行。工作流会核对系统类型和构建号。
+GitHub 托管检查使用 Windows Server。Windows 10 22H2 和 Windows 11 桌面验收需在实际设备上进行。
 
 ## 安装和维护工作台
 
