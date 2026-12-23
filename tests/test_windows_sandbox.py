@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from windows.sandbox import AppContainer
-from windows.socket_broker import serve_sockets
+from windows.socket_broker import open_workbench, serve_sockets
 from test_local_connection import websocket_read, websocket_send, websocket_upgrade
 
 
@@ -221,7 +221,7 @@ class NativeIsolation(unittest.TestCase):
         with (
             ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as endpoint,
             socket.create_server(('127.0.0.1', 0)) as qq,
-            socket.create_server(('127.0.0.1', 0)) as workbench,
+            open_workbench(0) as workbench,
             ThreadPoolExecutor(max_workers=2) as workers,
             os.fdopen(read_request, 'rb') as requests,
             os.fdopen(write_request, 'wb') as child_output,
@@ -235,6 +235,10 @@ class NativeIsolation(unittest.TestCase):
                 qq.settimeout(8)
                 address = f'ws://127.0.0.1:{qq.getsockname()[1]}/'
                 workbench_address = workbench.getsockname()
+                with socket.socket() as duplicate:
+                    duplicate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    with self.assertRaises(OSError):
+                        duplicate.bind(workbench_address)
                 with self.container.start(
                     executable, ['-I', '-S', '-B', '-c', code, base, address], directory=self.work,
                     stdio=(child_input, child_output, errors),

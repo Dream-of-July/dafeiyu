@@ -7,6 +7,18 @@ _ROUTES = {'qq': b'Q', 'model': b'M', 'workbench': b'W'}
 _MAX_SHARE = 4096
 
 
+def open_workbench(port):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(('127.0.0.1', port))
+        listener.listen()
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
 def _read(stream, count):
     data = stream.read(count)
     if len(data) != count:
