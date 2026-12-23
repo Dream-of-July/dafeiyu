@@ -1,13 +1,15 @@
 """Windows native smoke tests using only disposable files and processes."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing
+import ctypes as C
 from hashlib import sha1
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import os
+import select
 import shutil
 import socket
 import ssl
@@ -16,10 +18,13 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from platforms import native
+from windows import relay
+from windows.relay import Relays
 from windows.sandbox import AppContainer
 from windows.socket_broker import fetch_root, open_workbench, serve_sockets
 from windows.supervisor import grant_read
@@ -42,7 +47,7 @@ UNTRUSTED = base64.b64decode(
     '6tDu/o5SEnGFJZX1Cr+Gqg=='
 )
 
-# Takes a connected socket from stdin and tries to point it at another port of this computer.
+# Takes a connected socket from stdin and tries to point it at another port or socket file of this computer.
 # Exit code 0: it worked. 3: Windows refused it, with the reason on stderr.
 RECONNECT = r"""
 import ctypes as C, socket, struct, sys, uuid
@@ -53,9 +58,8 @@ class Overlapped(C.Structure):
     _fields_ = [('internal', C.c_size_t), ('high', C.c_size_t), ('offset', W.DWORD), ('offset_high', W.DWORD),
                 ('event', W.HANDLE)]
 
-def refused(step, code):
+def failed(step, code):
     print(step, code, file=sys.stderr)
-    sys.exit(3)
 
 ws2 = C.WinDLL('ws2_32', use_last_error=True)
 kernel = C.WinDLL('kernel32', use_last_error=True)
@@ -66,15 +70,24 @@ ws2.WSAGetOverlappedResult.argtypes = [SOCKET, C.POINTER(Overlapped), C.POINTER(
 kernel.CreateEventW.argtypes = [C.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR]
 kernel.CreateEventW.restype = W.HANDLE
 kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+ws2.connect.argtypes = [SOCKET, C.c_void_p, C.c_int]
 
 stdin = sys.stdin.buffer
-peer = socket.fromshare(stdin.read(int.from_bytes(stdin.read(4), 'big')))
+if len(sys.argv) == 2:
+    peer = socket.fromshare(stdin.read(int.from_bytes(stdin.read(4), 'big')))
+else:
+    import runpy
+    route, host = sys.argv[2:]
+    client = runpy.run_path('socket_broker.py')['SocketClient'](sys.stdout.buffer, stdin)
+    peer = client.accept(route)[0] if route in ('workbench', 'phone') else client.connect(route, host)
 handle = peer.fileno()
+own = socket.socket()  # Any program may ask its own socket where these functions are.
 
 def extension(name, *args):
     guid = C.create_string_buffer(uuid.UUID(name).bytes_le, 16)
     pointer, count = C.c_void_p(), W.DWORD()
-    if ws2.WSAIoctl(handle, 0xC8000006, guid, 16, C.byref(pointer), C.sizeof(pointer), C.byref(count), None, None):
+    if all(ws2.WSAIoctl(asked, 0xC8000006, guid, 16, C.byref(pointer), C.sizeof(pointer), C.byref(count), None, None)
+           for asked in (handle, own.fileno())):
         raise C.WinError(C.get_last_error())
     return C.WINFUNCTYPE(W.BOOL, *args, use_last_error=True)(pointer.value)
 
@@ -82,21 +95,50 @@ disconnect = extension('7fda2e11-8630-436f-a031-f536a6eec157', SOCKET, C.c_void_
 connect = extension('25a207b9-ddf3-4660-8ee9-76e58c74063e', SOCKET, C.c_void_p, C.c_int, C.c_void_p, W.DWORD,
                     C.c_void_p, C.POINTER(Overlapped))
 assert peer.recv(1) == b''  # The other side closes first, so nothing lingers here.
-if not disconnect(handle, None, 2, 0):  # TF_REUSE_SOCKET
-    refused('DisconnectEx', C.get_last_error())
-target = C.create_string_buffer(struct.pack('<H', socket.AF_INET) + struct.pack('>H', int(sys.argv[1]))
-                                + socket.inet_aton('127.0.0.1') + bytes(8), 16)
+if sys.argv[1].isdigit():
+    target = C.create_string_buffer(struct.pack('<H', socket.AF_INET) + struct.pack('>H', int(sys.argv[1]))
+                                    + socket.inet_aton('127.0.0.1') + bytes(8), 16)
+else:
+    target = C.create_string_buffer(struct.pack('<H', 1) + sys.argv[1].encode('ascii'), 110)
 state = Overlapped(event=kernel.CreateEventW(None, True, False, None))
-if not connect(handle, target, 16, None, 0, None, C.byref(state)):
+
+def reconnected():
+    if not disconnect(handle, None, 2, 0):  # TF_REUSE_SOCKET
+        failed('DisconnectEx', C.get_last_error())  # The next step may work all the same.
+    if connect(handle, target, len(target), None, 0, None, C.byref(state)):
+        return True
     if C.get_last_error() != 997:  # ERROR_IO_PENDING
-        refused('ConnectEx', C.get_last_error())
+        return failed('ConnectEx', C.get_last_error())
     if kernel.WaitForSingleObject(state.event, 5000):
-        refused('ConnectEx', 'timeout')
+        return failed('ConnectEx', 'timeout')
     moved, flags = W.DWORD(), W.DWORD()
-    if not ws2.WSAGetOverlappedResult(handle, C.byref(state), C.byref(moved), False, C.byref(flags)):
-        refused('ConnectEx', C.get_last_error())
+    if ws2.WSAGetOverlappedResult(handle, C.byref(state), C.byref(moved), False, C.byref(flags)):
+        return True
+    return failed('ConnectEx', C.get_last_error())
+
+peer.setblocking(True)
+if not reconnected() and ws2.connect(handle, target, len(target)):
+    failed('connect', C.get_last_error())
+    sys.exit(3)
 peer.setsockopt(socket.SOL_SOCKET, 0x7010, b'')  # SO_UPDATE_CONNECT_CONTEXT
 peer.sendall(b'reconnected')
+"""
+
+# Tries to open the socket file whose path comes as the argument.
+OPEN_LOCAL = r"""
+import ctypes as C, socket, struct, sys
+
+ws2 = C.WinDLL('ws2_32', use_last_error=True)
+ws2.connect.argtypes = [C.c_size_t, C.c_void_p, C.c_int]
+target = C.create_string_buffer(struct.pack('<H', 1) + sys.argv[1].encode('ascii'), 110)
+try:
+    peer = socket.socket(1, socket.SOCK_STREAM)
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(3)
+if ws2.connect(peer.fileno(), target, 110):
+    print(C.get_last_error(), file=sys.stderr)
+    sys.exit(3)
 """
 
 
@@ -141,6 +183,8 @@ class NativeIsolation(unittest.TestCase):
         # Python installation and its ACLs untouched.
         python = self.work / 'runtime'
         source = Path(sys.executable).parent
+        if python.exists():
+            return python / 'python.exe'
         shutil.copytree(source / 'DLLs', python / 'DLLs')
         shutil.copytree(source / 'Lib', python / 'Lib', ignore=shutil.ignore_patterns('site-packages', '__pycache__'))
         for path in source.iterdir():
@@ -293,7 +337,8 @@ class NativeIsolation(unittest.TestCase):
         executable = self._python()
         shutil.copytree(ROOT / 'luo', self.work / 'luo', ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copytree(ROOT / 'platforms', self.work / 'platforms', ignore=shutil.ignore_patterns('__pycache__'))
-        shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
+        for name in ('socket_broker.py', 'browser.py'):
+            shutil.copy2(ROOT / 'windows' / name, self.work)
         code = (
             'from http.server import BaseHTTPRequestHandler\n'
             'from queue import Queue\n'
@@ -304,7 +349,7 @@ class NativeIsolation(unittest.TestCase):
             'from platforms import native\n'
             'native.set_sandbox_roots(Path.cwd())\n'
             'from luo import model, onebot\n'
-            'from luo.loopback import ThreadingHTTPServer\n'
+            'from browser import BrowserServer\n'
             'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
             'env = {"LUO_BASE_URL": sys.argv[1], "LUO_MODEL": "fixture", "LUO_API_KEY": "fixture"}\n'
             'events, halt = Queue(), threading.Event()\n'
@@ -340,10 +385,10 @@ class NativeIsolation(unittest.TestCase):
             '        self.send_response(200)\n'
             '        self.end_headers()\n'
             '        self.wfile.write(b"Windows workbench fixture")\n'
-            'with ThreadingHTTPServer.from_listener(client.connect("workbench"), Handler) as workbench:\n'
+            '        threading.Thread(target=self.server.shutdown).start()\n'
+            'with BrowserServer(client, int(sys.argv[3]), Handler) as workbench:\n'
             '    workbench.daemon_threads = False\n'
-            '    workbench.timeout = 5\n'
-            '    workbench.handle_request()\n'
+            '    workbench.serve_forever(.2)\n'
         )
         read_request, write_request = os.pipe()
         read_response, write_response = os.pipe()
@@ -357,6 +402,7 @@ class NativeIsolation(unittest.TestCase):
             os.fdopen(read_response, 'rb') as child_input,
             os.fdopen(write_response, 'wb') as responses,
             tempfile.TemporaryFile() as errors,
+            closing(Relays()) as relays,
         ):
             endpoint_worker = workers.submit(endpoint.serve_forever)
             try:
@@ -369,13 +415,14 @@ class NativeIsolation(unittest.TestCase):
                     with self.assertRaises(OSError):
                         duplicate.bind(workbench_address)
                 with self.container.start(
-                    executable, ['-I', '-S', '-B', '-c', code, base, address], directory=self.work,
+                    executable, ['-I', '-S', '-B', '-c', code, base, address, str(workbench_address[1])],
+                    directory=self.work,
                     stdio=(child_input, child_output, errors),
                 ) as (pid, wait):
                     child_input.close()
                     child_output.close()
                     broker = workers.submit(serve_sockets, requests, responses, pid,
-                                            {'model': endpoint.server_address, 'qq': qq.getsockname()},
+                                            {'model': endpoint.server_address, 'qq': qq.getsockname()}, relays,
                                             listener=workbench)
                     with qq.accept()[0] as peer, peer.makefile('rb') as stream:
                         peer.settimeout(8)
@@ -477,70 +524,145 @@ class NativeIsolation(unittest.TestCase):
             self.assertEqual(result, 0, errors.read().decode('utf-8', errors='replace'))
         self.assertEqual(immutable.read_text('ascii'), 'unchanged')
 
+    def _brokered(self, args, routes={}, during=lambda: None, **options):
+        """Run Python in the sandbox with the broker as its channel. Returns its exit code and errors."""
+        shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
+        read_request, write_request = os.pipe()
+        read_response, write_response = os.pipe()
+        with (os.fdopen(read_request, 'rb') as requests, os.fdopen(write_request, 'wb') as child_output,
+              os.fdopen(read_response, 'rb') as child_input, os.fdopen(write_response, 'wb') as responses,
+              tempfile.TemporaryFile() as errors, closing(Relays()) as relays,
+              ThreadPoolExecutor(max_workers=1) as workers):
+            # With the limits of the real worker. A runner has hundreds of roots to load.
+            with self.container.start(self._python(), ['-I', '-S', '-B', *args], directory=self.work,
+                                      stdio=(child_input, child_output, errors), service=True) as (pid, wait):
+                child_input.close()
+                child_output.close()
+                broker = workers.submit(serve_sockets, requests, responses, pid, routes, relays, **options)
+                during()
+                code = wait(30)
+            broker.result(timeout=5)
+            errors.seek(0)
+            return code, errors.read().decode('utf-8', errors='replace')
+
     def test_a_shared_socket_cannot_be_pointed_at_another_address(self):
         executable = self._python()
         (self.work / 'reconnect.py').write_text(RECONNECT, encoding='ascii')
-        with socket.create_server(('127.0.0.1', 0)) as approved, socket.create_server(('127.0.0.1', 0)) as other:
-            args = ['-I', '-S', '-B', 'reconnect.py', str(other.getsockname()[1])]
+        with (socket.create_server(('127.0.0.1', 0)) as approved, socket.create_server(('127.0.0.1', 0)) as other,
+              open_workbench(0) as workbench, socket.create_server(('127.0.0.1', 0)) as lan):
+            args = ['reconnect.py', str(other.getsockname()[1])]
 
-            @contextmanager
-            def unrestricted(source, output, errors):
-                with subprocess.Popen([str(executable), *args], cwd=self.work, stdin=source, stdout=output,
-                                      stderr=errors) as process:
-                    yield process.pid, process.wait
-
-            def isolated(*stdio):
-                return self.container.start(executable, args, directory=self.work, stdio=stdio, service=True)
-
-            def attempt(start):
+            def unrestricted():
                 read, write = os.pipe()
                 with (os.fdopen(read, 'rb') as source, os.fdopen(write, 'wb') as sender,
                       open(os.devnull, 'wb') as output, tempfile.TemporaryFile() as errors,
                       socket.create_connection(approved.getsockname()) as shared):
                     accepted = approved.accept()[0]
-                    with start(source, output, errors) as (pid, wait):
-                        data = shared.share(pid)
+                    with subprocess.Popen([str(executable), '-I', '-S', '-B', *args], cwd=self.work, stdin=source,
+                                          stdout=output, stderr=errors) as process:
+                        data = shared.share(process.pid)
                         sender.write(len(data).to_bytes(4, 'big') + data)
                         sender.flush()
                         accepted.close()
-                        code = wait(15)
+                        code = process.wait(15)
                     errors.seek(0)
                     return code, errors.read().decode('utf-8', errors='replace')
 
-            # The same steps work for a program without the sandbox, so a refusal below means something.
+            # The same steps work on a network socket, so a refusal below means something.
             other.settimeout(5)
-            code, reason = attempt(unrestricted)
+            code, reason = unrestricted()
             self.assertEqual(code, 0, reason)
             with other.accept()[0] as peer:
                 peer.settimeout(5)
                 self.assertEqual(peer.recv(11), b'reconnected')
-            code, reason = attempt(isolated)
-            self.assertEqual(code, 3, 'The worker left its approved connection. ' + reason)
+            address = approved.getsockname()
+            approved.settimeout(15)
+
+            def leave(listener):
+                socket.create_connection(listener.getsockname(), timeout=5).close()
+
+            for route, host, during in (
+                ('qq', '', lambda: approved.accept()[0].close()),
+                ('model', '', lambda: approved.accept()[0].close()),
+                ('decode', 'still', lambda: None),
+                ('workbench', '', lambda: leave(workbench)),
+                ('phone', '', lambda: leave(lan)),
+            ):
+                with self.subTest(route=route):
+                    code, reason = self._brokered(
+                        [*args, route, host], dict(qq=address, model=address), during, listener=workbench,
+                        decode=lambda *_: None, phones=SimpleNamespace(accept=lambda: lan.accept()[0]))
+                    self.assertEqual(code, 3, 'The worker left its approved connection. ' + reason)
+                    self.assertIn('ConnectEx', reason)
             other.settimeout(.5)
             with self.assertRaises(TimeoutError):
                 other.accept()
 
+    def test_the_sandbox_cannot_open_the_socket_files_of_the_supervisor(self):
+        (self.work / 'open.py').write_text(OPEN_LOCAL, encoding='ascii')
+        (self.work / 'reconnect.py').write_text(RECONNECT, encoding='ascii')
+        winsock = C.WinDLL('ws2_32', use_last_error=True)
+        winsock.bind.argtypes = [C.c_size_t, C.c_void_p, C.c_int]
+        with (closing(Relays()) as relays, socket.socket(1, socket.SOCK_STREAM) as listener,
+              socket.create_server(('127.0.0.1', 0)) as qq):
+            path = relays.folder / 'fixture'
+            address = relay._Address(1, str(path).encode('ascii'))
+            self.assertEqual(winsock.bind(listener.fileno(), C.byref(address), C.sizeof(address)), 0,
+                             C.get_last_error())
+            self.addCleanup(path.unlink, missing_ok=True)
+            listener.listen()
+            qq.settimeout(15)
+            # Neither a socket of its own gets there, nor the one that the supervisor made.
+            for args, during in ((['open.py', str(path)], lambda: None),
+                                 (['reconnect.py', str(path), 'qq', ''], lambda: qq.accept()[0].close())):
+                with self.subTest(script=args[0]):
+                    code, reason = self._brokered(args, {'qq': qq.getsockname()}, during)
+                    self.assertEqual(code, 3, reason)
+                    self.assertEqual(select.select([listener], [], [], .5)[0], [])
+            outside = subprocess.run([self._python(), '-I', '-S', '-B', 'open.py', str(path)], cwd=self.work,
+                                     capture_output=True, timeout=15)
+            self.assertEqual(outside.returncode, 0, outside.stderr)
+            self.assertEqual(select.select([listener], [], [], 5)[0], [listener])
+            path.unlink()
+
+    def test_a_quiet_connection_stays_and_a_closed_one_ends(self):
+        finished = threading.Event()
+        probe = (
+            'import runpy, sys, time\n'
+            'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
+            'peer = client.connect("qq")\n'
+            'assert peer.recv(100) == b"hello"\n'
+            'assert peer.recv(100) == b"still here"\n'
+            'peer.sendall(b"x" * 3000000)\n'
+            'peer.close()\n'
+            'while not client.stopping():\n'
+            '    time.sleep(.1)\n'
+        )
+        with socket.create_server(('127.0.0.1', 0)) as qq:
+            qq.settimeout(15)
+
+            def talk():
+                try:
+                    with qq.accept()[0] as peer:
+                        peer.settimeout(10)
+                        peer.sendall(b'hello')
+                        time.sleep(12)
+                        peer.sendall(b'still here')
+                        with peer.makefile('rb') as stream:  # It ends while the worker lives on.
+                            self.assertEqual(stream.read(), b'x' * 3000000)
+                finally:
+                    finished.set()
+
+            code, reason = self._brokered(['-c', probe], {'qq': qq.getsockname()}, talk, stopping=finished.is_set)
+        self.assertEqual(code, 0, reason)
+
     def _secure(self, host, probe):
         """Run code in the sandbox that can reach this host through the broker as client."""
-        shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
-        probe = ('import runpy, ssl, sys\n'
-                 'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
-                 + probe)
-        read_request, write_request = os.pipe()
-        read_response, write_response = os.pipe()
-        with (os.fdopen(read_request, 'rb') as requests, os.fdopen(write_request, 'wb') as child_output,
-              os.fdopen(read_response, 'rb') as child_input, os.fdopen(write_response, 'wb') as responses,
-              tempfile.TemporaryFile() as errors, ThreadPoolExecutor(max_workers=1) as workers):
-            # With the limits of the real worker. A runner has hundreds of roots to load.
-            with self.container.start(self._python(), ['-I', '-S', '-B', '-c', probe], directory=self.work,
-                                      stdio=(child_input, child_output, errors), service=True) as (pid, wait):
-                child_input.close()
-                child_output.close()
-                broker = workers.submit(serve_sockets, requests, responses, pid, {}, media=(host,))
-                code = wait(30)
-            broker.result(timeout=5)
-            errors.seek(0)
-            self.assertEqual(code, 0, errors.read().decode('utf-8', errors='replace'))
+        code, reason = self._brokered(['-c', (
+            'import http.client, runpy, ssl, sys\n'
+            'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
+            + probe)], media=(host,))
+        self.assertEqual(code, 0, reason)
 
     def test_windows_judges_a_certificate_chain(self):
         roots = [data for data, kind, _ in ssl.enum_certificates('ROOT') if kind == 'x509_asn']
@@ -568,6 +690,11 @@ class NativeIsolation(unittest.TestCase):
             '        pass\n'
             '    else:\n'
             '        sys.exit(1)\n'
+            'page = http.client.HTTPSConnection("github.com", timeout=10, context=context)\n'
+            'page._create_connection = client.connector("media", ("github.com", 443))\n'
+            'page.request("GET", "/robots.txt")\n'
+            'answer = page.getresponse()\n'
+            'assert answer.status and answer.read()\n'
         ))
 
     @unittest.skipUnless(HOSTED, 'removes a trusted root certificate for a moment')

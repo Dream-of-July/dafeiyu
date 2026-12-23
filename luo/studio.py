@@ -1761,7 +1761,7 @@ def start(home,port,*,listener=None,native_runtime=None):
     if native_runtime is not None and (listener is None or not fenced()):
         raise PermissionError('Native runtime requires isolation and an exclusive supervisor listener')
     srv = (ThreadingHTTPServer(('127.0.0.1',port),Handler) if listener is None
-           else ThreadingHTTPServer.from_listener(listener, Handler))
+           else listener(Handler))  # windows/browser.py. The real listener stays outside the sandbox.
     if listener is not None:
         port = srv.server_port
     if native_runtime is not None:

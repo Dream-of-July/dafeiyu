@@ -1,5 +1,6 @@
-"""Pass only sockets opened for routes approved by the Windows supervisor."""
-from contextlib import contextmanager
+"""Connect the sandbox only to routes approved by the Windows supervisor."""
+from contextlib import contextmanager, suppress
+from functools import partial
 from http.client import HTTPException
 from io import FileIO
 import json
@@ -14,8 +15,10 @@ import threading
 import time
 
 
-_ROUTES = {'qq': b'Q', 'model': b'M', 'workbench': b'W', 'media': b'I', 'decode': b'D', 'phone': b'P'}
+# 'W' once handed out the listener itself. Nothing answers to it any more.
+_ROUTES = {'qq': b'Q', 'model': b'M', 'workbench': b'B', 'media': b'I', 'decode': b'D', 'phone': b'P'}
 _MAX_SHARE = 4096
+_LONG = 20 * 86400  # Python cannot wait longer on every system.
 _MAX_REPLY = 2 * 1024 * 1024
 _MAX_REQUEST = 4096
 _MAX_MODEL = 4
@@ -47,8 +50,40 @@ def _read(stream, count):
     return bytes(data)
 
 
+class _Local:
+    """What Python lacks for AF_UNIX on Windows. TCP options belong to the real socket in the supervisor."""
+
+    def getpeername(self):
+        return '' if self.family == 1 else super().getpeername()  # ssl asks for it and expects an answer.
+
+    def setsockopt(self, level, *option):
+        if self.family != 1 or level != socket.IPPROTO_TCP:
+            super().setsockopt(level, *option)
+
+    def settimeout(self, seconds):
+        # Windows can forget to end a plain recv() of this family when the other side closes at that moment.
+        super().settimeout(_LONG if seconds is None and self.family == 1 else seconds)
+
+    def shutdown(self, how):
+        super().shutdown(how)
+        if self.family == 1 and how == socket.SHUT_WR:
+            # The server classes close next. Windows can drop the answer when a part of the request is unread then.
+            with suppress(OSError):
+                self.settimeout(0)
+                self.recv(65536)
+
+
+class LocalSocket(_Local, socket.socket):
+    pass
+
+
+class LocalTLS(_Local, ssl.SSLSocket):
+    pass
+
+
 class SocketClient:
     def __init__(self, requests, responses):
+        ssl.SSLContext.sslsocket_class = LocalTLS
         self.requests = requests
         # A daemon may be waiting in ReadFile while the service exits. Holding
         # the buffered standard stream's lock would make Python abort on exit.
@@ -101,15 +136,19 @@ class SocketClient:
             with self.lock:
                 del self.pending[number]
 
-    def connect(self, route, host=''):
+    def _open(self, route, host=''):
         with self._request(_ROUTES[route], host.encode('ascii')) as (number, payload):
-            if not 0 < len(payload) <= _MAX_SHARE:
+            if not payload:
                 raise ConnectionError('the supervisor refused the route')
             connection = None
             try:
-                connection = socket.fromshare(payload)
+                size = int.from_bytes(payload[:2], 'big')
+                caller = json.loads(payload[2:2+size])
+                shared = socket.fromshare(payload[2+size:])
+                connection = LocalSocket(shared.family, shared.type, shared.proto, shared.detach())
                 connection.set_inheritable(False)
-                return connection
+                connection.settimeout(None)
+                return connection, caller
             except OSError:
                 if connection is not None:
                     connection.close()
@@ -118,6 +157,14 @@ class SocketClient:
                 with self.lock:
                     self.requests.write(b'A' + number + b'\0\0')
                     self.requests.flush()
+
+    def connect(self, route, host=''):
+        return self._open(route, host)[0]
+
+    def accept(self, route):
+        """Wait for the next browser or phone. The supervisor tells its address."""
+        connection, (address, port) = self._open(route)
+        return connection, (address, port)
 
     def stopping(self):
         with self._request(b'S') as (_, payload):
@@ -275,9 +322,11 @@ def keep_roots(addresses, stopping):
         waiting = failed or list(addresses)
 
 
-def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=None, http=None,
+def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, stopping=None, http=None,
                   media=(), decode=None, phones=None, choose=None):
-    """Keep each route's connection attempts independent and bound pending sockets."""
+    """Keep each route's connection attempts independent and bound pending sockets.
+
+    Every socket that leaves here is the far end of a pair from relays, never one that knows an address."""
     addresses = {_ROUTES[name]: address for name, address in routes.items()}
     workbench = _ROUTES['workbench']
     if workbench in addresses or (listener is not None and (
@@ -295,20 +344,23 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
 
     def send(number, payload):
         with output:
+            if closed:  # The wait for the next browser ends after the worker.
+                return
             responses.write(number + len(payload).to_bytes(4, 'big') + payload)
             responses.flush()
 
-    def connect(route, number, peer, address):
-        shared = False
+    def connect(route, number, obtain):
+        peer, shared = None, False
         try:
-            if peer is None and address is not None:
-                peer = _connect(address)
+            peer, caller = obtain()
             if peer is None:
                 send(number, b'')
                 return
-            payload = peer.share(pid)
-            if not 0 < len(payload) <= _MAX_SHARE:
+            handle = peer.share(pid)
+            if not 0 < len(handle) <= _MAX_SHARE:
                 raise ConnectionError('invalid supervisor socket')
+            header = json.dumps(caller).encode('ascii')
+            payload = len(header).to_bytes(2, 'big') + header + handle
             with state:
                 if closed:
                     return
@@ -316,7 +368,7 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
                 shared = True
                 peer = None
             send(number, payload)
-        except OSError:
+        except (OSError, RuntimeError):  # Also when no further thread can start. The worker waits for an answer.
             send(number, b'')
         finally:
             if peer is not None:
@@ -324,6 +376,28 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
             if not shared:
                 with state:
                     active.discard(route)
+
+    def dialed(code, address):
+        return relays.open(code, _connect(address)), None
+
+    def accepted(code, accept):
+        peer = accept()
+        if peer is None:
+            return None, None
+        try:
+            caller = peer.getpeername()
+        except OSError:
+            peer.close()
+            raise
+        return relays.open(code, peer), caller[:2]
+
+    def browser():
+        while not closed:
+            try:
+                return listener.accept()[0]
+            except (TimeoutError, ConnectionError):
+                continue
+        return None
 
     def fetch(number, argument):
         try:
@@ -343,7 +417,7 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
         peer = None
         if decoders.acquire(timeout=_DECODE_WAIT):
             try:
-                local, peer = socket.socketpair()
+                local, peer = relays.pair()
             except OSError:
                 decoders.release()
         if peer is None:
@@ -353,7 +427,7 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
             return
         try:
             with local:
-                connect(route, number, peer, None)
+                connect(route, number, lambda: (peer, None))
                 decode(operation, local)
         except (OSError, ValueError):
             pass
@@ -369,14 +443,12 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
         finally:
             phone_commands.release()
 
-    def phone_accept(number):
-        route = _ROUTES['phone']
-        try:
-            peer = phones.accept()
-        except OSError:
-            peer = None
-        connect(route, number, peer, None)
-
+    accepting = {}
+    if listener is not None:
+        listener.settimeout(.5)
+        accepting[workbench] = browser
+    if phones is not None:
+        accepting[_ROUTES['phone']] = phones.accept
     in_flight = set()
     # Daemon dialers cannot keep the process alive if a system DNS call stalls.
     try:
@@ -414,13 +486,14 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
                 else:
                     send(number, b'')
                 continue
-            if code == _ROUTES['phone']:
+            if code in accepting:
                 with state:
-                    allowed = (phones is not None and not argument and code not in active and number not in pending)
+                    allowed = not argument and code not in active and number not in pending
                     if allowed:
                         active.add(code)
                 if allowed:
-                    threading.Thread(target=phone_accept, args=(number,), daemon=True).start()
+                    threading.Thread(target=connect, args=(code, number, partial(accepted, code, accepting[code])),
+                                     daemon=True).start()
                 else:
                     send(number, b'')
                 continue
@@ -442,7 +515,7 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
             limit = {b'I': _MAX_MEDIA, b'M': _MAX_MODEL}.get(code)
             route = (code, number) if limit else code
             with state:
-                allowed = (address is not None or code == workbench) and route not in active and number not in pending
+                allowed = address is not None and route not in active and number not in pending
                 if limit and sum(type(entry) is tuple and entry[0] == code for entry in active) >= limit:
                     allowed = False
                 if allowed:
@@ -450,12 +523,9 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
             if not allowed:
                 send(number, b'')
                 continue
-            peer = None
-            if code == workbench:
-                peer, listener = listener, None
-            threading.Thread(target=connect, args=(route, number, peer, address), daemon=True).start()
+            threading.Thread(target=connect, args=(route, number, partial(dialed, code, address)), daemon=True).start()
     finally:
-        with state:
+        with output, state:
             closed = True
             for _, peer in pending.values():
                 peer.close()

@@ -1,6 +1,7 @@
 """Synthetic native network observations and pairing over a brokered connection."""
 from contextlib import closing, suppress
 from http.client import HTTPConnection
+from ipaddress import IPv4Network
 import json
 import socket
 import sys
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from luo import phones, studio
 from windows import phone, phone_worker
+from test_windows_service import channel
 
 LAN = ('192.168.10.6', 24, 'e' * 32)
 
@@ -45,7 +47,7 @@ class Access(unittest.TestCase):
         except (OSError, TypeError, ValueError):
             raise ConnectionError('the supervisor refused the Wi-Fi request') from None
 
-    def connect(self, _route):
+    def accept(self, _route):
         self.coordinator.accept()
         threading.Event().wait(.01)
         raise ConnectionError('the supervisor refused the route')
@@ -186,11 +188,12 @@ class WindowsPhone(unittest.TestCase):
     def test_shared_pairing_handler_with_a_brokered_tcp_connection(self):
         fixture = ('127.0.0.2', 24, 'e' * 32)
         with (tempfile.TemporaryDirectory() as home, studio.start(home, 0) as server,
-              socket.create_server(('127.0.0.1', 0)) as lan):
+              socket.create_server(('127.0.0.1', 0)) as lan,
+              channel(phones=SimpleNamespace(accept=lambda: lan.accept()[0])) as (client, _)):
             lan.settimeout(.25)
             broker = SimpleNamespace(
                 phone=lambda action, value=None: [list(fixture)] if action == 'look' else True,
-                connect=lambda _route: lan.accept()[0],
+                accept=client.accept,
             )
             manager = phone_worker.WindowsPhones(home, broker)
             manager.app = server.studio
@@ -205,6 +208,15 @@ class WindowsPhone(unittest.TestCase):
                     self.assertEqual(own.getresponse().status, 200)
                 self.assertIs(manager.mac('phone-state', {})['reached'], False)
                 manager.listener.network = fixture
+                verify = Mock(wraps=manager.listener.verify_request)
+                with (patch.multiple(manager.listener, subnet=IPv4Network('192.168.10.0/24'), verify_request=verify),
+                      closing(HTTPConnection(*lan.getsockname(), timeout=3)) as stranger):
+                    stranger.connect()
+                    own = stranger.sock.getsockname()
+                    stranger.request('GET', '/pair', headers={'Host': manager.host})
+                    with self.assertRaises(ConnectionError):
+                        stranger.getresponse()
+                    self.assertEqual(verify.call_args.args[1], own)
                 pairing = manager.mac('phone-pair', {})['pairing']
                 self.assertTrue(pairing['qr'])
                 headers = {'Host': manager.host, 'Origin': 'http://' + manager.host,

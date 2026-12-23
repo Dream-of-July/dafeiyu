@@ -1,10 +1,11 @@
 """Rules of the Windows service that hold without Windows: the broker channel and version choices."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 import ctypes
 import hashlib
-from http.client import IncompleteRead
+from http.client import HTTPConnection, IncompleteRead
+from http.server import BaseHTTPRequestHandler
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import select
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,48 +23,572 @@ import threading
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 import zipfile
 
 from luo import events, liveconfig, preview_image, public_reader, qq_media, studio, tool_runtime
 from platforms import native
-from windows import desktop, lifecycle, media, package, sandbox, socket_broker, supervisor, worker
+from windows import desktop, lifecycle, media, package, relay, sandbox, socket_broker, supervisor, worker
+from windows.browser import BrowserServer
 
 SOURCES = Path(media.__file__).parent
 
 
-class Peer:
-    def share(self, pid):
-        return b'handle'
+class Client(socket_broker.SocketClient):
+    """The worker's side. It closes at the end what a test only asked for."""
 
-    def set_inheritable(self, value):
-        pass
-
-    def close(self):
-        pass
+    def _open(self, *args):
+        opened = super()._open(*args)
+        self.opened.callback(opened[0].close)
+        return opened
 
 
 @contextmanager
 def channel(routes={'qq': ('127.0.0.1', 1)}, **options):
+    """Both sides in one process. Where sockets cannot be shared with a process, their descriptors stand in."""
     read_request, write_request = os.pipe()
     read_response, write_response = os.pipe()
     with (os.fdopen(read_request, 'rb') as requests, os.fdopen(read_response, 'rb') as received,
-          os.fdopen(write_response, 'wb') as responses, ThreadPoolExecutor(8) as threads,
-          patch.object(socket_broker.socket, 'fromshare', lambda data: Peer(), create=True)):
-        with os.fdopen(write_request, 'wb') as sent:
-            broker = threads.submit(socket_broker.serve_sockets, requests, responses, 1, routes, **options)
-            yield socket_broker.SocketClient(sent, received), threads
+          os.fdopen(write_response, 'wb') as responses, ThreadPoolExecutor(8) as threads, ExitStack() as stack):
+        if sys.platform != 'win32':
+            stack.enter_context(patch.object(socket.socket, 'share', lambda peer, _: b'%d' % os.dup(peer.fileno()),
+                                             create=True))
+            stack.enter_context(patch.object(socket, 'fromshare', lambda data: socket.socket(fileno=int(data)),
+                                             create=True))
+        stack.enter_context(patch.object(relay, '_TICK', .05))
+        relays = stack.enter_context(closing(relay.Relays()))
+        with os.fdopen(write_request, 'wb') as sent, ExitStack() as opened:
+            broker = threads.submit(socket_broker.serve_sockets, requests, responses, os.getpid(), routes, relays,
+                                    **options)
+            broker.add_done_callback(lambda _: responses.close())
+            client = Client(sent, received)
+            client.opened = opened
+            yield client, threads
         broker.result(timeout=5)
 
 
+class Listener(socket.socket):
+    def __init__(self):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.bind(('127.0.0.1', 0))
+        self.listen()
+
+    def getsockopt(self, *option):
+        # macOS does not answer this question.
+        return 1 if option == (socket.SOL_SOCKET, socket.SO_ACCEPTCONN) else super().getsockopt(*option)
+
+
+def connected():
+    """Two ends of a real TCP connection."""
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        return socket.create_connection(listener.getsockname(), timeout=5), listener.accept()[0]
+
+
+def read_all(peer):
+    data = bytearray()
+    while block := peer.recv(65536):
+        data += block
+    return bytes(data)
+
+
+class Relaying(unittest.TestCase):
+    """The supervisor's copies between a real TCP connection and the worker's end of a local pair."""
+
+    def setUp(self):
+        self.enterContext(patch.object(relay, '_TICK', .05))
+        self.before = set(threading.enumerate())
+        self.relays = self.enterContext(closing(relay.Relays()))
+        self.threads = self.enterContext(ThreadPoolExecutor(4))
+
+    def open(self, route=b'Q'):
+        """The peer in the network and the socket that the worker gets."""
+        peer, remote = connected()
+        self.addCleanup(peer.close)
+        worker = self.relays.open(route, remote)
+        self.addCleanup(worker.close)
+        worker.settimeout(5)
+        return peer, worker
+
+    def ended(self, others=0):
+        until = time.monotonic() + 5
+        while len(self.relays.live) > others and time.monotonic() < until:
+            time.sleep(.01)
+        return len(self.relays.live) == others
+
+    def nothing_left(self):
+        self.threads.shutdown()
+        self.assertTrue(self.ended())
+        self.assertEqual(set(threading.enumerate()) - self.before, set())
+
+    def test_the_worker_gets_a_socket_without_network_addresses(self):
+        _, worker = self.open()
+        self.assertEqual(worker.family, 1)
+
+    def test_both_directions_carry_much_at_the_same_time(self):
+        peer, worker = self.open()
+        down, up = os.urandom(5_000_000), os.urandom(4_000_000)
+        sending = [self.threads.submit(end.sendall, data) for end, data in ((peer, down), (worker, up))]
+        reading = self.threads.submit(read_all, peer)
+        received = bytearray()
+        while len(received) < len(down) and (block := worker.recv(65536)):
+            received += block
+        self.assertEqual(received, down)
+        for one in sending:
+            one.result(timeout=5)
+        worker.close()
+        self.assertEqual(reading.result(timeout=5), up)
+        self.nothing_left()
+
+    def test_the_worker_can_answer_after_the_peer_finished_sending(self):
+        peer, worker = self.open()
+        peer.sendall(b'question')
+        peer.shutdown(socket.SHUT_WR)
+        self.assertEqual(read_all(worker), b'question')
+        time.sleep(.2)
+        answer = os.urandom(3_000_000)
+        reading = self.threads.submit(read_all, peer)
+        worker.sendall(answer)
+        worker.close()
+        self.assertEqual(reading.result(timeout=5), answer)
+        self.nothing_left()
+
+    def test_what_the_worker_said_arrives_and_then_the_connection_closes(self):
+        peer, worker = self.open()
+        words = os.urandom(3_000_000)
+        saying = self.threads.submit(lambda: (worker.sendall(words), worker.close()))
+        time.sleep(.2)
+        self.assertEqual(read_all(peer), words)
+        saying.result(timeout=5)
+        # The peer keeps its side open. The connection ends all the same.
+        self.nothing_left()
+
+    def test_a_reset_ends_both_ends(self):
+        peer, worker = self.open()
+        peer.sendall(b'half')
+        self.assertEqual(worker.recv(100), b'half')
+        linger = struct.pack('HH' if sys.platform == 'win32' else 'ii', 1, 0)
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        peer.close()
+        with suppress(ConnectionError):
+            self.assertEqual(worker.recv(100), b'')
+        self.assertTrue(self.ended())
+        with self.assertRaises(OSError) as refused:
+            for _ in range(100):
+                worker.sendall(b'x' * 65536)
+        self.assertNotIsInstance(refused.exception, TimeoutError)
+        self.nothing_left()
+
+    def test_a_slow_reader_holds_the_sender_back(self):
+        for turn in (False, True):
+            with self.subTest(worker_reads=turn):
+                peer, worker = self.open()
+                sender, reader = (peer, worker) if turn else (worker, peer)
+                sender.settimeout(.5)
+                sent = 0
+                with self.assertRaises(TimeoutError):
+                    while sent < 256 * 1024 * 1024:
+                        sent += sender.send(b'x' * 65536)
+                self.assertLess(sent, 32 * 1024 * 1024)
+                sender.close()
+                reader.settimeout(5)
+                self.assertEqual(len(read_all(reader)), sent)
+                reader.close()
+        self.nothing_left()
+
+    def test_silence_ends_nothing_but_a_peer_that_takes_nothing_does_not_stay(self):
+        self.enterContext(patch.object(relay, '_STALLED', .2))
+        peer, worker = self.open()
+        time.sleep(.6)
+        for sender, reader in ((peer, worker), (worker, peer)):
+            sender.sendall(b'still here')
+            self.assertEqual(reader.recv(100), b'still here')
+        worker.settimeout(.1)
+        with self.assertRaises(OSError):
+            while True:
+                worker.send(b'x' * 65536)
+        worker.close()
+        self.nothing_left()
+
+    def test_stopping_ends_quiet_busy_and_stuck_connections(self):
+        self.enterContext(patch.object(relay, '_LAST_WORDS', .3))
+        quiet, busy, stuck = (self.open() for _ in range(3))
+
+        def flood(end):
+            end.settimeout(5)
+            with suppress(OSError):
+                while True:
+                    end.sendall(b'x' * 65536)
+
+        flooding = [self.threads.submit(flood, end) for end in (busy[0], stuck[0])]
+        reading = self.threads.submit(lambda: [None for _ in iter(lambda: busy[1].recv(65536), b'')])
+        time.sleep(.2)
+        self.assertFalse(reading.done())
+        started = time.monotonic()
+        self.relays.close()
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(self.relays.live, set())
+        reading.result(timeout=5)
+        for end in flooding:
+            end.result(timeout=10)
+        self.assertEqual(quiet[1].recv(1), b'')
+        peer, remote = connected()
+        with peer, self.assertRaises(OSError):
+            self.relays.open(b'Q', remote)
+        self.assertEqual(remote.fileno(), -1)
+        self.nothing_left()
+
+    def test_the_last_words_of_a_worker_that_ends_are_not_cut_off(self):
+        peer, worker = self.open()
+        words = os.urandom(2_000_000)
+        worker.settimeout(None)
+        self.threads.submit(lambda: (worker.sendall(words), worker.close()))
+        reading = self.threads.submit(read_all, peer)
+        self.relays.close()
+        self.assertEqual(reading.result(timeout=5), words)
+        self.nothing_left()
+
+    def test_the_number_of_connections_stays_bounded(self):
+        self.enterContext(patch.object(relay, '_MAX_LIVE', 1))
+        peer, worker = self.open()
+        second, remote = connected()
+        with second, self.assertRaises(ConnectionError):
+            self.relays.open(b'Q', remote)
+        self.assertEqual(remote.fileno(), -1)
+        self.open(b'M')  # Another route has places of its own.
+        worker.close()
+        self.assertTrue(self.ended(others=1))
+        peer, worker = self.open()
+        peer.sendall(b'again')
+        self.assertEqual(worker.recv(100), b'again')
+
+
+def winsock():
+    """The calls of ws2_32 that Python lacks, on a system whose Python has them."""
+    def call(name):
+        def run(handle, address, _size):
+            with socket.socket(fileno=os.dup(handle)) as peer:
+                try:
+                    if name == 'accept':
+                        return peer.accept()[0].detach()
+                    getattr(peer, name)(address._obj.path)
+                    return 0
+                except OSError as error:
+                    ctypes.set_errno(error.errno)
+                    return ctypes.c_size_t(-1).value if name == 'accept' else -1
+        return run
+    return NS(**{name: call(name) for name in ('bind', 'connect', 'accept')})
+
+
+class LocalPairs(unittest.TestCase):
+    """How Windows makes a pair. The runner uses the real calls, other systems the same steps."""
+
+    def setUp(self):
+        self.enterContext(patch.object(relay, 'sys', NS(platform='win32')))
+        if sys.platform != 'win32':
+            for name, value in (('WinDLL', lambda *_, **__: winsock()), ('get_last_error', ctypes.get_errno),
+                                ('WinError', lambda code: OSError(code, os.strerror(code)))):
+                self.enterContext(patch.object(ctypes, name, value, create=True))
+        place = os.environ['ProgramData'] if sys.platform == 'win32' else '/tmp'  # The usual one can be too long.
+        self.temp, self.shared = (Path(self.enterContext(tempfile.TemporaryDirectory(dir=place))) for _ in range(2))
+        self.enterContext(patch.object(relay.tempfile, 'gettempdir', lambda: str(self.temp)))
+        self.enterContext(patch.dict(os.environ, ProgramData=str(self.shared)))
+
+    def works(self, relays):
+        near, far = relays.pair()
+        with near, far:
+            self.assertEqual((near.family, far.family, far.get_inheritable()), (1, 1, False))
+            for one, other in ((near, far), (far, near)):
+                one.sendall(b'hello')
+                self.assertEqual(other.recv(100), b'hello')
+            near.shutdown(socket.SHUT_WR)
+            self.assertEqual(far.recv(100), b'')
+        self.assertEqual(list(relays.folder.iterdir()), [])
+
+    def test_a_pair_needs_a_folder_only_for_a_moment(self):
+        (self.temp / 'dafeiyu-link-left').mkdir()
+        other = self.temp / 'dafeiyu-link-full'
+        other.mkdir()
+        (other / 'file').touch()
+        with closing(relay.Relays()) as relays:
+            self.assertEqual({path.name for path in self.temp.iterdir()}, {relays.folder.name, other.name})
+            self.works(relays)
+        self.assertEqual(list(self.temp.iterdir()), [other])
+
+    def test_a_chinese_or_long_user_folder_is_no_problem(self):
+        for name in ('小鱼', 'x' * 60):
+            with self.subTest(name=name):
+                folder = self.temp / name
+                folder.mkdir()
+                with patch.object(relay.tempfile, 'gettempdir', lambda: str(folder)), \
+                        closing(relay.Relays()) as relays:
+                    self.assertEqual(relays.folder.parent, self.shared)
+                    self.works(relays)
+        self.assertEqual(list(self.shared.iterdir()), [])
+
+    def test_a_drive_that_cannot_hold_sockets_is_passed_over(self):
+        real = relay._local_pair
+
+        def pair(folder):
+            if folder.parent == self.temp:
+                raise OSError('no socket files here')
+            return real(folder)
+
+        with patch.object(relay, '_local_pair', pair), closing(relay.Relays()) as relays:
+            self.assertEqual(relays.folder.parent, self.shared)
+            self.works(relays)
+        with patch.object(relay, '_local_pair', Mock(side_effect=OSError())), \
+                self.assertRaisesRegex(OSError, '无法建立本地连接'):
+            relay.Relays()
+        self.assertEqual([*self.temp.iterdir(), *self.shared.iterdir()], [])
+
+    def test_only_our_own_two_ends_make_a_pair(self):
+        real = relay._api
+
+        def api(dll, name, *types):
+            call = real(dll, name, *types)
+
+            def connect(handle, address, size):
+                self.assertEqual(call(intruder.fileno(), address, size), 0)
+                intruder.sendall(bytes(32))
+                return call(handle, address, size)
+
+            return connect if name == 'connect' else call
+
+        with closing(relay.Relays()) as relays:
+            with socket.socket(1, socket.SOCK_STREAM) as intruder, patch.object(relay, '_api', api), \
+                    self.assertRaises(ConnectionError):
+                relays.pair()
+            self.works(relays)
+
+    def test_an_end_that_does_not_know_our_token_is_refused(self):
+        real, ours = relay._api, []
+        with closing(relay.Relays()) as relays, ExitStack() as opened:
+            stranger, taken = map(opened.enter_context, relays.pair())
+            stranger.sendall(bytes(32))
+
+            def api(dll, name, *types):
+                call = real(dll, name, *types)
+
+                def accept(*args):
+                    ours.append(opened.enter_context(socket.socket(1, socket.SOCK_STREAM, 0, fileno=call(*args))))
+                    return taken.detach()
+
+                return accept if name == 'accept' else call
+
+            with patch.object(relay, '_api', api), self.assertRaises(ConnectionError):
+                relays.pair()
+            self.assertEqual(len(ours), 1)
+
+    def test_a_failed_step_leaves_nothing_behind(self):
+        real = relay._api
+        with closing(relay.Relays()) as relays:
+            for broken, answer in (('bind', -1), ('connect', -1), ('accept', ctypes.c_size_t(-1).value)):
+                def api(dll, name, *types):
+                    return (lambda *_: answer) if name == broken else real(dll, name, *types)
+
+                with self.subTest(broken=broken), patch.object(relay, '_api', api), self.assertRaises(OSError):
+                    relays.pair()
+                self.assertEqual(list(relays.folder.iterdir()), [])
+            self.works(relays)
+
+
 class Channel(unittest.TestCase):
+    @contextmanager
+    def watching(self, shared):
+        real = socket.socket.share
+        with patch.object(socket.socket, 'share', lambda peer, pid: shared.append(peer.family) or real(peer, pid)):
+            yield
+
+    def peer(self):
+        near, far = connected()
+        self.addCleanup(near.close)
+        self.addCleanup(far.close)
+        return far
+
+    def test_every_socket_for_the_worker_is_a_local_one(self):
+        peers = {}
+
+        def dial(address):
+            near, far = connected()
+            self.addCleanup(near.close)
+            peers[address] = near
+            return far
+
+        def accept():
+            near, far = connected()
+            self.addCleanup(near.close)
+            peers['phone'] = near
+            return far
+
+        def decode(operation, peer):
+            peer.sendall(peer.recv(100).upper())
+
+        shared = []
+        routes = {'qq': ('127.0.0.1', 1), 'model': ('model.test', 443)}
+        with (Listener() as listener, patch.object(socket_broker, '_connect', dial),
+              channel(routes, listener=listener, media=('media.test',), decode=decode,
+                      phones=NS(accept=accept)) as (client, _), self.watching(shared)):
+            for route, host, address in (('qq', '', routes['qq']), ('model', '', routes['model']),
+                                         ('media', 'media.test', ('media.test', 443))):
+                with self.subTest(route=route):
+                    worker = client.connect(route, host)
+                    peers[address].sendall(b'hello')
+                    self.assertEqual(worker.recv(100), b'hello')
+                    worker.sendall(b'answer')
+                    self.assertEqual(peers[address].recv(100), b'answer')
+            worker = client.connect('decode', 'still')
+            worker.sendall(b'picture')
+            self.assertEqual(worker.recv(100), b'PICTURE')
+            with socket.create_connection(listener.getsockname(), timeout=5) as browser:
+                worker, address = client.accept('workbench')
+                self.assertEqual(address, browser.getsockname())
+                browser.sendall(b'GET')
+                self.assertEqual(worker.recv(100), b'GET')
+            worker, address = client.accept('phone')
+            self.assertEqual(address, peers['phone'].getsockname())
+            self.assertEqual(shared, [1] * 6)
+
+    def test_the_worker_can_use_its_socket_like_a_connection(self):
+        with patch.object(socket_broker, '_connect', lambda _: self.peer()), channel() as (client, _):
+            worker = client.connect('qq')
+            worker.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # As http.client does.
+            # Neither call exists for this family on Windows.
+            with patch.object(socket.socket, 'getpeername', Mock(side_effect=OSError('bad family'))):
+                self.assertEqual(worker.getpeername(), '')
+                tls = ssl.create_default_context().wrap_socket(worker, server_hostname='a.test',
+                                                               do_handshake_on_connect=False)
+                self.addCleanup(tls.close)
+                self.assertEqual(tls.getpeername(), '')
+            for seconds in (3, None):
+                tls.settimeout(seconds)
+                self.assertGreaterEqual(tls.gettimeout(), 3)
+            near, far = connected()
+            with near, far, ssl.create_default_context().wrap_socket(
+                    far, server_hostname='a.test', do_handshake_on_connect=False) as usual:
+                self.assertEqual(usual.getpeername(), near.getsockname())
+                usual.settimeout(None)
+                self.assertIsNone(usual.gettimeout())
+
+    def test_a_tls_connection_works_through_the_relay(self):
+        def context(role):
+            # A handshake that needs no certificate. The native tests verify a real host.
+            made = ssl.SSLContext(role)
+            made.check_hostname = False
+            made.verify_mode = ssl.CERT_NONE
+            made.maximum_version = ssl.TLSVersion.TLSv1_2
+            made.set_ciphers('aNULL:@SECLEVEL=0')
+            return made
+
+        near, far = connected()
+        data = os.urandom(2_000_000)
+
+        def serve():
+            with context(ssl.PROTOCOL_TLS_SERVER).wrap_socket(near, server_side=True) as peer:
+                received = bytearray()
+                while len(received) < len(data):
+                    received += peer.recv(65536)
+                peer.sendall(received[::-1])
+                self.assertEqual(peer.recv(1), b'')
+
+        with patch.object(socket_broker, '_connect', lambda _: far), channel() as (client, threads):
+            serving = threads.submit(serve)
+            with context(ssl.PROTOCOL_TLS_CLIENT).wrap_socket(client.connect('qq'), server_hostname='a.test') as peer:
+                peer.settimeout(5)
+                peer.sendall(data)
+                received = bytearray()
+                while len(received) < len(data):
+                    received += peer.recv(65536)
+                self.assertEqual(received, data[::-1])
+            serving.result(timeout=5)
+
+    def test_the_workbench_serves_browsers_that_the_supervisor_accepted(self):
+        callers = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                callers.append(self.client_address)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.path.encode('ascii') * 100_000)
+
+            def log_message(self, *args):
+                pass
+
+        def page(path):
+            with closing(HTTPConnection(*address, timeout=5)) as browser:
+                browser.connect()
+                own = browser.sock.getsockname()
+                browser.request('GET', path)
+                self.assertEqual(browser.getresponse().read(), path.encode('ascii') * 100_000)
+                self.assertEqual(callers.pop(), own)
+
+        with Listener() as listener, channel(listener=listener) as (client, threads):
+            address = listener.getsockname()
+            with BrowserServer(client, address[1], Handler) as server, ExitStack() as end:
+                end.callback(server.stop.set)
+                self.assertEqual(server.server_port, address[1])
+                for _ in range(2):  # Studio serves early, stops, and serves again.
+                    serving = threads.submit(server.serve_forever, .05)
+                    page('/a')
+                    server.shutdown()
+                    serving.result(timeout=5)
+                late = threads.submit(page, '/late')
+                time.sleep(.2)
+                self.assertFalse(late.done())
+                serving = threads.submit(server.serve_forever, .05)
+                late.result(timeout=5)
+                server.shutdown()
+                serving.result(timeout=5)
+                server.shutdown()  # Before it serves, as a stop during the start would.
+                threads.submit(server.serve_forever, .05).result(timeout=5)
+
+    def test_an_answer_arrives_although_the_request_was_not_read(self):
+        with Listener() as listener, channel(listener=listener) as (client, _):
+            for _ in range(20):
+                with socket.create_connection(listener.getsockname(), timeout=5) as browser:
+                    browser.sendall(b'POST and a body')
+                    worker, _ = client.accept('workbench')
+                    self.assertEqual(worker.recv(4), b'POST')
+                    worker.sendall(b'refused')
+                    worker.shutdown(socket.SHUT_WR)  # As the server classes end a request.
+                    worker.close()
+                    self.assertEqual(read_all(browser), b'refused')
+
+    def test_a_crowd_at_the_phone_port_does_not_keep_the_chat_offline(self):
+        self.enterContext(patch.object(relay, '_MAX_LIVE', 2))
+        with patch.object(socket_broker, '_connect', lambda _: self.peer()), \
+                channel(phones=NS(accept=self.peer)) as (client, _):
+            for _ in range(2):
+                client.accept('phone')
+            with self.assertRaises(ConnectionError):
+                client.accept('phone')
+            client.connect('qq')
+
+    def test_the_worker_gets_an_answer_when_no_thread_can_start(self):
+        start = threading.Thread.start
+
+        def refuse(thread):
+            if isinstance(getattr(thread._target, '__self__', None), relay._Link):
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        with patch.object(socket_broker, '_connect', lambda _: self.peer()), channel() as (client, _):
+            with patch.object(threading.Thread, 'start', refuse), client._request(b'Q', timeout=5) as (_, answer):
+                self.assertEqual(answer, b'')
+            client.connect('qq')
+
+    def test_a_worker_of_an_older_release_gets_no_network_socket(self):
+        with Listener() as listener, channel(listener=listener) as (client, _), \
+                client._request(b'W', timeout=5) as (_, answer):  # It took the listener itself.
+            self.assertEqual(answer, b'')
+
     def test_two_downloads_from_one_host_do_not_exclude_each_other(self):
         both = threading.Barrier(2, timeout=5)
 
         def dial(address):
             both.wait()
-            return Peer()
+            return self.peer()
 
         with patch.object(socket_broker, '_connect', dial), channel(media=('media.test',)) as (client, threads):
             loads = [threads.submit(client.connect, 'media', 'media.test') for _ in range(2)]
@@ -75,7 +601,7 @@ class Channel(unittest.TestCase):
 
         def dial(address):
             go.wait(5)
-            return Peer()
+            return self.peer()
 
         with patch.object(socket_broker, '_connect', dial), channel(media=('media.test',)) as (client, threads):
             with ThreadPoolExecutor(socket_broker._MAX_MEDIA) as extra:
@@ -98,7 +624,7 @@ class Channel(unittest.TestCase):
         def dial(address):
             with suppress(threading.BrokenBarrierError):
                 together.wait()
-                return Peer()
+                return self.peer()
             raise ConnectionError()
 
         routes = {'model': ('127.0.0.1', 1)}
@@ -109,7 +635,6 @@ class Channel(unittest.TestCase):
     def decoding(self, decode, **limits):
         for name, value in limits.items():
             self.enterContext(patch.object(socket_broker, name, value))
-        self.enterContext(patch.object(socket_broker.socket, 'socketpair', lambda: (MagicMock(), Peer())))
         return self.enterContext(channel(decode=decode, media=('media.test',)))
 
     def test_pictures_wait_for_the_decoder_one_at_a_time(self):
@@ -825,8 +1350,8 @@ class Installing(unittest.TestCase):
             shutil.copyfile(release / name, manager / name)
         (manager / 'run.py').write_bytes(lifecycle.ENTRY)
         for _ in range(2):
-            done = subprocess.run([sys.executable, '-I', '-S', '-B', str(manager / 'run.py'), '--help'],
-                                  capture_output=True, text=True)
+            done = subprocess.run([sys.executable, '-I', '-S', '-B', '-X', 'utf8', str(manager / 'run.py'), '--help'],
+                                  capture_output=True, encoding='utf-8')
             self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual({file.name for file in (manager / 'windows').glob('*.py')},
                          {file.name for file in (root / 'windows').glob('*.py')})
@@ -938,11 +1463,12 @@ class Choosing(unittest.TestCase):
 
     def test_a_worker_uses_its_own_model_name_with_the_manager_of_another_release(self):
         provider = dict(self.binding['provider'], model='model-of-another-release')
-        payload = json.dumps([self.binding | dict(provider=provider), {}, {}]).encode()
+        payload = json.dumps([self.binding | dict(provider=provider), {}, {}, 8000]).encode()
 
         class Opened(Exception):
             pass
 
+        start = Mock(side_effect=Opened)
         with (tempfile.TemporaryFile() as sent, tempfile.TemporaryFile() as responses, ExitStack() as stack):
             responses.write(len(payload).to_bytes(4, 'big') + payload)
             responses.seek(0)
@@ -951,14 +1477,15 @@ class Choosing(unittest.TestCase):
                 (sys, 'path', list(sys.path)), (sys, 'stdin', NS(buffer=responses)), (sys, 'stdout', NS(buffer=sent)),
                 (native, 'fenced', lambda: True), (native, 'set_sandbox_roots', lambda *_: None),
                 (native, 'set_network_broker', lambda _: None), (native, 'enable_image_tools', lambda _: None),
-                (socket_broker.SocketClient, 'connect', lambda *_: None),
-                (studio, 'start', Mock(side_effect=Opened)),
+                (studio, 'start', start),
             ):
                 stack.enter_context(patch.object(owner, name, value, create=True))
             with self.assertRaises(Opened):
                 worker.main()
         written = json.loads((self.app.root / 'live.json').read_bytes())
         self.assertEqual(written, self.binding)
+        server = start.call_args.kwargs['listener']
+        self.assertEqual((server.func, server.args[1]), (BrowserServer, 8000))
 
 
 class Window(unittest.TestCase):

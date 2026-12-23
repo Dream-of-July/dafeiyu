@@ -79,14 +79,9 @@ class BrokerListener(_Listener):
     def serve_forever(self, _interval):
         while not self.closed.is_set():
             try:
-                peer = self.broker.connect('phone')
+                peer, address = self.broker.accept('phone')
             except OSError:
                 self.closed.wait(.15)
-                continue
-            try:
-                address = peer.getpeername()
-            except OSError:
-                peer.close()
                 continue
             if address[0] != self.network[0]:  # The PC opening its own address does not pass the firewall.
                 self.phones.reached = True

@@ -18,6 +18,7 @@ from platforms import native
 from platforms.base import patiently
 from . import gateway
 from .credentials import reread
+from .relay import Relays
 from .sandbox import AppContainer
 from .socket_broker import fetch_root, keep_roots, open_workbench, serve_sockets
 
@@ -220,6 +221,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
         port = listener.getsockname()[1]
         sid = container.sid_string()
         grant_read(folder, sid)
+        relays = services.enter_context(closing(Relays()))
         phones = None
         if routes:
             from .phone import Coordinator
@@ -248,7 +250,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
             services.enter_context(keep_open(lambda: gateway.serve(
                 node, folder, folder, profile, installation.vault(create=True), log, grant_read=grant_read, key=key),
                 stopping=stop_requested))
-        payload = json.dumps([binding, credentials, routes], ensure_ascii=False).encode('utf-8')
+        payload = json.dumps([binding, credentials, routes, port], ensure_ascii=False).encode('utf-8')
         errors = installation.root / ('probe.log' if probe else 'startup.log')
         if errors.exists():
             previous = errors.with_suffix('.previous.log')
@@ -289,7 +291,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                         try:
                             responses.write(len(payload).to_bytes(4, 'big') + payload)
                             responses.flush()
-                            serve_sockets(requests, responses, pid, routes, listener=listener,
+                            serve_sockets(requests, responses, pid, routes, relays, listener=listener,
                                           stopping=lambda: (stopping.is_set() or process.restarting()
                                                             or stop_requested()),
                                           choose=choose if routes else None,

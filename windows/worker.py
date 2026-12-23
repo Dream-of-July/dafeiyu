@@ -1,4 +1,5 @@
 """Isolated entry point for the installed Windows workbench."""
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -12,6 +13,7 @@ def main():
     sys.path.insert(0, str(root))
     from platforms import native
     from platforms.base import atomic_write
+    from windows.browser import BrowserServer
     from windows.gateway import Link
     from windows.socket_broker import SocketClient, _read
 
@@ -24,7 +26,7 @@ def main():
     size = int.from_bytes(_read(responses, 4), 'big')
     if not 0 < size <= 73728:
         raise ValueError('invalid startup configuration')
-    binding, credentials, routes = json.loads(_read(responses, size))
+    binding, credentials, routes, port = json.loads(_read(responses, size))
     reset_tzpath([str(root / 'runtime' / 'tzdb')])
     from zoneinfo import ZoneInfo
     ZoneInfo('Asia/Shanghai')
@@ -53,7 +55,7 @@ def main():
             return credentials[name]
 
     atomic_write(native, home / 'live.json', json.dumps(binding, ensure_ascii=False).encode('utf-8'))
-    with studio.start(home, 0, listener=client.connect('workbench'), native_runtime=Runtime()) as server:
+    with studio.start(home, 0, listener=partial(BrowserServer, client, port), native_runtime=Runtime()) as server:
         def monitor():
             while True:
                 time.sleep(.2)
