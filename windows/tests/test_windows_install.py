@@ -223,6 +223,7 @@ class NativeInstallation(unittest.TestCase):
         file.write_bytes(b'foreign')
         self.cli('install', self.initial, '--sha256', self.checksum, expected=1)
         self.assertEqual(list(self.root.iterdir()), [file])
+        self.assertEqual(file.read_bytes(), b'foreign')
 
     def test_installed_workbench_replies_and_completes_the_lifecycle(self):
         class ModelEndpoint(BaseHTTPRequestHandler):
@@ -328,4 +329,3 @@ class NativeInstallation(unittest.TestCase):
             finally:
                 model.shutdown()
                 model_thread.result(timeout=5)
-        self.assertEqual(file.read_bytes(), b'foreign')
