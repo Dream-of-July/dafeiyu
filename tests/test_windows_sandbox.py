@@ -1,5 +1,7 @@
 """Windows native smoke tests using only disposable files and processes."""
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
 import os
 import shutil
@@ -7,11 +9,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from windows.sandbox import AppContainer
 from windows.socket_broker import serve_sockets
+from test_local_connection import websocket_read, websocket_send, websocket_upgrade
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +57,7 @@ class NativeIsolation(unittest.TestCase):
         self.assertEqual((self.work / 'result.txt').read_text(encoding='ascii'), 'shared fixture')
         self.assertEqual(private.read_text(encoding='ascii'), 'private fixture')
 
-    def test_supervisor_streams_work_without_loopback_access(self):
+    def _python(self):
         # Copy the interpreter to the granted directory. Leave the runner's
         # Python installation and its ACLs untouched.
         python = self.work / 'runtime'
@@ -63,11 +67,14 @@ class NativeIsolation(unittest.TestCase):
         for path in source.iterdir():
             if path.suffix.lower() == '.dll' or path.name == 'python.exe':
                 shutil.copy2(path, python / path.name)
+        return python / 'python.exe'
+
+    def test_supervisor_streams_work_without_loopback_access(self):
+        executable = self._python()
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()
             port = listener.getsockname()[1]
-            executable = python / 'python.exe'
             probe = (
                 'import socket, sys\n'
                 'try:\n'
@@ -153,3 +160,93 @@ class NativeIsolation(unittest.TestCase):
             broker.result(timeout=5)
             errors.seek(0)
             self.assertEqual(code, 0, errors.read().decode('utf-8', errors='replace'))
+
+    def test_qq_and_model_use_supervisor_sockets(self):
+        class Endpoint(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path != '/v1/chat/completions' or self.headers['Authorization'] != 'Bearer fixture':
+                    self.send_error(400)
+                    return
+                self.rfile.read(int(self.headers['Content-Length']))
+                answer = {'move': 'answer', 'text': 'Windows fixture'}
+                wire = json.dumps({'choices': [{'message': {'content': json.dumps(answer)}}]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(wire)))
+                self.end_headers()
+                self.wfile.write(wire)
+
+            def log_message(self, *args):
+                pass
+
+        executable = self._python()
+        shutil.copytree(ROOT / 'luo', self.work / 'luo', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copy2(ROOT / 'windows' / 'socket_broker.py', self.work)
+        code = (
+            'from queue import Queue\n'
+            'import runpy, sqlite3, sys, threading, time\n'
+            'sys.path.insert(0, ".")\n'
+            'from luo import model, onebot\n'
+            'client = runpy.run_path("socket_broker.py")["SocketClient"](sys.stdout.buffer, sys.stdin.buffer)\n'
+            'env = {"LUO_BASE_URL": sys.argv[1], "LUO_MODEL": "fixture", "LUO_API_KEY": "fixture"}\n'
+            'events, halt = Queue(), threading.Event()\n'
+            'qq = onebot.OneBot(sys.argv[2], "fixture-qq", "900", {"10"}, events.put, halt, lambda _: None, '
+            'connect=client.connector("qq"))\n'
+            'qq._refresh_qq_faces = lambda: None\n'
+            'thread = threading.Thread(target=qq.run, daemon=True)\n'
+            'thread.start()\n'
+            'try:\n'
+            '    event = events.get(timeout=5)\n'
+            '    with sqlite3.connect(":memory:") as db:\n'
+            '        planner = model.Model(db, env=env, connect=client.connector("model"))\n'
+            '        answer = planner.generate("fixture", {"text": event["message"]}, [], int(time.time()))\n'
+            '    assert qq.send(event["group_id"], answer["text"], lambda: True) == ("sent", "56")\n'
+            'finally:\n'
+            '    halt.set()\n'
+            '    thread.join(2)\n'
+        )
+        read_request, write_request = os.pipe()
+        read_response, write_response = os.pipe()
+        with (
+            ThreadingHTTPServer(('127.0.0.1', 0), Endpoint) as endpoint,
+            socket.create_server(('127.0.0.1', 0)) as qq,
+            ThreadPoolExecutor(max_workers=2) as workers,
+            os.fdopen(read_request, 'rb') as requests,
+            os.fdopen(write_request, 'wb') as child_output,
+            os.fdopen(read_response, 'rb') as child_input,
+            os.fdopen(write_response, 'wb') as responses,
+            tempfile.TemporaryFile() as errors,
+        ):
+            endpoint_worker = workers.submit(endpoint.serve_forever)
+            try:
+                base = f'http://127.0.0.1:{endpoint.server_port}/v1'
+                qq.settimeout(8)
+                address = f'ws://127.0.0.1:{qq.getsockname()[1]}/'
+                with self.container.start(
+                    executable, ['-I', '-S', '-B', '-c', code, base, address], directory=self.work,
+                    stdio=(child_input, child_output, errors),
+                ) as (pid, wait):
+                    child_input.close()
+                    child_output.close()
+                    broker = workers.submit(serve_sockets, requests, responses, pid,
+                                            {'model': endpoint.server_address, 'qq': qq.getsockname()})
+                    with qq.accept()[0] as peer, peer.makefile('rb') as stream:
+                        peer.settimeout(8)
+                        self.assertEqual(websocket_upgrade(peer, stream)['authorization'], 'Bearer fixture-qq')
+                        login = websocket_read(stream)
+                        self.assertEqual(login['action'], 'get_login_info')
+                        websocket_send(peer, dict(status='ok', retcode=0, echo=login['echo'], data={'user_id': 900}))
+                        websocket_send(peer, dict(
+                            post_type='message', message_type='group', self_id=900, group_id=10,
+                            user_id=101, message_id=55, time=int(time.time()), message='Windows fixture',
+                        ))
+                        sent = websocket_read(stream)
+                        self.assertEqual(sent['action'], 'send_group_msg')
+                        self.assertEqual(sent['params']['message'], [{'type': 'text', 'data': {'text': 'Windows fixture'}}])
+                        websocket_send(peer, dict(status='ok', retcode=0, echo=sent['echo'], data={'message_id': 56}))
+                    result = wait(8)
+                broker.result(timeout=5)
+                errors.seek(0)
+                self.assertEqual(result, 0, errors.read().decode('utf-8', errors='replace'))
+            finally:
+                endpoint.shutdown()
+                endpoint_worker.result(timeout=5)

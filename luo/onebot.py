@@ -296,7 +296,7 @@ class OneBot:
     send() runs on the separate serial generation worker. Its guard rechecks
     consent, room state and message age just before bytes leave the process.
     """
-    def __init__(self, url, access, bot, rooms, on_message, halt, on_status):
+    def __init__(self, url, access, bot, rooms, on_message, halt, on_status, *, connect=None):
         bridge.validate(url, access, bot, rooms)
         self.port, self.path = bridge.parse_url(url)
         if self.path.rstrip('/').lower().endswith(('/event', '/api')):
@@ -305,6 +305,7 @@ class OneBot:
             raise ValueError('callbacks')
         self.bot, self.rooms = bridge._scope(bot, rooms)
         self._access = access
+        self._connect = connect
         self.halt = halt
         self.on_message = on_message
         self.inbox=self.moderator=self._verified_recall=None
@@ -963,7 +964,8 @@ class OneBot:
             while not self.halt.is_set():
                 started = time.monotonic()
                 try:
-                    with socket.create_connection(('127.0.0.1',self.port),timeout=2) as sock:
+                    connect = self._connect or socket.create_connection
+                    with connect(('127.0.0.1',self.port),timeout=2) as sock:
                         sock.settimeout(.4)
                         wire = _Wire(sock,self.halt)
                         try:

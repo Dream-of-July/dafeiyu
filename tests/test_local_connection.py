@@ -35,6 +35,20 @@ def websocket_send(sock, doc):
     sock.sendall(b'\x81' + prefix + packet)
 
 
+def websocket_upgrade(peer, stream):
+    assert stream.readline() == b'GET / HTTP/1.1\r\n'
+    headers = {}
+    while (line := stream.readline()) != b'\r\n':
+        field, value = line.decode('ascii').split(':', 1)
+        headers[field.lower()] = value.strip()
+    # RFC 6455 handshake with this connection's key.
+    data = (headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()
+    accepted = base64.b64encode(hashlib.sha1(data).digest())
+    peer.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                 b'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accepted + b'\r\n\r\n')
+    return headers
+
+
 class Loopback(unittest.TestCase):
     def test_received_message_round_trip(self):
         requests = Queue()
@@ -80,7 +94,7 @@ class Loopback(unittest.TestCase):
             )
             worker.transport = onebot.OneBot(
                 f'ws://127.0.0.1:{qq.getsockname()[1]}/', 'synthetic-qq',
-                cfg.bot, cfg.rooms, worker.submit, halt, lambda _: None,
+                cfg.bot, cfg.rooms, worker.submit, halt, lambda _: None, connect=socket.create_connection,
             )
             endpoint_worker = threads.submit(endpoint.serve_forever)
             try:
@@ -90,17 +104,8 @@ class Loopback(unittest.TestCase):
                     with qq.accept()[0] as peer:
                         peer.settimeout(8)
                         with peer.makefile('rb') as stream:
-                            headers = {}
-                            self.assertEqual(stream.readline(), b'GET / HTTP/1.1\r\n')
-                            while (line := stream.readline()) != b'\r\n':
-                                field, value = line.decode('ascii').split(':', 1)
-                                headers[field.lower()] = value.strip()
+                            headers = websocket_upgrade(peer, stream)
                             self.assertEqual(headers['authorization'], 'Bearer synthetic-qq')
-                            # RFC 6455 handshake with this connection's key.
-                            data = (headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()
-                            accepted = base64.b64encode(hashlib.sha1(data).digest())
-                            peer.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
-                                         b'Connection: Upgrade\r\nSec-WebSocket-Accept: ' + accepted + b'\r\n\r\n')
                             login = websocket_read(stream)
                             self.assertEqual(login['action'], 'get_login_info')
                             websocket_send(peer, dict(status='ok', retcode=0, echo=login['echo'], data={'user_id': 900}))

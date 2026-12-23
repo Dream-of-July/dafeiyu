@@ -44,6 +44,20 @@ class SocketClient:
                 self.requests.flush()
                 raise
 
+    def connector(self, route):
+        """Adapt one fixed route for http.client or the OneBot client."""
+        def dial(_address, timeout=None, source_address=None):
+            if source_address is not None:
+                raise ValueError('the supervisor owns the socket source address')
+            connection = self.connect(route)
+            try:
+                connection.settimeout(timeout)
+                return connection
+            except OSError:
+                connection.close()
+                raise
+        return dial
+
 
 def serve_sockets(requests, responses, pid, routes):
     """The route table and target PID are fixed by the host, never sent by the child."""
