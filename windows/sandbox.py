@@ -122,11 +122,19 @@ class AppContainer:
         directory = Path(directory)
         if not executable.is_absolute() or not directory.is_absolute() or not 0 < timeout <= 120:
             raise ValueError('absolute paths and a bounded timeout are required')
-        # Do not inherit the caller's secrets, handles, console, or search path.
+        # Windows uses the account profile paths to initialize an AppContainer.
+        # Pass only these OS paths and an explicit system search path.
         root = os.environ['SystemRoot']
-        environment = C.create_unicode_buffer(
-            f'SystemRoot={root}\0TEMP={directory}\0TMP={directory}\0'
-        )
+        paths = {
+            name: os.environ[name]
+            for name in ('APPDATA', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA',
+                         'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'SystemDrive',
+                         'SystemRoot', 'USERPROFILE', 'WINDIR')
+            if name in os.environ
+        }
+        paths.update(PATH=str(Path(root) / 'System32'), TEMP=str(directory), TMP=str(directory))
+        entries = (f'{name}={paths[name]}\0' for name in sorted(paths, key=str.casefold))
+        environment = C.create_unicode_buffer(''.join(entries))
         command = C.create_unicode_buffer(subprocess.list2cmdline([str(executable), *args]))
         proc = ProcessInfo()
         create_process = _api(
