@@ -3,7 +3,7 @@ import socket
 import threading
 
 
-_ROUTES = {'qq': b'Q', 'model': b'M'}
+_ROUTES = {'qq': b'Q', 'model': b'M', 'workbench': b'W'}
 _MAX_SHARE = 4096
 
 
@@ -59,18 +59,26 @@ class SocketClient:
         return dial
 
 
-def serve_sockets(requests, responses, pid, routes):
+def serve_sockets(requests, responses, pid, routes, *, listener=None):
     """The route table and target PID are fixed by the host, never sent by the child."""
     addresses = {_ROUTES[name]: address for name, address in routes.items()}
+    workbench = _ROUTES['workbench']
+    if workbench in addresses or (listener is not None and (
+        listener.family != socket.AF_INET or listener.getsockname()[0] != '127.0.0.1'
+        or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+    )):
+        raise ValueError('the workbench requires a prebound IPv4 loopback listener')
     while (route := requests.read(1)):
         address = addresses.get(route)
-        if address is None:
-            responses.write(b'\0\0')
-            responses.flush()
-            continue
-        try:
-            connection = socket.create_connection(address, timeout=5)
-        except OSError:
+        connection = None
+        if route == workbench:
+            connection, listener = listener, None
+        elif address is not None:
+            try:
+                connection = socket.create_connection(address, timeout=5)
+            except OSError:
+                pass
+        if connection is None:
             responses.write(b'\0\0')
             responses.flush()
             continue

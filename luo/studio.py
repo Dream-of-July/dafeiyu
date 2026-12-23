@@ -1599,8 +1599,11 @@ class Handler(BaseHTTPRequestHandler):
         self.serve(True)
 
 
-def start(home,port):
-    srv=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+def start(home,port,*,listener=None):
+    srv = (ThreadingHTTPServer(('127.0.0.1',port),Handler) if listener is None
+           else ThreadingHTTPServer.from_listener(listener, Handler))
+    if listener is not None:
+        port = srv.server_port
     srv.studio=None
     # Answer /health while Studio is being built, so a slow start is not
     # mistaken for a dead release by the supervisor's health probe.
