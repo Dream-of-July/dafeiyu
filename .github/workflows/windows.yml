@@ -68,3 +68,10 @@ jobs:
             node $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Assemble the Windows workbench installer
+        run: python -B -m windows.distribution "1.0.$env:GITHUB_RUN_NUMBER" "$env:RUNNER_TEMP/Dafeiyu-Windows"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Dafeiyu-Windows-workbench
+          path: ${{ runner.temp }}/Dafeiyu-Windows
+          if-no-files-found: error

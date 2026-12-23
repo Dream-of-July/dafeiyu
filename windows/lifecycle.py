@@ -158,7 +158,7 @@ class Installation:
         for name, action in COMMANDS.items():
             script = (
                 '@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
-                f'"{executable}" -E -s -B "%~dp0bootstrap/run.py" --root "%~dp0." {action} %*\r\n'
+                f'"{executable}" -E -s -B "%~dp0bootstrap/run.py" --root "%~dp0." {action} %* & exit /b\r\n'
             )
             # cmd.exe uses the system code page for a batch file.
             atomic_write(self.root / name, script.encode('mbcs'))
@@ -167,14 +167,21 @@ class Installation:
         with locked(self.operation), locked(self.runtime):
             state = self._state()
             old = state['active']
-            if upgrade != (old is not None):
-                raise ValueError('Use upgrade for an installed copy, or install for a new copy')
+            if upgrade and old is None:
+                raise ValueError('Install a release before upgrading')
             self.releases.mkdir(exist_ok=True)
             plain(self.releases, directory=True)
             with tempfile.TemporaryDirectory(prefix='.stage-', dir=self.releases) as temporary:
                 stage = Path(temporary) / 'release'
                 stage.mkdir()
                 reference = package.extract(archive, checksum, stage)
+                if old is not None and not upgrade:
+                    if old != reference:
+                        raise ValueError('Use upgrade to install a different release')
+                    with workbench(self._release(old)):
+                        pass
+                    self._bootstrap()
+                    return old['version']
                 if old is not None and package.version_parts(reference['version']) <= package.version_parts(old['version']):
                     raise ValueError('Upgrade requires a newer version; use rollback for an earlier version')
                 destination = self.releases / reference['version']

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import zipfile
 
-from windows import lifecycle, package
+from windows import distribution, lifecycle, package
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -79,8 +79,10 @@ class NativeInstallation(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         root = Path(folder.name)
-        cls.initial = root / 'initial.zip'
-        cls.checksum = package.build(ROOT, '1.0.0', cls.initial)
+        cls.bundle = root / 'installer files'
+        distribution.build(ROOT, '1.0.0', cls.bundle)
+        cls.initial = cls.bundle / 'release.zip'
+        cls.checksum = package.digest_file(cls.initial)
         cls.bad = root / 'bad.zip'
         cls.bad_digest = fixture_package(cls.initial, cls.bad, '1.0.1', broken_entry=True)
         cls.next = root / 'next.zip'
@@ -101,7 +103,7 @@ class NativeInstallation(unittest.TestCase):
 
     def batch(self, file, *args):
         # cmd.exe needs the initial pair of quotes around the whole command.
-        command = f'""{self.root / file}" {" ".join(args)}"'
+        command = f'""{self.root / file}" {subprocess.list2cmdline(args)}"'
         result = subprocess.run(
             f'cmd.exe /d /s /c {command}', executable=str(Path(os.environ['SystemRoot']) / 'System32/cmd.exe'),
             cwd=ROOT, capture_output=True, encoding='utf-8', errors='replace', timeout=35,
@@ -113,7 +115,8 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(json.loads(self.cli('status').stdout), {'active': active, 'previous': previous})
 
     def test_user_install_upgrade_rollback_and_default_uninstall(self):
-        self.cli('install', self.initial, '--sha256', self.checksum)
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
         self.assertEqual(json.loads(self.batch('Manage-Dafeiyu.cmd', 'status'))['active'], '1.0.0')
         self.assertIn('http://127.0.0.1:', self.batch('Manage-Dafeiyu.cmd', 'smoke'))
         token = 'synthetic-qq-access-token'

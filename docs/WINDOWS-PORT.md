@@ -10,6 +10,8 @@ GitHub 托管环境为 Windows Server。接入 Windows 10 22H2 x64 自托管 run
 
 ## 安装和维护工作台
 
+Windows CI 通过后会生成 `Dafeiyu-Windows-workbench` 安装包。下载并解压后，安装了 Python 3.11 或更新版本的 Windows 可以双击 `Install-Dafeiyu.cmd` 安装。以后换新版包时运行新版的 `Upgrade-Dafeiyu.cmd`。两种安装入口都不需要 Git。
+
 在 Windows PowerShell 中进入仓库，用 Python 3.11 或更新版本构建并安装工作台包。构建会输出 SHA-256。
 
 ```powershell
