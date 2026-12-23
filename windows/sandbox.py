@@ -54,9 +54,10 @@ class AppContainer:
         if sys.platform != 'win32':
             raise OSError('AppContainer requires Windows')
         userenv = C.WinDLL('userenv', use_last_error=True)
+        advapi = C.WinDLL('advapi32', use_last_error=True)
         self.kernel = C.WinDLL('kernel32', use_last_error=True)
         self.close = _api(self.kernel, 'CloseHandle', W.BOOL, W.HANDLE)
-        self.free_sid = _api(self.kernel, 'FreeSid', C.c_void_p, C.c_void_p)
+        self.free_sid = _api(advapi, 'FreeSid', C.c_void_p, C.c_void_p)
         self.delete_profile = _api(userenv, 'DeleteAppContainerProfile', C.c_long, W.LPCWSTR)
         create = _api(
             userenv, 'CreateAppContainerProfile', C.c_long,

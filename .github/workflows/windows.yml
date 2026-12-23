@@ -42,11 +42,15 @@ jobs:
         run: python -m pip install tzdata
       - name: Preview, text worker and offline conversation
         run: |
-          python -B -m unittest -v test_windows_sandbox test_ui_preview test_tool_runtime test_sdk_file test_commands test_chat_style test_conversation_flow 2>&1 | Tee-Object -Variable output
+          python -B -m unittest test_windows_sandbox test_ui_preview test_tool_runtime test_sdk_file test_commands test_chat_style test_conversation_flow 2>&1 | Tee-Object -Variable output
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            $message = ($output -join "`n").Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
-            Write-Output "::error::$message"
+            $message = $output -join "`n"
+            for ($i = 0; $i -lt $message.Length; $i += 3000) {
+              $chunk = $message.Substring($i, [Math]::Min(3000, $message.Length - $i))
+              $escaped = $chunk.Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
+              Write-Output "::error::$escaped"
+            }
             exit $code
           }
       - name: Workbench unit tests
