@@ -1,11 +1,13 @@
 """One-time, create-only local preparation of the approved room reply counts."""
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import json,os,secrets,stat,sys,tempfile
+import json,os,secrets,stat,sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from luo import room_context as rc, group_memory, liveconfig
 from luo.autowire import _unique
+from platforms import native
+from prepare_group_memory import on_disk, publish_file
 
 HOME=Path.home()/'Library/Application Support/ALuo/data-live'
 
@@ -24,8 +26,8 @@ def compile_shapes(directory,bot,rooms):
         path=directory/(room+'.json')
         s=path.lstat()
         require(stat.S_ISREG(s.st_mode) and s.st_nlink==1 and 0<s.st_size<=1024*1024
-                and s.st_blocks and not getattr(s,'st_flags',0)&0x40000000)
-        with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+                and on_disk(s))
+        with os.fdopen(native.open_file(path), 'rb') as stream:
             doc=json.loads(stream.read(1024*1024+1),object_pairs_hook=_unique)
         shapes=doc['reply_shapes']
         counts=shapes['counts']
@@ -38,12 +40,7 @@ def compile_shapes(directory,bot,rooms):
 
 
 def publish(home,data):
-    with tempfile.NamedTemporaryFile(dir=home,prefix='.room-context-') as out:
-        os.fchmod(out.fileno(),0o600)
-        out.write(json.dumps(data,separators=(',',':')).encode())
-        out.flush()
-        os.fsync(out.fileno())
-        os.link(out.name,home/rc.NAME)
+    publish_file(home / rc.NAME, json.dumps(data, separators=(',',':')).encode())
 
 
 def main():

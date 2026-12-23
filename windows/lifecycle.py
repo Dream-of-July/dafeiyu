@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from getpass import getpass
 from pathlib import Path
 import argparse
+import base64
 import json
 import os
 import shutil
@@ -135,7 +136,7 @@ class Installation:
             'if errorlevel 1 exit /b %errorlevel%\r\n'
             'rd /s /q "%~dp0bootstrap"\r\n'
             'if exist "%~dp0bootstrap" exit /b 1\r\n'
-            'del /q "%~f0" & exit /b 0\r\n'
+            'exit /b 0\r\n'
         )
         atomic_write(self.root / MANAGER, script.encode('ascii'))
         self._shortcuts()
@@ -162,15 +163,23 @@ class Installation:
     def _shortcuts(self):
         system = Path(os.environ['SystemRoot']) / 'System32'
         powershell = system / 'WindowsPowerShell/v1.0/powershell.exe'
+        cleanup = (
+            f'& ./{MANAGER} uninstall; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; '
+            f"Remove-Item -LiteralPath './{MANAGER}' -Force -ErrorAction Stop; exit 0"
+        )
+        encoded = base64.b64encode(cleanup.encode('utf-16-le')).decode('ascii')
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "$shell = New-Object -ComObject WScript.Shell; "
             "foreach ($name in @('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')) { "
-            "$action = if ($name -eq 'Dafeiyu.lnk') { 'start' } else { 'uninstall' }; "
             "$link = $shell.CreateShortcut((Join-Path $env:DAFEIYU_LINK_ROOT $name)); "
-            "$link.TargetPath = $env:DAFEIYU_LINK_CMD; "
-            "$quote = [string][char]34; "
-            "$link.Arguments = '/d /s /c ' + $quote + $quote + $env:DAFEIYU_LINK_MANAGER + $quote + ' ' + $action + $quote; "
+            "if ($name -eq 'Dafeiyu.lnk') { "
+            "  $link.TargetPath = $env:DAFEIYU_LINK_CMD; $quote = [string][char]34; "
+            "  $link.Arguments = '/d /s /c ' + $quote + $quote + $env:DAFEIYU_LINK_MANAGER + $quote + ' start' + $quote; "
+            "} else { "
+            "  $link.TargetPath = $env:DAFEIYU_LINK_POWERSHELL; "
+            "  $link.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + $env:DAFEIYU_LINK_CLEANUP; "
+            "} "
             "$link.WorkingDirectory = $env:DAFEIYU_LINK_ROOT; $link.Save() }"
         )
         for name in SHORTCUTS:
@@ -181,7 +190,8 @@ class Installation:
         result = subprocess.run(
             [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
             env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root), 'DAFEIYU_LINK_CMD': str(system / 'cmd.exe'),
-                 'DAFEIYU_LINK_MANAGER': str(self.root / MANAGER)},
+                 'DAFEIYU_LINK_MANAGER': str(self.root / MANAGER),
+                 'DAFEIYU_LINK_POWERSHELL': str(powershell), 'DAFEIYU_LINK_CLEANUP': encoded},
             capture_output=True, timeout=15,
         )
         if result.returncode:

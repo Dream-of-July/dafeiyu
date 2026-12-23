@@ -3,11 +3,14 @@ import argparse
 from collections import OrderedDict
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from platforms import native
+from platforms.base import atomic_write
 
 _SKIP = re.compile(
     r'[@＠\[\]【】]|://|www\.|[a-z0-9-]+\.[a-z]{2,}(?![a-z])|CQ:|'
@@ -75,15 +78,8 @@ def build(snapshot, output, days=30):
         raise ValueError()
     with closing(sqlite3.connect(snapshot.resolve().as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
         items = extract(db, days)
-    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
-        try:
-            os.fchmod(tmp.fileno(), 0o600)
-            tmp.write(json.dumps(dict(v=1,items=items), ensure_ascii=False, separators=(',',':')).encode())
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name, output)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    atomic_write(native, output, json.dumps(dict(v=1,items=items), ensure_ascii=False,
+                                           separators=(',',':')).encode())
     return len(items)
 
 

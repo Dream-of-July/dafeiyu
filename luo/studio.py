@@ -1544,7 +1544,7 @@ class Handler(BaseHTTPRequestHandler):
             with os.fdopen(fd,'rb') as source:
                 check(stat.S_ISREG(os.fstat(fd).st_mode),'找不到此页面',404)
                 body=source.read()
-        except OSError:raise Problem('找不到此页面',404) from None
+        except (OSError, ValueError):raise Problem('找不到此页面',404) from None
         return self.send(body,kind)
 
     def handle_route(self,post):

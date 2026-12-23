@@ -84,6 +84,7 @@ class DevBonus(unittest.TestCase):
         self.clock.now += DAY
         self.assertEqual((ledger.usage()['bonus'], ledger.remaining()), (0, 1000))
 
+    @unittest.skipIf(sys.platform == 'win32', 'Starts the POSIX tool workshop')
     def test_bonus_wakes_jobs_parked_for_the_budget(self):
         ledger = DevLedger(self.dir / 'ledger.json', daily_tokens=10, clock=self.clock)
         ledger.charge(10)

@@ -99,7 +99,7 @@ def write_patch(home, patch_id, files, reason='try', job='j1'):
         if path and not path.startswith('/') and '..' not in path.split('/'):
             try:
                 (folder / 'files' / path).parent.mkdir(parents=True, exist_ok=True)
-                (folder / 'files' / path).write_text(text)
+                (folder / 'files' / path).write_text(text, newline='\n')
             except OSError:
                 pass
     (folder / 'meta.json').write_text(json.dumps(dict(
@@ -519,6 +519,7 @@ class Child:
         return self.code
 
 
+@unittest.skipIf(sys.platform == 'win32', 'Uses the macOS manager probation loop')
 class Watch(unittest.TestCase):
     """The probation rules with a fake clock, child and health probe."""
 

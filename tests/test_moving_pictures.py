@@ -141,6 +141,7 @@ class Moving(unittest.TestCase):
         self.assertEqual(preview_image.moments(some),2)
         self.assertEqual(cells(some,3,1)[:2],['red','green'])
 
+    @unittest.skipIf(sys.platform == 'win32', 'Requires a successful macOS animation grid to cache')
     def test_one_picture_is_laid_out_once(self):
         picture=uri(gif([RED,BLUE]))
         with patch.object(preview_image,'grid',wraps=preview_image.grid) as made:

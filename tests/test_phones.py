@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -136,6 +137,7 @@ class Code(unittest.TestCase):
         with patch.object(subprocess, 'run', side_effect=AssertionError):
             self.assertEqual([len(phones.qr('x'*n)) for n in (0, 14, 15, 26, 42, 62, 84, 106, 107)], [21, 21, 25, 25, 29, 33, 37, 41, 0])
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Decodes the pairing code with the macOS image tool')
     def test_macos_reads_every_size(self):
         for n in (14, 26, 42, 62, 84, 106):
             with self.subTest(length=n):
@@ -171,6 +173,7 @@ def service(port, ip, mask='255.255.255.0', router='192.168.1.1', mac='0:2:f:A:4
             f'  SubnetMasks : <array> {{\n    0 : {mask}\n  }}\n}}\n')
 
 
+@unittest.skipIf(sys.platform == 'win32', 'Tests the macOS scutil network identity')
 class Network(unittest.TestCase):
     def observe(self, *services, primary='utun2', **more):
         index = (f'<dictionary> {{\n  PrimaryInterface : {primary}\n  PrimaryService : S0\n}}\n' +
@@ -267,6 +270,7 @@ def eventually(predicate):
         time.sleep(.005)
 
 
+@unittest.skipIf(sys.platform == 'win32', 'The Windows workbench does not enable phone pairing or LAN access')
 class Workbench(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))

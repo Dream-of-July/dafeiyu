@@ -2,7 +2,9 @@
 from functools import lru_cache
 import random
 import re
+import sys
 
+from platforms import native
 from . import emoji_library
 
 
@@ -33,6 +35,11 @@ def select(home, room, now, incoming):
     path = home/'exemplars.json'
     try:
         # Recheck privacy on permission, link or directory changes, too.
+        if sys.platform == 'win32':
+            with native.directory(home) as pinned:
+                if not native.private_directory(home, handle=pinned):
+                    return []
+                native.private_stat(pinned, path.name)
         s = path.lstat()
         parent = home.lstat()
         entries = _index(path, (s.st_mtime_ns, s.st_ctime_ns, s.st_ino, parent.st_mode, parent.st_uid))

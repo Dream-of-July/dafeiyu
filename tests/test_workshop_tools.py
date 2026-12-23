@@ -4,6 +4,7 @@ Synthetic records only. No QQ endpoint, no model. Her code runs in the real sand
 where /usr/bin/sandbox-exec exists; everything else uses fakes.
 """
 import json
+from contextlib import ExitStack
 import os
 import tempfile
 import textwrap
@@ -480,13 +481,13 @@ class NoticeQueue(unittest.TestCase):
     def test_live_queue_keeps_the_notice_mark_and_the_longer_lifetime(self):
         import sqlite3
         from luo import live
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
             path = Path(tmp) / 'live.sqlite'
             sqlite3.connect(path).close()
             app = NS(home=Path(tmp), live_allowed=lambda room: True, settings={})
             wire = NS(connected=True, generation=1)
             queue = live.Live(app, '900', ['10'], path, wire)
-            self.addCleanup(queue.stop)
+            resources.callback(queue.stop)
             queue._running = True
             now = int(time.time())
             event = dict(post_type='message', message_type='group', self_id='900', group_id='10', user_id='101',

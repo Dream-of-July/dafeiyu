@@ -5,7 +5,7 @@ Default is preview. No writes to SQLite, no service connections, no model.
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import argparse
 import json
 import os
@@ -58,6 +58,13 @@ def require(ok):
         raise ValueError('安全检查未通过')
 
 
+def on_disk(info):
+    if sys.platform == 'win32':
+        return not info.st_file_attributes & (stat.FILE_ATTRIBUTE_OFFLINE
+            | stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_SPARSE_FILE)
+    return info.st_blocks and not getattr(info, 'st_flags', 0) & 0x40000000
+
+
 def read_cards(data, rooms):
     groups = json.loads((data/'runtime_features.json').read_bytes(), object_pairs_hook=_unique)['group_card']['groups']
     result = {}
@@ -66,18 +73,20 @@ def read_cards(data, rooms):
         if not approved or approved.get('enabled') is not True or not approved.get('approved_at'):
             continue
         try:
-            relative = Path(approved['path']).relative_to('/MaiMBot/data/group_cards')
+            relative = PurePosixPath(approved['path']).relative_to('/MaiMBot/data/group_cards')
             if len(relative.parts)!=2 or relative.parts[0]!=room or relative.suffix!='.json':
                 continue
-            path = data/'group_cards'/relative
+            if sys.platform == 'win32' and any(mark in relative.name for mark in ('\\', ':')):
+                continue
+            path = (data/'group_cards').joinpath(*relative.parts)
             if path.parent.is_symlink() or (data/'group_cards').is_symlink():
                 continue
             meta = path.lstat()
             if not (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and 0<meta.st_size<=128*1024):
                 continue
-            if not meta.st_blocks or getattr(meta,'st_flags',0)&0x40000000:
+            if not on_disk(meta):
                 continue
-            with os.fdopen(os.open(path,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),'rb') as stream:
+            with os.fdopen(native.open_file(path), 'rb') as stream:
                 doc = json.loads(stream.read(128*1024+1), object_pairs_hook=_unique)
             if (doc.get('group_id') != room or doc.get('status')!='approved'
                     or doc.get('approved_at')!=approved['approved_at']):
@@ -143,7 +152,11 @@ def compile_records(db, bot, rooms, cards, now):
 def publish(home, bundle):
     blob=json.dumps(bundle,separators=(',',':'),allow_nan=False).encode()
     require(0 < len(blob) <= gm.MAX_BYTES)
-    temporary = home / ('.group-memory-' + secrets.token_hex(16))
+    publish_file(home / gm.NAME, blob)
+
+
+def publish_file(destination, blob):
+    temporary = destination.with_name('.pending-' + secrets.token_hex(16))
     fd = native.open_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     try:
         with os.fdopen(fd, 'wb') as out:
@@ -152,7 +165,7 @@ def publish(home, bundle):
             out.flush()
             os.fsync(out.fileno())
         # Atomic, create-only. Never replace an existing archive.
-        os.link(temporary, home/gm.NAME)
+        os.link(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 

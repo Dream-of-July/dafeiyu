@@ -181,6 +181,7 @@ class NativeInstallation(unittest.TestCase):
         self.assertFalse((self.root / 'releases').exists())
         self.assertFalse((self.root / 'Dafeiyu.lnk').exists())
         self.assertFalse((self.root / 'Uninstall-Dafeiyu.lnk').exists())
+        self.assertFalse((self.root / lifecycle.MANAGER).exists())
         self.assertEqual((self.root / 'data' / 'kept.txt').read_bytes(), b'keep me')
         self.assertEqual(installation.vault().get('qq'), token)
         self.cli('install', self.initial, '--sha256', self.checksum)
