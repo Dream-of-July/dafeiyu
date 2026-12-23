@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import threading
 import time
@@ -44,7 +45,7 @@ class CardWorkerTest(unittest.TestCase):
 
     def develop(self, system, messages, **options):
         self.calls.append(messages[0]["content"])
-        with sqlite3.connect(self.path, timeout=0.2) as other:
+        with closing(sqlite3.connect(self.path, timeout=0.2)) as other, other:
             other.execute("INSERT INTO lines(room,mid,speaker,body,ts,side,kind) "
                           "VALUES('r-z',?,'self','合成',1,'self','history')", (f"z{len(self.calls)}",))
         if isinstance(self.reply, Exception):

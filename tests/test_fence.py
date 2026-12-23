@@ -701,8 +701,10 @@ class EndToEnd(TempRoot):
             'import unittest\nclass Smoke(unittest.TestCase):\n    def test_import(self): import luo.studio\n')
         (tree / 'tests/test_smoke.mjs').write_text('process.exit(0)')
         studio = tree / 'luo/studio.py'
-        studio.write_text(studio.read_text().replace('        studio=Studio(home)\n',
-                                                     '        studio=Studio(home)\n' + DRIVER, 1))
+        source = studio.read_text()
+        constructor = next(line for line in source.splitlines(keepends=True)
+                           if line.startswith('        studio=Studio(home'))
+        studio.write_text(source.replace(constructor, constructor + DRIVER, 1))
         # Advance only the fixture supervisor's monotonic probation clock.
         manager = tree / 'mac/manager.py'
         manager.write_text(manager.read_text().replace(

@@ -8,6 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from test_owner_name import use_legacy_owner as setUpModule
+from private_permissions import assert_private_file
 from luo import private_inbox as mod, rhythm
 
 BOT, A, B, OWNER = '10001','10201','10202','10003'
@@ -166,7 +167,7 @@ class TestInbox(unittest.TestCase):
         self.assertEqual(len(self.view(A)['items']),4)
         self.assertEqual(self.view(A)['contact']['sent'],2)
         self.assertEqual(len(list(self.studio.home.glob('*.sqlite'))),1)
-        self.assertEqual(next(self.studio.home.glob('*.sqlite')).stat().st_mode&0o777,0o600)
+        assert_private_file(self, next(self.studio.home.glob('*.sqlite')))
 
     def test_legacy_prompt_and_mood_read_live_closeness(self):
         self.assertEqual(self.inbox._mood(A), '初次接触')

@@ -6,6 +6,7 @@ import time
 from unittest.mock import patch
 
 from catalog_mode import requires_sdk
+from private_permissions import assert_private_file, set_shared_read
 from luo import emoji_library, onebot, private_inbox
 from test_chats import BOT, EXTRA, OLD, OWNER, PEER, Home, save
 
@@ -41,7 +42,7 @@ class Friends(Home):
         self.app.updates.restart.assert_not_called()
         self.assertFalse(self.app.private_allowed(PEER))
         self.assertEqual(self.app.inbox.summary()['choices'], dict(others=True, off=1))
-        self.assertEqual(self.choices.stat().st_mode & 0o777, 0o600)
+        assert_private_file(self, self.choices)
         self.assertEqual(json.loads(self.choices.read_text()), dict(version=1, bot=BOT, others=True, people={PEER:False}))
         self.close()
         self.open()
@@ -180,7 +181,7 @@ class Friends(Home):
             self.assertEqual(json.loads(self.choices.read_text()), doc)
         save(self.choices, default)
         self.assertTrue(self.app.private_allowed(PEER))
-        self.choices.chmod(0o644)
+        set_shared_read(self.choices, True)
         self.assertFalse(self.app.private_allowed(PEER))
         self.error(409, 'chat-friend', dict(others=True))
         self.choices.unlink()

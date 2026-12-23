@@ -3,6 +3,7 @@ from pathlib import Path
 import base64,hashlib,os,sqlite3,struct,sys,tempfile,unittest,zlib
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from private_permissions import assert_private_file
 from luo import emoji_library as lib,qq
 from import_emoji import components,intent_for,disposition
 
@@ -108,7 +109,7 @@ class Checks(unittest.TestCase):
         key,=self.observe(reviewer=good)
         h=self.gallery._keys[key]
         p=self.gallery.root/self.gallery.doc['entries'][h]['file']
-        self.assertEqual(p.stat().st_mode&0o777,0o600)
+        assert_private_file(self, p)
         p.write_bytes(png(1))
         self.assertFalse(self.gallery.resolve(key,'10'))
         self.assertFalse(self.gallery.offer(self.db,'10','无语',200))

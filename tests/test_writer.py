@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from private_permissions import assert_private_file, set_shared_read
 from luo import agent_loop, controls, engine, model, rhythm, studio, tone, turns, voice
 
 NOW = 1780290000
@@ -274,7 +275,7 @@ class Writer(unittest.TestCase):
             os.utime(path,(NOW,NOW))
             self.assertEqual(read(),['不许加糖'])
             self.assertEqual(load.call_count,2)
-            path.chmod(0o644)
+            set_shared_read(path, True)
             self.assertEqual(read(),[])
             path.chmod(0o600)
             path.rename(self.home/'other')
@@ -434,7 +435,7 @@ class Builder(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout),{'items':3})
         self.assertEqual(run.stderr,'')
         self.assertEqual(self.snapshot.read_bytes(),before)
-        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode),0o600)
+        assert_private_file(self, self.output)
         data = json.loads(self.output.read_text())
         self.assertEqual(data['v'],1)
         self.assertCountEqual(data['items'],[dict(q='早先的问题',a='回答第一句'),dict(q='刚才的问题',a='回答第二句'),

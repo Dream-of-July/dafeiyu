@@ -14,12 +14,12 @@ import secrets
 import sqlite3
 import stat
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from luo import group_memory as gm, liveconfig
 from luo.autowire import _unique
+from platforms import native
 
 ROOT = Path.home()/'Library/Application Support/ALuo'
 HOME = ROOT/'data-live'
@@ -143,13 +143,18 @@ def compile_records(db, bot, rooms, cards, now):
 def publish(home, bundle):
     blob=json.dumps(bundle,separators=(',',':'),allow_nan=False).encode()
     require(0 < len(blob) <= gm.MAX_BYTES)
-    with tempfile.NamedTemporaryFile(dir=home, prefix='.group-memory-', delete=True) as out:
-        os.fchmod(out.fileno(),0o600)
-        out.write(blob)
-        out.flush()
-        os.fsync(out.fileno())
+    temporary = home / ('.group-memory-' + secrets.token_hex(16))
+    fd = native.open_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            native.enforce_private(out.fileno())
+            out.write(blob)
+            out.flush()
+            os.fsync(out.fileno())
         # Atomic, create-only. Never replace an existing archive.
-        os.link(out.name, home/gm.NAME)
+        os.link(temporary, home/gm.NAME)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def main():

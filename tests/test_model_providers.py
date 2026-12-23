@@ -2,6 +2,7 @@ import unittest,tempfile,threading,json,os
 from types import SimpleNamespace as NS
 from pathlib import Path
 from unittest.mock import patch
+from private_permissions import assert_private_file
 from luo import controls
 
 class Providers(unittest.TestCase):
@@ -28,7 +29,8 @@ class Providers(unittest.TestCase):
         self.save({'openai':'sk-proj-'+'B'*48},apiProvider='openai',apiModel='o3',apiStyle='responses')
         self.assertEqual((self.app.home/'openai.secret').read_text(),'old')
         self.assertNotIn('sk-',(self.app.home/'controls.json').read_text())
-        self.assertEqual([0o600 for f in self.app.home.glob('*.secret')],[f.stat().st_mode&0o777 for f in self.app.home.glob('*.secret')])
+        for path in self.app.home.glob('*.secret'):
+            assert_private_file(self, path)
         self.save(route='subscription')
         self.assertTrue(controls.configured(self.app.home,self.app.controls)['anthropic'])
     def test_bad_key_and_slot_and_partial_save(self):

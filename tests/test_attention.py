@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import random
 import sqlite3
 import subprocess
@@ -610,7 +611,7 @@ class AttentionTests(unittest.TestCase):
     def test_replay_cli_counts_and_filters_read_only(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'test snapshot.sqlite'
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 init(db, 'synthetic-bot')
                 db.executemany('INSERT INTO lines VALUES(NULL,?,?,?,?,?,?,?,?)', (
                     ('fixture-A', 'm1', 'p1', '仅用于测试的内容', NOON, 's1', 'human', 'direct'),

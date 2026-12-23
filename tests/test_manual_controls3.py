@@ -14,6 +14,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+from private_permissions import assert_private_file
 from luo import biography, emoji_library, evolution, live, media_repair, rhythm, studio
 from luo.engine import Config, Engine
 
@@ -126,7 +127,7 @@ class ManualControls(unittest.TestCase):
         self.post('bio-stop')
         app = self.restart()
         self.assertEqual(app.bio_state['state'], 'stopped')
-        self.assertEqual((self.home/'manual-controls.json').stat().st_mode & 0o777, 0o600)
+        assert_private_file(self, self.home/'manual-controls.json')
         with (
             patch.object(app._bio_wake, 'wait', side_effect=lambda _: app.halt.set()),
             patch.object(biography, 'replay') as work,

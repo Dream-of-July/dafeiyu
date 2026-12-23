@@ -227,7 +227,7 @@ class NativeInstallation(unittest.TestCase):
                         or body['model'] != 'fixture-native'):
                     endpoint.send_error(400)
                     return
-                answer = json.dumps({'say': ['它刚好落在了窗边。']})
+                answer = json.dumps({'say': ['它刚好落在了窗边']})
                 result = json.dumps({'choices': [{'message': {'content': answer}}]}).encode('utf-8')
                 endpoint.send_response(200)
                 endpoint.send_header('Content-Length', str(len(result)))
@@ -279,7 +279,7 @@ class NativeInstallation(unittest.TestCase):
                                     break
                                 websocket_send(peer, dict(status='ok', retcode=0, echo=sent['echo'], data={}))
                             self.assertEqual(sent['params']['group_id'], 10)
-                            self.assertIn('它刚好落在了窗边。', [part['data'].get('text') for part in sent['params']['message']])
+                            self.assertIn('它刚好落在了窗边', [part['data'].get('text') for part in sent['params']['message']])
                             websocket_send(peer, dict(status='ok', retcode=0, echo=sent['echo'],
                                                       data={'message_id': 56}))
                             database = self.root / 'data-live' / 'chat-900.sqlite'

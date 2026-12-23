@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import test_private_inbox as inbox_fixture
+from private_permissions import assert_private_file
 from luo import onebot, private_inbox, qq, qq_faces
 
 
@@ -49,7 +50,7 @@ class QQFacesTest(unittest.TestCase):
         qq_faces.load()
         self.assertEqual(qq_faces.name('14'), '')
         self.assertEqual(qq_faces.refresh(lambda: CATALOG), 1)
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        assert_private_file(self, self.path)
         self.assertEqual(json.loads(self.path.read_text())['faces'], {'14': '微笑'})
         qq_faces.configure(self.path)
         qq_faces.load()

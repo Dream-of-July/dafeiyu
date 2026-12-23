@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from test_owner_name import use_legacy_owner as setUpModule
+from private_permissions import assert_private_file
 from luo import agent_loop, limits, turns
 from luo.agent_loop import Session, _Turn
 
@@ -57,7 +58,7 @@ class Files(unittest.TestCase):
         out = limits.save(self.home, dict(turn_seconds=120))
         self.assertEqual((out['model_calls_per_turn'], out['turn_seconds']), (12, 120))
         path = self.home / limits.NAME
-        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o600)
+        assert_private_file(self, path)
         self.assertEqual(json.loads(path.read_text()), dict(model_calls_per_turn=12, turn_seconds=120))
         self.assertEqual([p.name for p in self.home.iterdir()], [limits.NAME])
         self.assertEqual(limits.of(self.home)['turn_seconds'], 120)

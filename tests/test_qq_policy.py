@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 
 from test_owner_name import use_legacy_owner as setUpModule
 from catalog_mode import COUNTS, EXTENDED, requires_sdk
+from private_permissions import assert_private_file
 from luo import qq_broker, qq_policy as policy, snow_catalog
 
 
@@ -211,7 +212,7 @@ class Ledger(unittest.TestCase):
         self.assertTrue(rid)
         self.assertEqual(g.request('set_group_name', '42', '又想改', {}), rid)
         self.assertNotEqual(g.request('set_group_name', '43'), rid)
-        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        assert_private_file(self, self.path)
         row = next(r for r in g.pending() if r['id'] == rid)
         self.assertEqual((row['action'], row['scope'], row['asked'], row['sample']['group_name']),
                          ('set_group_name', '42', 2, '新名'))

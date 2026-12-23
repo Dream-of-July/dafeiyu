@@ -1,4 +1,5 @@
 """Recall and admission regressions on disposable databases."""
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -94,7 +95,7 @@ class Store(unittest.TestCase):
 
     def test_retains_marker_through_archive_search_window(self):
         self.seed()
-        with sqlite3.connect(self.app.home/'search.sqlite') as arc:
+        with closing(sqlite3.connect(self.app.home/'search.sqlite')) as arc, arc:
             arc.execute("CREATE TABLE source(bot TEXT)")
             arc.execute("INSERT INTO source VALUES('55')")
             arc.execute("CREATE TABLE archive(room,mid,uid,ts,body)")
@@ -125,7 +126,7 @@ class Store(unittest.TestCase):
 
     def test_model_has_no_write_lock_and_admission_is_rechecked(self):
         def generate(*args):
-            with sqlite3.connect(self.app.path, timeout=.01) as other:
+            with closing(sqlite3.connect(self.app.path, timeout=.01)) as other, other:
                 other.execute("INSERT INTO drafts VALUES('busy','42',?,?, 's','99','direct','{}','claimed')",
                               (self.peer, self.now))
                 self.assertEqual(other.execute("SELECT mid FROM lines").fetchall(), [('12',)])

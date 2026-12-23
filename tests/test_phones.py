@@ -15,6 +15,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
+from private_permissions import assert_private_file
 from luo import phones, studio
 
 
@@ -489,7 +490,7 @@ class Workbench(unittest.TestCase):
     def test_limit_and_seen_persistence(self):
         auth = self.login('iPad')
         path = self.home/'phones.json'
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        assert_private_file(self, path)
         initial = path.read_bytes()
         saved = json.loads(initial)
         self.assertEqual(set(saved), {'on', 'network', 'phones'})

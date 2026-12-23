@@ -10,6 +10,7 @@ from zoneinfo import available_timezones
 import test_manual_controls3 as console
 import test_moderation as mod
 import test_private_inbox as dm
+from private_permissions import assert_private_file
 from luo import controls, engine, live, moderation, studio, voice, voice_lines
 
 ROOM = console.ROOM
@@ -141,7 +142,7 @@ class Settings(unittest.TestCase):
         expected = ['文'*40]+['样本']*79
         self.assertEqual(state['settings']['voiceLines'], expected)
         self.assertEqual(json.loads(path.read_text()), dict(v=1, lines=expected))
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        assert_private_file(self, path)
         self.assertNotIn('voiceLines', json.loads(app.config.read_text()))
         self.assertCountEqual(sample(), ['文'*40, '样本'])
         app.action('settings', dict(patch=dict(join=20)))

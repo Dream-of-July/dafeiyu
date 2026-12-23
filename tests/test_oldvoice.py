@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+from private_permissions import set_shared_read
 from luo import agent_loop, controls, engine, rhythm, tone, turns, voice, voice_lines
 
 
@@ -89,7 +90,7 @@ class OldVoice(unittest.TestCase):
             path.write_text(json.dumps(dict(v=1,lines=['风车','风车'])))
             mixed = voice_lines.context(self.db,'10',self.now,'UTC',home,{})
             self.assertEqual(mixed['voice_lines'], ['风车','纸船'])
-            path.chmod(0o644)
+            set_shared_read(path, True)
             self.assertEqual(voice_lines.seed(home), [])
 
     def insert(self, body, n=4, room='10', side='human', age=1):

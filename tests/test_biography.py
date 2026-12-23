@@ -1,5 +1,6 @@
 """Temporary, invented in-memory group messages only. No services."""
 import json, os, sqlite3, sys, tempfile, threading, time, unittest
+from contextlib import closing, ExitStack
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from luo import biography as bio, memory
@@ -78,14 +79,13 @@ class Bio(unittest.TestCase):
         self.assertIn('完成',str(self.read()))
         self.assertNotIn('在做毕业设计',str(self.read()))
     def test_archive(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as files:
             path=Path(folder)/'chat-999.sqlite'
             arc=Path(folder)/'search.sqlite'
-            d=sqlite3.connect(path)
+            d=files.enter_context(closing(sqlite3.connect(path)))
             memory.init(d,'999')
             bio.init(d)
             d.commit()
-            self.addCleanup(d.close)
             a=sqlite3.connect(arc)
             a.execute('create table source(bot text)')
             a.execute("insert into source values('999')")

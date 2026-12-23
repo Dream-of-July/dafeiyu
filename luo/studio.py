@@ -301,6 +301,8 @@ def atomic(path,data):
 
 
 class Studio:
+    native_runtime = None
+
     def __init__(self,home,*,native_runtime=None):
         self.native_runtime=native_runtime
         self.phones=None

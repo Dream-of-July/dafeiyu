@@ -2,6 +2,7 @@
 import json, pathlib, sqlite3, sys, tempfile, time, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from private_permissions import set_shared_read
 from luo import group_memory, member_details, memory
 from prepare_group_memory import compile_records, publish, read_cards
 
@@ -101,9 +102,9 @@ class History(unittest.TestCase):
 
     def test_corrupt_file_and_permissions(self):
         target=self.home/'group-memory.json'
-        target.chmod(0o644)
+        set_shared_read(target, True)
         self.assertFalse(group_memory.context(self.db,'11111',self.peer,self.now))
-        target.chmod(0o600)
+        set_shared_read(target, False)
         target.write_text('bad json')
         self.assertFalse(group_memory.context(self.db,'11111',self.peer,self.now))
         target.write_text(json.dumps(self.bundle))

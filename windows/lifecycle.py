@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from getpass import getpass
 from pathlib import Path
 import argparse
+import base64
 import json
 import os
 import shutil
@@ -137,7 +138,7 @@ class Installation:
             'exit /b 0\r\n'
         )
         atomic_write(self.root / MANAGER, script.encode('ascii'))
-        self._shortcuts()
+        self._shortcuts(destination)
 
     @staticmethod
     def _manager_matches(folder, destination):
@@ -158,17 +159,36 @@ class Installation:
         except (OSError, ValueError):
             return False
 
-    def _shortcuts(self):
+    def _shortcuts(self, destination):
         system = Path(os.environ['SystemRoot']) / 'System32'
         powershell = system / 'WindowsPowerShell/v1.0/powershell.exe'
+        def quoted(path):
+            return "'" + str(path).replace("'", "''") + "'"
+
+        runtime = quoted(destination / 'python/python.exe')
+        entry = quoted(destination / 'run.py')
+        root = quoted(self.root)
+        start = f"& {runtime} -I -S -B -X utf8 {entry} --root {root} start; exit $LASTEXITCODE"
+        uninstall = (
+            f"& {runtime} -I -S -B -X utf8 {entry} --root {root} uninstall; "
+            "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "
+            f"Remove-Item -LiteralPath (Join-Path {root} 'bootstrap') -Force -Recurse -ErrorAction Stop; "
+            f"Remove-Item -LiteralPath (Join-Path {root} '{MANAGER}') -Force -ErrorAction Stop; "
+            "exit 0"
+        )
+        def encoded(command):
+            # PowerShell's UTF-16 command argument preserves apostrophes and
+            # non-ASCII characters in Windows account and installation paths.
+            return base64.b64encode(command.encode('utf-16-le')).decode('ascii')
+
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "$shell = New-Object -ComObject WScript.Shell; "
             "foreach ($name in @('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')) { "
-            "$action = if ($name -eq 'Dafeiyu.lnk') { 'start' } else { 'uninstall' }; "
+            "$command = if ($name -eq 'Dafeiyu.lnk') { $env:DAFEIYU_LINK_START } else { $env:DAFEIYU_LINK_UNINSTALL }; "
             "$link = $shell.CreateShortcut((Join-Path $env:DAFEIYU_LINK_ROOT $name)); "
-            "$link.TargetPath = $env:DAFEIYU_LINK_MANAGER; "
-            "$link.Arguments = $action; "
+            "$link.TargetPath = $env:DAFEIYU_LINK_POWERSHELL; "
+            "$link.Arguments = '-NoLogo -NoProfile -EncodedCommand ' + $command; "
             "$link.WorkingDirectory = $env:DAFEIYU_LINK_ROOT; $link.Save() }"
         )
         for name in SHORTCUTS:
@@ -179,7 +199,8 @@ class Installation:
         result = subprocess.run(
             [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
             env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root),
-                 'DAFEIYU_LINK_MANAGER': str(self.root / MANAGER)},
+                 'DAFEIYU_LINK_POWERSHELL': str(powershell), 'DAFEIYU_LINK_START': encoded(start),
+                 'DAFEIYU_LINK_UNINSTALL': encoded(uninstall)},
             capture_output=True, timeout=15,
         )
         if result.returncode:

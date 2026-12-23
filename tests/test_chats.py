@@ -12,6 +12,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
+from private_permissions import assert_private_file, set_shared_read
 from luo import emoji_library, liveconfig, moderation, onebot, phones, qq_faces, selfupdate, studio
 from test_private_media import frame
 
@@ -304,10 +305,10 @@ class Owner(Home):
     def test_files_that_disagree_are_repaired_and_unreadable_ones_named(self):
         save(self.policy, dict(json.loads(self.policy.read_text()), owner=EXTRA))
         name, pronoun = studio.owner_info.name, studio.owner_info.pronoun
-        self.policy.chmod(0o644)
+        set_shared_read(self.policy, True)
         self.error(409, 'chat-owner', dict(name='小满', pronoun='她'), '无法读取 moderation-policy.json，请修复后再更换主人')
         self.app.updates.restart.assert_not_called()
-        self.policy.chmod(0o600)
+        set_shared_read(self.policy, False)
         self.assertEqual(self.post('chat-owner', name=name, pronoun=pronoun), dict(restarting=True))
         self.assertEqual(self.owners(), [OWNER]*3)
 
@@ -352,7 +353,7 @@ class Groups(Home):
         app.updates.restart.assert_called_once_with()
         expected = dict(self.binding, rooms=[KEPT, NEW, '81004'], aliases={KEPT:'保留别名', NEW:'A'})
         self.assertEqual(json.loads(self.live.read_text()), expected)
-        self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
+        assert_private_file(self, self.live)
         self.close()
         with patch.object(liveconfig.private, '_secret', return_value=''):
             app = self.open()
@@ -441,7 +442,8 @@ class Groups(Home):
         self.post('chat-groups', chosen=[KEPT, NEW])
         new = [json.loads(p.read_text()) for p in (self.roster, self.policy)]
         self.assertEqual(new, [dict(doc, rooms=[KEPT, NEW]) for doc in old])
-        self.assertEqual({p.stat().st_mode & 0o777 for p in (self.roster, self.policy)}, {0o600})
+        for path in (self.roster, self.policy):
+            assert_private_file(self, path)
 
     def test_two_reads_and_a_busy_line_take_turns(self):
         asked, inside = [], threading.Event()

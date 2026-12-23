@@ -3,6 +3,7 @@ import json, os, stat, tempfile, unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
+from private_permissions import assert_private_file
 from luo import controls as c
 from luo import api_profiles as profiles
 
@@ -34,7 +35,7 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn(self.key,(self.a.home/'controls.json').read_text())
         self.assertNotIn(self.key,str(shown))
         self.assertEqual(len(list(self.a.home.glob('profile-*.secret'))),2)
-        for f in self.a.home.iterdir():self.assertEqual(stat.S_IMODE(f.stat().st_mode),0o600)
+        for f in self.a.home.iterdir():assert_private_file(self, f)
         self.save(apiProfile=k,route='api')
         before=c.load(self.a.home)['apiProfiles'][0]
         self.assertRaises(ValueError,self.remove,k)
