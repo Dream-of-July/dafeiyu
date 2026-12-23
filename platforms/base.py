@@ -19,6 +19,14 @@ def directory_info(handle):
     return os.fstat(handle)
 
 
+def private_mkdir(path, *, parents=False):
+    Path(path).mkdir(mode=0o700, parents=parents, exist_ok=True)
+
+
+def prepare_database(path):
+    pass
+
+
 def open_file(path, flags=os.O_RDONLY, *, parent=None, mode=0o600, nonblocking=True):
     flags |= os.O_NOFOLLOW
     if nonblocking:

@@ -4,7 +4,8 @@ import os
 
 from .base import (
     directory, directory_info, enforce_private, enforce_private_path, lock_exclusive, open_file,
-    private_directory, private_file, private_path, private_permissions, private_stat, replace, terminate_group, unlink,
+    prepare_database, private_directory, private_file, private_mkdir, private_path, private_permissions,
+    private_stat, replace, terminate_group, unlink,
 )
 from .macos import network
 

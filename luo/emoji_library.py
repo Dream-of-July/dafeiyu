@@ -131,7 +131,7 @@ class Library:
         self._lock = threading.RLock()
         self._working = set()
         _dir(self.root.parent)
-        self.root.mkdir(mode=0o700,exist_ok=True)
+        native.private_mkdir(self.root)
         _dir(self.root)
         try:
             doc = _load(self.catalog)

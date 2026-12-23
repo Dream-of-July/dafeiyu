@@ -12,8 +12,8 @@ import json
 import os
 import re
 import secrets
-import tempfile
 from platforms import native
+from platforms.base import atomic_write
 import threading
 import time
 
@@ -593,21 +593,7 @@ class Grants:
                    grants=[dict(action=a, scope=s, at=at) for (a, s), at in self.grants.items()],
                    pending=self.waiting,
                    denied=[dict(action=a, scope=s, at=at) for (a, s), at in self.denied.items()])
-        folder = os.path.dirname(self.path) or '.'
-        fd, temp = tempfile.mkstemp(prefix='.qq-grants-', dir=folder)
-        try:
-            native.enforce_private(fd)
-            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(doc, handle, ensure_ascii=False, indent=1)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp, self.path)
-        except BaseException:
-            try:
-                os.unlink(temp)
-            except OSError:
-                pass
-            raise
+        atomic_write(native, self.path, json.dumps(doc, ensure_ascii=False, indent=1).encode('utf-8'))
 
     # -- 查询
     def allowed(self, action, scope):

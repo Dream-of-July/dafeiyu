@@ -280,6 +280,7 @@ def _conn(path):
     check(not path.is_symlink(),'数据路径无效')
     # The client meter is used from the UI and the model worker. Do not
     # share cached cursors across those threads while network calls are active.
+    native.prepare_database(path)
     db=sqlite3.connect(path,check_same_thread=False,cached_statements=0)
     native.enforce_private_path(path)
     db.execute('PRAGMA busy_timeout=4000')
@@ -296,7 +297,7 @@ class Studio:
         self.links=self.directory=self.inbox=self.browse=self.moderator=None
         self.workshop=self.dev=None  # W2: her workshop and dev agent, set by _open_dev()
         self.home=Path(home).absolute()
-        self.home.mkdir(parents=True,exist_ok=True,mode=0o700)
+        native.private_mkdir(self.home, parents=True)
         check(native.private_directory(self.home, mask=0o022),
               '请使用本账户独享的数据目录')
         lock=self.home/'runtime.lock'

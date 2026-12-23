@@ -39,8 +39,13 @@ class _Acl(C.Structure):
                 ('count', W.WORD), ('reserved2', W.WORD)]
 
 
+class _SecurityAttributes(C.Structure):
+    _fields_ = [('size', W.DWORD), ('descriptor', C.c_void_p), ('inherit', W.BOOL)]
+
+
 _create = _api(_kernel, 'CreateFileW', W.HANDLE, W.LPCWSTR, W.DWORD, W.DWORD,
                C.c_void_p, W.DWORD, W.DWORD, W.HANDLE)
+_mkdir = _api(_kernel, 'CreateDirectoryW', W.BOOL, W.LPCWSTR, C.c_void_p)
 _attributes = _api(_kernel, 'GetFileInformationByHandleEx', W.BOOL, W.HANDLE,
                    C.c_int, C.c_void_p, W.DWORD)
 _file_type = _api(_kernel, 'GetFileType', W.DWORD, W.HANDLE)
@@ -54,10 +59,12 @@ _sid_text = _api(_advapi, 'ConvertSidToStringSidW', W.BOOL, C.c_void_p, C.POINTE
 _security = _api(_advapi, 'GetSecurityInfo', W.DWORD, W.HANDLE, C.c_int,
                  W.DWORD, _POINTER, _POINTER, _POINTER, _POINTER, _POINTER)
 _get_ace = _api(_advapi, 'GetAce', W.BOOL, C.c_void_p, W.DWORD, _POINTER)
+_security_descriptor = _api(_advapi, 'ConvertStringSecurityDescriptorToSecurityDescriptorW',
+                           W.BOOL, W.LPCWSTR, W.DWORD, _POINTER, C.c_void_p)
 
 
-def _open(path, access, share, creation, is_dir):
-    handle = _create(str(path), access, share, None, creation, _REPARSE | (_BACKUP if is_dir else 0), None)
+def _open(path, access, share, creation, is_dir, attributes=None):
+    handle = _create(str(path), access, share, attributes, creation, _REPARSE | (_BACKUP if is_dir else 0), None)
     if handle == W.HANDLE(-1).value:
         raise C.WinError(C.get_last_error())
     try:
@@ -134,7 +141,9 @@ def open_file(path, flags=os.O_RDONLY, *, parent=None, mode=0o600, nonblocking=T
         raise ValueError('unsupported secure file flags')
     with ExitStack() as stack:
         target = _child(parent, path) if parent is not None else stack.enter_context(_ancestors(path))
-        handle = _open(target, access | _READ_CONTROL, _SHARE_READ_WRITE | _SHARE_DELETE, creation, False)
+        attributes = stack.enter_context(_private_attributes(False)) if flags & os.O_CREAT else None
+        handle = _open(target, access | _READ_CONTROL, _SHARE_READ_WRITE | _SHARE_DELETE,
+                       creation, False, attributes)
         return _descriptor(handle, access_mode)
 
 
@@ -171,15 +180,56 @@ def _sid(pointer):
         _local_free(C.cast(value, C.c_void_p))
 
 
-def _private_acl(fd):
+def _identities():
     with _token() as token:
         user = _information(token, 1)
         user_sid = _sid(C.c_void_p.from_buffer(user).value)
-        permitted = {user_sid, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4'}
+        permitted = {user_sid, 'S-1-5-18', 'S-1-5-32-544'}
         app = _information(token, 31)
         app_sid = C.c_void_p.from_buffer(app).value
         if app_sid:
             permitted.add(_sid(app_sid))
+        return user_sid, permitted
+
+
+@contextmanager
+def _private_attributes(is_dir):
+    owner, identities = _identities()
+    flags = 'OICI' if is_dir else ''
+    aces = ''.join(f'(A;{flags};FA;;;{sid})' for sid in sorted(identities))
+    descriptor = C.c_void_p()
+    _check(_security_descriptor(f'O:{owner}D:P{aces}', 1, C.byref(descriptor), None))
+    attributes = _SecurityAttributes(C.sizeof(_SecurityAttributes), descriptor, False)
+    try:
+        yield C.byref(attributes)
+    finally:
+        _local_free(descriptor)
+
+
+def private_mkdir(path, *, parents=False):
+    path = Path(path)
+    if parents and not path.parent.exists():
+        private_mkdir(path.parent, parents=True)
+    with _ancestors(path) as target, _private_attributes(True) as attributes:
+        if not _mkdir(str(target), attributes):
+            error = C.get_last_error()
+            if error != 183:
+                raise C.WinError(error)
+    if not private_directory(path):
+        raise PermissionError('directory is not private to the Windows account')
+
+
+def prepare_database(path):
+    fd = open_file(path, os.O_RDWR | os.O_CREAT)
+    try:
+        enforce_private(fd)
+    finally:
+        os.close(fd)
+
+
+def _private_acl(fd):
+    user_sid, permitted = _identities()
+    permitted.add('S-1-3-4')
     owner, dacl, descriptor = C.c_void_p(), C.c_void_p(), C.c_void_p()
     result = _security(msvcrt.get_osfhandle(fd), 1, 5, C.byref(owner), None,
                        C.byref(dacl), None, C.byref(descriptor))

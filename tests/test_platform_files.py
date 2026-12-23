@@ -14,7 +14,8 @@ from platforms.base import atomic_write
 class PlatformFiles(unittest.TestCase):
     def test_checked_directory_and_binary_replacement(self):
         with tempfile.TemporaryDirectory() as temporary:
-            folder = Path(temporary)
+            folder = Path(temporary) / 'private'
+            native.private_mkdir(folder)
             with native.directory(folder) as parent:
                 self.assertTrue(native.private_directory(folder, handle=parent))
                 atomic_write(native, 'fixture', b'\x00\x1a\r\n', parent=parent)
@@ -39,7 +40,8 @@ class PlatformFiles(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'requires native Windows ACLs and junctions')
     def test_windows_rejects_a_shared_acl_and_a_junction(self):
         with tempfile.TemporaryDirectory() as temporary:
-            folder = Path(temporary)
+            folder = Path(temporary) / 'private'
+            native.private_mkdir(folder)
             file = folder / 'fixture'
             atomic_write(native, file, b'fixture')
             self.assertTrue(native.private_path(file))
