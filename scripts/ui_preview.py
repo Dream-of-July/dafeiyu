@@ -5,7 +5,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socket
 import socketserver
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
@@ -106,6 +108,17 @@ class Preview(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class PreviewServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        # The preview never uses a server name and should avoid a reverse DNS lookup.
+        socketserver.TCPServer.server_bind(self)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", nargs="?", type=int, default=18790)
@@ -113,11 +126,10 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=("full", "live", "asleep", "quiet", "many", "empty", "phone"), default="full")
     args = parser.parse_args()
     port = args.port if args.port_override is None else args.port_override
-    ThreadingHTTPServer.request_queue_size = 128
-    # No reverse DNS lookup of our own address: it can take many seconds.
-    ThreadingHTTPServer.server_bind = socketserver.TCPServer.server_bind
-    with ThreadingHTTPServer(("127.0.0.1", port), Preview) as server:
+    with PreviewServer(("127.0.0.1", port), Preview) as server:
         server.scenario = args.scenario
+        if not sys.stdout.isatty():
+            sys.stdout.reconfigure(encoding="utf-8")
         print(f"合成预览  http://127.0.0.1:{server.server_address[1]}/", flush=True)
         try:
             server.serve_forever()

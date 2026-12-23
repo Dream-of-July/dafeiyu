@@ -1,0 +1,43 @@
+name: Windows native checks
+on:
+  push:
+    branches: [windows]
+  pull_request:
+    branches: [windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: ".;tests"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install IANA time zone data for conversation tests
+        run: python -m pip install tzdata
+      - name: Preview, text worker and offline conversation
+        run: python -B -m unittest test_ui_preview test_tool_runtime test_commands test_chat_style test_conversation_flow
+      - name: Workbench unit tests
+        run: |
+          $tests = @(
+            "tests/test_controls.mjs",
+            "tests/test_dm_controls.mjs",
+            "tests/test_forge.mjs",
+            "tests/test_timeline_ui.mjs",
+            "tests/test_ui_core.mjs",
+            "tests/test_workshop_ui.mjs"
+          )
+          foreach ($test in $tests) {
+            node $test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

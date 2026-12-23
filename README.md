@@ -26,17 +26,23 @@
 
 ## 先试玩，挑一句她没回的
 
-Mac 上有 Git 和 Python 3.11+ 就能试，不用接 QQ 或填模型密钥。
+macOS 和 Windows 上有 Git 和 Python 3.11+ 就能试工作台。
 
 ```sh
 git clone https://github.com/Dream-of-July/dafeiyu.git
 cd dafeiyu
-python3 scripts/ui_preview.py --port 8000 --scenario live
+python3 scripts/ui_preview.py --port 18790 --scenario live
 ```
 
-打开 <http://127.0.0.1:8000>，在「聊天」下选第一个群，点「已阅读，未发言」查原因。再点她发的消息，看这句回复的依据。
+在 Windows 的 PowerShell 中，进入仓库后运行以下命令。如果 Python 通过 `python` 启动，把命令里的 `py -3` 换成 `python`。
 
-<sub>试玩和截图均为合成数据，预览操作不会真的生效。</sub>
+```powershell
+py -3 scripts/ui_preview.py --port 18790 --scenario live
+```
+
+打开 <http://127.0.0.1:18790>，在「聊天」下选第一个群，点「已阅读，未发言」查原因。再点她发的消息，看这句回复的依据。
+
+<sub>试玩和截图均为合成数据。正式连接 QQ 和模型仍需 macOS。</sub>
 
 <a name="她会什么"></a>
 

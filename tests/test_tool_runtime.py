@@ -1,7 +1,11 @@
 """Offline regression suite for local generated tools. No service calls."""
+import io
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
@@ -38,7 +42,10 @@ class Tools(unittest.TestCase):
             self.assertIn('-I',spy.call_args.args[0])
             self.assertIn('-S',spy.call_args.args[0])
             self.assertNotIn(b'UNRELATED_EXPECTATION',spy.call_args.kwargs['input'])
-            self.assertEqual(spy.call_args.kwargs['env'],{})
+            expected_env = {}
+            if sys.platform == 'win32' and 'SystemRoot' in os.environ:
+                expected_env['SystemRoot'] = os.environ['SystemRoot']
+            self.assertEqual(spy.call_args.kwargs['env'], expected_env)
 
     def test_loops(self):
         src='''def solve(text):
@@ -85,6 +92,17 @@ class Tools(unittest.TestCase):
         with patch.object(subprocess,'run',side_effect=subprocess.TimeoutExpired('sensitive',1)):
             with self.assertRaises(tr.RuntimeFault) as exc:tr.run(wrap('text'),'sensitive')
             self.assertNotIn('sensitive',str(exc.exception))
+
+    def test_worker_rejects_request_if_process_limits_fail(self):
+        output = io.BytesIO()
+        with (
+            patch.object(tr, '_limits', side_effect=tr.RuntimeFault('工具资源超限')),
+            patch.object(sys, 'stdin') as stdin,
+            patch.object(sys, 'stdout', SimpleNamespace(buffer=output)),
+        ):
+            tr._worker()
+        stdin.buffer.read.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), '工具资源超限')
 
     def test_full_batch(self):
         source='def solve(text):\n    out=[]\n    for c in text:\n        out.append(c)\n    return "".join(out)'
