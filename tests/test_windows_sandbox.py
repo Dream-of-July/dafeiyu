@@ -297,6 +297,7 @@ class NativeIsolation(unittest.TestCase):
             os.fdopen(read_response, 'rb') as child_input,
             os.fdopen(write_response, 'wb') as responses,
             tempfile.TemporaryFile() as errors,
+            closing(Relays()) as relays,
         ):
             listener.settimeout(8)
             with self.container.start(
@@ -306,7 +307,7 @@ class NativeIsolation(unittest.TestCase):
                 child_input.close()
                 child_output.close()
                 broker = workers.submit(serve_sockets, requests, responses, pid, {'qq': listener.getsockname()},
-                                        http=mock_http)
+                                        relays, http=mock_http)
                 with listener.accept()[0] as peer, peer.makefile('rb') as incoming:
                     peer.settimeout(4)
                     self.assertEqual(incoming.read(15), b'fixture request')

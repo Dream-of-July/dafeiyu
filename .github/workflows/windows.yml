@@ -5,6 +5,10 @@ on:
   pull_request:
     branches: [main, windows]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version of a release package, such as 1.1.0. Empty builds 1.0.<run number>."
+        default: ""
 
 permissions:
   contents: read
@@ -45,7 +49,11 @@ jobs:
             exit $code
           }
       - name: Assemble the self-contained Windows installer
-        run: python -B -m windows.distribution "1.0.$env:GITHUB_RUN_NUMBER" "$env:RUNNER_TEMP/Dafeiyu-Windows"
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $version = if ($env:VERSION) { $env:VERSION } else { "1.0.$env:GITHUB_RUN_NUMBER" }
+          python -B -m windows.distribution $version "$env:RUNNER_TEMP/Dafeiyu-Windows"
       - uses: actions/upload-artifact@v7
         with:
           name: Dafeiyu-Windows-x64

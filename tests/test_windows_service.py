@@ -290,7 +290,12 @@ class LocalPairs(unittest.TestCase):
                                 ('WinError', lambda code: OSError(code, os.strerror(code)))):
                 self.enterContext(patch.object(ctypes, name, value, create=True))
         place = os.environ['ProgramData'] if sys.platform == 'win32' else '/tmp'  # The usual one can be too long.
-        self.temp, self.shared = (Path(self.enterContext(tempfile.TemporaryDirectory(dir=place))) for _ in range(2))
+        try:
+            self.temp, self.shared = (Path(self.enterContext(tempfile.TemporaryDirectory(dir=place))) for _ in range(2))
+        except PermissionError:
+            if sys.platform == 'win32':
+                raise
+            self.skipTest('her fence on macOS keeps programs out of /tmp')
         self.enterContext(patch.object(relay.tempfile, 'gettempdir', lambda: str(self.temp)))
         self.enterContext(patch.dict(os.environ, ProgramData=str(self.shared)))
 
