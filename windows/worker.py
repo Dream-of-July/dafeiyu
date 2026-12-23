@@ -16,6 +16,8 @@ def main():
 
     if not native.fenced():
         raise PermissionError('AppContainer is required')
+    home = Path.cwd()
+    native.set_sandbox_roots(root, home)
     requests, responses = sys.stdout.buffer, sys.stdin.buffer
     sys.stdout = sys.stderr
     size = int.from_bytes(_read(responses, 4), 'big')
@@ -41,7 +43,6 @@ def main():
             name = {'model.secret': 'model', 'snowluma.secret': 'qq'}[reference]
             return credentials[name]
 
-    home = Path.cwd()
     atomic_write(native, home / 'live.json', json.dumps(binding, ensure_ascii=False).encode('utf-8'))
     with studio.start(home, 0, listener=client.connect('workbench'), native_runtime=Runtime()) as server:
         def monitor():

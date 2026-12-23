@@ -18,6 +18,7 @@ _OPEN, _CREATE_NEW, _OPEN_ALWAYS = 3, 1, 4
 _REPARSE, _BACKUP = 0x00200000, 0x02000000
 _FILE_ATTRIBUTE_DIRECTORY = 0x10
 _broker = None
+_sandbox_roots = ()
 
 
 def set_network_broker(broker):
@@ -101,15 +102,37 @@ def _descriptor(handle, flags):
         raise
 
 
+def set_sandbox_roots(*paths):
+    """Anchor private opens to directories already pinned by the supervisor."""
+    global _sandbox_roots
+    if not fenced() or _sandbox_roots:
+        raise PermissionError('sandbox roots may only be installed once')
+    roots = tuple(Path(os.path.abspath(path)) for path in paths)
+    handles = []
+    try:
+        for root in roots:
+            handles.append(_open(root, _READ_ATTRIBUTES, _SHARE_READ_WRITE, _OPEN, True))
+    except BaseException:
+        for handle in handles:
+            _close(handle)
+        raise
+    # Keep the handles open for the process lifetime. The kernel closes them.
+    _sandbox_roots = tuple(zip(roots, handles))
+
+
 @contextmanager
 def _ancestors(path):
     path = Path(os.path.abspath(path))
     if len(path.drive) != 2 or not path.drive.endswith(':'):
         raise ValueError('expected a local volume')
+    parents = list(reversed(path.parents))
+    if _sandbox_roots:
+        anchors = [root for root, _ in _sandbox_roots if path.is_relative_to(root)]
+        if not anchors:
+            raise PermissionError('private paths must stay within the isolated data or program directory')
+        parents = [parent for parent in parents if parent.is_relative_to(anchors[0])]
     with ExitStack() as stack:
-        for parent in reversed(path.parents):
-            # A metadata-only handle pins the path without granting the
-            # AppContainer read access to unshared parent directories.
+        for parent in parents:
             handle = _open(parent, 0, _SHARE_READ_WRITE, _OPEN, True)
             stack.callback(_close, handle)
         yield path

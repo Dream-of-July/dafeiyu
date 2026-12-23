@@ -157,7 +157,7 @@ def _fetch(url, limit, active):
         raw = socket.socket(socket.AF_INET if ip.version == 4 else socket.AF_INET6, socket.SOCK_STREAM)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_default_certs()
-    with raw:
+    with raw as raw:
         raw.settimeout(min(10,remaining()))
         if broker is None:
             raw.connect((str(ip), 443))

@@ -981,11 +981,11 @@ class Studio:
         result.public=self.browse
         return result
 
-    def health(self):
+    def health(self, *, readiness=False):
         code=self.wiring
-        if self.plan and not liveconfig.exists_unchanged(self.home,self.plan):
+        if not readiness and self.plan and not liveconfig.exists_unchanged(self.home,self.plan):
             code='changed'
-        connected=bool(self.transport and self.transport.connected and code=='ready')
+        connected=bool(self.transport and self.transport.connected and code=='ready' and not readiness)
         details={} if self.native_runtime is None else {
             'windowsUnavailable': ['工具工坊', '自我更新', '手机访问', '特殊图片格式', '模型订阅登录和自定义云端接口'],
         }
@@ -1551,6 +1551,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/health':
                 # Inventory reads can outlast the supervisor's 600 ms probe.
                 if self.headers.get('X-ALuo-Probe')=='readiness':
+                    if getattr(a, 'native_runtime', None) is not None:
+                        return self.send(a.health(readiness=True))
                     return self.send(a.health())
                 try:
                     workshop_tools=sum(1 for tool in a.workshop.list_tools() if tool.get('active'))

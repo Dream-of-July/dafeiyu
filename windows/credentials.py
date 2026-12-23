@@ -82,19 +82,35 @@ class CredentialVault:
             raise ValueError('Unknown credential')
         return self.folder / (name + '.dpapi')
 
-    def set(self, name, value):
-        path = self._path(name)
+    @staticmethod
+    def validate(value):
         if not isinstance(value, str) or not 1 <= len(value) <= MAX_SECRET or not all(
             '!' <= character <= '~' for character in value
         ):
             raise ValueError('Expected a non-empty ASCII access token with no spaces')
-        atomic_write(path, _dpapi(value.encode('ascii'), name))
+
+    def set(self, name, value):
+        from platforms import native
+        from platforms.base import atomic_write as write_private
+
+        path = self._path(name)
+        self.validate(value)
+        with native.directory(self.folder) as parent:
+            if not native.private_directory(self.folder, handle=parent):
+                raise PermissionError('Windows credentials require a private directory')
+            write_private(native, path.name, _dpapi(value.encode('ascii'), name), parent=parent)
 
     def get(self, name):
+        from platforms import native
+
         path = self._path(name)
-        plain(path, directory=False)
-        with path.open('rb') as stream:
-            blob = stream.read(MAX_BLOB + 1)
+        with native.directory(self.folder) as parent:
+            if not native.private_directory(self.folder, handle=parent):
+                raise PermissionError('Windows credentials require a private directory')
+            fd = native.open_file(path.name, parent=parent)
+            with os.fdopen(fd, 'rb') as stream:
+                native.enforce_private(fd)
+                blob = stream.read(MAX_BLOB + 1)
         if not 0 < len(blob) <= MAX_BLOB:
             raise OSError('Invalid protected credential file')
         return _dpapi(blob, name, decrypt=True).decode('ascii')

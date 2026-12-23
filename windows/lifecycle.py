@@ -16,6 +16,7 @@ import zipfile
 
 from . import package, supervisor
 from .credentials import CredentialVault, MAX_SECRET, NAMES, atomic_write, plain
+from platforms import native
 
 
 OWNER = b'Dafeiyu Windows installation v1\n'
@@ -37,23 +38,13 @@ def bootstrap_files(source):
 
 @contextmanager
 def locked(path):
-    import msvcrt
-
-    try:
-        plain(path, directory=False)
-    except FileNotFoundError:
-        pass
-    with path.open('a+b') as stream:
-        stream.seek(0)
+    fd = native.open_file(path, os.O_RDWR | os.O_CREAT)
+    with os.fdopen(fd, 'r+b'):
         try:
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            native.lock_exclusive(fd)
         except OSError:
             raise OSError('Dafeiyu is running or another maintenance operation is in progress') from None
-        try:
-            yield
-        finally:
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        yield
 
 
 class Installation:
@@ -194,6 +185,10 @@ class Installation:
         return document
 
     def configure(self, doc, secrets):
+        if not isinstance(doc, dict) or not isinstance(secrets, dict) or secrets.keys() - set(NAMES):
+            raise ValueError('无效的 Windows 配置')
+        for value in secrets.values():
+            CredentialVault.validate(value)
         with locked(self.operation), locked(self.runtime):
             supervisor.binding_routes(doc)
             if secrets:
@@ -359,11 +354,11 @@ class Installation:
 
     def vault(self, *, create=False):
         if create:
-            self.data.mkdir(exist_ok=True)
+            native.private_mkdir(self.data)
         plain(self.data, directory=True)
         folder = self.data / 'credentials'
         if create:
-            folder.mkdir(exist_ok=True)
+            native.private_mkdir(folder)
         return CredentialVault(folder)
 
     def uninstall(self):
