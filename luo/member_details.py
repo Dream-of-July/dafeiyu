@@ -3,7 +3,7 @@ import re
 import json
 import time
 
-from . import curiosity, group_memory, learning, rhythm
+from . import curiosity, group_memory, learning, localtime, rhythm
 from .memory import first, rows
 
 
@@ -79,7 +79,7 @@ def _summary(note):
     return ' · '.join(parts)
 
 
-def profile(db, room, speaker):
+def profile(db, room, speaker, zone=localtime.DEFAULT):
     """Only look up identities via the exact handle in the selected room."""
     result = dict(memories=[], recent=[], stats=dict(messages=0, last=0))
     if not isinstance(speaker, str) or not re.fullmatch(r'p[1-9][0-9]{0,18}', speaker):
@@ -134,7 +134,7 @@ def profile(db, room, speaker):
             WHERE n.room=? AND n.peer=? AND (u.mid IS NULL OR (u.side='human' AND u.speaker=n.peer))
             ORDER BY n.ts DESC,n.seq DESC LIMIT 20""", room, speaker):
         add('互动摘要', _summary(note), note['ts'])
-    result['memories'].extend(group_memory.profile(db, room, speaker, now))
+    result['memories'].extend(group_memory.profile(db, room, speaker, now, zone=zone))
     result['memories'].sort(key=lambda item: item['ts'], reverse=True)
     return result
 

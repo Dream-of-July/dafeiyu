@@ -7,7 +7,7 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from . import group_memory
+from . import group_memory, localtime
 from .autowire import _private_file, _unique
 from .memory import rows
 
@@ -48,7 +48,7 @@ def _style(db,room,now):
 
 def _snapshot(db,room,now,timezone,peer=None):
     zone=ZoneInfo(timezone)
-    start=int(datetime.fromtimestamp(now,zone).replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
+    start=localtime.day_start(localtime.day(now,timezone),timezone)
     today=db.execute("""SELECT sum(side='human'),sum(side='self'),
                          count(DISTINCT CASE WHEN side='human' THEN speaker END),max(ts)
                          FROM lines WHERE room=? AND ts BETWEEN ? AND ?""",(room,start,now)).fetchone()

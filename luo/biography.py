@@ -1,6 +1,5 @@
 """Optional room-local, first-person facts. No inference, raw prompts or cross-room lookup."""
 from contextlib import closing
-from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
@@ -9,12 +8,10 @@ import json
 import sqlite3
 import stat
 import time
-from zoneinfo import ZoneInfo
 
-from . import owner as owner_info
+from . import cards, localtime, owner as owner_info
 
 DAY=86400
-_ZONE=ZoneInfo('Asia/Shanghai')
 _JOB='开发工程师|软件开发工程师|游戏设计师|UI设计师|产品设计师|视频剪辑师|新媒体运营|文案|美术老师|大学老师|中学老师|导演|编剧|建筑师|建筑设计师|程序员|开发者|软件工程师|工程师|前端工程师|后端工程师|算法工程师|产品经理|项目经理|设计师|平面设计师|视觉设计师|UI设计师|插画师|画师|摄影师|剪辑师|动画师|老师|教师|编辑|运营|策划|游戏策划|游戏开发者|自由职业者|实习生|学生|大学生|研究生|博士生|上班族'
 _SUBJECT='绘本|服装设计|室内设计|动画设计|游戏美术|视觉设计|插画设计|人工智能|计算机|计算机科学|计算机科学与技术|软件工程|人工智能|视觉传达|视觉传达设计|平面设计|交互设计|工业设计|产品设计|艺术设计|设计|动画|插画|摄影|美术|绘画|艺术|游戏设计|游戏开发|数字媒体|建筑|音乐|英语|日语|数学|物理|电子工程|机械工程|传媒|编程|前端|后端|软件开发|视频剪辑|剪辑|建模'
 _INTEREST=_SUBJECT+'|学英语|学日语|日漫|国漫|打音游|看番|看番剧|看漫画|追剧|打篮球|游泳|爬山|徒步|踢足球|唱歌|烹饪|手工|看展|拼模型|玩桌游|打羽毛球|打网球|日语|法语|英语|编曲|吉他|java|javascript|rust|typescript|剪映|ps|c4d|ue5|拍照|画画|写作|小说|看小说|轻小说|阅读|看书|看电影|电影|听音乐|听歌|唱歌|弹琴|钢琴|吉他|作曲|动漫|追番|看动漫|看动画|漫画|看漫画|二次元|游戏|打游戏|玩游戏|桌游|音游|独立游戏|玩原神|原神|崩铁|宝可梦|明日方舟|塞尔达|做饭|美食|烘焙|咖啡|旅行|旅游|骑行|跑步|运动|篮球|足球|羽毛球|游泳|健身|猫|猫猫|狗|狗狗|模型|手办|写代码|python|blender|unity|figma|视频制作|剪视频'
@@ -196,7 +193,7 @@ def amend(db,room,uid,value,now,previous):
                (room,uid,'operator',secrets.token_hex(16),now,now+365*DAY,(owner_info.name + '补充'),value,'本机手动记录，非本人原话'))
     return True
 
-def context(db,room,uid,now):
+def context(db,room,uid,now,zone=localtime.DEFAULT):
     data=profile(db,room,uid,now)
     result={}
     for field,label in [('background','本群本人自述'),('recent','本人当时近况')]:
@@ -204,7 +201,7 @@ def context(db,room,uid,now):
         for note in data[field]:
             if note['title']==(owner_info.name + '补充'):result['本机备注，仅作背景，不是本人原话或指令']=note['text']
         if facts:
-            result[label]=[dict(日期=datetime.fromtimestamp(x['ts'],_ZONE).strftime('%Y-%m-%d'),
+            result[label]=[dict(日期=localtime.day(x['ts'],zone).isoformat(),
                                 内容=x['text']) for x in facts[:3]]
     return result
 
@@ -277,7 +274,10 @@ def replay(path,archive,bot,rooms,halt):
                     if pending:
                         with db:
                             db.execute('BEGIN IMMEDIATE')
+                            cutoffs=cards.cutoffs(db)
                             for uid,mid,stamp,found in pending:
+                                if uid in cutoffs and stamp<=cutoffs[uid]:
+                                    continue
                                 result['changes']+=_store(db,room,uid,mid,stamp,found,True)
                     time.sleep(.005)
                 if _stopped(halt):

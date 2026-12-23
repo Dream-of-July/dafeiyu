@@ -1,18 +1,17 @@
 """In-memory room attention policy driven by the caller's clock."""
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from itertools import accumulate
 from math import ceil, floor
 import random
 import re
 import unicodedata
-from zoneinfo import ZoneInfo
 
+from . import localtime
 from .turns import norm
 
 
-_SHANGHAI = ZoneInfo('Asia/Shanghai')
 _REASONS = ('addressed', 'talk', 'mention', 'missed', 'chain', 'glance', 'lull')
 _PRIORITY = {reason: index for index, reason in enumerate(_REASONS)}
 _DAILY = {'自然': 140, '更主动': 220, '少主动': 50}
@@ -94,8 +93,8 @@ def _taste_pattern(tastes):
     return re.compile('|'.join(alternatives), re.I | re.ASCII) if alternatives else None
 
 
-def _area(stamp):
-    local = datetime.fromtimestamp(stamp, _SHANGHAI)
+def _area(stamp, zone=localtime.DEFAULT):
+    local = localtime.local(stamp, zone)
     seconds = local.minute * 60 + local.second + local.microsecond / 1_000_000
     area = _HOUR_AREAS[local.hour] + _WEIGHTS[local.hour] * seconds / 3600
     return local.toordinal(), area / _HOUR_AREAS[-1]
@@ -290,17 +289,18 @@ def _conversation(person, at):
                      or 0 <= at - person.answered_at <= 180))
 
 
-def _lull_time(stamp):
-    local = datetime.fromtimestamp(stamp, _SHANGHAI)
+def _lull_time(stamp, zone=localtime.DEFAULT):
+    local = localtime.local(stamp, zone)
     minute = local.hour * 60 + local.minute
     if 600 <= minute < 1410 or minute == 1410 and not (local.second or local.microsecond):
         return stamp
-    opening = local.replace(hour=10, minute=0, second=0, microsecond=0).timestamp()
-    return opening if minute < 600 else opening + 86400
+    day = local.date() if minute < 600 else local.date() + timedelta(days=1)
+    return datetime.combine(day, time(10), local.tzinfo).timestamp()
 
 
 class Attention:
-    def __init__(self, rooms, *, level='自然', tastes=(), rng=None):
+    def __init__(self, rooms, *, level='自然', tastes=(), rng=None, zone=localtime.DEFAULT):
+        self._zone = zone
         self._rooms = {room: _Room() for room in rooms}
         self._rng = rng if rng is not None else random.Random()
         self._level = level
@@ -312,7 +312,22 @@ class Attention:
         self._last_area = None
         self._day = 0
 
-    def configure(self, *, level=None, tastes=None):
+    def _move(self, zone):
+        """Change clocks without earning attention or restarting the day's counts."""
+        if self._clock is not None:
+            self._update_clock(self._clock, self._awake)
+        previous, self._zone = self._day, zone
+        if self._clock is None:
+            return
+        self._last_area = _area(self._last_poll, zone)
+        self._day = self._last_area[0]
+        for room in self._rooms.values():
+            if room.day == previous:
+                room.day = self._day
+
+    def configure(self, *, level=None, tastes=None, zone=None):
+        if zone is not None and self._zone != zone:
+            self._move(zone)
         if level is not None:
             if self._clock is not None and self._clock > self._last_poll:
                 self._update_clock(self._clock, self._awake)
@@ -325,7 +340,7 @@ class Attention:
             self._clock = at
         if self._last_poll is None:
             self._last_poll = at
-            self._last_area = _area(at)
+            self._last_area = _area(at, self._zone)
 
     def heard(self, ev: Heard):
         room = self._rooms.get(ev.room)
@@ -409,7 +424,7 @@ class Attention:
         if self._awake and not burst.covered:
             room.arm('glance', ev, room.settle(), optional=True, burst=burst)
         room.lull = _Pending('lull', ev.mid, ev.peer, ev.at, ev.seq,
-                             _lull_time(ev.at + self._rng.uniform(1500, 4800)), ev.at, True)
+                             _lull_time(ev.at + self._rng.uniform(1500, 4800), self._zone), ev.at, True)
 
     def _chain(self, room, ev, text):
         qualifying = False
@@ -538,7 +553,7 @@ class Attention:
 
     def _update_clock(self, now, awake):
         self._observe(now)
-        area = _area(now)
+        area = _area(now, self._zone)
         if self._awake and awake:
             day, fraction = self._last_area
             elapsed = area[0] - day + area[1] - fraction
@@ -634,7 +649,7 @@ class Attention:
             settled = [(key, pending) for key, pending in room.pending.items() if pending.due <= now]
             settled.extend((key, retry) for key, retry in room.retries.items() if retry.due <= now)
             if room.lull is not None and room.lull.due <= now:
-                opening = _lull_time(now)
+                opening = _lull_time(now, self._zone)
                 if opening > now:
                     room.lull.due = opening
                 else:
@@ -718,7 +733,7 @@ class Attention:
         # Return the upper bound so a caller never polls just before refill.
         while high - low > .01:
             middle = (low + high) / 2
-            mid_day, mid_fraction = _area(middle)
+            mid_day, mid_fraction = _area(middle, self._zone)
             if mid_day - day + mid_fraction - fraction >= required:
                 high = middle
             else:
@@ -745,7 +760,7 @@ class Attention:
                         token_at = self._token_at(room, self._last_poll)
                     at = max(token_at, self._optional_after(room, pending))
                     if pending.reason == 'lull':
-                        at = _lull_time(at)
+                        at = _lull_time(at, self._zone)
                 if room.active is not None:
                     at = max(at, room.busy_until)
                 times.append(max(now, at))
@@ -754,7 +769,7 @@ class Attention:
     def snapshot(self, room) -> dict:
         state = self._rooms[room]
         now = self._clock if self._clock is not None else 0
-        day = _area(now)[0] if self._clock is not None else self._day
+        day = _area(now, self._zone)[0] if self._clock is not None else self._day
         return dict(bucket=state.bucket, last_at=state.last_at, last_reason=state.last_reason,
                     last_outcome=state.last_outcome,
                     conversations=sum(_conversation(person, now) for person in state.people.values()),

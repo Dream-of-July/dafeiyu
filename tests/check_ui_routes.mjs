@@ -162,7 +162,7 @@ async function layout() {
 async function actions() {
   const base = await serve('full');
   const {page, errors, context} = await open(base, {viewport: {width: 1280, height: 860}});
-  const sent = async () => (await page.evaluate(() => { const out = window.sent || []; window.sent = []; return out; })).filter(([route]) => !['state', 'ws-state', 'forge-qq', 'inbox', 'private', 'member', 'people', 'browse', 'album', 'model-options'].includes(route));
+  const sent = async () => (await page.evaluate(() => { const out = window.sent || []; window.sent = []; return out; })).filter(([route]) => !['state', 'ws-state', 'forge-qq', 'inbox', 'private', 'person', 'persons', 'browse', 'album', 'model-options'].includes(route));
   const idle = () => page.waitForFunction(() => ![...app.notes.values()].some(n => n.busy) && !app.saving);
   const step = async (name, route, work) => {
     try { await visit(page, base, 'home'); await visit(page, base, route); await sent(); await work(); } catch (e) { fail(name, e.message.split('\n').slice(0, 6).join(' ')); await page.keyboard.press('Escape'); }
@@ -224,6 +224,40 @@ async function actions() {
     assert(first.length > 0);
     await page.keyboard.press('Escape');
     await nothing();
+  });
+  await step('one person across groups and private chat', 'her/memory', async () => {
+    const side = page.locator('#side'), card = page.locator('.people .item', {hasText: '木棉'}), section = name => side.locator('.group', {has: page.getByRole('heading', {name, exact: true})});
+    assert.equal(await card.count(), 1, 'two groups and a private chat are one row');
+    assert.equal(await page.locator('.people .item', {hasText: '小葵'}).count(), 2, 'a shared nickname is still two people');
+    await card.click();
+    await side.getByText('周末也要早起的木棉花').first().waitFor();
+    const {id} = await page.evaluate(() => app.ui.member);
+    await section('印象').getByRole('button', {name: '删除“跑步”'}).click();
+    await ask.getByRole('button', {name: '取消'}).click();
+    await nothing();
+    await section('印象').getByRole('button', {name: '删除“跑步”'}).click();
+    await ask.getByRole('button', {name: '删除'}).click();
+    assert.deepEqual(await one(), ['person-card', {id, op: 'drop', field: 'into', value: '跑步'}]);
+    await side.getByRole('button', {name: '删除“跑步”'}).waitFor({state: 'detached'});
+    await section('印象').getByRole('button', {name: '编辑'}).click();
+    await sheet.getByLabel('称呼').fill('阿棉');
+    await sheet.getByRole('button', {name: '保存'}).click();
+    assert.deepEqual(await one(), ['person-card', {id, op: 'edit', card: {call: '阿棉'}}]);
+    await section('周末散步社').getByRole('button', {name: '编辑'}).click();
+    await sheet.getByLabel('和她的关系').fill('一起散步');
+    await sheet.getByRole('button', {name: '保存'}).click();
+    const [route, body] = await one();
+    assert.equal(route, 'card'); assert.equal(body.op, 'edit'); assert.deepEqual(body.card, {with_her: '一起散步'}); assert.equal(body.id, undefined);
+    await section('周末散步社').getByText('一起散步').waitFor();
+    assert.equal(await section('海边放映室').getByText('一起散步').count(), 0, 'one group only');
+    await side.getByRole('switch', {name: '聊天时参考'}).click();
+    assert.deepEqual(await one(), ['person-card', {id, op: 'hide'}]);
+    await side.getByRole('button', {name: '清除对 TA 的全部印象'}).click();
+    await ask.getByRole('button', {name: '清除'}).click();
+    assert.deepEqual(await one(), ['person-card', {id, op: 'forget'}]);
+    await section('印象').getByText('暂无记录').waitFor();
+    await page.locator('.known input[type=search]').fill('南风');
+    await page.locator('.people .item', {hasText: '未在聊天中使用'}).waitFor();
   });
   await step('let a phone in, then show it out', 'settings/phone', async () => {
     const power = page.getByRole('switch', {name: '手机访问'}), shown = page.locator('.phone .qr');

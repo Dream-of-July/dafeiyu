@@ -4,6 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {button, choose, empty, glass, group, link, picture, row, said, search, sideBar, tech, toggle, waiting} from './ui-kit.mjs';
 import {content, ending, local, marking, thread, typing} from './ui-bubbles.mjs';
 import {basis, prepare} from './ui-private-why.mjs';
+import {timeName} from './ui-zones.mjs';
 
 const LIMITS = [20, 40, 60, 100, 200, 500];
 const NOTED = {本人指定的称呼: '对方指定的称呼', 本人指定的语气: '对方指定的语气', 本人指定的回复节奏: '对方指定的回复节奏'};
@@ -66,10 +67,13 @@ function lineSide(app, contact, lines) {
 
 function personSide(app, contact) {
   const {privateDailyLimit: capped, privatePerPersonDaily: cap} = app.S.settings, notes = (app.ui.memories || []).filter(m => m.title !== '相处方式');
+  // After a change of zone the running allowance is longer than today, so it gets a row of its own.
+  const apart = capped && cap && app.dm?.box?.limitExtended;
   return html`${sideBar('')}<div class="id">${picture(local(contact.avatar), contact.name, 72)}<b>${contact.name}</b><small>${contact.is_july ? '主人' : `最近联系：${when(contact.last, app.now, app.zone)}`}</small></div>
     ${group('', html`${contact.is_july ? '' : row('好感度', html`<span class="value">${contact.mood || '暂无'}</span>`)}
       ${row('今日收到', html`<span class="value num">${contact.received} 条</span>`)}
-      ${row('今日回复', html`<span class="value num">${contact.sent} 次${capped && cap ? `，最多 ${cap} 次` : ''}</span>`)}`)}
+      ${row('今日回复', html`<span class="value num">${contact.sent} 次${capped && cap && !apart ? `，最多 ${cap} 次` : ''}</span>`)}
+      ${apart ? row('本次额度', html`<span class="value num">已用 ${contact.used} 次，最多 ${cap} 次</span>`) : ''}`)}
     ${group('对方的偏好', notes.length ? notes.map(m => row(NOTED[m.title] || m.title, html`<span class="value">${m.text}</span>`, {sub: when(m.ts, app.now, app.zone)})) : html`<div class="pad sub">暂无。对方可以告诉她如何称呼或回复，她会记住。</div>`,
       {note: '此处仅包含私聊中约定的内容。群聊中的印象可在“记忆”中查看。'})}`;
 }
@@ -82,7 +86,7 @@ function settingsSide(app, box) {
       ${stuck ? row(html`<span class="warn">已打开，但暂时无法回复</span>`, S.paused ? html`${said(app, 'pause')}${button('恢复发言', 'pause')}` : '', {sub: stuck, key: 'stuck'}) : ''}`) : group('', html`<div class="pad">私聊尚未连接。<span class="sub">连接 QQ 后可更改此设置。</span></div>`)}
     ${typeof S.settings.privateDailyLimit !== 'boolean' ? '' : group('每个人每天', html`${toggle(app, 'settings.privateDailyLimit', '限制回复次数')}
       ${S.settings.privateDailyLimit ? choose(app, 'settings.privatePerPersonDaily', '最多', limits.map(n => [n, n + ' 次']), {kind: 'number'}) : ''}`,
-      {note: S.settings.privateDailyLimit ? '按北京时间每天零点重置。' : '不限次数时，仍受每日总额度限制。'})}
+      {note: S.settings.privateDailyLimit ? `按${timeName(app.zone)}每天零点重置。${box.limitExtended ? `刚更改过时区，本次额度将在${when(box.limitResets, app.now, app.zone)} 重置。` : ''}` : '不限次数时，仍受每日总额度限制。'})}
     <p class="aside-text sub">私聊不受作息影响。聊天记录保留 14 天，图片查看后不保存。</p>`;
 }
 

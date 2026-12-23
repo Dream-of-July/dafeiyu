@@ -1,6 +1,5 @@
 """Traceable room-local topic labels for the operator. Nothing goes to the model."""
 from contextlib import closing
-from datetime import datetime
 from heapq import merge
 import os
 import re
@@ -8,7 +7,8 @@ import sqlite3
 import stat
 import time
 
-from .group_memory import LABELS, ZONE
+from . import cards, localtime
+from .group_memory import LABELS
 
 # Only literal labels and search terms leave this module. Never return a fragment
 # of arbitrary member text or a captured name as a clickable search term.
@@ -68,10 +68,10 @@ def _archived(path,bot,room,uid,start,end):
         return
 
 
-def topics(db,path,bot,room,uid,now):
+def topics(db,path,bot,room,uid,now,zone=localtime.DEFAULT):
     if not uid or uid==bot or db.execute('SELECT bot FROM owner WHERE id=1').fetchone()!=(bot,):
         return []
-    start=now-60*86400
+    start=max(now-60*86400, cards.cutoffs(db).get(uid,-1)+1)
     local=db.execute("""SELECT mid,ts,CASE WHEN length(body)<=700 THEN body END FROM lines
         WHERE room=? AND side='human' AND speaker=(SELECT 'p'||id FROM handles WHERE room=? AND user=?)
         AND ts BETWEEN ? AND ? ORDER BY ts DESC,seq DESC LIMIT ?""",(room,room,uid,start,now,_LIMIT))
@@ -91,7 +91,7 @@ def topics(db,path,bot,room,uid,now):
                         continue
                     hits.add(code)
                     data=groups.setdefault(code,(keyword,stamp,set(),set()))
-                    data[2].add(datetime.fromtimestamp(stamp,ZONE).date())
+                    data[2].add(localtime.day(stamp,zone))
                     data[3].add(content.strip())
             if len(seen)>=_LIMIT:
                 break

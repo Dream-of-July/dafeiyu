@@ -93,6 +93,23 @@ await check('daily limit, all contacts, Beijing reset and shared budget', async 
   }
 });
 
+await check('a change of zone lengthens one allowance and says so', async () => {
+  const {app} = await openInbox(true, [{...contact, received: 4, sent: 1, used: 58}]), now = Date.parse('2026-12-24T02:00:00Z') / 1000;
+  app.S.now = now;
+  app.S.settings.timezone = 'Europe/London';
+  Object.defineProperty(app, 'now', {configurable: true, get: () => now});
+  const settings = () => { app.ui.side = 'set'; return String(privately.view(app).side); };
+  has(settings(), '按伦敦时间每天零点重置。');
+  lacks(settings(), '刚更改过时区');
+  Object.assign(app.dm.box, {limitResets: Date.parse('2026-12-25T00:00:00Z') / 1000, limitExtended: true});
+  has(settings(), '按伦敦时间每天零点重置。刚更改过时区，本次额度将在明天 00:00 重置。');
+  Object.assign(app, {route: {page: 'private', part: contact.id}});
+  Object.assign(app.ui, {side: 'who', contact: app.dm.box.contacts[0], lines: []});
+  const person = String(privately.view(app).side);
+  has(person, '本次额度', '已用 58 次，最多 60 次');
+  lacks(person, '1 次，最多');
+});
+
 await check('daily limit values save independently of the reply switch', async () => {
   const {app, calls} = await openInbox();
   app.S.settings.privatePerPersonDaily = 9;

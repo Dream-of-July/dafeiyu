@@ -2,7 +2,7 @@
 // Plain Node with a stand-in service. No browser, network or QQ.
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync, readdirSync} from 'node:fs';
-import {esc, html, raw, attr, patch, clock, hourOf, when, sameDay, num} from '../web/ui-dom.mjs';
+import {esc, html, raw, attr, patch, clock, daysAgo, hourOf, when, sameDay, num} from '../web/ui-dom.mjs';
 import {createApp} from '../web/ui-store.mjs';
 import {HER, SETTINGS, resolve, settle, title} from '../web/ui-router.mjs';
 import {status, phaseText, wakesAt, why} from '../web/ui-status.mjs';
@@ -1002,6 +1002,30 @@ await check('every page draws full, busy, empty and failing data', async () => {
     await Promise.all(jobs.map(([page, label, data, broken]) => draw(page, label, data, broken).catch(error => wrong.push(`ui-${page}.mjs, ${label}: ${error.stack.split('\n').slice(0, 2).join(' ')}`))));
   } finally { delete globalThis.window; delete globalThis.location; }
   assert(!wrong.length, wrong.join('\n'));
+});
+
+await check('calendar days follow the chosen zone', async () => {
+  const at = text => Date.parse(text) / 1000, London = 'Europe/London';
+  // The clocks go back on 25 October 2026 and forward on 29 March: those days have 25 and 23 hours.
+  assert.equal(when(at('2026-10-24T20:00:00Z'), at('2026-10-25T23:30:00Z'), London), '昨天 21:00');
+  assert.equal(when(at('2026-10-24T23:30:00Z'), at('2026-10-25T23:30:00Z'), London), '00:30');
+  assert.equal(when(at('2026-03-28T23:30:00Z'), at('2026-03-29T23:10:00Z'), London), '3月28日 23:30');
+  assert.equal(when(at('2026-03-29T22:30:00Z'), at('2026-03-29T23:40:00Z'), London), '昨天 23:30');
+  assert.equal(when(at('2026-10-26T00:00:00Z'), at('2026-10-24T23:10:00Z'), London), '明天 00:00');
+  assert.equal(daysAgo(at('2026-12-31T12:00:00Z'), at('2027-01-01T12:00:00Z'), London), 1);
+
+  const {timeName} = await import(new URL('ui-zones.mjs', WEB)), {dated, diaryToday} = await import(new URL('ui-memory.mjs', WEB));
+  assert.equal(timeName('Asia/Shanghai'), '北京时间');
+  assert.equal(timeName(London), '伦敦时间');
+  assert.equal(timeName('UTC'), '世界标准时间');
+
+  // Shanghai's 24th was already open when the clock moved west, where it is still the 23rd.
+  const now = at('2026-12-24T00:30:00Z'), days = ['2026-12-22', '2026-12-23', '2026-12-24'];
+  for (const [zone, pages, today] of [['America/New_York', days, '2026-12-24'], ['America/New_York', days.slice(0, 2), '2026-12-23'],
+    ['Asia/Tokyo', days, '2026-12-24'], ['Asia/Shanghai', [], '2026-12-24'], ['Asia/Shanghai', ['2027-12-24'], '2026-12-24']]) assert.equal(diaryToday(pages, now, zone), today);
+  assert.deepEqual(days.map(d => dated(d, '2026-12-24').near), ['前天', '昨天', '今天']);
+  assert.deepEqual(days.map(d => dated(d, '2027-01-04').tab), ['周二', '周三', '周四']);
+  assert.doesNotMatch(read('ui-rhythm.mjs'), /始终为北京时间/);
 });
 
 await check('small files, real imports, no outside addresses', () => {

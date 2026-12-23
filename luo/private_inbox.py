@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from . import owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
-from . import rhythm, timeline, tone, names
+from . import localtime, person, rhythm, timeline, tone, names
 
 _LIMIT = 60
 _MEDIA={'video':'[视频]','short_video':'[视频]','record':'[语音]','voice':'[语音]',
@@ -61,8 +61,8 @@ def _now():
     return int(time.time())
 
 
-def _day(now):
-    return (now + 28800) // 86400 * 86400 - 28800
+def _day(now, zone=localtime.DEFAULT):
+    return localtime.day_start(localtime.day(now, zone), zone)
 
 
 def _label(value, fallback):
@@ -163,8 +163,12 @@ class Inbox:
                 uid TEXT, mid TEXT, ts INTEGER, text TEXT, status TEXT,
                 answer TEXT DEFAULT '', sent_at INTEGER DEFAULT 0, receipt TEXT,
                 PRIMARY KEY(uid,mid), UNIQUE(uid,receipt))""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_allowance(
+                id INTEGER PRIMARY KEY CHECK(id=1), start INTEGER, floor INTEGER, zone TEXT)""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_tools(
                 uid TEXT,mid TEXT,ts INTEGER,summary TEXT,PRIMARY KEY(uid,mid))""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_forgotten(
+                uid TEXT PRIMARY KEY NOT NULL,ts INTEGER NOT NULL)""")
             # Only new, admitted owner instructions create a preference. Never infer one
             # from historical inbox text, an assistant reply or a model-issued tool call.
             self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_pacing(
@@ -273,6 +277,24 @@ class Inbox:
             self.revoke()
             self._since=_now()+1
             self._accepting=enabled
+
+    def _cutoff(self,uid):
+        with self._sql:
+            row=self.db.execute('SELECT ts FROM inbox_forgotten WHERE uid=?',(uid,)).fetchone()
+            return row[0] if row else -1
+
+    def forget(self,uid,cutoff):
+        with self._sql,self.db:
+            self.db.execute("""INSERT INTO inbox_forgotten VALUES(?,?) ON CONFLICT(uid)
+                            DO UPDATE SET ts=max(ts,excluded.ts)""",(uid,cutoff))
+            cutoff=self._cutoff(uid)
+            self.db.execute("UPDATE inbox SET text='',answer='' WHERE uid=? AND ts<=?",(uid,cutoff))
+            self.db.execute('DELETE FROM inbox_tools WHERE uid=? AND ts<=?',(uid,cutoff))
+            self.db.execute('DELETE FROM inbox_pacing WHERE peer=? AND ts<=?',(self._key(uid),cutoff))
+        with self._lock:
+            self._visual.pop(uid,None)
+        log=getattr(self.studio,'timeline',None)
+        if log is not None:log.forget(uid,cutoff)
 
     def withdraw(self,uid,mid):
         with self._lock:
@@ -457,16 +479,34 @@ class Inbox:
         with self._sql,self.db:
             self.db.execute('UPDATE inbox SET status=? WHERE uid=? AND mid=?',(status,j.uid,j.mid))
 
+    def allowance(self, now=None):
+        with self._sql:
+            if now is None:
+                now = _now()
+            zone = self.studio.settings.get('timezone', localtime.DEFAULT)
+            row = self.db.execute('SELECT start,floor,zone FROM inbox_allowance WHERE id=1').fetchone()
+            state, end = localtime.allowance(row, now, zone)
+            if state != row:
+                with self.db:
+                    self.db.execute('INSERT OR REPLACE INTO inbox_allowance VALUES(1,?,?,?)', state)
+            return state[0], end
+
+    def keep_allowance(self):
+        try:
+            self.allowance()
+        except sqlite3.Error:
+            pass
+
     def _under_limit(self,uid):
         settings=self.studio.settings
         if ('privateDailyLimit' not in settings and uid==str(self.studio.july)) or not controls.private_limit_enabled(settings):
             return True
-        start = _day(_now())
         with self._sql:
+            start, end = self.allowance()
             # An unconfirmed delivery could have reached QQ. Never use it as
             # room for an additional reply, or count it as a confirmed send.
             return self.db.execute("""SELECT count(*) FROM inbox WHERE uid=? AND status IN ('sent','unknown')
-                 AND sent_at>=? AND sent_at<?""",(uid,start,start+86400)).fetchone()[0] < settings.get('privatePerPersonDaily',_LIMIT)
+                 AND sent_at>=? AND sent_at<?""",(uid,start,end)).fetchone()[0] < settings.get('privatePerPersonDaily',_LIMIT)
 
     def _topics(self,uid):
         try:
@@ -478,23 +518,25 @@ class Inbox:
             pass
         return []
 
-    def _timing(self,uid):
+    def _timing(self,uid,now=None):
         if uid!=str(self.studio.july):return None
+        if now is None:now=_now()
         with self._sql:
             row=self.db.execute("""SELECT p.delay_ms,p.ts,p.mid FROM inbox_pacing p
                 JOIN inbox i ON i.uid=? AND i.mid=p.mid AND i.ts=p.ts
                 WHERE p.peer=? AND p.ts>=? AND p.delay_ms BETWEEN -1 AND ? AND p.delay_ms<>0
                 AND i.status IN ('sent','silent','thinking')""",
-                (uid,self._key(uid),_now()-14*86400,pacing.MAX_MS)).fetchone()
+                (uid,self._key(uid),now-14*86400,pacing.MAX_MS)).fetchone()
         return row if row and not self._recalled(uid,row[2]) else None
 
-    def _preferences(self,uid):
+    def _preferences(self,uid,now=None):
         """Derive only explicit first-person choices. Same retention as the message."""
         found={}
+        if now is None:now=_now()
         with self._sql:
             rows=self.db.execute("""SELECT text,ts,mid FROM inbox WHERE uid=? AND ts>=?
                 AND status IN ('sent','silent','thinking','stopped') ORDER BY rowid DESC LIMIT 160""",
-                (uid,_now()-14*86400)).fetchall()
+                (uid,now-14*86400)).fetchall()
         for raw,ts,mid in rows:
             if self._recalled(uid,mid):continue
             text=raw.strip().rstrip('。！!')
@@ -513,11 +555,26 @@ class Inbox:
                 elif text in ('以后别开我玩笑','以后不要调侃我','以后别调侃我'):
                     found['style']=('不调侃',ts)
             if len(found)==2:break
-        timing=self._timing(uid)
+        timing=self._timing(uid,now)
         if timing:found['pacing']=(pacing.label(timing[0]),timing[1])
         return {k:v for k,v in found.items() if v}
 
-    def _search(self,j,q,*,db=None):
+    def portraits(self,now,uid=None):
+        """Only contacts with retained messages. Never expose the messages themselves."""
+        with self._sql:
+            last=dict(self.db.execute("""SELECT uid,max(max(ts,sent_at)) FROM inbox
+                WHERE ts>=? AND (? IS NULL OR uid=?) GROUP BY uid""",(now-14*86400,uid,uid)))
+        result={}
+        for identity,user in self.ids.items():
+            if user not in last:continue
+            name=owner_info.name if user==str(self.studio.july) else _label(self.contacts[user].get('name'),'')
+            items=[dict(kind=kind,text=text,ts=ts) for kind,(text,ts) in self._preferences(user,now).items()]
+            result[user]=dict(id=identity,name=name,last=last[user],items=items)
+        return result
+
+    def _search(self,j,q,*,db=None,zone=None):
+        if zone is None:
+            zone=self.studio.settings.get('timezone',localtime.DEFAULT)
         with self._sql:
             rows=(db or self.db).execute("""SELECT ts,text,answer,mid,receipt FROM inbox WHERE uid=? AND mid<>?
                 AND status IN ('sent','silent') AND ts BETWEEN ? AND ?
@@ -527,7 +584,7 @@ class Inbox:
             from . import mate_private
             rows=[(ts,text,mate_private.visible(self,j.uid,mid,receipt,answer,db=db)[1],mid,None)
                   for ts,text,answer,mid,receipt in rows]
-        return [dict(时间=time.strftime('%m-%d %H:%M',time.gmtime(ts+8*3600))+' 北京时间',
+        return [dict(时间=f'{localtime.local(ts, zone):%m-%d %H:%M} {localtime.name(zone, ts)}',
                      对方=research.safe(text,140),大肥鱼=research.safe(answer,140))
                 for ts,text,answer,mid,receipt in reversed(rows)
                 if not self._recalled(j.uid,mid) and not self._recalled(j.uid,receipt) and (research.safe(text) or research.safe(answer))]
@@ -535,6 +592,7 @@ class Inbox:
     def _trace(self,j,trace):
         if not trace:return
         with self._sql,self.db:
+            if j.ts<=self._cutoff(j.uid):return
             self.db.execute('DELETE FROM inbox_tools WHERE ts<?',(_now()-14*86400,))
             self.db.execute('INSERT OR REPLACE INTO inbox_tools VALUES(?,?,?,?)',
                 (j.uid,j.mid,j.ts,json.dumps(trace[:14],ensure_ascii=False)))
@@ -546,7 +604,7 @@ class Inbox:
             matches=self.db.execute("""SELECT mid,receipt,text,answer FROM inbox
                 WHERE uid=? AND mid<>? AND ts BETWEEN ? AND ? AND status IN ('sent','silent')
                 AND (mid=? OR (receipt=? AND sent_at<=?)) LIMIT 2""",
-                (j.uid,j.mid,j.ts-14*86400,j.ts,j.quoted,j.quoted,j.ts)).fetchall()
+                (j.uid,j.mid,max(j.ts-14*86400,self._cutoff(j.uid)+1),j.ts,j.quoted,j.quoted,j.ts)).fetchall()
         if self._receipts_ready:
             from . import mate_private
             matches=mate_private.quoted(self,j,matches)
@@ -567,6 +625,11 @@ class Inbox:
         if peer in self._refusals and j.boundary!='resume':return
         with self._sql,self._lock,self.db:
             if not self._can_store(j):return
+            cutoff=self._cutoff(j.uid)
+            if j.ts<=cutoff:
+                self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
+                                VALUES(?,?,?,'','skipped')""",(j.uid,j.mid,j.ts))
+                return
             saved = j.text + '[图片]'*len(j.images)
             if not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                  VALUES(?,?,?,?,'thinking')""",(j.uid,j.mid,j.ts,saved)).rowcount:
@@ -585,10 +648,15 @@ class Inbox:
                 self._refusals.discard(peer)
             rows = self.db.execute("""SELECT text,answer,mid,receipt FROM inbox WHERE uid=? AND mid<>?
                        AND status IN ('sent','silent') AND ts>=? ORDER BY rowid DESC LIMIT 6""",
-                       (j.uid,j.mid,j.ts-86400)).fetchall()
+                       (j.uid,j.mid,max(j.ts-86400,cutoff+1))).fetchall()
         timeline=getattr(self.studio,'timeline',None)
-        if timeline is not None and j.packet is not None and self._can_store(j):
-            try:timeline.capture(j.packet,uid=j.uid)
+        if timeline is not None and j.packet is not None:
+            try:
+                # Serialize capture with the cutoff write. A late attachment
+                # must not be added after its channel has been cleared.
+                with self._sql:
+                    if j.ts>self._cutoff(j.uid) and self._can_store(j):
+                        timeline.capture(j.packet,uid=j.uid)
             except Exception:pass
             finally:j.packet=None
         if j.stop:
@@ -650,7 +718,7 @@ class Inbox:
         text=j.text+''.join(fallbacks)
         if fallbacks:
             with self._sql,self.db:
-                if not self._recalled(j.uid,j.mid):
+                if j.ts>self._cutoff(j.uid) and not self._recalled(j.uid,j.mid):
                     self.db.execute('UPDATE inbox SET text=? WHERE uid=? AND mid=?',
                                     (j.text+''.join(image_text),j.uid,j.mid))
         if missing:
@@ -672,6 +740,7 @@ class Inbox:
         request=pacing.preference(j.text) if july and getattr(j,'pace_plain',False) else None
         if request is not None and self._allowed(j):
             with self._sql,self.db:
+                if j.ts<=self._cutoff(j.uid):return None
                 self.db.execute("""INSERT INTO inbox_pacing VALUES(?,?,?,?)
                     ON CONFLICT(peer) DO UPDATE SET mid=excluded.mid,ts=excluded.ts,delay_ms=excluded.delay_ms
                     WHERE excluded.ts>=inbox_pacing.ts""",(peer,j.mid,j.ts,request))
@@ -736,7 +805,9 @@ class Inbox:
         if prior:payload['previous_image']=True
         tools=None
         if mode!='off':
-            tools=research.Tools(self.studio,j.uid,j.ts,j.mid,pool.guard,private=lambda q:self._search(j,q))
+            zone=self.studio.settings.get('timezone',localtime.DEFAULT)
+            tools=research.Tools(self.studio,j.uid,j.ts,j.mid,pool.guard,zone=zone,
+                                 private=lambda q:self._search(j,q,zone=zone))
             tools.message=dict(segments=getattr(j,'segments',[]),quote=(quoted or {}).get('text',''),sender=self.contacts[j.uid].get('name',''))
             pool.guard=tools.allowed
             try:
@@ -802,7 +873,7 @@ class Inbox:
         with self._sql,self.db:
             self.db.execute("""UPDATE inbox SET status='sent',answer=?,sent_at=?,receipt=?
                   WHERE uid=? AND mid=? AND status='sending'""",
-                  ('' if self._recalled(j.uid,str(mid)) else text,_now(),str(mid),j.uid,j.mid))
+                  ('' if j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,str(mid)) else text,_now(),str(mid),j.uid,j.mid))
         timeline=getattr(self.studio,'timeline',None)
         if quote and timeline is not None:
             try:timeline.quoted(None,j.uid,str(quoted_id),j.mid)
@@ -830,6 +901,19 @@ class Inbox:
                 pass
         return None
 
+    def _shared(self,uid,now):
+        path = getattr(self.studio,'path',None)
+        if path is not None:
+            try:
+                with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                    db.execute('BEGIN')
+                    labels = getattr(getattr(self.studio,'directory',None),'labels',dict)()
+                    layer = person.shared(db,uid,getattr(self.studio,'rooms',()),labels)
+                    return dict(into=layer['into'],notes=layer['notes'],call=person.call(db,uid))
+            except sqlite3.Error:
+                pass
+        return dict(into=[],notes=(),call='')
+
     def _mood(self,uid):
         return owner_info.name if uid==str(self.studio.july) else rhythm.closeness_label(self._closeness(uid,_now())) or '初次接触'
 
@@ -845,17 +929,21 @@ class Inbox:
                 avatar=''
         return dict(id=token,name=owner_info.name if july else _label(info.get('name'),'好友'),
             avatar=avatar if isinstance(avatar,str) and re.fullmatch('/media/[a-f0-9]{64}',avatar) else '',
-            is_july=july,last=stats[0] or 0,received=stats[1],sent=stats[2] or 0,mood=self._mood(uid))
+            is_july=july,last=stats[0] or 0,received=stats[1],sent=stats[2] or 0,used=stats[3] or 0,mood=self._mood(uid))
 
     def summary(self):
         with self._sql:
             now = _now()
-            today = _day(now)
+            zone = self.studio.settings.get('timezone', localtime.DEFAULT)
+            today = _day(now, zone)
+            tomorrow = localtime.midnight_from(today + 1, zone)
+            start, end = self.allowance(now)
             stats = {r[0]:r[1:] for r in self.db.execute("""SELECT uid,max(max(ts,sent_at)),
-                     sum(ts>=? AND ts<?),sum(status='sent' AND sent_at>=? AND sent_at<?)
+                     sum(ts>=? AND ts<?),sum(status='sent' AND sent_at>=? AND sent_at<?),
+                     sum(status IN ('sent','unknown') AND sent_at>=? AND sent_at<?)
                      FROM inbox WHERE ts>=? GROUP BY uid""",
-                     (today,today+86400,today,today+86400,now-14*86400))}
-        people = [self._contact(t,stats.get(uid,(0,0,0))) for t,uid in self.ids.items()
+                     (today,tomorrow,today,tomorrow,start,end,now-14*86400))}
+        people = [self._contact(t,stats.get(uid,(0,0,0,0))) for t,uid in self.ids.items()
                   if uid in stats or self._key(uid) in self._legacy]
         people.sort(key=lambda c:(-c['last'],not c['is_july'],c['name']))
         ready=getattr(self.studio,'private_ready',None)
@@ -863,6 +951,7 @@ class Inbox:
                      (ready() if ready else any(self.studio.private_allowed(uid) for uid in self.contacts)))
         return dict(accepting=self._accepting,enabled=enabled,limit=self.studio.settings.get('privatePerPersonDaily',_LIMIT),
                     limitEnabled=controls.private_limit_enabled(self.studio.settings),contacts=people,
+                    limitResets=end,limitExtended=start!=today or end!=tomorrow,
                     choices=self.choices.summary())
 
     def detail(self, id):
@@ -874,7 +963,8 @@ class Inbox:
         with self._sql:
             rows = self.db.execute("""SELECT i.ts,i.text,i.status,i.answer,i.sent_at,t.summary,i.mid,i.receipt FROM inbox i
                     LEFT JOIN inbox_tools t ON t.uid=i.uid AND t.mid=i.mid AND i.ts=t.ts
-                    WHERE i.uid=? AND i.ts>=? ORDER BY i.rowid DESC LIMIT 80""",(uid,_now()-14*86400,)).fetchall()
+                    WHERE i.uid=? AND i.ts>=? ORDER BY i.rowid DESC LIMIT 80""",
+                    (uid,max(_now()-14*86400,self._cutoff(uid)+1))).fetchall()
         items = []
         for ts,text,status,answer,sent,summary,mid,receipt in reversed(rows):
             trace=json.loads(summary or '[]')

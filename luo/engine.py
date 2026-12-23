@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from . import voice_lines, threads, limits, workshop_tools, research, controls, recall, chat_style, biography, evolution, public_feed, emoji_library, directory, room_context, group_memory, events, memory, qq, rhythm, turns, tone, voice, learning, curiosity
+from . import voice_lines, threads, limits, workshop_tools, research, controls, recall, chat_style, biography, evolution, public_feed, cards, emoji_library, directory, room_context, group_memory, events, memory, qq, rhythm, turns, tone, voice, learning, curiosity
 from .memory import first
 from . import agent_loop, bili_card, writer
 from .model import Model, ModelError
@@ -302,7 +302,7 @@ class Engine:
             return quiet(route)
         if getattr(self,'local_media',False):
             directory.remember(db,room,mid,stamp,m['images'],uid,raw.get('_display',''))
-        if self.controls['background']:
+        if self.controls['background'] and not cards.cleared(db,uid,stamp):
             for row in flow or (m,):
                 biography.observe(db,room,uid,row['id'],row['direct_text'],now)
         if self.controls['collect'] and self.album and hasattr(self.album,'observe'):
@@ -417,10 +417,10 @@ class Engine:
         if choices:ctx['public_choices']=[dict(index=i+1,source=x['source'],title=x['title'],summary=x['summary']) for i,x in enumerate(choices)]
         ctx['room_context']=room_context.context(db,room,peer,now,cfg.timezone)
         if route in ('direct','follow'):
-            facts=group_memory.context(db,room,peer,now)
+            facts=group_memory.context(db,room,peer,now,zone=cfg.timezone)
             if facts:ctx['member_history']=facts
             if self.controls['background']:
-                background=biography.context(db,room,uid,now)
+                background=biography.context(db,room,uid,now,zone=cfg.timezone)
                 if background:ctx['speaker_background']=background
         images.extend(x['uri'] for x in options)
         decision = None
@@ -459,7 +459,7 @@ class Engine:
         if (getattr(self,'studio',None) and route in ('direct','follow','join','group_follow','poke','recall') and self.controls['lookup']!='off'):
             client=getattr(self.model,'delegate',self.model)
             guard=lambda:self.studio.live_allowed(room) and (not getattr(client,'guard',None) or client.guard())
-            self.research=research.Tools(self.studio,uid,now,mid,guard,room=room,db=db,merged=len(flow)>1)
+            self.research=research.Tools(self.studio,uid,now,mid,guard,room=room,db=db,merged=len(flow)>1,zone=cfg.timezone)
             if flow:self.research.search_request='\n'.join(row['direct_text'] for row in flow)
             self.research.observing=route not in ('direct','follow','poke')
             self.research.card_sources=[item for row in flow or (m,) for item in row.get('sources',[])][:2]

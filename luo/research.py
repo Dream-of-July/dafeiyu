@@ -1,9 +1,7 @@
 """Per-turn QQ tools. Source handles and account identifiers stay on the host."""
 from contextlib import closing, nullcontext
-from datetime import datetime
-import os,re,sqlite3,stat,threading,time
-from zoneinfo import ZoneInfo
-from . import limits, memory, names, search_policy, topic_trace
+import json,os,re,sqlite3,stat,threading,time
+from . import cards, limits, localtime, memory, names, search_policy, topic_trace
 from .agent_loop import Session
 from .member_details import _text
 
@@ -28,13 +26,13 @@ def scope_ok(app,room,uid,guard):
 class Tools(Session):
     chain = True
 
-    def __init__(self,app,uid,now,mid,guard,*,room=None,db=None,private=None,merged=False):
+    def __init__(self,app,uid,now,mid,guard,*,room=None,db=None,private=None,merged=False,zone=None):
         super().__init__(guard)
         self.app,self.uid,self.now,self.mid=app,uid,now,mid
         self.room,self.db,self.private=room,db,private
         self.merged=merged
         self.mode=app.controls.get('lookup','off')
-        self.zone=ZoneInfo(app.settings.get('timezone','Asia/Shanghai'))
+        self.zone=zone or app.settings.get('timezone',localtime.DEFAULT)
         self.scopes=None
         self.related=set()
         self.refs={}
@@ -87,7 +85,8 @@ class Tools(Session):
         return closing(sqlite3.connect(self.app.path.as_uri()+'?mode=ro',uri=True,timeout=1))
 
     def date(self,ts):
-        return datetime.fromtimestamp(ts,self.zone).strftime('%m-%d %H:%M')
+        stamp=localtime.local(ts,self.zone).strftime('%m-%d %H:%M')
+        return stamp if self.zone==localtime.DEFAULT else stamp+' '+localtime.name(self.zone,ts)
 
     def name(self,r):
         x=self.app.directory.group(r,self.app.aliases.get(r,''))['alias']
@@ -134,6 +133,7 @@ class Tools(Session):
     def _read(self,db,r,q,start,end,by,anchor=0):
         if db.execute('SELECT bot FROM owner WHERE id=1').fetchone()!=(self.app.bot,):raise ValueError()
         params=(r,start,end,q)
+        cutoffs=cards.cutoffs(db)
         rows={}
         limit=32
         def fetch(source,archive):
@@ -146,11 +146,16 @@ class Tools(Session):
             if by!='all':
                 sql+=(' AND uid=?' if archive else " AND (CASE WHEN l.side='self' THEN ? ELSE h.user END)=?")
                 args+=(() if archive else (self.app.bot,))+(self.uid if by=='me' else self.app.bot,)
+            if cutoffs:
+                author='uid' if archive else "CASE WHEN l.side='self' THEN ? ELSE h.user END"
+                sql+=f' AND NOT EXISTS(SELECT 1 FROM json_each(?) c WHERE c.key=CAST({author} AS TEXT) AND ts<=c.value)'
+                args+=(json.dumps(cutoffs),) + (() if archive else (self.app.bot,))
             if anchor:sql+=' ORDER BY abs(ts-?),ts';args+=(anchor,)
             else:sql+=' ORDER BY ts DESC'
             for mid,author,ts,text in source.execute(sql+' LIMIT ?',(*args,limit)):
                 if (not author or not mid or type(ts) is not int or not start<=ts<=end
                     or self.room and str(mid)==self.mid):continue
+                if str(author) in cutoffs and ts<=cutoffs[str(author)]:continue
                 if getattr(self.app,'timeline',None) and self.app.timeline.withdrawn(r,None,mid):continue
                 if memory.withdrawn(db,r,mid):continue
                 body=safe(text,128)
@@ -211,7 +216,7 @@ class Tools(Session):
     def topics(self,scope):
         i,r=self.select(scope,True)[0]
         with self.connection() as db:
-            items=topic_trace.topics(db,self.app.directory.base/'search.sqlite',self.app.bot,r,self.uid,self.now)
+            items=topic_trace.topics(db,self.app.directory.base/'search.sqlite',self.app.bot,r,self.uid,self.now,zone=self.zone)
         return [dict(话题=x['label'],时间=self.date(x['ts'])) for x in items],self.name(r)+f' · {len(items)} 个话题'
 
     def member(self,scope,q):
@@ -232,7 +237,7 @@ class Tools(Session):
             if time.monotonic()-self.started>30 or not self.allowed():break
             if not scope_ok(self.app,r,self.uid,self.guard):continue
             self.related.add(r)
-            for x in topic_trace.topics(self.db,self.app.directory.base/'search.sqlite',self.app.bot,r,self.uid,self.now):
+            for x in topic_trace.topics(self.db,self.app.directory.base/'search.sqlite',self.app.bot,r,self.uid,self.now,zone=self.zone):
                 if x['keyword'].casefold() in q.casefold() or x['label'] in q:words.add(x['label'])
         return dict(提问者曾提到的同类话题=sorted(words),约束='只调整接话语气，不提其他场合'),f'{len(words)} 个重复话题'
 

@@ -145,7 +145,7 @@ class ImageRead(unittest.TestCase):
         self.turn(3, image(base64='abcd'))
         self.net.return_value.getresponse.side_effect = None
         self.net.return_value.getresponse.return_value = SimpleNamespace(
-            status=200, length=13*1024*1024, getheader=lambda *a: 'identity')
+            status=200, length=33*1024*1024, getheader=lambda *a: 'identity')
         self.turn(4, image(url=ref('large')))
         valid = image(file=uri())
         self.assertEqual(len(self.turn(5, valid, valid, valid, valid)[2]), 3)

@@ -61,7 +61,6 @@
 .known .card { padding: 8px; }
 .people { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; }
 .people .item { align-items: flex-start; min-width: 0; } .people .item:disabled { opacity: .55; }
-.people .from { opacity: .75; }
 .people-more { padding: 8px 10px 6px; }
 .known header .find { width: 200px; }
 .fold > div > .row:first-child { padding-top: 0; }
@@ -82,3 +81,4 @@
 #sheet .row .main > .cut { display: block; }
 .owner-list { max-height: min(46dvh, 380px); margin: 12px -10px 0; padding: 0 10px; overflow: auto; overscroll-behavior: contain; }
 .owner-pick > p { margin-bottom: 14px; color: var(--label2); }
+.end-act { margin: 22px 0 6px; text-align: center; }

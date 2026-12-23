@@ -2,7 +2,6 @@
 from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
 import json
 import queue
 import random
@@ -12,7 +11,7 @@ import threading
 from types import SimpleNamespace
 
 from . import owner as owner_info
-from . import bili_card, extensions, limits, mate, model, names, onebot, pacing, rhythm, scene, timeline, turns, voice
+from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, timeline, turns, voice
 from . import private_inbox as base
 from .quote import request_quote
 
@@ -69,7 +68,7 @@ def quoted(box, j, matches):
         row = box.db.execute("""SELECT i.mid,i.receipt,i.answer FROM inbox_receipts r
             JOIN inbox i USING(uid,mid) WHERE r.uid=? AND r.receipt=? AND i.mid<>?
             AND i.ts BETWEEN ? AND ? AND i.sent_at<=?""",
-            (j.uid, j.quoted, j.mid, j.ts-14*86400, j.ts, j.ts)).fetchone()
+            (j.uid, j.quoted, j.mid, max(j.ts-14*86400, box._cutoff(j.uid)+1), j.ts, j.ts)).fetchone()
     if row is None:
         return matches
     mid, first, answer = row
@@ -103,16 +102,19 @@ def _links(box, uid, lines):
                 if part.get('kind') == 'reply' and part.get('ref') in refs}
 
 
-def _scene(box, burst, name, pictures, now):
+def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT):
     uid = burst[-1].uid
     current = {j.mid: j for j in burst}
     with box._sql:
+        cutoff = box._cutoff(uid)
         rows = box.db.execute("""SELECT rowid,mid,ts,text,answer,sent_at,receipt,status
             FROM inbox WHERE uid=? AND ts BETWEEN ? AND ? ORDER BY ts,rowid""",
             (uid, now-86400, now+15)).fetchall()
     lines, own, photos = [], [], []
     for seq, mid, ts, text, answer, sent, receipt, status in rows:
         job = current.get(mid)
+        if ts <= cutoff and not job:
+            continue
         if not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
             body = _clean(job.text if job else text)
             if job:
@@ -155,7 +157,7 @@ def _scene(box, burst, name, pictures, now):
             rendered.append(replace(line, n=numbers[line.mid], reply=numbers.get(target),
                                     reply_hint=hint, text=_middle(line.text, size) if line.new else
                                     scene._short(line.text, 600 if i>=len(lines)-3 else 160)))
-        text = scene._render(rendered)
+        text = scene._render(rendered, zone)
         if len(text) <= 3500:
             break
         old = next((i for i, line in enumerate(lines) if not line.new), None)
@@ -176,7 +178,7 @@ def _scene(box, burst, name, pictures, now):
     return scene.Scene('', tuple(rendered), text, {'p1': name}, photos, last), own
 
 
-def _person(box, uid, name, relationship, now):
+def _person(box, uid, name, relationship, now, shared=None):
     if uid == str(box.studio.july):
         relation = owner_info.verified() + relationship
     else:
@@ -184,12 +186,16 @@ def _person(box, uid, name, relationship, now):
         relation = '很熟，随便损' if familiar >= rhythm.CLOSE else '常聊' if familiar >= rhythm.KNOWN else ''
     prefs = box._preferences(uid)
     address = '要你叫他'+prefs['address'][0] if 'address' in prefs else ''
+    if not address and shared and shared['call'] and uid != str(box.studio.july):
+        address = f"{owner_info.name}让你叫TA{shared['call']}"
     style = {'简短':'要你说短点', '不调侃':'别开他玩笑'}.get(prefs.get('style', ('',))[0], '')
     details = '，'.join(filter(None, (relation, address, style)))
+    if shared:
+        details = '；'.join(filter(None, (details, cards.impression(shared['into'], shared['notes']))))
     return name+'：'+details if details else name
 
 
-def _jobs(dev, uid, now):
+def _jobs(dev, uid, now, cutoff=-1):
     if dev is None:
         return
     try:
@@ -200,8 +206,9 @@ def _jobs(dev, uid, now):
         return
     for job in reversed(jobs):
         origin = job.get('origin') or {}
+        created = job.get('created_at', 0)
         if (origin.get('kind') != 'private' or str(origin.get('peer')) != uid or
-                not now-7*86400 <= job.get('created_at', 0) <= now):
+                created <= cutoff or not now-7*86400 <= created <= now):
             continue
         state = job.get('state')
         label = {'queued':'排队中','running':'在写','published':'已上线','waiting_grant':f'等{owner_info.name}授权',
@@ -224,10 +231,11 @@ def _jobs(dev, uid, now):
 
 def _diary(box, first, now):
     with box._sql:
+        cutoff = box._cutoff(first.uid)
         rows = box.db.execute("""SELECT i.mid,i.status,i.answer,i.ts,t.summary FROM inbox i
-            LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.rowid<
+            LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.ts>? AND i.rowid<
             (SELECT rowid FROM inbox WHERE uid=? AND mid=?) ORDER BY i.rowid DESC""",
-            (first.uid, first.uid, first.mid)).fetchall()
+            (first.uid, cutoff, first.uid, first.mid)).fetchall()
     result, silent, tool = [], False, ''
     previous = True
     for mid, status, answer, ts, summary in rows:
@@ -257,7 +265,7 @@ def _diary(box, first, now):
             break
     if tool:
         result.append(tool)
-    for job in _jobs(getattr(box.studio, 'dev', None), first.uid, now):
+    for job in _jobs(getattr(box.studio, 'dev', None), first.uid, now, cutoff):
         result.append(job)
         if len(result) == 4:
             break
@@ -279,6 +287,7 @@ _FACE = {'赞':'76','爱心':'66','笑哭':'182','吃瓜':'271','捂脸':'264','
 class Turn:
     def __init__(self, box, jobs, waiting):
         self.box, self.app = box, box.studio
+        self.zone = self.app.settings.get('timezone', localtime.DEFAULT)
         self.jobs, self.waiting = jobs, waiting
         self.uid = jobs[0].uid
         self.name = (owner_info.name if self.uid == str(self.app.july) else
@@ -304,6 +313,8 @@ class Turn:
         return self._current() and self.box._under_limit(self.uid)
 
     def _saved_answer(self, mid, parts):
+        if self.last.ts <= self.box._cutoff(self.uid):
+            return ''
         ids = _receipts(self.box, self.uid, mid)
         return '\n'.join('' if self.box._recalled(self.uid, rid) else text for rid, text in zip(ids, parts))
 
@@ -352,7 +363,7 @@ class Turn:
                         and (base._now()-j.ts > box._age() or base.time.monotonic()-j.queued > box._age())
                         and box._allowed(j, ignore_age=True)):
                     with box._sql, box._lock, box.db:
-                        if not box._can_store(j):
+                        if not box._can_store(j) or j.ts <= box._cutoff(j.uid):
                             continue
                         box.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                             VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,j.text+'[图片]'*len(j.images)))
@@ -406,7 +417,7 @@ class Turn:
                     return None, 'repeat'
                 reply = original
         if reply:
-            if mate.leaks(reply, (), self.rules):
+            if mate.leaks(reply, self.shared_notes, self.rules):
                 return None, 'note'
             reply = mate.shape(reply, view, rng=random)
             if any(_MARKER.search(s) for s in reply.say):
@@ -428,14 +439,16 @@ class Turn:
         while self.guard():
             self._images()
             now = base._now()
-            stamp = datetime.fromtimestamp(now, scene._SHANGHAI)
-            view, own = _scene(self.box, self.burst, self.name, self.pictures, now)
+            view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone)
             diary, silent = _diary(self.box, self.burst[0], now)
             question = any(_QUESTION.search(j.text) for j in self.burst)
             required = bool(facts or silent and question)
-            prompt = mate.user(view, private=True, clock=f'周{"一二三四五六日"[stamp.weekday()]} {stamp:%H:%M}',
+            shared = self.box._shared(self.uid, now)
+            self.shared_notes = shared['notes']
+            prompt = mate.user(view, private=True, clock=localtime.now_line(now, self.zone),
                 why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
-                people=[_person(self.box, self.uid, self.name, self.relationship, now)], diary=diary, facts=facts, extra=extra)
+                people=[_person(self.box, self.uid, self.name, self.relationship, now, shared)],
+                diary=diary, facts=facts, extra=extra)
             images = [self.pictures[mid][idx-1] for _, mid, idx in view.images]
             self.view = view
             allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
@@ -570,7 +583,7 @@ class Turn:
     def _search(self, j, q):
         path = self.app.home / ('private-'+self.box.bot+'.sqlite')
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
-            return self.box._search(j, q, db=db)
+            return self.box._search(j, q, db=db, zone=self.zone)
 
     def _collect(self, need):
         from . import mate_tools
@@ -584,7 +597,7 @@ class Turn:
         images = tuple(self.pictures[mid][idx-1] for _, mid, idx in self.view.images)
         ask = mate_tools.Ask(room='', uid=self.uid, mid=j.mid, name=self.name, speaker='',
             text='\n'.join(job.text for job in self.burst), need=need, recent=recent, quote=quote,
-            images=images, raw=raw, private=lambda q: self._search(j, q))
+            images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
         self.lookup = self.app.controls.get('lookup','off')
         if self.lookup == 'off':
             return '没查成：查询已关闭', ''

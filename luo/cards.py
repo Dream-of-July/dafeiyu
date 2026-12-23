@@ -2,7 +2,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, timedelta
 import hashlib
 import json
 import math
@@ -10,16 +10,14 @@ import re
 import sqlite3
 import time
 import unicodedata
-from zoneinfo import ZoneInfo
 
 from . import owner as owner_info
-from . import memory, names
+from . import localtime, memory, names
 from .turns import norm
 
 
 _DAY = 86400
 _FIRST_RUN = 1500
-_CHINA = ZoneInfo("Asia/Shanghai")
 _PERSON_LISTS = {"into": (3, 10), "jokes": (2, 16)}
 _PERSON_TEXT = {"with_her": 24, "now": 20}
 _PERSON_FIELDS = (*_PERSON_LISTS, *_PERSON_TEXT, "note")
@@ -104,6 +102,15 @@ def init(db):
             source TEXT NOT NULL DEFAULT '', updated REAL NOT NULL DEFAULT 0,
             hidden INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
             PRIMARY KEY(room,uid))""",
+        "CREATE INDEX IF NOT EXISTS ix_people_cards_uid ON people_cards(uid)",
+        """CREATE TABLE IF NOT EXISTS person_forgotten(
+            uid TEXT NOT NULL, field TEXT NOT NULL, digest TEXT NOT NULL, at REAL NOT NULL,
+            PRIMARY KEY(uid,field,digest))""",
+        """CREATE TABLE IF NOT EXISTS person_shared(
+            uid TEXT NOT NULL, field TEXT NOT NULL CHECK(field IN ('name','call')),
+            value TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(uid,field))""",
+        """CREATE TABLE IF NOT EXISTS person_cutoff(
+            uid TEXT PRIMARY KEY NOT NULL, ts INTEGER NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS room_cards(
             room TEXT PRIMARY KEY NOT NULL, vibe TEXT NOT NULL DEFAULT '',
             memes TEXT NOT NULL DEFAULT '[]', ongoing TEXT NOT NULL DEFAULT '[]',
@@ -246,21 +253,35 @@ def notes(db, room):
     return tuple(row[0] for row in rows)
 
 
-def people(db, room, uids, now, *, noted=()):
+def hidden(db, uid):
+    """A restriction in even one unselected room applies to the entire person."""
+    return db.execute("SELECT 1 FROM people_cards WHERE uid=? AND hidden=1 LIMIT 1",
+                      (uid,)).fetchone() is not None
+
+
+def impression(into, notes, jokes="", recent=""):
+    parts = (f"爱好：{'、'.join(into)}" if into else "",
+             f"和你的梗：{jokes}" if jokes else "",
+             f"最近：{recent}" if recent else "")
+    note = f"{owner_info.name}的备注（别说出来）：{'；'.join(notes)[:60]}" if notes else ""
+    return "；".join(part for part in (note, _pack(parts, 60)) if part)
+
+
+def people(db, room, uids, now, *, noted=(), shared=None):
     """Cards for the prompt. A note only comes along for the people being answered."""
     rendered = []
     for uid in uids:
         card = _person(db, room, uid)
-        if not card or card["hidden"]:
+        layer = (shared or {}).get(uid)
+        if not (card or layer) or hidden(db, uid):
             continue
-        jokes = "、".join([*card["jokes"], *([card["with_her"]] if card["with_her"] else [])])
-        parts = (f"爱好：{'、'.join(card['into'])}" if card["into"] else "",
-                 f"和你的梗：{jokes}" if jokes else "",
-                 f"最近：{card['now']}" if card["now"] and card["now_until"] > now else "")
-        note = f"{owner_info.name}的备注（别说出来）：{card['note'][:60]}" if card["note"] and uid in noted else ""
-        summary = _pack(parts, 60)
-        if note or summary:
-            rendered.append("；".join(part for part in (note, summary) if part))
+        into = layer["into"] if layer else card["into"]
+        notes = layer["notes"] if layer else (card["note"],) if card["note"] else ()
+        jokes = "、".join(filter(None, [*card.get("jokes", ()), card.get("with_her")]))
+        recent = card.get("now", "") if card.get("now_until", 0) > now else ""
+        summary = impression(into, notes if uid in noted else (), jokes, recent)
+        if summary:
+            rendered.append(summary)
     return rendered
 
 
@@ -281,12 +302,19 @@ def room(db, room, now):
     return _pack((card["vibe"], f"群梗：{memes}" if memes else "", f"在聊：{topics}" if topics else ""), 150)
 
 
-def _date(now):
-    return datetime.fromtimestamp(now, _CHINA).date()
+def _date(now, zone=localtime.DEFAULT):
+    return localtime.day(now, zone)
 
 
-def diary(db, room, now):
-    today = _date(now)
+def _diary_today(db, room, now, zone):
+    today = _date(now, zone)
+    latest, = db.execute("SELECT max(day) FROM self_diary WHERE room=? AND day<=?",
+                         (room, (today + timedelta(days=2)).isoformat())).fetchone()
+    return max(today, date.fromisoformat(latest)) if latest else today
+
+
+def diary(db, room, now, zone=localtime.DEFAULT):
+    today = _diary_today(db, room, now, zone)
     yesterday = today - timedelta(days=1)
     entries = memory.rows(db, """SELECT * FROM self_diary WHERE room=? AND day IN (?,?)
                                   ORDER BY day DESC""", room, today.isoformat(), yesterday.isoformat())
@@ -336,8 +364,9 @@ def _digest(value, mid):
 
 def _without_forgotten(db, room, uid, patch, evidence):
     tombstones = {}
-    for field, digest in db.execute("SELECT field,digest FROM card_tombstones WHERE room=? AND uid=?",
-                                    (room, uid)):
+    for field, digest in db.execute("""SELECT field,digest FROM card_tombstones WHERE room=? AND uid=?
+                                      UNION ALL SELECT field,digest FROM person_forgotten WHERE uid=?""",
+                                    (room, uid, uid)):
         tombstones.setdefault(field, set()).add(digest)
     accepted = patch.copy()
     for field, digests in tombstones.items():
@@ -460,7 +489,7 @@ def _cursor(db, room):
     return row[0] if row else 0
 
 
-def pending(db, room, now):
+def pending(db, room, now, zone=localtime.DEFAULT):
     cursor = _cursor(db, room)
     count, = db.execute("""SELECT count(*) FROM (
                            SELECT 1 FROM lines WHERE room=? AND seq>? AND ts<=? AND side='human'
@@ -471,9 +500,23 @@ def pending(db, room, now):
     last = state.get("last_run")
     if count >= 80 and last is not None and now - last >= 6 * 3600:
         return True
-    local = datetime.fromtimestamp(now, _CHINA)
-    cutoff = local.replace(hour=5, minute=0, second=0, microsecond=0)
+    local = localtime.local(now, zone)
+    cutoff = local.replace(hour=5, minute=0, second=0, microsecond=0, fold=0)
     return count >= 30 and local >= cutoff and (last is None or last < cutoff.timestamp())
+
+
+def cleared(db, uid, ts):
+    """Was this said before the owner cleared the person? It may still have been waiting in a queue."""
+    return ts <= cutoffs(db).get(uid, -1)
+
+
+def cutoffs(db):
+    try:
+        return dict(db.execute("SELECT uid,ts FROM person_cutoff"))
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: person_cutoff":
+            raise
+        return {}
 
 
 def _batch(db, room, cursor, now):
@@ -485,7 +528,7 @@ def _batch(db, room, cursor, now):
         ORDER BY l.seq LIMIT 500""", room, cursor, now)
 
 
-def _payload(db, room, lines, now, owner=""):
+def _payload(db, room, lines, now, owner="", zone=localtime.DEFAULT):
     roster = Counter(line["speaker"] for line in lines if line["uid"] is not None)
     labels = names.table(db, room, list(roster), owner=owner)
     uids = {line["speaker"]: line["uid"] for line in lines}
@@ -493,10 +536,10 @@ def _payload(db, room, lines, now, owner=""):
     for who, _ in roster.most_common(14):
         card = _person(db, room, uids[who])
         current[who] = {"name": labels.get(who, "")}
-        if card and not card["hidden"]:
+        if card and not hidden(db, uids[who]):
             current[who].update({field: card[field] for field in _PERSON_FIELDS
                                  if card[field] and (field != "now" or card["now_until"] > now)})
-    return _dump({"lines": [{"n": n, "who": line["speaker"], "day": _date(line["ts"]).isoformat(), "text": line["text"]}
+    return _dump({"lines": [{"n": n, "who": line["speaker"], "day": _date(line["ts"], zone).isoformat(), "text": line["text"]}
                             for n, line in enumerate(lines, 1)],
                   "people": current, "room": _room_card(db, room, now)})
 
@@ -607,7 +650,7 @@ def _validated(value, lines, now):
 
 def _write_composed_person(db, room, uid, patch, cited, receipts, spoken, now):
     current = _person(db, room, uid)
-    if current.get("hidden"):
+    if hidden(db, uid):
         return False
     mids = [line["mid"] for line in cited]
     patch = _automatic_patch(db, room, uid, patch, mids)
@@ -669,12 +712,19 @@ def _write_room(db, room, patch, cited, now, cursor):
                 _dump(card["memes"]), _dump(card["ongoing"]), evidence, now, cursor))
 
 
-def _write_diary(db, room, patch, cited, now):
-    oldest = (_date(now) - timedelta(days=13)).isoformat()
+def _write_diary(db, room, patch, cited, now, zone=localtime.DEFAULT):
+    today = _date(now, zone)
+    oldest = (today - timedelta(days=13)).isoformat()
     db.execute("DELETE FROM self_diary WHERE room=? AND day<?", (room, oldest))
     if not patch or not cited:
         return
-    day = _date(max(line["ts"] for line in cited)).isoformat()
+    stamp = max(line["ts"] for line in cited)
+    day = _date(stamp, zone).isoformat()
+    # Continue an open page after moving west, without redirecting older, late evidence.
+    later, = db.execute("""SELECT max(day) FROM self_diary WHERE room=? AND day>? AND day<=?
+                           AND (day>? OR updated<=?)""",
+                        (room, day, (today + timedelta(days=2)).isoformat(), today.isoformat(), stamp)).fetchone()
+    day = later or day
     if day < oldest:
         return
     prior = memory.first(db, "SELECT * FROM self_diary WHERE room=? AND day=?", room, day)
@@ -725,7 +775,7 @@ class Unavailable(Exception):
     """Raised by ask() when no answer was produced, so the batch is not to blame."""
 
 
-def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None):
+def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=localtime.DEFAULT):
     """Summarize one batch and commit its updates together with the room cursor."""
     cursor = _cursor(db, _id(room))
     with _write(db):
@@ -734,16 +784,20 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None):
     if not lines:
         return {"status": "empty", "cursor": cursor}
     batch_end = lines[-1]["seq"]
-    if withdrawn:
-        # A recalled message is gone for her too; the cursor still moves past it.
-        lines = [line for line in lines if not withdrawn(line["mid"])]
-        if not lines:
-            with _write(db):
-                db.execute("UPDATE room_cards SET cursor=? WHERE room=?", (batch_end, room))
-            return {"status": "ok", "cursor": batch_end, "people": 0}
+    # Both kinds of excluded evidence still count towards the room cursor.
+    before = cutoffs(db)
+    lines = [line for line in lines
+             if (line["uid"] not in before or line["ts"] > before[line["uid"]])
+             and not (withdrawn and withdrawn(line["mid"]))]
+    if not lines:
+        with _write(db):
+            db.execute("UPDATE room_cards SET cursor=max(cursor,?) WHERE room=?", (batch_end, room))
+        return {"status": "ok", "cursor": batch_end, "people": 0}
 
     def recheck():
-        if ((enabled and not enabled()) or
+        # The payload also contained the old room card. Don't write it back
+        # after an erasure, even if the member didn't speak in this batch.
+        if ((enabled and not enabled()) or cutoffs(db) != before or
                 (withdrawn and any(withdrawn(line["mid"]) for line in lines))):
             raise Unavailable()
 
@@ -752,7 +806,7 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None):
             cleaned = " ".join(_IMAGE.sub("", line["body"] or "").split())
             line["instruction"] = bool(_INSTRUCTIONS.search(unicodedata.normalize("NFKC", cleaned)))
             line["text"] = cleaned[:120]
-        payload = _payload(db, room, lines, now, owner)
+        payload = _payload(db, room, lines, now, owner, zone)
         updates, room_update, diary_update = _validated(_tolerant(ask(SYSTEM, payload)), lines, now)
     except Unavailable:
         return {"status": "unavailable", "cursor": cursor}
@@ -766,7 +820,7 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None):
             recheck()
             count = sum(_write_composed_person(db, room, *update, now) for update in updates)
             _write_room(db, room, *room_update, now, batch_end)
-            _write_diary(db, room, *diary_update, now)
+            _write_diary(db, room, *diary_update, now, zone)
             _finish_run(db, room, now)
     except Unavailable:
         return {"status": "unavailable", "cursor": cursor}
@@ -810,6 +864,10 @@ def withdraw(db, room, mid, body):
             patch['evidence'] = [m for m in card['evidence'] if m != mid]
         _upsert_person(db, room, uid, patch)
 
+    _redact_room(db, room, quoted, mid)
+
+
+def _redact_room(db, room, quoted, mid=None):
     for table, fields, text in (('room_cards', _ROOM_LISTS, 'vibe'), ('self_diary', _DIARY_LISTS, 'mood')):
         for row in memory.rows(db, f'SELECT rowid,* FROM {table} WHERE room=?', room):
             patch = {}
@@ -820,7 +878,7 @@ def withdraw(db, room, mid, body):
                     patch[field] = _dump(kept)
             if quoted(row[text]):
                 patch[text] = ''
-            if table == 'room_cards':
+            if mid is not None and table == 'room_cards':
                 evidence = json.loads(row['evidence'])
                 if mid in evidence:
                     patch['evidence'] = _dump([m for m in evidence if m != mid])

@@ -6,7 +6,7 @@ import secrets
 import sqlite3
 from contextlib import closing
 from . import owner as owner_info
-from . import biography, relationships, rhythm
+from . import biography, localtime, relationships, rhythm
 import re
 import time
 from collections import OrderedDict
@@ -56,6 +56,10 @@ class Directory:
         self.bot,self.owner,self.rooms=bot,owner,set(rooms)
         self.salt=secrets.token_bytes(32)
         self.links=OrderedDict()
+        self.aliases={}
+        self._person_ids={}
+        self._labels=None
+        self._spoken=None
         self.roster=self._rooms('roster.json')
         self.archive=self._rooms('history-images.json')
         self.recovered=self._rooms('recovered.json')
@@ -75,6 +79,37 @@ class Directory:
     def _hash(self,*args):
         return hmac.new(self.salt,'\0'.join(map(str,args)).encode(),'sha256').hexdigest()
 
+    def person_id(self,uid):
+        identity=self._hash('person',uid)
+        self._person_ids[identity]=uid
+        return identity
+
+    def person_uid(self,identity):
+        return self._person_ids.get(identity) if isinstance(identity,str) else None
+
+    def labels(self):
+        """Static names only. Live cards and aliases are read with each portrait."""
+        if self._labels is None:
+            labels={}
+            for room in self.rooms:
+                roster=self.roster.get(room,{})
+                people={'':[clean(roster.get('name')),clean(self.aliases.get(room))]}
+                for uid,info in roster.get('members',{}).items():
+                    people[uid]=[clean(info.get('name')),clean(info.get('nickname'))]
+                labels[room]={uid:list(dict.fromkeys(filter(None,values))) for uid,values in people.items()}
+            self._labels=labels
+        return self._labels
+
+    def last_spoken(self,db,rooms,now):
+        key=tuple(rooms)
+        if self._spoken and self._spoken[0]==key and 0<=now-self._spoken[1]<60:
+            return self._spoken[2]
+        marks=','.join('?' for _ in rooms)
+        stamps={(r,s):ts for r,s,ts in db.execute(f"""SELECT room,speaker,max(ts) FROM lines
+            WHERE side='human' AND room IN ({marks}) GROUP BY room,speaker""",key)}
+        self._spoken=key,now,stamps
+        return stamps
+
     def link(self,room,kind,key,idx=0):
         token=self._hash(room,kind,key,idx)
         self.links[token]=(room,kind,key,idx)
@@ -91,17 +126,21 @@ class Directory:
         return dict(alias=clean(self.roster.get(room,{}).get('name')) or clean(fallback) or '群名未同步',
                     avatar=self.avatar(room,'g:'+room))
 
-    def _people(self,db,room):
+    def _speakers(self,db,room):
         if room not in self.rooms:
             raise ValueError()
         byuid={uid:'p'+str(i) for i,uid in db.execute('SELECT id,user FROM handles WHERE room=?',(room,))}
-        names=dict(db.execute('SELECT uid,name FROM display_names WHERE room=?',(room,)))
         members=self.roster.get(room,{}).get('members',{})
         extra=[x.get('user') for x in self.archive.get(room,{}).values() if isinstance(x,dict)]
         byuid[self.bot]='self'
         for uid in [*members,*extra]:
             if isinstance(uid,str) and uid not in byuid:
                 byuid[uid]='m'+self._hash(room,uid)[:20]
+        return byuid,members
+
+    def _people(self,db,room):
+        byuid,members=self._speakers(db,room)
+        names=dict(db.execute('SELECT uid,name FROM display_names WHERE room=?',(room,)))
         out={}
         for uid,speaker in byuid.items():
             info=members.get(uid,{})
@@ -144,29 +183,30 @@ class Directory:
             if len(result)==200:break
         return result
 
-    def member(self,db,room,speaker):
+    def member(self,db,room,speaker,zone=localtime.DEFAULT):
         people,mapping,_=self._people(db,room)
         if speaker not in people or speaker=='self':
             raise ValueError()
-        profile=member_details.profile(db,room,speaker)
-        if speaker.startswith('m'):
-            uid=next(uid for uid,key in mapping.items() if key==speaker)
-            profile['memories']=group_memory.profile(db,room,speaker,int(time.time()),identity=(self.bot,uid))
         uid=next(uid for uid,key in mapping.items() if key==speaker)
-        now=int(time.time())
+        profile=self.profile(db,room,speaker,uid,int(time.time()),zone=zone)
+        return {**people[speaker],**profile,'preferences':self.relations.preferences(room,uid)}
+
+    def profile(self,db,room,speaker,uid,now,zone=localtime.DEFAULT):
+        profile=member_details.profile(db,room,speaker,zone=zone)
+        if speaker and speaker.startswith('m'):
+            profile['memories']=group_memory.profile(db,room,speaker,now,identity=(self.bot,uid),zone=zone)
         profile["biography"]=biography.profile(db,room,uid,now)
         profile["card"]=card_page.person(db,room,uid,now)
-        profile["topics"]=topic_trace.topics(db,self.base/'search.sqlite',self.bot,room,uid,now)
+        profile["topics"]=topic_trace.topics(db,self.base/'search.sqlite',self.bot,room,uid,now,zone=zone)
         familiar=rhythm.closeness(db,uid,now,room)
-        affinity=dict(score=_closeness_score(familiar),label=rhythm.closeness_label(familiar))
-        return {**people[speaker],**profile,'affinity':affinity,
-                'preferences':self.relations.preferences(room,uid)}
+        profile['affinity']=dict(score=_closeness_score(familiar),label=rhythm.closeness_label(familiar))
+        return profile
 
-    def set_preferences(self,db,room,speaker,address,style):
+    def set_preferences(self,db,room,speaker,address,style,zone=localtime.DEFAULT):
         _,byuid,_=self._people(db,room)
         uid=next((u for u,k in byuid.items() if k==speaker),None)
         self.relations.set(room,uid,address,style)
-        return self.member(db,room,speaker)
+        return self.member(db,room,speaker,zone=zone)
 
     def search(self,db,room,speaker,term,offset):
         people,byuid,_=self._people(db,room)

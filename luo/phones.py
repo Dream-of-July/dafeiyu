@@ -361,7 +361,7 @@ ALLOWED = frozenset("""
     album amend bio-run bio-stop browse browse-refresh browse-toggle card controls
     chat-choices chat-groups chat-friend
     cooldown-clear diary-clear failures-seen forget govern inbox learn lookup-check
-    media-pause member member-prefs mode model-options online-override pause people
+    media-pause member member-prefs mode model-options online-override pause people persons person person-card
     private private-switch reconnect release-mute retire review-sticker search-history
     settings state usage-history
     forge-bonus forge-cancel forge-compile forge-config forge-design forge-detail

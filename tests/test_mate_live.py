@@ -107,14 +107,14 @@ class Worker(TestCase):
         self.app.controls['shield'] = False
         self.assertTrue(self.live.submit(event))
 
-    def test_people_prompt_uses_only_current_room_closeness(self):
+    def test_people_prompt_uses_highest_closeness(self):
         with self.db:
             rhythm._schema(self.db)
             self.db.executemany('INSERT INTO rhythm_person(room,member,stamp,familiar) VALUES(?,?,?,?)', [
                 ('10','12341',self.now,.755), ('10','12342',self.now,.425),
                 ('10','12343',self.now,.125), ('20','12343',self.now,.955),
             ])
-        for index, (uid, expected) in enumerate([('12341','很熟，随便损'), ('12342','常聊'), ('12343','')], 1):
+        for index, (uid, expected) in enumerate([('12341','很熟，随便损'), ('12342','常聊'), ('12343','很熟，随便损')], 1):
             with self.subTest(level=expected):
                 self.now += 60
                 self.script.append(dict(say=[]))

@@ -1,5 +1,6 @@
 """One-time, create-only local preparation of the approved room reply counts."""
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import json,os,secrets,stat,sys,tempfile
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
@@ -31,7 +32,7 @@ def compile_shapes(directory,bot,rooms):
         require(doc['group_id']==room and shapes['schema_version']==1 and isinstance(counts,dict)
                 and all(k in rc.SHAPES and type(n) is int and 0<=n<=100000 for k,n in counts.items())
                 and sum(counts.values())==shapes['total']>0)
-        stamp=int(datetime.strptime(doc['build_date'],'%Y-%m-%d').replace(tzinfo=group_memory.ZONE).timestamp())
+        stamp=int(datetime.strptime(doc['build_date'],'%Y-%m-%d').replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp())
         result['rooms'][group_memory.key(salt,bot,room)]=dict(ts=stamp,counts=counts)
     return result
 

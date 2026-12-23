@@ -1,5 +1,5 @@
 // A conversation, for groups and private chats alike. Everything in a line came from outside, so everything is escaped.
-import {html, raw, attr, clock, sameDay} from './ui-dom.mjs';
+import {html, raw, attr, clock, daysAgo, sameDay} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
 import {picture} from './ui-kit.mjs';
 
@@ -81,7 +81,7 @@ const notice = line => {
 const STATE = {failed: ['发送失败', 'bad'], unknown: ['未收到回执', 'warn'], sending: ['正在发送', '']};
 
 function stamp(ts, now, zone) {
-  const day = sameDay(ts, now, zone) ? '今天' : sameDay(ts, now - 86400, zone) ? '昨天' : clock(ts, zone, {month: 'long', day: 'numeric', weekday: 'short'});
+  const day = ['今天', '昨天'][daysAgo(ts, now, zone)] || clock(ts, zone, {month: 'long', day: 'numeric', weekday: 'short'});
   return html`<b>${day}</b> ${clock(ts, zone)}`;
 }
 

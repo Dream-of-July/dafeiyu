@@ -370,10 +370,10 @@ class Broker(TempRoot):
     def raw(self):
         client, peer = socket.socketpair()
         client.settimeout(3)
-        with peer:
-            socket.send_fds(self.service.client, [b'+'], [peer.fileno()])
         try:
-            outside._reply(client)
+            with peer:  # open until admission, as in outside: macOS may cut a socket whose only copy is still in transit
+                socket.send_fds(self.service.client, [b'+'], [peer.fileno()])
+                outside._reply(client)
         except BaseException:
             client.close()
             raise

@@ -73,7 +73,7 @@ class PrivateMedia(unittest.TestCase):
 
     def test_network_limits_without_network(self):
         ref=qq_media.private_reference(dict(url=CDN))
-        for code,n,expected in ((200,len(PIXELS),PIXELS),(302,5,b''),(200,13*1024*1024,b'')):
+        for code,n,expected in ((200,len(PIXELS),PIXELS),(302,5,b''),(200,33*1024*1024,b'')):
             reply=Obj(status=code,length=n,getheader=lambda *a:'identity',read1=io.BytesIO(PIXELS).read)
             self.net.side_effect=None
             self.net.return_value.getresponse.return_value=reply

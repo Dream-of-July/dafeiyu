@@ -14,7 +14,7 @@ import socket
 import threading
 import time
 
-from . import bili_card, bridge, limits, qq, qq_faces, qq_media
+from . import bili_card, bridge, limits, preview_image, qq, qq_faces, qq_media
 
 
 LOGIN_TIMEOUT = 8.0
@@ -173,6 +173,8 @@ def _image(packet, room, bot):
             uri=qq._image_uri({'file':value},room,None)
             return base64.b64decode(uri.partition(',')[2],validate=True)
         except (ValueError,TypeError) as exc:
+            if picture := preview_image.unpack(value):
+                return picture
             failure = str(exc) if isinstance(exc,qq._ImageMiss) else 'bad_bytes'
     ref = qq_media.reference(data)
     if failure and not ref:
@@ -212,6 +214,10 @@ def _friend_result(packet,request,bot,uid,mid,source):
         uri=qq._image_uri(data,'',None)
         return base64.b64decode(uri.partition(',')[2],validate=True)
     except (ValueError,TypeError):
+        for field in ('base64','file','data'):
+            value=data.get(field)
+            if type(value) is str and value.startswith(('base64://','data:image/')) and (picture:=preview_image.unpack(value)):
+                return picture
         return qq_media.private_reference(data) or b''
 
 

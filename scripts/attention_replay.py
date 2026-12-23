@@ -2,7 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import date, datetime, time, timedelta
+from datetime import date, timedelta
 from itertools import groupby
 import json
 from pathlib import Path
@@ -16,19 +16,19 @@ from zoneinfo import ZoneInfo
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from luo import localtime
 from luo.attention import Attention, Heard
 
 
-_SHANGHAI = ZoneInfo('Asia/Shanghai')
 _IMAGE = re.compile(r'\[(?:图[A-Z]\]|图片(?:未读取)?\]|原图[^\]]*\])', re.I)
 _CARD = re.compile(r'\[(?:卡片|分享|应用卡片)')
 
 
-def _day_start(day):
-    return datetime.combine(day, time.min, _SHANGHAI).timestamp()
+def _day_start(day, zone=localtime.DEFAULT):
+    return localtime.day_start(day, zone)
 
 
-def replay(db, *, room=None, day=None):
+def replay(db, *, room=None, day=None, zone=localtime.DEFAULT):
     filters = ["l.side IN ('human','self')", 'l.ts IS NOT NULL']
     values = []
     start = end = None
@@ -36,14 +36,14 @@ def replay(db, *, room=None, day=None):
         filters.append('l.room = ?')
         values.append(room)
     if day is not None:
-        start = _day_start(day)
-        end = _day_start(day + timedelta(days=1))
+        start = _day_start(day, zone)
+        end = _day_start(day + timedelta(days=1), zone)
         filters.append('l.ts < ?')
         values.append(end)
     where = ' AND '.join(filters)
     rooms = [row[0] for row in db.execute(f'SELECT DISTINCT l.room FROM lines l WHERE {where} ORDER BY l.room',
                                          values)]
-    policy = Attention(rooms, rng=random.Random(42))
+    policy = Attention(rooms, rng=random.Random(42), zone=zone)
     reasons, hours = Counter(), Counter()
     hour_reasons = defaultdict(Counter)
 
@@ -65,7 +65,7 @@ def replay(db, *, room=None, day=None):
     def poll(at):
         for look in policy.due(at):
             if start is None or start <= at < end:
-                hour = f'{datetime.fromtimestamp(at, _SHANGHAI).hour:02}'
+                hour = f'{localtime.local(at, zone).hour:02}'
                 reasons[look.reason] += 1
                 hours[hour] += 1
                 hour_reasons[hour][look.reason] += 1
@@ -118,12 +118,17 @@ def main():
     parser.add_argument('snapshot', type=Path)
     parser.add_argument('--room')
     parser.add_argument('--day', type=date.fromisoformat)
+    parser.add_argument('--zone', default=localtime.DEFAULT)
     args = parser.parse_args()
+    try:
+        ZoneInfo(args.zone)
+    except (KeyError, ValueError, OSError):
+        parser.error(f'unknown time zone: {args.zone}')
     try:
         uri = args.snapshot.resolve().as_uri() + '?mode=ro&immutable=1'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             db.execute('BEGIN')
-            counts = replay(db, room=args.room, day=args.day)
+            counts = replay(db, room=args.room, day=args.day, zone=args.zone)
     except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
         print(json.dumps({'errors': 1}))
         return 1

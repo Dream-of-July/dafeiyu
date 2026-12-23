@@ -85,16 +85,22 @@ function clockwork(zone, options) {
 export const hourOf = (ts, zone) => Number(clock(ts, zone, {hour: 'numeric'}).replace(/\D/g, '')) % 24;
 const dayOf = (ts, zone) => clock(ts, zone, {year: 'numeric', month: 'numeric', day: 'numeric'});
 
+/** How many calendar days ts lies before now on that zone's clock. A day there may last 23 or 25 hours. */
+export function daysAgo(ts, now, zone) {
+  const date = t => { const [y, m, d] = dayOf(t, zone).match(/\d+/g).map(Number); return Date.UTC(y, m - 1, d); };
+  return (date(now) - date(ts)) / 86400000;
+}
+
 /** 刚刚, 5 分钟前, 14:03, 昨天 14:03, 12月20日 14:03 */
 export function when(ts, now, zone) {
   if (!ts) return '';
   const gap = now - ts;
   if (gap >= -60 && gap < 60) return '刚刚';
   if (gap > 0 && gap < 3600) return Math.floor(gap / 60) + ' 分钟前';
-  const time = clock(ts, zone);
-  if (dayOf(ts, zone) === dayOf(now, zone)) return time;
-  if (dayOf(ts, zone) === dayOf(now - 86400, zone)) return '昨天 ' + time;
-  if (dayOf(ts, zone) === dayOf(now + 86400, zone)) return '明天 ' + time;
+  const time = clock(ts, zone), ago = daysAgo(ts, now, zone);
+  if (!ago) return time;
+  if (ago === 1) return '昨天 ' + time;
+  if (ago === -1) return '明天 ' + time;
   return clock(ts, zone, {month: 'long', day: 'numeric'}) + ' ' + time;
 }
 export const sameDay = (a, b, zone) => dayOf(a, zone) === dayOf(b, zone);

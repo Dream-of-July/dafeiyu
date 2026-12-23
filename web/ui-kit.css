@@ -116,7 +116,7 @@
 .empty { padding: 44px 24px; text-align: center; color: var(--label2); }
 .empty b { display: block; font-size: 17px; font-weight: 700; color: var(--label); margin-bottom: 4px; }
 .prose { line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
-.chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; } .chips + small { margin-top: 5px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 13px; border-radius: 16px; background: var(--fill); font-size: 13px; line-height: 19px; font-weight: 500; }
 .chip button { border: 0; background: none; padding: 0 0 0 2px; color: var(--label2); line-height: 1; }
 .spin { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--fill-press); border-top-color: currentColor; animation: spin .8s linear infinite; display: inline-block; vertical-align: -2px; }

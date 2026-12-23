@@ -1,11 +1,11 @@
 // The record: what she learned, updates she made to herself, and what did not work out, day by day.
-import {html, clock, sameDay} from './ui-dom.mjs';
+import {html, clock, daysAgo} from './ui-dom.mjs';
 import {button, empty, group, waiting} from './ui-kit.mjs';
 import {works} from './ui-skill-logic.mjs';
 import {work} from './ui-skill-work.mjs';
 
 const PAGE = 20;
-const day = (app, ts) => !ts ? '更早' : sameDay(ts, app.now, app.zone) ? '今天' : sameDay(ts, app.now - 86400, app.zone) ? '昨天' : clock(ts, app.zone, {month: 'long', day: 'numeric', weekday: 'short'}).replace('日', '日 ');
+const day = (app, ts) => !ts ? '更早' : ['今天', '昨天'][daysAgo(ts, app.now, app.zone)] || clock(ts, app.zone, {month: 'long', day: 'numeric', weekday: 'short'}).replace('日', '日 ');
 
 export function past(app) {
   if (!app.ws) return app.wsError ? empty('无法载入', app.wsError, button('重试', 'ws-again')) : waiting();

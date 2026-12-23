@@ -3,20 +3,18 @@
 All values that enter a prompt are dates, small counts, or labels owned by
 this module. Neither free-form card content nor archived text is accepted.
 """
-from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-from zoneinfo import ZoneInfo
 
+from . import localtime
 from .autowire import _private_file, _unique
 
 NAME = 'group-memory.json'
 MAX_BYTES = 2 * 1024 * 1024
-ZONE = ZoneInfo('Asia/Shanghai')
 LABELS = {
     'bilibili': '哔哩哔哩', 'game': '游戏', 'ai_tech': '人工智能',
     'animation': '动画与漫画', 'music': '音乐', 'humor': '玩梗',
@@ -33,8 +31,8 @@ def key(salt, bot, room, user=''):
     return hashlib.sha256(json.dumps(fields, separators=(',', ':')).encode()).hexdigest()
 
 
-def _day(stamp):
-    return datetime.fromtimestamp(stamp, ZONE).strftime('%Y-%m-%d')
+def _day(stamp, zone=localtime.DEFAULT):
+    return localtime.day(stamp, zone).isoformat()
 
 
 def _read(db, room, peer, now, identity=None):
@@ -81,13 +79,13 @@ def _read(db, room, peer, now, identity=None):
         return None
 
 
-def profile(db, room, peer, now, identity=None):
+def profile(db, room, peer, now, identity=None, zone=localtime.DEFAULT):
     """Keep historical participation evidence distinct from live notes."""
     data = _read(db, room, peer, now, identity)
     if not data:
         return []
     row, topics, _ = data
-    start, end = _day(row['first']), _day(row['last'])
+    start, end = _day(row['first'], zone), _day(row['last'], zone)
     span = start if start == end else start + ' 至 ' + end
     facts = [f"{span} 有 {row['days']} 天发言，共 {row['messages']} 条"]
     if row['images']:
@@ -97,17 +95,17 @@ def profile(db, room, peer, now, identity=None):
     result = [dict(title='旧版本群记录 · 互动', text='，'.join(facts) + '。', ts=row['last'])]
     for label, count, days, stamp in topics:
         result.append(dict(title='旧版本群记录 · 话题',
-            text=f"在 {days} 天的 {count} 条发言中提到「{label}」相关词，最近一次在 {_day(stamp)}。", ts=stamp))
+            text=f"在 {days} 天的 {count} 条发言中提到「{label}」相关词，最近一次在 {_day(stamp, zone)}。", ts=stamp))
     return result
 
 
-def context(db, room, peer, now):
+def context(db, room, peer, now, zone=localtime.DEFAULT):
     """Short data-only context for a direct reply to this exact speaker."""
     data = _read(db, room, peer, now)
     if not data or now - data[0]['last'] > 60 * 86400:
         return {}
     row, topics, broad = data
-    result = {'来源': '旧版本群发言统计', '上次记录日期': _day(row['last'])}
+    result = {'来源': '旧版本群发言统计', '上次记录日期': _day(row['last'], zone)}
     if row['answered']:
         result['与大肥鱼有过对话'] = True
     fresh = [label for label, _, _, ts in topics if now - ts <= 30 * 86400]

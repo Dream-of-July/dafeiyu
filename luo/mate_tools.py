@@ -27,6 +27,7 @@ class Ask:
     raw: object = None
     private: object = None
     cards: tuple = ()
+    zone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +270,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
 
     try:
         scope = dict(room=ask.room, db=db) if ask.room else dict(private=ask.private)
-        s = clock.call(research.Tools, studio, ask.uid, now, ask.mid, clock.active, **scope)
+        s = clock.call(research.Tools, studio, ask.uid, now, ask.mid, clock.active, zone=ask.zone, **scope)
         # Construction only attaches tools. All group SQL runs here.
         s.thread = threading.get_ident()
         s.facts_only = True

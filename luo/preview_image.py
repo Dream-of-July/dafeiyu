@@ -10,11 +10,44 @@ import re
 import os
 from . import qq
 
+MAX_FILE=32*1024*1024  # A photo straight from a phone, before it is made smaller.
+_PIXELS=120_000_000
+_BRANDS={b'heic':'heic',b'heix':'heic',b'heim':'heic',b'heis':'heic',b'mif1':'heic',b'hevc':'heics',b'hevx':'heics',b'msf1':'heics',
+         b'avif':'avif',b'avis':'avifs'}
+
+def kind(blob):
+    """What a file is by its first bytes, whatever its name or its sender says. '' if it is no picture we know."""
+    for head,name in ((b'\xff\xd8\xff','jpeg'),(b'\x89PNG\r\n\x1a\n','png'),(b'GIF87a','gif'),(b'GIF89a','gif'),
+                      (b'II*\0','tiff'),(b'MM\0*','tiff'),(b'\xff\x0a','jxl'),(b'\0\0\0\x0cJXL \r\n\x87\n','jxl'),
+                      (b'\0\0\0\x0cjP  \r\n\x87\n','jp2')):
+        if blob.startswith(head):return name
+    if blob.startswith(b'RIFF') and blob[8:12]==b'WEBP':return 'webp'
+    if blob.startswith(b'BM') and blob[6:10]==bytes(4):return 'bmp'
+    return _BRANDS.get(blob[8:12],'') if blob[4:8]==b'ftyp' else ''
+
+def readable(blob,seconds=20):
+    """The picture as the models take it. Anything unusual is redrawn by the system; b'' if that fails too.
+
+    Phones and chat apps leave bytes after the end of a file, cut the end off, or send HEIC and AVIF."""
+    try:
+        qq._image_uri({'file_id':'verified'},'',lambda *_:blob)
+        return blob
+    except (ValueError,IndexError):pass
+    result=grid(blob,seconds) or preview(blob)
+    if not result:
+        # Enough to tell the format, nothing of what it shows.
+        logging.getLogger(__name__).warning('图片读不了：%d 字节，开头 %s，结尾 %s',len(blob),blob[:16].hex(),blob[-4:].hex())
+    return result
+
+def unpack(value):
+    """readable() for the base64 text a gateway hands over, whatever type it claims."""
+    if len(value)>MAX_FILE*4//3+64:return b''
+    encoded=value[9:] if value.startswith('base64://') else value.partition(';base64,')[2]
+    try:return readable(base64.b64decode(encoded,validate=True))
+    except ValueError:return b''
+
 def preview(blob):
-    if not isinstance(blob,bytes) or not 24<=len(blob)<=12*1024*1024:
-        return b''
-    if not (blob.startswith((b'\xff\xd8\xff',b'\x89PNG\r\n\x1a\n',b'GIF89a',b'GIF87a')) or
-            blob.startswith(b'RIFF') and blob[8:12]==b'WEBP'):
+    if not isinstance(blob,bytes) or not 24<=len(blob)<=MAX_FILE or not kind(blob):
         return b''
     try:
         with tempfile.TemporaryDirectory(prefix='dfy-preview-') as folder:
@@ -22,11 +55,11 @@ def preview(blob):
             out=Path(folder)/'preview.jpg'
             src.write_bytes(blob)
             def run(*args):
-                return subprocess.run(['/usr/bin/sips',*args],check=True,timeout=5,capture_output=True,
+                return subprocess.run(['/usr/bin/sips',*args],check=True,timeout=10,capture_output=True,
                                       env={'PATH':'/usr/bin:/bin','HOME':folder,'TMPDIR':folder}).stdout
             dimensions=run('-g','pixelWidth','-g','pixelHeight',str(src))
             w,h=[int(n) for n in re.findall(rb'pixel(?:Width|Height):\s+([0-9]+)',dimensions)]
-            if w*h>32000000 or max(w,h)>12500 or min(w,h)<=0:return b''
+            if w*h>_PIXELS or max(w,h)>30000 or min(w,h)<=0:return b''
             run('-s','format','jpeg','-s','formatOptions','78','-Z','1280',str(src),'--out',str(out))
             result=out.read_bytes()
             qq._image_uri({'file_id':'preview'},'',lambda *_:result)
@@ -87,12 +120,13 @@ _SECONDS,_SPARE=8,1.5  # The most an animation may take, and what of it is kept 
 def moving(data):
     """Whether the file can hold more than one frame."""
     return (data.startswith(b'GIF8') or data.startswith(b'RIFF') and data[12:16]==b'VP8X' and bool(data[20]&2)
-            or data.startswith(b'\x89PNG') and b'acTL' in data[:max(data.find(b'IDAT'),0)])
+            or data.startswith(b'\x89PNG') and b'acTL' in data[:max(data.find(b'IDAT'),0)]
+            or kind(data) in ('heics','avifs'))
 
 def grid(data,seconds=_SECONDS):
     """An animation as one JPEG of up to nine moments in order, or b''. The file itself says that it is one."""
     seconds=min(seconds,_SECONDS)
-    if seconds<2 or not isinstance(data,bytes) or not 24<=len(data)<=12*1024*1024 or not moving(data):return b''
+    if seconds<2 or not isinstance(data,bytes) or not 24<=len(data)<=MAX_FILE or not moving(data):return b''
     try:
         with tempfile.TemporaryDirectory(prefix='dfy-preview-') as folder:
             src,out=Path(folder)/'image',Path(folder)/'grid.jpg'

@@ -3,6 +3,7 @@ from . import group_memory, emoji_library, rhythm
 import hashlib
 import json
 import re
+import threading
 import time
 
 class Relationships:
@@ -10,6 +11,7 @@ class Relationships:
         self.home,self.bot,self.owner,self.rooms=home,bot,owner,set(rooms)
         self.path=home/'directory'/'relationships.json'
         self.prefpath=self.path.with_name('preferences-local.json')
+        self._pref_lock=threading.Lock()
         self.roster={}
         # What the owner set per person does not depend on the contacts being readable.
         self.prefs=emoji_library._load(self.prefpath) if self.prefpath.exists() else {}
@@ -47,6 +49,9 @@ class Relationships:
 
     def _key(self,room,uid):
         if room not in self.rooms or not uid or uid==self.bot:raise ValueError()
+        return self._pref_key(room,uid)
+
+    def _pref_key(self,room,uid):
         return hashlib.sha256(json.dumps([self.bot,room,uid]).encode()).hexdigest()
 
     def preferences(self,room,uid):
@@ -55,9 +60,21 @@ class Relationships:
     def set(self,room,uid,address,style):
         if not re.fullmatch(r'[\w·-]{0,16}',address) or style not in ('auto','plain','playful') or re.search(r'\d{5,}',address):
             raise ValueError()
-        new={**self.prefs,self._key(room,uid):dict(address=address,style=style)}
-        emoji_library._write(self.prefpath,json.dumps(new).encode())
-        self.prefs=new
+        with self._pref_lock:
+            new={**self.prefs,self._key(room,uid):dict(address=address,style=style)}
+            emoji_library._write(self.prefpath,json.dumps(new).encode())
+            self.prefs=new
+
+    def forget(self,uid,rooms):
+        # Preferences are keyed by a digest. Recompute only this person's
+        # keys, including rooms no longer selected, without granting access.
+        with self._pref_lock:
+            new=self.prefs.copy()
+            for room in self.rooms.union(rooms):
+                new.pop(self._pref_key(room,uid),None)
+            if new!=self.prefs:
+                emoji_library._write(self.prefpath,json.dumps(new).encode())
+                self.prefs=new
 
     def tone(self,room,uid,state):
         prefs=self.preferences(room,uid)

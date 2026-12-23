@@ -9,16 +9,14 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
 from itertools import islice
 import json
 import re
 import sqlite3
 import threading
 import time
-from zoneinfo import ZoneInfo
 
-from . import bili_card, commands, conversation_flow, member_details, bridge, curiosity, events, learning, limits, media_repair, memory, onebot, pacing, qq, qq_media, rhythm, turns
+from . import bili_card, commands, conversation_flow, member_details, bridge, curiosity, events, learning, limits, localtime, media_repair, memory, onebot, pacing, qq, qq_media, rhythm, turns
 from .model import ModelError
 from .engine import Config
 
@@ -826,9 +824,9 @@ class Live:
     def summary(self, room):
         if room not in self.rooms:
             raise ValueError('room')
-        zone = ZoneInfo(getattr(self.app, 'settings', {}).get('timezone', 'Asia/Shanghai'))
+        zone = getattr(self.app, 'settings', {}).get('timezone', localtime.DEFAULT)
         now = _now()
-        today = int(datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0).timestamp())
+        today = localtime.day_start(localtime.day(now, zone), zone)
         totals = self.reader.execute("""SELECT status,count(*),sum(mid LIKE 'share:%') FROM live_turns
             WHERE room=? AND ts>=? AND status<>'history' GROUP BY status""", (room, today)).fetchall()
         counts = {status:n for status,n,_ in totals}

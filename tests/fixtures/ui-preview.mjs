@@ -50,10 +50,7 @@ export function createApi(data) {
       return {items: rows.slice(at, at + 24), total: rows.length, offset: at, intents, protected: false, stats: {total: count(() => true), approved: count(x => x.state === 'approved'), pending: count(x => x.state === 'pending'), disabled: count(x => x.state === 'disabled'), learned: count(x => x.source === 'learned'), legacy: count(x => x.source === 'legacy'), collecting: true, auto_reviewable: count(x => x.auto_reviewable), locked: 1}}; },
     'review-sticker': p => { const x = album.find(s => s.id === p.key); if (p.state === 'approved' && (!p.intent || !x.usable && !x.restorable)) throw Error('请检查参数格式');
       Object.assign(x, {state: p.state === 'removed' ? 'disabled' : p.state, removed: p.state === 'removed', intent: p.intent || x.intent, usable: p.state === 'approved', restorable: p.state === 'disabled' && (x.usable || x.restorable), auto_reviewable: false, reason: '由本人设置'}); const {url, ...rest} = x; return rest; },
-    member: p => { const x = reply.people?.find(x => (x.speaker || x.uid) === p.speaker) || {}, card = x.into ? {into: x.into, jokes: x.jokes, with_her: x.with_her, now: x.now, note: x.note, hidden: false, updated: x.updated} : reply.member.card;
-      return {...reply.member, ...(x.into ? {affinity: {score: x.affection, label: x.affection >= 60 ? '很熟' : x.affection >= 35 ? '常聊' : '有过接触'}} : {}), ...(data.current.members.find(m => m.speaker === p.speaker) || {}), card, speaker: p.speaker}; },
-    card: p => { const x = reply.people?.find(x => (x.speaker || x.uid) === p.speaker) || reply.member.card; if (p.op === 'edit') Object.assign(x, p.card, {updated: data.now}); if (p.op === 'drop') x[p.field] = Array.isArray(x[p.field]) ? x[p.field].filter(v => v !== p.value) : ''; if (p.op === 'hide' || p.op === 'show') x.hidden = p.op === 'hide'; return {...own.member(p), card: {...own.member(p).card, hidden: !!x.hidden}}; },
-    people: p => (reply.people || []).map(({uid, ...x}) => ({...x, speaker: x.speaker || uid})).filter(x => !p.q || JSON.stringify([x.name, x.into, x.jokes, x.with_her, x.now, x.note]).includes(p.q)),
+    ...personRoutes(data, reply),
     ...settingsRoutes(data, w, state),
     ...toolRoutes(data, w, state),
     ...phoneRoutes(data),
@@ -68,6 +65,58 @@ export function createApi(data) {
     const out = structuredClone(make(body));
     if (route === 'state') await wait(0);
     return out;
+  };
+}
+
+/** 认识的人. One person per QQ number: in several groups, in private only, with a shared nickname, switched off, held back, and the owner. */
+function personRoutes(data, reply) {
+  const [here, there] = data.rooms, note = {background: reply.member.biography.background, recent: []};
+  const label = n => n >= 60 ? '很熟' : n >= 35 ? '常聊' : '有过接触';
+  const own = (r, speaker, name, card = {}, more = {}) => ({room: r.room, alias: r.alias, speaker, name, role: '成员', affinity: {}, topics: [], memories: [], recent: [], stats: {messages: 3, last: data.now}, biography: {background: [], recent: []}, ...more,
+    card: {into: [], jokes: [], with_her: '', now: '', note: '', hidden: false, updated: data.now - 4000, ...card}});
+  const all = !here ? [] : [
+    {name: '小满', owner: true, avatar: 1, score: 86, dm: ['demo-dm-0', [['address', '小七']]], groups: [own(here, 'demo-0', '小满', {into: ['拼图', '独立游戏'], jokes: ['欠我一座纸桥'], with_her: '爱逗她，经常互损', now: '在挑手柄', note: '别拿加班开玩笑'}, {role: '群主', biography: note})]},
+    {name: '木棉', avatar: 2, score: 54, call: '棉棉', dm: ['demo-dm-1', [['style', '说话直接一点']]], groups: [own(here, 'demo-1', '木棉', {into: ['跑步', '摄影'], jokes: ['三天找一块'], with_her: '会给她撑腰', note: '怕狗'}, {role: '管理员', topics: [{label: '胶片相机', ts: data.now - 9000}]}),
+      own(there || here, 'demo-11', '周末也要早起的木棉花', {into: ['摄影', '减肥餐'], jokes: ['路线永远绕远'], now: '在准备搬家', note: '喜欢安静的地方'})]},
+    {name: '星河', avatar: 3, score: 40, groups: [own(here, 'demo-2', '星河', {into: ['天文', '睡觉'], jokes: ['汪'], with_her: '老被她抓包', now: '早睡计划第三天'})]},
+    {name: '青柠', avatar: 4, score: 31, held: true, groups: [own(here, 'demo-3', '青柠', {into: ['烘焙']}), own(there || here, 'demo-13', '青柠', {into: ['桌游']})]},
+    {name: '小葵', avatar: 5, score: 22, groups: [own(here, 'demo-4', '小葵', {into: ['养花'], with_her: '管她叫笨鱼'})]},
+    {name: '小葵', avatar: 0, score: 12, groups: [own(there || here, 'demo-14', '小葵', {jokes: ['另一位小葵']})]},
+    {name: '南风', avatar: 6, score: 18, off: true, groups: [own(here, 'demo-5', '南风', {into: ['露营'], hidden: true})]},
+    {name: '一个名字特别特别长的朋友', avatar: 5, score: null, dm: ['demo-dm-2', [['pacing', '慢慢回就行']]], groups: []},
+  ].map((x, i) => ({id: 'person-' + i, label: '', call: '', ...x, name: '', nick: x.name}));
+  const LOCAL = /减肥/, pack = (texts, max = Infinity) => [...new Set(texts)].slice(0, max);
+  const spread = x => pack(x.held ? [] : x.groups.flatMap(g => g.card.into).filter(t => !LOCAL.test(t)), 3);
+  const holds = (x, field, text) => x.groups.filter(g => g.card[field].includes(text)).map(g => g.alias);
+  const find = p => { const x = all.find(x => p.id ? x.id === p.id : x.groups.some(g => g.room === p.room && g.speaker === p.speaker)); if (!x) throw Error('这份资料已更新，请重新打开'); return x; };
+  const affinity = x => x.score == null ? {} : {score: x.score, label: label(x.score)};
+  const avatar = x => x.avatar == null ? null : `/demo-icon/${x.avatar}.svg`;
+  const contact = x => x.dm && {id: reply.inbox?.contacts.find(c => c.id === x.dm[0])?.id || reply.inbox?.contacts[0]?.id || x.dm[0], name: x.nick, last: data.now - 4000, items: x.dm[1].map(([kind, text]) => ({kind, text, ts: data.now - 90000}))};
+  const full = x => ({id: x.id, name: x.name || x.nick, is_owner: !!x.owner, avatar: avatar(x), use: !x.off, in_chats: true,
+    names: [...x.groups.map(g => ({name: g.name, where: g.alias, kind: 'group'})), ...(x.name ? [{name: x.nick, where: '', kind: 'nick'}] : [])],
+    shared: {affinity: affinity(x), into: {items: spread(x).map(text => ({text, from: holds(x, 'into', text)})), owned: false, held: !!x.held, draft: pack(x.groups.flatMap(g => g.card.into).filter(t => !LOCAL.test(t)), 3)},
+      note: {value: pack(x.groups.map(g => g.card.note).filter(Boolean)).join('；'), sources: pack(x.groups.map(g => g.card.note).filter(Boolean)).map(text => ({text, from: holds(x, 'note', text)}))}, call: x.call, name: x.name},
+    groups: x.groups.map(g => ({...g, affinity: affinity(x)})), private: contact(x) || null, can: ['drop', 'hide', 'edit', 'forget'], ...(x.owner ? {no_call: true} : {})});
+  const line = x => { const d = full(x), each = field => x.groups.flatMap(g => [g.card[field]].flat().filter(Boolean).map(text => ({text, alias: g.alias})));
+    return {id: x.id, name: d.name, is_owner: d.is_owner, avatar: d.avatar, affection: x.score, label: x.score == null ? '' : label(x.score), updated: data.now - 4000, use: d.use, into: spread(x), note: d.shared.note.value,
+      into_local: each('into').filter(i => !spread(x).includes(i.text)), jokes: each('jokes'), with_her: each('with_her'), now: each('now')[0] || null, rooms: x.groups.map(({room, alias, speaker, name}) => ({room, alias, speaker, name})), private: !!x.dm}; };
+  const drop = (g, field, value) => { g.card[field] = Array.isArray(g.card[field]) ? g.card[field].filter(v => v !== value) : g.card[field] === value ? '' : g.card[field]; };
+  const wide = field => ['into', 'note'].includes(field);
+  return {
+    persons: ({q = ''} = {}) => all.map(x => ({x, row: line(x)})).filter(({x, row}) => q ? JSON.stringify([row, x.call, x.nick]).includes(q) : !x.off)
+      .map(({x, row}) => { const g = q && !row.name.includes(q) && x.groups.find(g => g.name.includes(q)); return g ? {...row, match: {text: g.name, where: g.alias}} : row; }),
+    person: p => full(find(p)),
+    'person-card': p => { const x = find(p);
+      if (p.op === 'drop') x.groups.forEach(g => drop(g, p.field, p.value));
+      if (p.op === 'hide' || p.op === 'show') { x.off = p.op === 'hide'; x.groups.forEach(g => { g.card.hidden = x.off; }); }
+      if (p.op === 'edit') { if (p.card.into?.some(t => LOCAL.test(t))) throw Error('“爱好”里有健康、感情、工作单位一类的内容，或别的群友和群的名字，不能用在所有聊天里。可以只写在某个群的资料里');
+        for (const k of ['name', 'call']) if (k in p.card) x[k] = p.card[k];
+        if (p.card.into) x.held = false;
+        x.groups.forEach(g => { if (p.card.into) g.card.into = [...p.card.into, ...g.card.into.filter(t => LOCAL.test(t))].slice(0, 3); if ('note' in p.card) g.card.note = p.card.note; }); }
+      if (p.op === 'forget') { Object.assign(x, {score: null, call: '', held: false}); if (x.dm) x.dm[1] = []; x.groups.forEach(g => { Object.assign(g.card, {into: [], jokes: [], with_her: '', now: '', note: ''}); g.biography = {background: [], recent: []}; g.topics = []; }); }
+      return full(x); },
+    card: p => { const x = find(p), g = x.groups.find(g => g.room === p.room); if (p.op === 'edit') Object.assign(g.card, p.card); if (p.op === 'drop') (wide(p.field) ? x.groups : [g]).forEach(g => drop(g, p.field, p.value)); return g; },
+    forget: p => { const g = find(p).groups.find(g => g.room === p.room); g.biography = {background: [], recent: []}; return g; },
   };
 }
 
@@ -120,7 +169,7 @@ function privateChats(data) {
   };
   const card = ([id, t]) => ({id, name: t.name, avatar: t.avatar, mood: t.mood, is_july: !!t.is_july, last: t.items.at(-1).ts, received: t.items.filter(x => x.side === 'human' && x.ts > at(720)).length, sent: t.items.filter(x => x.side === 'self' && x.ts > at(720)).length});
   if (live) box.contacts = Object.entries(talks).map(card).sort((a, b) => b.last - a.last);
-  const inbox = () => ({...box, enabled: box.accepting && !data.paused && data.connected, limit: data.settings.privatePerPersonDaily, limitEnabled: data.settings.privateDailyLimit});
+  const inbox = () => ({...box, enabled: box.accepting && !data.paused && data.connected, limit: data.settings.privatePerPersonDaily, limitEnabled: data.settings.privateDailyLimit, limitExtended: false});
   const record = id => {
     const t = live ? talks[id] : null, small = data.responses.private;
     if (live && !t) throw Error('请检查参数格式');

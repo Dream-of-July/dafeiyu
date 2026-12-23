@@ -75,6 +75,19 @@ class Timeline:
     def is_recalled(self,uid,mid):
         return self.withdrawn(None,uid,mid)
 
+    def forget(self,uid,cutoff):
+        scope=channel(None,uid)
+        with self.lock:
+            removed={h for h,row in self.rows.items() if row.get('scope')==scope
+                     and not row.get('deleted') and row['ts']<=cutoff}
+            if not removed:return
+            kept={h:v for h,v in self.rows.items() if h not in removed}
+            # On write failure keep the in-memory keys discoverable for a retry.
+            emoji_library._write(self.path,json.dumps(kept,ensure_ascii=False,separators=(',',':')).encode())
+            self.rows=kept
+            self.media={k:v for k,v in self.media.items() if k[0] not in removed}
+            for h in removed:self.clips.drop(h)
+
     def put(self,scope,mid,parts,ts,notice=False):
         if not mid or not parts:return
         h=key(scope,mid)

@@ -151,7 +151,7 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 **四步入群**
 
-1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.0.0.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
+1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.0.1.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
 2. 双击 `Setup.command`，按提示填她的 QQ、你的 QQ、要去的群、连接地址（一般是 `ws://127.0.0.1:3001/`）和刚才设的口令。
 3. 双击 `Install.command`，等工作台自动打开。
 4. 在「设置 → 模型」里连上模型，她就开始看群了。

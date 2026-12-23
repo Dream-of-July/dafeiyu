@@ -27,7 +27,7 @@ from . import outside
 from . import forge, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
-from . import api_profiles, card_page, card_worker, cards, mate_live, writer
+from . import api_profiles, card_page, card_worker, cards, mate_live, person, writer
 from .harness import Harness
 from .model import DEV_MAX_OUTPUT, Model, ModelError, complete as model_complete
 
@@ -422,6 +422,7 @@ class Studio:
                 discovery.status(db,int(time.time()),[])
             carry_closeness.run(db,self.home,self.bot,self.july,self.rooms,int(time.time()))
         self.directory=presentation.Directory(self.home,self.bot,self.rooms,self.july)
+        self.directory.aliases=self.aliases
         from .timeline import Timeline
         self.timeline=Timeline(self)
         self.live=live.Live(self,self.bot,self.rooms,self.path)
@@ -441,6 +442,15 @@ class Studio:
                   for uid,label in relations.roster.items()}
         self.inbox=private_inbox.Inbox(self,contacts,lambda:Pool(self))
         self.transport.inbox=self.inbox
+        # Complete interrupted erasures before either worker starts. Preferences
+        # have no timestamp, so never clear them again after the inbox commit.
+        with closing(_conn(self.path)) as db:
+            for uid,ts in cards.cutoffs(db).items():
+                if self.inbox._cutoff(uid)<ts:
+                    relations.forget(uid,person._rooms_of(db,uid))
+                    self.inbox.forget(uid,ts)
+                # Timeline persistence follows the inbox commit and can fail separately.
+                self.timeline.forget(uid,ts)
         self.inbox.start()
         self.live.start()
         self._open_dev()
@@ -1105,7 +1115,10 @@ class Studio:
             # A turn still using the previous dict cannot repopulate this one.
             self._voice_lines_cache={}
         if save_prefs:self._preferences=data
+        inbox = getattr(self, 'inbox', None)
+        if inbox and s['timezone'] != self.settings['timezone']: inbox.keep_allowance()
         self.settings=s
+        if inbox: inbox.keep_allowance()
 
     def action(self,route,p):
         check(type(p) is dict and not self.stop.is_set(),'服务已关闭',409)
@@ -1241,10 +1254,12 @@ class Studio:
                 with closing(_conn(self.path)) as db,db:
                     if route=='diary-clear':cards.clear_diary(db,room)
                     elif route=='card':
+                        db.execute("BEGIN IMMEDIATE")
+                        touched=[]
                         speaker=string(p['speaker'],48)
                         uid=self.directory.uid(db,room,speaker)
                         check(uid,'此成员的资料已更改，请重新打开',409)
-                        problem=card_page.change(db,room,uid,p.get('op'),p,int(time.time()))
+                        problem=card_page.change(db,room,uid,p.get('op'),p,int(time.time()),touched)
                         check(not problem,problem or '',409)
                     elif route in ('forget','amend'):
                         db.execute("BEGIN IMMEDIATE")
@@ -1255,8 +1270,11 @@ class Studio:
                         else:check(uid and biography.amend(db,room,uid,p['value'],int(time.time()),p['previous']),'备注已更改或包含不宜保存的内容，请核对后重试',409)
                     else:
                         check(evolution.retire(db,room,string(p['id'],48),int(time.time())),'调整已变化',409)
-                self.live.revoke(room)
-                if route in ('forget','amend','card'):return self.directory.member(self.live.reader,room,speaker)
+                if route=='card':
+                    for target in dict.fromkeys(touched):
+                        if target in self.rooms:self.live.revoke(target)
+                else:self.live.revoke(room)
+                if route in ('forget','amend','card'):return self.directory.member(self.live.reader,room,speaker,zone=self.settings['timezone'])
             return self.state(room)
         if route in ('inbox','private','private-switch','browse','browse-refresh','browse-toggle'):
             check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'授权已变化',403)
@@ -1276,6 +1294,49 @@ class Studio:
             return self.inbox.summary() if route=='inbox' else self.inbox.detail(string(p['id'],48))
         if route=='usage-history':
             return self._usage_history(number(p.get('days'),1,30))
+        if route in ('persons','person','person-card'):
+            write=route=='person-card'
+            if route=='persons' and not self.rooms:return []
+            check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),
+                  '请先检查接入' if write else '该群不可用',409 if write else 403)
+            now=int(time.time())
+            if route=='persons':
+                term=string(p.get('q',''),20,empty=True)
+                return person.listing(self.directory,self.inbox,self.live.reader,self.rooms,term,now)
+            if route=='person' and 'id' not in p:
+                check(room in self.rooms,'该群不可用',403)
+                uid=self.directory.uid(self.live.reader,room,string(p['speaker'],48))
+            else:
+                uid=self.directory.person_uid(p.get('id'))
+            check(uid,'这份资料已更新，请重新打开',409)
+            if write and p.get('op')=='forget':
+                try:
+                    with closing(_conn(self.path)) as db:
+                        person.forget_all(self,db,uid,now)
+                except (sqlite3.Error,OSError,ValueError):
+                    raise Problem('清理未完成，请重试',409) from None
+            elif write:
+                op=p.get('op')
+                check(op in ('drop','hide','show','edit'))
+                with closing(_conn(self.path)) as db,db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if op=='drop':
+                        field,value=p.get('field'),p.get('value')
+                        check(field in ('into','note') and type(value) is str and value)
+                        check(any(value in person._items(cards._person(db,r,uid),field) for r in self.rooms),
+                              '这一条已经变了，请重新打开看看',409)
+                        touched=person.drop(db,uid,field,value)
+                    elif op=='edit':
+                        try:
+                            touched=person.edit(db,uid,p.get('card'),now,self.directory.labels(),
+                                                rooms=self.rooms,owner=self.directory.owner)
+                        except person.EditError as error:
+                            raise Problem(str(error),409) from None
+                    else:
+                        touched=person.use(db,uid,op=='show')
+                for target in touched:
+                    if target in self.rooms:self.live.revoke(target)
+            return person.detail(self.directory,self.inbox,self.live.reader,self.rooms,uid,now,zone=self.settings['timezone'])
         if route=='people':
             term=string(p.get('q',''),20,empty=True)
             if not self.rooms:return []
@@ -1288,11 +1349,11 @@ class Studio:
                       string(p.get('q',''),120,empty=True),number(p.get('offset',0),0,200000))
             if route=='member-prefs':
                 profile=self.directory.set_preferences(self.live.reader,room,string(p['speaker'],48),
-                         string(p['address'],16,empty=True),string(p['style'],12))
+                         string(p['address'],16,empty=True),string(p['style'],12),zone=self.settings['timezone'])
                 self.live.revoke(room)
                 return profile
             if route=='member':
-                return self.directory.member(self.live.reader,room,string(p['speaker'],48))
+                return self.directory.member(self.live.reader,room,string(p['speaker'],48),zone=self.settings['timezone'])
             check(isinstance(self.album,emoji_library.Library),'表情库未接入，请检查本机目录',409)
             state=string(p.get('state','all'),16)
             if route=='album':

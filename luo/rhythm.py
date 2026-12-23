@@ -1,4 +1,4 @@
-"""Group-local rapport and short-lived mood. Caller owns the SQLite transaction."""
+"""Shared familiarity and room-local reactions. Caller owns the SQLite transaction."""
 
 from datetime import datetime
 import re
@@ -41,6 +41,8 @@ def _schema(db):
         familiar REAL DEFAULT 0, joy REAL DEFAULT 0, heat REAL DEFAULT 0,
         signal TEXT DEFAULT '', address TEXT DEFAULT '', style TEXT DEFAULT 'auto',
         PRIMARY KEY(room, member))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS person_closeness(
+        uid TEXT PRIMARY KEY NOT NULL, stamp INTEGER NOT NULL, familiar REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS rhythm_mood(
         id INTEGER PRIMARY KEY CHECK(id=1), stamp INTEGER, value REAL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS rhythm_day(
@@ -120,7 +122,7 @@ def _decay_familiarity(familiar, elapsed):
     return familiar * .5 ** (elapsed / (60 * 86400))
 
 
-def _closeness_rows(db, where, params, now):
+def _stamped_rows(db, where, params, now):
     try:
         rows = db.execute("""SELECT room,member,stamp,familiar FROM rhythm_person
             WHERE stamp IS NOT NULL AND """ + where, params)
@@ -129,13 +131,50 @@ def _closeness_rows(db, where, params, now):
             return
         raise
     for room, user, stamp, familiar in rows:
-        yield room, user, _decay_familiarity(familiar, max(0, now - stamp))
+        yield room, user, stamp, _decay_familiarity(familiar, max(0, now - stamp))
+
+
+def _closeness_rows(db, where, params, now):
+    for room, user, _, value in _stamped_rows(db, where, params, now):
+        yield room, user, value
+
+
+def _shared_rows(db, now, user=None):
+    where, params = ('', ()) if user is None else (' WHERE uid=?', (user,))
+    try:
+        rows = db.execute('SELECT uid,stamp,familiar FROM person_closeness' + where, params)
+    except sqlite3.OperationalError as exc:
+        if str(exc) == 'no such table: person_closeness':
+            return
+        raise
+    for uid, stamp, familiar in rows:
+        yield uid, stamp, _decay_familiarity(familiar, max(0, now - stamp))
+
+
+def _shared_base(db, user, now):
+    """The highest decayed score and the newest stamp may come from different rooms."""
+    scores = [(stamp, value) for _, _, stamp, value in _stamped_rows(db, 'member=?', (user,), now)]
+    scores.extend((stamp, value) for _, stamp, value in _shared_rows(db, now, user))
+    return max((v for _, v in scores), default=None), max((s for s, _ in scores), default=None)
+
+
+def closeness_by_person(db, now):
+    """Read the existing maximum and the stamps used when no recent lines remain."""
+    highest, stamps = {}, {}
+    for room, user, stamp, value in _stamped_rows(db, '1', (), now):
+        stamps[room, user] = stamp
+        highest[user] = max(highest.get(user, value), value)
+    for user, _, value in _shared_rows(db, now):
+        highest[user] = max(highest.get(user, value), value)
+    return highest, stamps
 
 
 def closeness(db, user, now, room=None):
     """Read the decayed value in one room, or the highest across rooms."""
-    where, params = ('member=?', (user,)) if room is None else ('room=? AND member=?', (room, user))
-    return max((value for _, _, value in _closeness_rows(db, where, params, now)), default=None)
+    if room is None:
+        return _shared_base(db, user, now)[0]
+    return max((value for _, _, value in _closeness_rows(
+        db, 'room=? AND member=?', (room, user), now)), default=None)
 
 
 def closeness_by_room(db, rooms, now):
@@ -168,6 +207,8 @@ def interact(db: sqlite3.Connection, room: str, user: str, now: int, signal: str
     stamp, familiar, joy, heat, previous, _, style = _person(db, room, user, now)
     if stamp is not None and now < stamp:
         return
+    base, last = _shared_base(db, user, now)
+    base = base or 0.
     gain, cheer, impulse = _SIGNALS[signal]
     # A flood earns no more familiarity than the same time spent at a normal pace.
     credit = 1. if stamp is None else min(1., (now - stamp) / 14400)
@@ -185,6 +226,11 @@ def interact(db: sqlite3.Connection, room: str, user: str, now: int, signal: str
         stamp=excluded.stamp, familiar=excluded.familiar, joy=excluded.joy,
         heat=excluded.heat, signal=excluded.signal, style=excluded.style""",
         (room, user, now, familiar, joy, heat, signal, style))
+    credit = 1. if last is None else min(1., max(0, now - last) / 14400)
+    shared = base + (1 - base) * credit * gain
+    db.execute("""INSERT INTO person_closeness(uid,stamp,familiar) VALUES(?,?,?)
+        ON CONFLICT(uid) DO UPDATE SET stamp=excluded.stamp, familiar=excluded.familiar""",
+        (user, max(now, last or 0), shared))
     if impulse:
         stamp, value = _mood(db, now)
         if now >= stamp:

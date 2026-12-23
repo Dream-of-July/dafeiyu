@@ -37,6 +37,14 @@ export function place(zone) {
   return names.get(zone);
 }
 
+/** What her clock is called, as she says it herself: 北京时间, 伦敦时间. */
+export function timeName(zone) {
+  if (zone === 'Asia/Shanghai') return '北京时间';
+  if (zone === 'UTC') return CITY.UTC;
+  const {city} = place(zone);
+  return city + (/[a-z]$/i.test(city) ? ' ' : '') + '时间';
+}
+
 /** Common cities first; a search looks through every name the server accepts. */
 function matches(app) {
   const all = app.S.zones || [], q = (app.ui.city || '').trim().toLowerCase().replace(/\s+/g, ' ');

@@ -7,7 +7,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from . import qq
+from . import preview_image, qq
 
 # Cross-border links are slow and large screenshots take long to stream: give each
 # attempt real room, retry transient failures with backoff, and stay inside a total
@@ -112,19 +112,15 @@ def _fetch(ref,until):
         resp=conn.getresponse()
         if resp.status in _TRANSIENT_STATUS:return None,'reference_http'
         if resp.status!=200 or resp.getheader('Content-Encoding','identity')!='identity':return b'','reference_http'
-        limit=12*1024*1024
+        limit=preview_image.MAX_FILE
         if resp.length is not None and resp.length>limit:return b'','over_size'
         b=bytearray()
         while time.monotonic()<deadline and len(b)<=limit:
             chunk=resp.read1(min(65536,limit+1-len(b)))
             if not chunk:
                 result=bytes(b)
-                if len(b)>qq._MAX_IMAGE:
-                    from .preview_image import grid,preview
-                    reduced=grid(result,until-time.monotonic()-1) or preview(result)
-                    return reduced,'' if reduced else 'over_size'
-                qq._image_uri({'file_id':'verified'},'',lambda *_:result)
-                return result,''
+                picture=preview_image.readable(result,until-time.monotonic()-1)
+                return picture,'' if picture else 'over_size' if len(b)>qq._MAX_IMAGE else 'bad_bytes'
             b.extend(chunk)
         return (b'','over_size') if len(b)>limit else (None,'reference_timeout')
     except TimeoutError:

@@ -4,10 +4,8 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
-from . import memory, names
+from . import localtime, memory, names
 from .timeline import channel, key
 
 
@@ -39,7 +37,6 @@ class Scene:
         return next((line for line in self.lines if line.n == n), None)
 
 
-_SHANGHAI = ZoneInfo('Asia/Shanghai')
 _NEW = '—— 下面是你没看过的 ——'
 _BREAK = re.compile(r'\r\n|[\n\r\v\f\x85\u2028\u2029]')
 _HEADER = re.compile(r'[#＃]\s*(?=[0-9]{1,3}\s+[0-9]{1,2}[:：][0-9]{2}(?![0-9]))')
@@ -204,15 +201,15 @@ def _texts(rows, image_mids):
     return texts, tuple(images)
 
 
-def _render(lines):
+def _render(lines, zone=localtime.DEFAULT):
     output, previous = [], None
     boundary = None
     if any(not line.new for line in lines):
         boundary = next((i for i, line in enumerate(lines) if line.new), None)
     for i, line in enumerate(lines):
-        stamp = datetime.fromtimestamp(line.ts, _SHANGHAI)
+        stamp = localtime.local(line.ts, zone)
         if previous is not None:
-            if stamp.date() != datetime.fromtimestamp(previous, _SHANGHAI).date():
+            if stamp.date() != localtime.day(previous, zone):
                 output.append(f'（{stamp.month}月{stamp.day}日）')
             if line.ts - previous >= 600:
                 output.append(f'（隔了{int((line.ts-previous)//60)}分钟）')
@@ -228,7 +225,7 @@ def _render(lines):
 
 
 def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
-          limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='') -> Scene:
+          limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='', zone=localtime.DEFAULT) -> Scene:
     def withdrawn(mid):
         return timeline is not None and timeline.withdrawn(room, None, mid)
 
@@ -266,7 +263,7 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
             lines.append(Line(numbers[mid], row['seq'], mid, who, labels_with_roles[who], row['ts'],
                               texts[mid], tuple(labels_with_roles[code] for code in row['at_codes']),
                               reply, hint, row['seq'] > seen_seq))
-        text = _render(lines)
+        text = _render(lines, zone)
         if len(text) <= chars or len(lines) <= 12:
             last_self = next((line for line in reversed(lines) if line.who == 'self'), None)
             return Scene(room, tuple(lines), text, labels, images, last_self)

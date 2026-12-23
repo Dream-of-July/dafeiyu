@@ -16,9 +16,10 @@ def person(db, room, uid, now):
     shown = {field: card[field] for field in LABELS}
     if card["now_until"] <= now:
         shown["now"] = ""
-    if not any(shown.values()) and not card["hidden"]:
+    hidden = cards.hidden(db, uid)
+    if not any(shown.values()) and not hidden:
         return None
-    return dict(shown, hidden=bool(card["hidden"]), updated=int(card["updated"]))
+    return dict(shown, hidden=hidden, updated=int(card["updated"]))
 
 
 def overview(db, room, now, on):
@@ -33,10 +34,13 @@ def overview(db, room, now, on):
                 ongoing=[item["topic"] for item in card["ongoing"]], diary=days)
 
 
-def change(db, room, uid, op, payload, now):
+def change(db, room, uid, op, payload, now, touched=None):
     """Apply one owner action. Returns an error text for the owner, or ''."""
+    from . import person as portraits
+    if touched is None:
+        touched = []
     if op in ("hide", "show"):
-        cards.hide(db, room, uid, op == "hide")
+        touched.extend(portraits.use(db, uid, op == "show", room=room))
         return ""
     if op == "drop":
         field, value = payload.get("field"), payload.get("value")
@@ -46,7 +50,11 @@ def change(db, room, uid, op, payload, now):
         items = current if isinstance(current, list) else [current] if current else []
         if value not in items:
             return "这一条已经变了，请重新打开看看"
-        cards.forget(db, room, uid, field, items.index(value))
+        if field in ("into", "note"):
+            touched.extend(portraits.drop(db, uid, field, value))
+        else:
+            cards.forget(db, room, uid, field, items.index(value))
+            touched.append(room)
         return ""
     if op != "edit":
         raise ValueError("invalid card action")
@@ -60,5 +68,24 @@ def change(db, room, uid, op, payload, now):
             or type(value) is str and value.strip() != clean[field]]
     if lost:
         return "无法保存“" + "、".join(lost) + "”。内容过长、过多，或包含账号、住址、病情等不宜记录的信息"
-    cards.edit(db, room, uid, patch, now=now)
+    affected = [room]
+    with cards._write(db):
+        old = cards._person(db, room, uid)
+        if "into" in clean:
+            keep = {cards._digest(item, "") for item in clean["into"]}
+            for item in old.get("into", []):
+                if cards._digest(item, "") not in keep:
+                    affected.extend(portraits.drop(db, uid, "into", item))
+            previous = {cards._digest(item, "") for item in old.get("into", [])}
+            for item in clean["into"]:
+                if cards._digest(item, "") not in previous:
+                    portraits.restore(db, uid, "into", item)
+        if "note" in clean:
+            if clean["note"]:
+                if cards._digest(clean["note"], "") != cards._digest(old.get("note", ""), ""):
+                    portraits.restore(db, uid, "note", clean["note"])
+            elif old.get("note"):
+                affected.extend(portraits.drop(db, uid, "note", old["note"]))
+        cards.edit(db, room, uid, patch, now=now)
+    touched.extend(dict.fromkeys(affected))
     return ""

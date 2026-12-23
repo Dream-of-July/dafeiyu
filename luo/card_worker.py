@@ -10,7 +10,7 @@ import re
 import time
 from contextlib import closing
 
-from . import cards
+from . import cards, localtime
 from .model import ModelError
 
 TASK = "整理印象"
@@ -101,11 +101,12 @@ class Worker:
                 continue
             with closing(self.connect(app.path)) as db:
                 cards.init(db)
-                if not cards.pending(db, room, now):
+                zone = app.settings.get('timezone', localtime.DEFAULT)
+                if not cards.pending(db, room, now, zone=zone):
                     continue
                 self.turn = index + 1
                 timeline = app.timeline
-                result = cards.compose(db, room, now, self._ask(now), owner=app.july,
+                result = cards.compose(db, room, now, self._ask(now), owner=app.july, zone=zone,
                                        enabled=lambda: (app.controls["mate"] and app.controls["background"]
                                                         and app.settings["auto"] and app.live_allowed(room)
                                                         and not app.halt.is_set() and not app.stop.is_set()),

@@ -6,7 +6,8 @@ import {thread, typing, local, content, ending, marking} from './ui-bubbles.mjs'
 import {why} from './ui-status.mjs';
 import {reasons} from './ui-why.mjs';
 import {face} from './ui-sea.mjs';
-import {memberActions, memberSide, openMember} from './ui-member.mjs';
+import {memberSide, openMember} from './ui-member.mjs';
+import {memberActions} from './ui-member-edit.mjs';
 import {freed} from './ui-groups.mjs';
 
 const MODES = [['auto', '自然参与'], ['direct', '点名回复'], ['mute', '暂停']];
@@ -89,8 +90,8 @@ export default {
     ...memberActions,
     side: (app, el) => { app.ui.side = app.ui.side === el.dataset.arg ? null : el.dataset.arg; app.draw(); },
     line: (app, el) => { if (marking(el)) return; const same = app.ui.side === 'line' && app.ui.line === el.dataset.arg; Object.assign(app.ui, {side: same ? null : 'line', line: el.dataset.arg}); app.draw(); },
-    person: (app, el) => { app.ui.side = 'person'; openMember(app, app.room, el.dataset.arg); },
-    'member-said': app => { const who = app.ui.member.speaker; Object.assign(app.ui, {side: 'find', find: {who, q: ''}}); find(app); },
+    person: (app, el) => { app.ui.side = 'person'; openMember(app, {room: app.room, speaker: el.dataset.arg}); },
+    'member-said': (app, el) => { const who = el.dataset.arg; Object.assign(app.ui, {side: 'find', find: {who, q: ''}}); find(app); },
     everyone: app => { app.ui.everyone = true; app.draw(); },
     mode: (app, el) => app.run('mode', async () => { app.S = await app.api('mode', {room: app.room, mode: el.value}); }, '已保存'),
     release: async (app, el) => {
