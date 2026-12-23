@@ -32,14 +32,14 @@ def binding_routes(binding):
     if (binding.get('enabled') is not True or binding.get('send') is not True
             or binding.get('old_sender_stopped') is not True):
         raise ValueError('请确认已停止旧端的发送功能')
-    model, qq = liveconfig._validate(binding)
+    model, qq = liveconfig._validate(binding, native_provider=True)
     if model not in ('model.secret', None) or qq not in ('snowluma.secret', None):
         raise ValueError('Windows 凭据必须保存在 Windows 凭据库中')
     endpoint = binding['provider']
     hosts = {'terra': ('api.openai.com', 443), 'claude': ('api.anthropic.com', 443)}
-    if endpoint['lane'] == 'local':
+    if endpoint['lane'] in ('local', 'custom'):
         base = urlsplit(endpoint['base'])
-        target = (base.hostname, base.port)
+        target = (base.hostname, base.port or 443)
     else:
         target = hosts[endpoint['lane']]
     qq_target = ('127.0.0.1', bridge.parse_url(binding['url'])[0])
@@ -136,7 +136,7 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
     routes = binding_routes(binding)
     credentials = {}
     if routes:
-        model, qq = liveconfig._validate(binding)
+        model, qq = liveconfig._validate(binding, native_provider=True)
         for ref, name in ((model, 'model'), (qq, 'qq')):
             if ref is not None:
                 credentials[name] = installation.vault().get(name)
@@ -154,7 +154,8 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
         grant_read(folder, sid)
         errors = installation.root / ('probe.log' if probe else 'startup.log')
         if errors.exists():
-            errors.unlink()
+            previous = errors.with_suffix('.previous.log')
+            os.replace(errors, previous)
         error_fd = native.open_file(errors, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with tempfile.TemporaryDirectory(prefix='.probe-', dir=installation.root) if probe else _persistent_home(installation) as location:
             home = Path(location) / 'data-live'

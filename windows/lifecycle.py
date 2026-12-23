@@ -130,6 +130,7 @@ class Installation:
             'if /i "%~1"=="uninstall" (\r\n'
             '  rd /s /q "%~dp0bootstrap"\r\n'
             '  del /q "%~f0"\r\n'
+            '  exit /b 0\r\n'
             ')\r\n'
             'exit /b 0\r\n'
         )
@@ -244,16 +245,18 @@ class Installation:
             quarantine.rename(destination)
             raise
 
-    def rollback(self):
+    def rollback(self, *, failed=None):
         with locked(self.operation), locked(self.runtime):
             state = self._state()
             previous = state['previous']
+            if failed is not None and (failed != state['active'] or previous is None):
+                return None
             if previous is None:
                 raise ValueError('No earlier release to restore')
             folder = self._release(previous)
             self._trial(folder)
             self._bootstrap(folder, previous)
-            self._activate(previous, state['active'])
+            self._activate(previous, state['active'] if failed is None else None)
             return previous['version']
 
     def _stop_requested(self, run_id):
@@ -308,13 +311,20 @@ class Installation:
 
     def start(self, *, browser):
         with self.running() as (process, url):
+            version = self._state()['active']
+            probation = time.monotonic() + 30
             print(url, flush=True)
             if browser:
                 webbrowser.open(url)
             code = process.wait()
-            if code:
-                print(f'大肥鱼意外退出（代码 {code}），请查看启动日志', file=sys.stderr)
-            return code
+        if code:
+            print(f'大肥鱼意外退出（代码 {code}），请查看启动日志', file=sys.stderr)
+            if time.monotonic() < probation:
+                restored = self.rollback(failed=version)
+                if restored is not None:
+                    print(f'试运行期间意外退出，已恢复版本 {restored}', file=sys.stderr, flush=True)
+                    return self.start(browser=browser)
+        return code
 
     def setup(self, *, from_stdin=False):
         if from_stdin:
@@ -325,7 +335,7 @@ class Installation:
             bot = input('机器人 QQ 号：').strip()
             rooms = input('要授权的群号（多个群用逗号分开）：').replace('，', ',')
             address = input('OneBot WebSocket 地址（ws://127.0.0.1:端口）：').strip()
-            lane = input('模型服务 [1 OpenAI / 2 Anthropic / 3 本机]：').strip()
+            lane = input('模型服务 [1 OpenAI / 2 Anthropic / 3 本机 / 4 其他 HTTPS 服务]：').strip()
             provider = {'consent': True}
             if lane in ('1', '2'):
                 provider['lane'] = {'1': 'terra', '2': 'claude'}[lane]
@@ -333,8 +343,18 @@ class Installation:
             elif lane == '3':
                 provider.update(lane='local', base=input('本机模型地址（http://127.0.0.1:端口/v1）：').strip(),
                                 model=input('本机模型名称：').strip())
+            elif lane == '4':
+                from luo.api_profiles import base_url
+
+                formats = {'1': 'chat', '2': 'responses', '3': 'messages'}
+                style = input('接口格式 [1 Chat Completions / 2 Responses / 3 Messages]：').strip()
+                if style not in formats:
+                    raise ValueError('请选择接口格式 1、2 或 3')
+                provider.update(lane='custom', style=formats[style],
+                                base=base_url(input('模型服务 HTTPS 地址：').strip()),
+                                model=input('模型名称：').strip())
             else:
-                raise ValueError('请选择 1、2 或 3')
+                raise ValueError('请选择模型服务 1、2、3 或 4')
             doc = dict(enabled=True, send=True, old_sender_stopped=True, owner=owner, bot=bot,
                        rooms=[room.strip() for room in rooms.split(',')], url=address, provider=provider)
             credentials = {}

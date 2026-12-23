@@ -356,7 +356,7 @@ def profile_models(home, ident, receipt):
     return dict(models=list(ids))
 
 
-def _fetch(route, key, request, timeout, limit=131072):
+def _fetch(route, key, request, timeout, limit=131072, *, connect=None):
     url = urlsplit(base_url(route['base']))
     style = route['style']
     suffix = 'models' if request is None else {'chat':'chat/completions', 'responses':'responses', 'messages':'messages'}[style]
@@ -364,20 +364,26 @@ def _fetch(route, key, request, timeout, limit=131072):
     auth = None
     if style == 'messages':
         auth = {'x-api-key':key, 'anthropic-version':'2023-06-01' if 'id' in route else '2026-10-21'}
+    if connect is None:
+        connection = _profile_connection(url, timeout) if 'id' in route else None
+    else:
+        connection = http.client.HTTPSConnection(url.hostname, port=url.port, timeout=timeout)
+        connection._create_connection = connect
     return client._post(target, key, client._encode(request) if request is not None else None, timeout, limit,
-                        auth=auth, catalog=request is None,
-                        connection=_profile_connection(url, timeout) if 'id' in route else None)
+                        auth=auth, catalog=request is None, connection=connection)
 
 
 class PaidModel(client.Model):
     """Use the existing request limits and ledger without contacting the gateway."""
-    def __init__(self, app, env):
+    def __init__(self, app, env, *, selection=None, connect=None):
         super().__init__(app.meter, env=env)
         self.app = app
+        self.selection = selection
+        self.connect = connect
 
     def _request(self, system, payload, images):
         # Check authorization before reserving any of the daily chat budget.
-        selected = paid_route(self.app.home, self.app.controls)
+        selected = self.selection if self.selection is not None else paid_route(self.app.home, self.app.controls)
         if not selected:
             raise client.ModelError('not_configured')
         _, body, reserve = super()._request(system, payload, images)
@@ -387,7 +393,8 @@ class PaidModel(client.Model):
         route, key = selected
         style = route['style']
         request = _paid_request(json.loads(body), route)
-        result = _fetch(route, key, request, timeout, limit)
+        options = {'connect': self.connect} if self.connect is not None else {}
+        result = _fetch(route, key, request, timeout, limit, **options)
         try:
             reply = _paid_reply(result, style)
             text = reply['choices'][0]['message']['content']

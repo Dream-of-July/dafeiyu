@@ -170,12 +170,18 @@ class Pool:
         self.reported=None
         self.billed=0
         self.guard=None
-        if getattr(studio, 'without_node', False):
+        runtime=getattr(studio,'native_runtime',None)
+        if runtime is not None and self.lane=='custom':
+            route={name: studio.session[name] for name in ('base','model','style')}
+            route['id']='windows'  # Reuse the existing compatible-provider response handling.
+            options.update(LUO_ALLOW_REMOTE='1',LUO_BASE_URL='https://api.openai.com/v1',
+                           LUO_MODEL=self.model,LUO_API_KEY=self.key)
+            self.client=api_profiles.PaidModel(studio,options,selection=(route,self.key),connect=runtime.model)
+        elif getattr(studio, 'without_node', False):
             options['LUO_API_KEY']=''
             self.key=''
             self.client=api_profiles.PaidModel(studio, options)
         else:
-            runtime=getattr(studio,'native_runtime',None)
             connect={'connect': runtime.model} if runtime is not None else {}
             self.client=cls(studio.meter,env=options,**connect)
 
@@ -381,8 +387,9 @@ class Studio:
                 self.alarm='album'
         # Initialise metering even if the console has no QQ binding yet.
         Pool(self)
-        from . import macos_link as platform
         if self.native_runtime is None and self.plan and (outside.enabled() or self.home.name == 'data-live'):
+            from . import macos_link as platform
+
             self.links=platform.for_binding(self.home,self.session)
             if self.links:
                 self.links.ensure(True)
@@ -987,7 +994,7 @@ class Studio:
             code='changed'
         connected=bool(self.transport and self.transport.connected and code=='ready' and not readiness)
         details={} if self.native_runtime is None else {
-            'windowsUnavailable': ['工具工坊', '自我更新', '手机访问', '特殊图片格式', '模型订阅登录和自定义云端接口'],
+            'windowsUnavailable': ['工具工坊', '自我更新', '手机访问', '特殊图片格式', '模型订阅登录'],
         }
         return dict(app='ALuo',version='1.1' if self.native_runtime is not None else VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
@@ -1123,7 +1130,7 @@ class Studio:
             if route.startswith('ws-') or route.startswith('forge-'):
                 raise Problem('Windows 暂不支持工具工坊和自我更新', 409)
             if route in ('api-profile','profile-models','profile-test','model-options'):
-                raise Problem('Windows 暂不支持模型订阅登录和自定义云端接口', 409)
+                raise Problem('请在 Windows 安装目录的设置命令中更换模型线路', 409)
             if route == 'controls' and p.get('credentials'):
                 raise Problem('请在 Windows 安装目录的设置命令中更新凭据', 409)
         if route.startswith('forge-'):
