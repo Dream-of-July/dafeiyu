@@ -1,5 +1,5 @@
 """Capability-free Windows AppContainer for one supervised process."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes as C
 from ctypes import wintypes as W
 import os
@@ -88,7 +88,26 @@ class AppContainer:
             free(C.cast(value, C.c_void_p))
 
     @contextmanager
-    def _startup(self):
+    def _inheritable_streams(self, streams):
+        import msvcrt
+
+        process = _api(self.kernel, 'GetCurrentProcess', W.HANDLE)()
+        duplicate = _api(
+            self.kernel, 'DuplicateHandle', W.BOOL,
+            W.HANDLE, W.HANDLE, W.HANDLE, C.POINTER(W.HANDLE), W.DWORD, W.BOOL, W.DWORD,
+        )
+        with ExitStack() as stack:
+            handles = []
+            for stream in streams:
+                handle = W.HANDLE()
+                _check(duplicate(process, msvcrt.get_osfhandle(stream.fileno()), process,
+                                 C.byref(handle), 0, True, 2))
+                stack.callback(self.close, handle)
+                handles.append(handle.value)
+            yield (W.HANDLE * 3)(*handles)
+
+    @contextmanager
+    def _startup(self, handles):
         initialize = _api(
             self.kernel, 'InitializeProcThreadAttributeList', W.BOOL,
             C.c_void_p, W.DWORD, W.DWORD, C.POINTER(C.c_size_t),
@@ -99,10 +118,11 @@ class AppContainer:
         )
         delete = _api(self.kernel, 'DeleteProcThreadAttributeList', None, C.c_void_p)
         size = C.c_size_t()
-        initialize(None, 1, 0, C.byref(size))
+        count = 1 if handles is None else 2
+        initialize(None, count, 0, C.byref(size))
         _check(size.value)
         attributes = C.create_string_buffer(size.value)
-        _check(initialize(attributes, 1, 0, C.byref(size)))
+        _check(initialize(attributes, count, 0, C.byref(size)))
         try:
             capabilities = SecurityCapabilities(self.sid, None, 0, 0)
             security_capabilities_attribute = 0x00020009
@@ -113,11 +133,17 @@ class AppContainer:
             startup = StartupInfoEx()
             startup.info.cb = C.sizeof(startup)
             startup.attributes = C.cast(attributes, C.c_void_p)
+            if handles is not None:
+                handle_list_attribute = 0x00020002
+                _check(update(attributes, 0, handle_list_attribute,
+                              C.byref(handles), C.sizeof(handles), None, None))
+                startup.info.flags = 0x100  # STARTF_USESTDHANDLES
+                startup.info.stdin, startup.info.stdout, startup.info.stderr = handles
             yield startup
         finally:
             delete(attributes)
 
-    def run(self, executable, args, *, directory, timeout=10):
+    def run(self, executable, args, *, directory, timeout=10, stdio=None):
         executable = Path(executable)
         directory = Path(directory)
         if not executable.is_absolute() or not directory.is_absolute() or not 0 < timeout <= 120:
@@ -150,9 +176,13 @@ class AppContainer:
         unicode_environment = 0x400
         extended_startup = 0x80000
         no_window = 0x08000000
-        with self._startup() as startup:
+        if stdio is not None and len(stdio) != 3:
+            raise ValueError('stdio requires stdin, stdout and stderr')
+        with ExitStack() as stack:
+            handles = stack.enter_context(self._inheritable_streams(stdio)) if stdio is not None else None
+            startup = stack.enter_context(self._startup(handles))
             _check(create_process(
-                str(executable), command, None, None, False,
+                str(executable), command, None, None, handles is not None,
                 create_suspended | unicode_environment | extended_startup | no_window,
                 environment, str(directory), C.byref(startup), C.byref(proc),
             ))

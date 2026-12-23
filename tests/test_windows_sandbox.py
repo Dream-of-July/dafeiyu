@@ -48,7 +48,7 @@ class NativeIsolation(unittest.TestCase):
         self.assertEqual((self.work / 'result.txt').read_text(encoding='ascii'), 'shared fixture')
         self.assertEqual(private.read_text(encoding='ascii'), 'private fixture')
 
-    def test_loopback_is_blocked(self):
+    def test_supervisor_streams_work_without_loopback_access(self):
         # Copy the interpreter to the granted directory. Leave the runner's
         # Python installation and its ACLs untouched.
         python = self.work / 'runtime'
@@ -76,3 +76,28 @@ class NativeIsolation(unittest.TestCase):
             # A real listener must be reachable from the unrestricted parent.
             self.assertEqual(subprocess.run([str(executable), *args], timeout=10).returncode, 1)
             self.assertEqual(self.container.run(executable, args, directory=self.work), 0)
+
+        # Only the three declared handles cross the boundary. The worker writes
+        # a response to the supervisor without receiving socket capabilities.
+        read_request, write_request = os.pipe()
+        read_response, write_response = os.pipe()
+        with os.fdopen(write_request, 'wb') as sender:
+            sender.write(b'fixture request\n')
+        with (
+            os.fdopen(read_request, 'rb') as request,
+            os.fdopen(read_response, 'rb') as receiver,
+            tempfile.TemporaryFile() as errors,
+        ):
+            with os.fdopen(write_response, 'wb') as response:
+                code = self.container.run(
+                    executable, ['-I', '-S', '-B', '-c',
+                                 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.readline().upper())'],
+                    directory=self.work, stdio=(request, response, errors),
+                )
+            errors.seek(0)
+            self.assertEqual(code, 0, errors.read().decode('utf-8', errors='replace'))
+            self.assertEqual(receiver.read(), b'FIXTURE REQUEST\n')
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.container.run(executable, ['-I', '-S', '-B', '-c', 'import time; time.sleep(30)'],
+                               directory=self.work, timeout=2)
