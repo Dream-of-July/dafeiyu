@@ -4,6 +4,7 @@ Source becomes data for a closed set of AST visitors, never a Python code
 object. The host passes only source and test inputs to a fresh worker.
 """
 import ast
+from contextlib import contextmanager
 import json
 import math
 import operator
@@ -360,7 +361,8 @@ def _rss():
     _require(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*unit<=96*1024*1024,_LIMIT)
 
 
-def _windows_limits():
+@contextmanager
+def _windows_job(process=None, *, kill_on_close=False):
     import ctypes
     from ctypes import wintypes
 
@@ -408,6 +410,8 @@ def _windows_limits():
     limits.BasicLimitInformation.LimitFlags = (
         process_time_limit | active_process_limit | process_memory_limit
     )
+    if kill_on_close:
+        limits.BasicLimitInformation.LimitFlags |= 0x2000
     limits.BasicLimitInformation.PerProcessUserTimeLimit = 20_000_000  # 2 seconds in 100 ns units
     limits.BasicLimitInformation.ActiveProcessLimit = 1
     limits.ProcessMemoryLimit = 96 * 1024 * 1024
@@ -418,10 +422,16 @@ def _windows_limits():
         _require(kernel.SetInformationJobObject(
             job, job_object_extended_limit_information, ctypes.byref(limits), ctypes.sizeof(limits)
         ), _LIMIT)
-        _require(kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()), _LIMIT)
+        _require(kernel.AssignProcessToJobObject(job, process or kernel.GetCurrentProcess()), _LIMIT)
+        yield
     finally:
         # The kernel retains the job and its limits while the assigned worker runs.
         kernel.CloseHandle(job)
+
+
+def _windows_limits():
+    with _windows_job():
+        pass
 
 
 def _limits():

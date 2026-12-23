@@ -5,22 +5,36 @@ on:
   pull_request:
     branches: [windows]
   workflow_dispatch:
+    inputs:
+      windows_10:
+        description: Run on a self-hosted Windows 10 22H2 x64 machine
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   windows-native:
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(inputs.windows_10 && '["self-hosted","Windows","X64","windows-10"]' || '"windows-latest"') }}
     timeout-minutes: 10
     env:
       PYTHONPATH: ".;tests"
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - name: Record the Windows kernel and edition
+        env:
+          EXPECT_WINDOWS_10: ${{ inputs.windows_10 }}
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Output "::notice::$($os.Caption), build $($os.BuildNumber)"
+          if ($env:EXPECT_WINDOWS_10 -eq 'true' -and ($os.ProductType -ne 1 -or $os.BuildNumber -ne '19045')) {
+            throw "Expected Windows 10 22H2 workstation build 19045"
+          }
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         id: node
         with:
           node-version: "22"
@@ -28,7 +42,7 @@ jobs:
         run: python -m pip install tzdata
       - name: Preview, text worker and offline conversation
         run: |
-          python -B -m unittest test_ui_preview test_tool_runtime test_sdk_file test_commands test_chat_style test_conversation_flow 2>&1 | Tee-Object -Variable output
+          python -B -m unittest -v test_windows_sandbox test_ui_preview test_tool_runtime test_sdk_file test_commands test_chat_style test_conversation_flow 2>&1 | Tee-Object -Variable output
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $message = ($output -join "`n").Replace("%", "%25").Replace("`r", "%0D").Replace("`n", "%0A")
