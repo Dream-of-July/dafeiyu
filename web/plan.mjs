@@ -28,11 +28,23 @@ function read(file) {
 function save(file,obj){
   if(transport)return transport.save(file,obj);
   const p=path.join(data,file),temp=p+'.'+nonce();
-  fs.writeFileSync(temp,JSON.stringify(obj),{mode:0o600,flag:'wx',flush:true});
-  fs.renameSync(temp,p);
+  try{
+    fs.writeFileSync(temp,JSON.stringify(obj),{mode:0o600,flag:'wx',flush:true});
+    fs.renameSync(temp,p)
+  }catch(err){fs.rmSync(temp,{force:true});throw err}
 }
 const record='subscription.json', hostID='subscription-host.json';
-const stored=()=>exists(record)?JSON.parse(read(record)):null;
+const filed=()=>exists(record)?JSON.parse(read(record)):null;
+// A renewed login that could not be saved, for as long as the file still holds the spent one.
+let unsaved=null;
+function stored(){
+  const p=filed();
+  return unsaved&&p?.access_token===unsaved.spent?unsaved.login:p
+}
+async function keep(login){
+  unsaved={spent:filed()?.access_token,login};
+  try{await save(record,login);unsaved=null}catch{} // A full disk. The next call tries again.
+}
 async function request(url,opts={},timeout=8000){
   return await fetchProvider(url,{...opts,signal:AbortSignal.timeout(timeout),redirect:'error'});
 }
@@ -131,14 +143,21 @@ async function claudeCatalog(key){
 }
 // Self-development calls ask for this larger output cap; they get their own slot and time limit in serve().
 const chatOutput=1536,devOutput=8000;
-function claudeRequest(plan,model,cap=chatOutput){
+// These answer 400 to an effort setting. Keep in sync with _NO_EFFORT in luo/anthropic.py.
+const noEffort=/^claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))/;
+function claudeRequest(plan,model,cap=chatOutput,official=true){
   const content=plan.input[0].content.map(p=>{
     if(p.type==='input_text')return {type:'text',text:p.text};
     const [,media_type,data]=/^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(p.image_url)||[];
     requireOK(data);
     return {type:'image',source:{type:'base64',media_type,data}}
   });
-  return {model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false}
+  const body={model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false};
+  if(!official)return body; // Other services may refuse the fields below.
+  if(!noEffort.test(model))body.output_config={effort:'medium'};
+  // A self-development job sends the same instructions at every step.
+  if(cap===devOutput&&body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral'}}];
+  return body
 }
 const cachedCount=n=>Number.isSafeInteger(n)&&n>=0&&n<=1e10?{prompt_tokens_details:{cached_tokens:n}}:{};
 async function parseClaude(stream){
@@ -154,10 +173,10 @@ async function parseClaude(stream){
     usage.total_tokens=usage.prompt_tokens+u.output_tokens;
     Object.assign(usage,cachedCount(u.cache_read_input_tokens??0))
   }
-  const ok=obj.stop_reason==='end_turn'&&obj.content.every(b=>['thinking','redacted_thinking'].includes(b?.type)||(b?.type==='text'&&typeof b.text==='string'));
+  const ok=['end_turn','max_tokens'].includes(obj.stop_reason)&&obj.content.every(b=>['thinking','redacted_thinking'].includes(b?.type)||(b?.type==='text'&&typeof b.text==='string'));
   let content=ok?obj.content.filter(b=>b.type==='text').map(b=>b.text).join('').trim():'';
   content=content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
-  return {choices:[{finish_reason:ok?'stop':'length',message:{role:'assistant',content}}],usage}
+  return {choices:[{finish_reason:ok&&obj.stop_reason==='end_turn'?'stop':'length',message:{role:'assistant',content}}],usage}
 }
 function ready(p){
   return Boolean(p?.eligible&&scopeOK(p)&&p.access_token&&!(p.blockedUntil>now())&&
@@ -232,6 +251,7 @@ function active(){return activating??=activeOnce().finally(()=>{activating=null}
 async function activeOnce(){
   let p=stored();
   if(!ready(p))return null;
+  if(p===unsaved?.login)await keep(p);
   if(!(p.expires>now()+90)){
     if(!p.refresh_token||p.earliest_refresh_at>now())return null;
     const reply=await request(auth+'/api/accounts/oauth/token',{method:'POST',body:new URLSearchParams({grant_type:'refresh_token',client_id:p.client_id,refresh_token:p.refresh_token,resource:api})},tokenTimeout());
@@ -243,10 +263,10 @@ async function activeOnce(){
     const fresh=await reply.json();
     requireOK(fresh.access_token&&fresh.expires_in>90);
     requireOK(stored()?.access_token===p.access_token);
-    p={...p,...fresh,sub:p.sub,client_id:p.client_id,expires:now()+Number(fresh.expires_in)};
-    await save(record,p); // The old refresh token is spent: keep the new one before anything else can fail.
+    p={...stored(),...fresh,sub:p.sub,client_id:p.client_id,expires:now()+Number(fresh.expires_in)};
+    await keep(p); // The old refresh token is spent: keep the new one before anything else can fail.
     if(fresh.id_token&&JSON.parse(Buffer.from(fresh.id_token.split('.')[1],'base64url').toString()).sub!==p.sub){
-      await save(record,{...p,eligible:false});return null
+      await keep({...p,eligible:false});return null
     }
     if(!scopeOK(p))return null
   }
@@ -317,8 +337,10 @@ function allowBackup(diag){
 function cooldown(p,seconds){
   if(transport)return false; // Subscription-only: never switch the user to paid generation.
   try{
-    if(!p||stored()?.access_token!==p.access_token)return false;
-    save(record,{...p,blockedUntil:now()+seconds});
+    // The other call may have renewed the login or found a longer pause meanwhile.
+    const held=stored();
+    if(!p||!held||held.sub!==p.sub)return false;
+    save(record,{...held,blockedUntil:Math.max(held.blockedUntil||0,now()+seconds)});
     return true
   }catch{return false}
 }
@@ -388,23 +410,24 @@ async function parseStream(stream,diag={}){
   const u=completed.usage||usage||{};
   return {choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:{prompt_tokens:u.input_tokens,completion_tokens:u.output_tokens,total_tokens:u.total_tokens,...cachedCount(u.input_tokens_details?.cached_tokens)}}
 }
+const notSent=[503,null,true]; // refused here, before any provider was asked
 async function dispatch(body,signal){
   const planBody=convert(body);
   const cap=body.max_tokens,dev=cap===devOutput;
   let c;
-  try{c=controls()}catch{return [503,null]}
+  try{c=controls()}catch{return notSent}
   let p=null;
   if(c.route!=='api'){
     try{p=await active()}catch{}
-    if(!p&&c.route==='subscription')return [503,null]
+    if(!p&&c.route==='subscription')return notSent
   }
   const selected=p?'subscription':'api',upstream=p?c.channelModel:paidModel(c);
   const custom=p?null:profiles.profile(c);
   const claude=!p&&(custom?.format??c.apiProvider)==='anthropic',responses=!p&&!claude&&(custom?.style??c.apiStyle)==='responses';
   const provider=claude?'anthropic':'openai';
   const token=p?p.access_token:apiKey(c);
-  if(!token)return [503,null];
-  const requestBody=p?{...planBody,model:upstream}:claude?claudeRequest(planBody,upstream,cap):
+  if(!token)return notSent;
+  const requestBody=p?{...planBody,model:upstream}:claude?claudeRequest(planBody,upstream,cap,!custom):
     responses?{...planBody,model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
       ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{})}:
@@ -457,7 +480,7 @@ async function dispatch(body,signal){
       let content=response.choices?.[0]?.message?.content;
       requireOK(typeof content==='string'&&!content.includes(token));
       // Third-party models wrap JSON in prose or fences; recover it before the host parses strictly.
-      if(content){
+      if(content&&response.choices[0].finish_reason==='stop'){
         content=profiles.tolerant(content,!dev&&profiles.wantsMove(body.messages));
         requireOK(!content.includes(token));
         response.choices[0].message.content=content
@@ -469,7 +492,8 @@ async function dispatch(body,signal){
       }
       response.usage={...usage,...cachedCount(response.usage?.prompt_tokens_details?.cached_tokens)}
     }
-    parsed=Boolean(response.choices?.[0]?.message?.content);
+    // Only a self-development step can use the start of a longer answer.
+    parsed=Boolean(response.choices?.[0]?.message?.content)&&(dev||response.choices[0].finish_reason!=='length');
     return [200,response]
   }finally{
     if(p&&!parsed&&result.ok){
@@ -483,13 +507,13 @@ async function dispatch(body,signal){
   }
 }
 function handler(){
-  const busy={chat:false,dev:false};
+  const busy={chat:0,dev:0},limit={chat:2,dev:1}; // chat: SIZE of CallGate in luo/model.py
   let listing=false,probing=false;
   const key='Bearer '+read('model.secret');
   return async(req,res)=>{
-    function respond(status,body={}){
+    function respond(status,body={},unsent=false){
       const payload=JSON.stringify(body);
-      res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','connection':'close'});res.end(payload)
+      res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','connection':'close',...(unsent?{'x-not-sent':'1'}:{})});res.end(payload)
     }
     if(req.headers.host==='127.0.0.1:18766'&&req.method==='GET'&&req.url.startsWith('/auth/callback?'))return callback(req,res).catch(()=>res.destroy());
     if(req.headers.host!=='127.0.0.1:18766'||req.headers.origin||!same(req.headers.authorization,key))return respond(403);
@@ -518,7 +542,7 @@ function handler(){
       if(attempt&&!attempt.running&&attempt.until<=now()){attempt=null;verdict='expired'}
       const spentLogin=plan&&!plan.refresh_token&&!(plan.expires>now()+90);
       const status=(verdict==='approved'?'':verdict)||(plan&&!plan.eligible?'unsupported':spentLogin?'expired':'');
-      return respond(200,{service:'DafeiyuModel',subscription,model,busy:busy.chat,devBusy:busy.dev,status,authorized:Boolean(plan),last,issue,...selection(c,subscription)})
+      return respond(200,{service:'DafeiyuModel',subscription,model,busy:busy.chat>0,devBusy:busy.dev>0,status,authorized:Boolean(plan),last,issue,...selection(c,subscription)})
     }
     if(req.method!=='POST'||req.url!=='/v1/chat/completions'||req.headers['content-type']!=='application/json'||!(Number(req.headers['content-length'])<=12582912))return respond(400);
     const controller=new AbortController();
@@ -528,14 +552,14 @@ function handler(){
       const parts=[];let size=0;
       for await(const x of req){size+=x.length;requireOK(size<=12582912);parts.push(x)}
       const body=JSON.parse(Buffer.concat(parts).toString());
-      // One request at a time per lane: a long self-development call never makes chat wait or fail.
+      // Separate lanes: a long self-development call never makes chat wait or fail.
       const wanted=body?.max_tokens===devOutput?'dev':'chat';
-      if(busy[wanted])return respond(503);
-      busy[lane=wanted]=true;
+      if(busy[wanted]>=limit[wanted])return respond(503,{},true);
+      busy[lane=wanted]++;
       const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(lane==='dev'?175500:40500)]);
-      const [status,out]=await dispatch(body,signal);
-      respond(status,out||{})
-    }catch{if(!res.destroyed)respond(502)}finally{if(lane)busy[lane]=false}
+      const [status,out,refused]=await dispatch(body,signal);
+      respond(status,out||{},refused)
+    }catch{if(!res.destroyed)respond(502)}finally{if(lane)busy[lane]--}
   };
 }
 export function virtualGateway(adapter){

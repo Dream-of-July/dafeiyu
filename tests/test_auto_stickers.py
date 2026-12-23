@@ -120,6 +120,7 @@ class Auto(unittest.TestCase):
             transport=SimpleNamespace(connected=True))
         def generate(system,payload,images,stamp):
             self.assertTrue(pool.guard())
+            self.assertIs(pool.background,True)
             pool.before_attempt()
             self.assertIn('JSON',system)
             self.assertEqual(set(payload),{'task'})
@@ -197,14 +198,14 @@ class Auto(unittest.TestCase):
         self.assertEqual(len(self.calls),3)
 
     def test_pool_and_ledger(self):
-        from luo.studio import Pool
+        from luo.studio import CallGate,Pool
         self.worker()
         app=self.app
         app.meter=sqlite3.connect(':memory:')
         self.addCleanup(app.meter.close)
         app.meter.row_factory=sqlite3.Row
         app.meter.execute('CREATE TABLE ops(ts,lane,task,outcome,prompt,completion,charged)')
-        app.meter_gate=threading.Lock()
+        app.meter_gate=CallGate()
         app.session=dict(lane='local',base='http://127.0.0.1:18766/v1',model='synthetic')
         app.links=None
         key,=self.fx.observe()

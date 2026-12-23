@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+import copy
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import hmac
 import stat
@@ -30,7 +31,7 @@ from .anthropic import ClaudeModel
 from .engine import Config, Engine
 from . import api_profiles, card_page, card_worker, cards, mate_live, person, writer
 from .harness import Harness
-from .model import DEV_MAX_OUTPUT, Model, ModelError, complete as model_complete, development_prompt
+from .model import DEV_MAX_OUTPUT, CallGate, Model, ModelError, complete as model_complete, development_prompt
 
 ROOT=Path(__file__).resolve().parents[1]
 VERSION='1.0'
@@ -150,6 +151,7 @@ class TerraModel(Model):
 class Pool:
     """A shared cost ledger, separate from user data and chat transaction rollbacks."""
     bounded=True
+    background=False  # True for work that nobody waits for, see CallGate
     def __init__(self,studio):
         self.studio=studio
         self.model=studio.session.get('model','')
@@ -194,21 +196,23 @@ class Pool:
             raise ModelError('not_configured')
         writing=isinstance(payload,writer.Payload)
         gate=self.studio.meter_gate
+        if self.background:gate=gate.background
+        # A lookup that was called off can still be running on this pool, with its own guard and time limit.
+        client,guard=copy.copy(self.client),getattr(self,'guard',None)
+        def called_off():return self.studio.stop.is_set() or bool(guard and not guard())
         if writing:seconds=getattr(payload,'seconds',writer.TIMEOUT)
         prepared=[preview_image.model_image(uri) for uri in images]  # outside the gate, a long animation takes seconds
-        with gate if seconds is None else writer.limited(self.client,gate,seconds):
-            if self.studio.stop.is_set():
-                raise ModelError('interrupted')
-            if getattr(self,'guard',None) and not self.guard():
+        with self._place(gate,called_off) if seconds is None else writer.limited(client,gate,seconds):
+            if called_off():
                 raise ModelError('interrupted')
             # Budget changes take effect even for already queued messages.
-            self.client.daily_calls=self.studio.settings['daily']
-            self.client.daily_tokens=self.studio.settings['tokens']
-            if prepared and (self.studio.stop.is_set() or self.studio.halt.is_set() or (self.guard and not self.guard())):
+            client.daily_calls=self.client.daily_calls=self.studio.settings['daily']
+            client.daily_tokens=self.client.daily_tokens=self.studio.settings['tokens']
+            if prepared and (self.studio.halt.is_set() or called_off()):
                 raise ModelError('interrupted')
             start=time.monotonic()
             try:
-                return self._invoke(system,payload,prepared)
+                return self._invoke(client,system,payload,prepared)
             except ModelError as exc:
                 # Only the bundled gateway can reserve 424 for a confirmed pre-output error.
                 if (writing or exc.code!='http_424' or self.lane!='local' or not self.studio.links
@@ -218,12 +222,20 @@ class Pool:
                 route=self.studio.links.status()
                 if not route.get('available') or route.get('subscription') is not False:
                     raise
-            if (self.studio.stop.is_set() or self.studio.halt.is_set()
-                    or (self.guard and not self.guard())):
+            if self.studio.halt.is_set() or called_off():
                 raise ModelError('interrupted')
-            self.client.daily_calls=self.studio.settings['daily']
-            self.client.daily_tokens=self.studio.settings['tokens']
-            return self._invoke(system,payload,prepared)
+            client.daily_calls=self.client.daily_calls=self.studio.settings['daily']
+            client.daily_tokens=self.client.daily_tokens=self.studio.settings['tokens']
+            return self._invoke(client,system,payload,prepared)
+
+    @contextmanager
+    def _place(self,gate,called_off):
+        # A share waits here on the group worker. It must make room as soon as somebody writes.
+        with getattr(gate,'queued',nullcontext)():
+            while not gate.acquire(timeout=.5):
+                if called_off():raise ModelError('interrupted')
+        try:yield
+        finally:gate.release()
 
     # --- W2 self-development -------------------------------------------------
     def develop(self,system,messages,*,max_output_tokens=8000,timeout=180.0):
@@ -277,29 +289,26 @@ class Pool:
         if down and self.key and self.studio.session.get('base')=='http://127.0.0.1:18766/v1' and down():
             raise ModelError('transport')
 
-    def _invoke(self,system,payload,images):
+    def _invoke(self,client,system,payload,images):
         actual=int(time.time())
         db=self.studio.meter
         if getattr(self,'before_attempt',None):self.before_attempt()
-        before=self.usage(actual)
+        client.receipt=None
         outcome='ok'
         try:
             self._own_gateway()
-            return self.client.generate(system,payload,images,actual)
+            return client.generate(system,payload,images,actual)
         except ModelError as e:
             outcome=e.code
             raise
         finally:
-            after=self.usage(actual)
-            if after['metered_calls']>before['metered_calls']:
-                self.reported=after['actual_tokens']-before['actual_tokens']
-            if after['calls']>before['calls']:
+            if client.receipt:
+                total,prompt,output,charge=client.receipt
+                if total:self.reported=total
                 self.billed+=1
                 db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
                            (actual,self.lane,'群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion'),outcome,
-                            after['prompt_tokens']-before['prompt_tokens'],
-                            after['completion_tokens']-before['completion_tokens'],
-                            after['charged_tokens']-before['charged_tokens']))
+                            prompt,output,charge))
             elif getattr(self,'no_charge',None):
                 self.no_charge()
             db.commit()
@@ -335,7 +344,7 @@ class Studio:
         lock=self.home/'runtime.lock'
         self.fd=native.open_file(lock, os.O_RDWR | os.O_CREAT, nonblocking=False)
         self.mutex=threading.RLock()
-        self.meter_gate=threading.Lock()
+        self.meter_gate=CallGate()
         self.dev_gate=threading.Lock()
         self.csrf=secrets.token_urlsafe(32)
         self.stop=threading.Event()
@@ -1294,7 +1303,7 @@ class Studio:
                 before=self.controls
                 if route=='controls':check(type(p.get('controls')) is dict)
                 gated=route=='api-profile' or controls.client_change(before,p['controls'],p.get('credentials'))
-                if gated:check(self.meter_gate.acquire(blocking=False),'模型正在使用，稍后再保存。',409)
+                if gated:check(self.meter_gate.everything.acquire(blocking=False),'模型正在使用，稍后再保存。',409)
                 saved=None
                 try:
                     if route=='api-profile':
@@ -1314,7 +1323,7 @@ class Studio:
                         self.forge.invalidate()
                     return saved or dict(saved=True,version=controls.version(self.controls))
                 finally:
-                    if gated:self.meter_gate.release()
+                    if gated:self.meter_gate.everything.release()
             check(room in self.rooms,'群不可用',403)
             if route=='govern':
                 check(type(p.get('enabled')) is bool)

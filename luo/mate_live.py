@@ -187,7 +187,8 @@ class MateLive:
         self.live, self.app, self.db = owner, owner.app, db
         # Dashboard snapshots can pin an older WAL view. Guards always need
         # the newest committed pause, even from the card builder thread.
-        self.reader = storage.connect(owner.path, check_same_thread=False, isolation_level=None)
+        self.reader = storage.connect(owner.path, check_same_thread=False, isolation_level=None,
+                                      cached_statements=0)
         self.reader.execute('PRAGMA query_only=ON')
         self.rng = random.Random()
         self.attention = attention.Attention(owner.rooms, rng=self.rng,

@@ -220,6 +220,12 @@ class NativeInstallation(unittest.TestCase):
             console.request(method, path, body, headers)
             return console.getresponse().read()
 
+    def press(self, route, **fields):
+        """Use a control of the workbench as its page does."""
+        token = re.search(r'name="token" content="([^"]+)"', self.page(path='/').decode('utf-8'))[1]
+        return json.loads(self.page('POST', '/api/' + route, json.dumps(fields).encode(), **{
+            'Origin': 'http://127.0.0.1:8000', 'X-ALuo': token, 'Content-Type': 'application/json'}))
+
     def health(self, seconds=60):
         """Her answer once she runs."""
         until = time.monotonic() + seconds
@@ -234,15 +240,18 @@ class NativeInstallation(unittest.TestCase):
             time.sleep(.2)
 
     def test_user_install_upgrade_rollback_and_default_uninstall(self):
+        icacls = Path(os.environ['SystemRoot']) / 'System32/icacls.exe'
+        # Something that only the folder above says, and that a private temporary folder would not have.
+        subprocess.run([str(icacls), str(self.root.parent), '/grant', '*S-1-5-32-545:(OI)(CI)(RX)'],
+                       capture_output=True, check=True)
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
         self.assertEqual(json.loads(self.batch('Manage-Dafeiyu.cmd', 'status'))['active'], '1.0.0')
         self.assertIn('没有可以恢复的旧版本', self.batch('Manage-Dafeiyu.cmd', 'rollback', expected=1))
-        icacls = Path(os.environ['SystemRoot']) / 'System32/icacls.exe'
         for folder in ((self.root / 'releases' / '1.0.0'), *(self.root / 'bootstrap').iterdir()):
             # The permissions of the user reach the program from the folder above, whoever installed it.
             rules = subprocess.run([str(icacls), str(folder)], capture_output=True, check=True).stdout
-            self.assertIn(b'(I)', rules)
+            self.assertIn(b'\\Users:(OI)(CI)(RX)', rules.replace(b'(I)', b''))
         self.assertIn('http://127.0.0.1:', self.batch('Manage-Dafeiyu.cmd', 'smoke'))
         token = 'synthetic-qq-access-token'
         output = self.cli('credential-set', 'qq', '--stdin', stdin=token + '\n')
@@ -598,6 +607,9 @@ $p.Dispose()
                             self.assertEqual(login['action'], 'get_login_info')
                             websocket_send(peer, dict(status='ok', retcode=0, echo=login['echo'],
                                                       data={'user_id': 900}))
+                            # The clock is the real one. She would not answer while she sleeps.
+                            self.health()
+                            self.assertIn('rooms', self.press('online-override', room='10', hours=3))
                             websocket_send(peer, dict(
                                 post_type='message', message_type='group', self_id=900, group_id=10,
                                 user_id=101, message_id=55, time=int(time.time()),
@@ -634,11 +646,7 @@ $p.Dispose()
                                 state = json.loads(console.getresponse().read())
                             self.assertTrue(state['fenced'])
                             self.assertEqual(state['wiring'], 'ready')
-                            token = re.search(r'name="token" content="([^"]+)"', self.page(path='/').decode('utf-8'))[1]
-                            changed = json.loads(self.page(
-                                'POST', '/api/chat-owner', json.dumps(dict(name='小满', pronoun='他')).encode(),
-                                **{'Origin': 'http://127.0.0.1:8000', 'X-ALuo': token, 'Content-Type': 'application/json'}))
-                            self.assertEqual(changed, dict(restarting=True))
+                            self.assertEqual(self.press('chat-owner', name='小满', pronoun='他'), dict(restarting=True))
                         # She comes back by herself with the choice.
                         with onebot.accept()[0] as peer, peer.makefile('rb') as stream:
                             peer.settimeout(20)

@@ -146,6 +146,8 @@ export async function catalog(c,ident,receipt,read){
 }
 export function chatReply(raw){
   const choice=raw?.choices?.[0],usage={};
+  // Thinking can use up the whole cap before any text.
+  if(choice?.finish_reason==='length'&&choice.message)choice.message.content??='';
   check(choice&&choice.message?.role!=='tool'&&typeof choice.message?.content==='string');
   for(const k of ['prompt_tokens','completion_tokens','total_tokens']){
     const n=raw.usage?.[k];
@@ -153,8 +155,9 @@ export function chatReply(raw){
   }
   const cached=raw.usage?.prompt_tokens_details?.cached_tokens;
   if(Number.isSafeInteger(cached)&&cached>=0&&cached<=1e10)usage.prompt_tokens_details={cached_tokens:cached};
-  const done=choice.finish_reason==='stop'&&!choice.message.tool_calls?.length&&!choice.message.refusal;
-  const content=done?choice.message.content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1'):'';
+  const plain=!choice.message.tool_calls?.length&&!choice.message.refusal,done=plain&&choice.finish_reason==='stop';
+  const content=done?choice.message.content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1'):
+    plain&&choice.finish_reason==='length'?choice.message.content.trim():'';
   return {choices:[{finish_reason:done?'stop':'length',message:{role:'assistant',content}}],usage}
 }
 

@@ -476,6 +476,7 @@ class Forge(extensions.Extensions):
     def _generate(self,j,design=False):
         pool=self.factory()
         if hasattr(pool,'client'):pool.client.timeout=min(pool.client.timeout,22)
+        pool.background=True
         pool.guard=lambda:self._guard(j)
         pool.before_attempt=lambda:self._reserve(j)
         pool.no_charge=self._unreserve

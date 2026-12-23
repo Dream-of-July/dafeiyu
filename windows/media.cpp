@@ -167,21 +167,46 @@ static ComPtr<IMFSample> sample_at(IMFSourceReader* reader, LONGLONG tick, ULONG
     return nearest;
 }
 
+// Decoders work in blocks of 16 pixels and store more than the picture. This is the part to show.
+static MFVideoArea shown_area(IMFSourceReader* reader, IMFMediaType* type, UINT32 width, UINT32 height) {
+    for (const GUID& key : {MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE}) {
+        MFVideoArea area{};
+        UINT32 size = 0;
+        if (FAILED(type->GetBlob(key, reinterpret_cast<UINT8*>(&area), sizeof area, &size)) || size != sizeof area) continue;
+        const int64_t left = area.OffsetX.value, top = area.OffsetY.value;
+        if (left >= 0 && top >= 0 && area.Area.cx > 0 && area.Area.cy > 0
+            && left + area.Area.cx <= width && top + area.Area.cy <= height) return area;
+    }
+    // Without a note about it, the file itself says how large the picture is.
+    ComPtr<IMFMediaType> native;
+    UINT32 across = 0, down = 0;
+    if (FAILED(reader->GetNativeMediaType(FirstVideo, 0, &native))
+        || FAILED(MFGetAttributeSize(native.Get(), MF_MT_FRAME_SIZE, &across, &down))
+        || !across || across > width || width - across >= 16) across = width;
+    if (!down || down > height || height - down >= 16) down = height;
+    MFVideoArea area{};
+    area.Area.cx = LONG(across);
+    area.Area.cy = LONG(down);
+    return area;
+}
+
 static void video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 width, UINT32 height, LONG stride,
-                        UINT orientation) {
+                        const MFVideoArea& area, UINT orientation) {
     stage = "read bitmap layout";
     ComPtr<IMFMediaBuffer> buffer;
     check(sample->ConvertToContiguousBuffer(&buffer));
     DWORD pitch = DWORD(stride < 0 ? -int64_t(stride) : stride);
     require(pitch >= width * 4 && pitch <= 16384);
-    std::vector<BYTE> pixels(size_t(width) * height * 4);
+    const UINT32 left = UINT32(area.OffsetX.value), top = UINT32(area.OffsetY.value);
+    const UINT32 across = UINT32(area.Area.cx), down = UINT32(area.Area.cy);
+    std::vector<BYTE> pixels(size_t(across) * down * 4);
     BYTE* bytes;
     DWORD count;
     check(buffer->Lock(&bytes, nullptr, &count));
     if (uint64_t(pitch) * (height - 1) + width * 4 <= count) {
-        for (UINT32 y = 0; y < height; ++y) {
-            const UINT32 source = stride < 0 ? height - 1 - y : y;
-            CopyMemory(pixels.data() + y * width * 4, bytes + size_t(source) * pitch, width * 4);
+        for (UINT32 y = 0; y < down; ++y) {
+            const UINT32 source = stride < 0 ? height - 1 - (top + y) : top + y;
+            CopyMemory(pixels.data() + size_t(y) * across * 4, bytes + size_t(source) * pitch + size_t(left) * 4, across * 4);
         }
     } else {
         std::fprintf(stderr, "unexpected bitmap layout: %lu x %lu, stride %ld, %lu bytes\n",
@@ -192,7 +217,7 @@ static void video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 w
     check(buffer->Unlock());
     ComPtr<IWICBitmap> bitmap;
     stage = "convert video frame";
-    check(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR, width * 4,
+    check(factory->CreateBitmapFromMemory(across, down, GUID_WICPixelFormat32bppBGR, across * 4,
         DWORD(pixels.size()), pixels.data(), &bitmap));
     jpeg(factory, bitmap.Get(), orientation);
 }
@@ -264,7 +289,9 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG
         } else {
             check(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, width, &stride));
         }
-        video_frame(factory, sample.Get(), width, height, stride, video_orientation(reader.Get(), width, height));
+        const MFVideoArea area = shown_area(reader.Get(), type.Get(), width, height);
+        video_frame(factory, sample.Get(), width, height, stride, area,
+                    video_orientation(reader.Get(), UINT32(area.Area.cx), UINT32(area.Area.cy)));
     }
 }
 

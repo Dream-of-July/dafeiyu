@@ -87,6 +87,7 @@ class Review:
                 n=app.meter.execute("SELECT count(*),max(ts) FROM ops WHERE task='群消息复核' AND ts>=?",(int(time.time())-3600,)).fetchone()
                 if n[0]>=5 or n[1] and int(time.time())-n[1]<90:continue
                 client=self.pool()
+                client.background=True
                 client.guard=authorized
                 client.client.timeout=10
                 review=assess(client,text,count,int(time.time()))

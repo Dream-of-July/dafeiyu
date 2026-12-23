@@ -4,52 +4,29 @@ import http.client
 import json
 import os
 import re
-import time
 
+from . import model
 from .model import Model, ModelError, _content, _day, _encode, _check_image, _with_note
 
 
 DEFAULT_MODEL = 'claude-sonnet-5-5'
 # These answer 400 to an effort setting.
-_NO_EFFORT = re.compile(r'claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01]|-20\d{6})?(?:$|@))')
+_NO_EFFORT = re.compile(r'claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))')
+
+
+def reusable(system):
+    """Fixed instructions marked for the provider's cache: a job sends the same ones at every step."""
+    return [dict(type='text', text=system, cache_control=dict(type='ephemeral'))] if system else system
 
 
 def _post(key, body, timeout, *, connect=None):
-    # A fixed TLS destination. http.client does not use proxy env vars or follow redirects.
-    conn = http.client.HTTPSConnection('api.anthropic.com', timeout=timeout)
+    # A fixed TLS destination, with the same single deadline as every other route.
+    options = {}
     if connect is not None:
-        conn._create_connection = connect
-    headers = {'x-api-key': key, 'anthropic-version': '2026-10-21',
-               'Content-Type': 'application/json', 'Accept': 'application/json',
-               'Connection': 'close'}
-    try:
-        start = time.monotonic()
-        conn.request('POST', '/v1/messages', body=body, headers=headers)
-        with conn.getresponse() as response:
-            if response.status != 200:
-                raise ModelError('http_' + str(response.status))
-            raw = bytearray()
-            while True:
-                chunk = response.read1(16384)
-                if time.monotonic() - start > timeout:
-                    raise ModelError('timeout')
-                if not chunk:
-                    break
-                raw.extend(chunk)
-                if len(raw) > 131072:
-                    raise ModelError('response_too_large')
-            result = json.loads(raw.decode('utf-8'))
-            if not isinstance(result, dict):
-                raise ModelError('bad_response')
-            return result
-    except TimeoutError:
-        raise ModelError('timeout') from None
-    except (OSError, http.client.HTTPException):
-        raise ModelError('transport') from None
-    except (ValueError, RecursionError):
-        raise ModelError('bad_response') from None
-    finally:
-        conn.close()
+        options['connection'] = http.client.HTTPSConnection('api.anthropic.com', timeout=timeout)
+        options['connection']._create_connection = connect
+    return model._post(('https', 'api.anthropic.com', None, '/v1/messages'), key, body, timeout,
+                       auth={'x-api-key': key, 'anthropic-version': '2026-10-21'}, **options)
 
 
 def _meter(result):
@@ -146,14 +123,8 @@ class ClaudeModel(Model):
     def generate(self, system: str, payload: dict, images: list[str], now: int) -> dict:
         day = _day(now)
         body, reserve = self._request(system, payload, images)
-        self.db.execute('INSERT OR IGNORE INTO luo_model_usage(day) VALUES (?)', (day,))
-        update = self.db.execute("""UPDATE luo_model_usage SET calls=calls+1,
-            reserved_tokens=reserved_tokens+?, charged_tokens=charged_tokens+?, images=images+?
-            WHERE day=? AND calls<? AND charged_tokens+?<=?""",
-            (reserve, reserve, len(images), day, self.daily_calls, reserve, self.daily_tokens))
-        if update.rowcount != 1:
-            raise ModelError('budget')
-        failed, prompt, output = 1, 0, 0
+        self._reserve(day, reserve, len(images))
+        failed, prompt, output, code = 1, 0, 0, ''
         try:
             options = {'connect': self._connect} if self._connect is not None else {}
             result = _post(self.key, body, self.timeout, **options)
@@ -164,11 +135,9 @@ class ClaudeModel(Model):
             answer = _answer(result)
             failed = 0
             return answer
+        except ModelError as error:
+            code = error.code
+            raise
         finally:
-            total = prompt + output
-            charge = max(reserve, total) if failed or not total else total
-            self.db.execute("""UPDATE luo_model_usage SET failures=failures+?,
-                actual_tokens=actual_tokens+?, charged_tokens=charged_tokens+?,
-                metered_calls=metered_calls+?, prompt_tokens=prompt_tokens+?,
-                completion_tokens=completion_tokens+? WHERE day=?""",
-                (failed, total, charge - reserve, int(total > 0), prompt, output, day))
+            self._settle(day, reserve, failed, prompt + output, prompt, output, code=code,
+                         estimate=self._estimate(reserve, images))

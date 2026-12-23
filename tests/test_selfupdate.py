@@ -76,7 +76,7 @@ def fake_tree(base, mode='good'):
     (base / 'luo' / '__init__.py').write_text('')
     (base / 'luo' / 'studio.py').write_text(studio_script(STUB % mode))
     for name in ('live', 'liveconfig', 'onebot', 'pacing'):
-        (base / 'luo' / (name + '.py')).write_text('VALUE = 1\n')
+        (base / 'luo' / (name + '.py')).write_text('VALUE = 1\n', newline='\n')
     for name in ('index.html', 'app.js', 'style.css', 'sea.svg'):
         (base / 'web' / name).write_text('// x\n')
     (base / 'tests' / 'test_tiny.py').write_text(

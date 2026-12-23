@@ -82,6 +82,8 @@ class Workbench(unittest.TestCase):
             for change in (dict(route='subscription'), dict(apiStyle='responses'), dict(apiModel='gpt-6'),
                            dict(apiProvider='anthropic'), dict(retry=False), dict(cooldown=60)):
                 self.assertEqual(self.save(change, 409)['error'], '模型正在使用，稍后再保存。')
+        with app.meter_gate.background:  # one call of any kind is enough
+            self.save(dict(route='subscription'), 409)
         self.save(dict(route='subscription'))
         self.assertEqual(app.live.revoke.call_count, 4)
 

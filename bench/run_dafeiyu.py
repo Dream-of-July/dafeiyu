@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event
 from time import monotonic, time
 
 from proxy import SCENE_EXTRA, SCENE_TAIL
@@ -48,7 +48,7 @@ class GroupApp:
         self.settings = dict(studio.DEFAULTS, schedule=[("00:00", "chat")])
         self.session = dict(lane="local", model=model, base=endpoint)
         self.gateway_mode = gateway_mode
-        self.stop, self.halt, self.meter_gate = Event(), Event(), Lock()
+        self.stop, self.halt, self.meter_gate = Event(), Event(), studio.CallGate()
         self.modes, self.online_until = {}, 0
         self.album = self.moderator = self.browse = self.links = None
         self.transport = Wire(record)

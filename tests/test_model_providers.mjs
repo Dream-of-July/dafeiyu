@@ -64,7 +64,7 @@ try {
    if(url.includes('/models'))return Response.json({data:[{id:claude},{id:'sk-ant-private'},{id:'claude-sk-private'},{id:'gpt-5.1'}],models:[]});
    if(mode==='quota'&&sub)return Response.json({error:{code:'subscription_sharing_usage_limit_exceeded'}},{status:429});
    if(mode==='denied')return Response.json({error:{message:'must stay private'}},{status:401});
-   if(anthropic)return Response.json({type:'message',role:'assistant',content:[{type:'thinking',thinking:'hidden'},{type:'text',text:'{"ok":true}'}],
+   if(anthropic)return Response.json({type:'message',role:'assistant',content:[{type:'thinking',thinking:'hidden'},{type:'text',text:mode==='truncated'?'{"tool":"write':'{"ok":true}'}],
       stop_reason:mode==='truncated'?'max_tokens':'end_turn',usage:{input_tokens:11,cache_creation_input_tokens:2,cache_read_input_tokens:4,output_tokens:3}});
    if(url.endsWith('/responses'))return Response.json({status:'completed',output_text:'{}',usage:{input_tokens:4,output_tokens:5,total_tokens:9}});
    return Response.json({choices:[{message:{content:'{}'}}]});
@@ -79,9 +79,22 @@ try {
  assert.equal(JSON.parse(result.choices[0].message.content).ok,true);
  assert.equal(seen.at(-1).url,'https://api.anthropic.com/v1/messages');
  assert.equal(seen.at(-1).request.system,'format');
+ assert.equal(result.usage.prompt_tokens_details.cached_tokens,4);
+ assert.deepEqual(seen.at(-1).request.output_config,{effort:'medium'});
  assert.deepEqual(seen.at(-1).request.messages[0].content.at(-1).source,{type:'base64',media_type:'image/png',data:'QQ=='});
+ for(const model of ['claude-haiku-4-5','claude-sonnet-4-5-20250929','claude-opus-4-1-20250805']){
+   config('api',{...only,claudeModel:model});
+   assert.equal(await call(),200);assert.equal(seen.at(-1).request.model,model);assert.ok(!('output_config' in seen.at(-1).request));
+ }
+ config('api',only);
  assert.ok(!JSON.stringify([result,catalog,await health()]).match(/hidden|local-api|local-anthropic|private/));
  mode='truncated';assert.notEqual((await api())[1].choices[0].finish_reason,'stop');
+ assert.equal((await health()).last.parsed,false);
+ // A coding step cut off at the cap keeps its text.
+ const [cutStatus,cutReply]=await api({...body,max_tokens:8000});
+ assert.equal(cutStatus,200);
+ assert.deepEqual(cutReply.choices[0],{finish_reason:'length',message:{role:'assistant',content:'{"tool":"write'}});
+ assert.equal((await health()).last.parsed,true);
  mode='denied';assert.deepEqual(await api(),[401,{}]);
  config('auto',only);mode='quota';plan();
  assert.equal(await call(),424);assert.ok(seen.at(-1).sub);
@@ -103,6 +116,8 @@ try {
  assert.equal(await call(dev),200);assert.equal(seen.at(-1).request.max_output_tokens,8000);
  config('api',only);
  assert.equal(await call(dev),200);assert.equal(seen.at(-1).request.max_tokens,8000);
+ assert.deepEqual(seen.at(-1).request.system,[{type:'text',text:'format',cache_control:{type:'ephemeral'}}]);
+ assert.ok(!JSON.stringify(seen.at(-1).request.messages).includes('cache_control'));
  config('subscription');plan();
  assert.equal(await call(dev),200);assert.ok(seen.at(-1).sub);assert.equal(seen.at(-1).request.max_output_tokens,undefined);
  {const n=seen.length;assert.notEqual(await call({...body,max_tokens:9000}),200);assert.notEqual(await call({...body,max_tokens:4000}),200);assert.equal(seen.length,n)}

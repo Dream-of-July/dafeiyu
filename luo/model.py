@@ -10,7 +10,9 @@ import os
 import re
 import socket
 import sqlite3
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -20,9 +22,80 @@ from . import preview_image
 class ModelError(Exception):
     """Only a fixed code is suitable for logs. Never echo provider errors."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, unsent=False):
         super().__init__(code)
         self.code = code
+        self.unsent = unsent  # certain that no model was asked
+
+
+class _Place:
+    """One way to hold a CallGate, used like a threading.Lock."""
+
+    def __init__(self, gate, size=1, *, job=False):
+        self._gate, self._size, self._job = gate, size, job
+
+    def _fits(self):
+        gate = self._gate
+        return gate.used + self._size <= gate.SIZE and not (self._job and (gate.jobs or gate.waiting))
+
+    def acquire(self, blocking=True, timeout=-1):
+        gate = self._gate
+        with gate.changed:
+            gate.waiting += not self._job
+            try:
+                if not gate.changed.wait_for(self._fits, (None if timeout < 0 else timeout) if blocking else 0):
+                    return False
+                gate.used += self._size
+                gate.jobs += self._job
+                return True
+            finally:
+                gate.waiting -= not self._job
+                gate.changed.notify_all()
+
+    @contextmanager
+    def queued(self):
+        """Stay in line between several tries. Background work would slip in between them."""
+        gate = self._gate
+        with gate.changed:
+            gate.waiting += not self._job
+        try:
+            yield
+        finally:
+            with gate.changed:
+                gate.waiting -= not self._job
+                gate.changed.notify_all()
+
+    def release(self):
+        gate = self._gate
+        with gate.changed:
+            gate.used -= self._size
+            gate.jobs -= self._job
+            gate.changed.notify_all()
+
+    def locked(self):
+        return self._gate.used > 0
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *_):
+        self.release()
+
+
+class CallGate(_Place):
+    """The lock around chat model calls. Two fit at once, as many as web/plan.mjs takes.
+
+    `background` is for work that nobody waits for. It gets one of the two places at most, and
+    only while no reply waits for one. `everything` takes both, to change the provider.
+    """
+    SIZE = 2
+
+    def __init__(self):
+        super().__init__(self)
+        self.changed = threading.Condition()
+        self.used = self.jobs = self.waiting = 0
+        self.background = _Place(self, job=True)
+        self.everything = _Place(self, self.SIZE)
 
 
 def _day(now):
@@ -160,7 +233,9 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
                         rejected = False
                     if rejected:
                         raise ModelError('unsupported_model')
-                raise ModelError('http_' + str(response.status))
+                # Only her own gateway can say that it passed nothing on.
+                own = (host, port) == ('127.0.0.1', 18766) and response.getheader('X-Not-Sent')
+                raise ModelError('http_' + str(response.status), unsent=bool(own))
             body = bytearray()
             while True:
                 if time.monotonic() - start > timeout:
@@ -208,7 +283,7 @@ def _cached(result):
     usage = result.get('usage')
     if not isinstance(usage, dict):
         return 0
-    details = usage.get('prompt_tokens_details')
+    details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details')
     value = details.get('cached_tokens') if isinstance(details, dict) else usage.get('cache_read_input_tokens')
     return value if type(value) is int and 0 <= value <= 10**10 else 0
 
@@ -236,6 +311,7 @@ _REFUSED = frozenset('http_%d' % n for n in (400, 401, 402, 403, 404, 413, 422, 
 
 class Model:
     """The caller owns transactions. Keep charge records even after a ModelError."""
+    receipt = None  # total, prompt, output and charged tokens of the last call that was counted
 
     def __init__(self, db: sqlite3.Connection, *, env=None, connect=None):
         self.db = db
@@ -311,14 +387,21 @@ class Model:
 
     def _reserve(self, day, reserve, images=0, *, search_cap=None):
         self.db.execute('INSERT OR IGNORE INTO luo_model_usage(day) VALUES (?)', (day,))
-        update = self.db.execute("""UPDATE luo_model_usage SET calls=calls+1,
+        # rowcount belongs to the connection, so a call on another thread could change it before it is read.
+        granted = self.db.execute("""UPDATE luo_model_usage SET calls=calls+1,
             reserved_tokens=reserved_tokens+?, charged_tokens=charged_tokens+?, images=images+?,
             search_calls=search_calls+? WHERE day=? AND calls<? AND charged_tokens+?<=?
-            AND (? IS NULL OR search_calls<?)""",
+            AND (? IS NULL OR search_calls<?) RETURNING day""",
             (reserve, reserve, images, int(search_cap is not None), day, self.daily_calls,
-             reserve, self.daily_tokens, search_cap, search_cap))
-        if update.rowcount != 1:
+             reserve, self.daily_tokens, search_cap, search_cap)).fetchall()
+        if not granted:
             raise ModelError('budget')
+        self.receipt = 0, 0, 0, reserve  # stays if the disk refuses the settlement
+
+    def _estimate(self, reserve, images):
+        """What a call without reported usage probably cost: three bytes a token, and its pictures."""
+        pictures = 2048 * len(images)
+        return (reserve - self.max_output - pictures) // 3 + pictures
 
     def _settle(self, day, reserve, failed, total, prompt, output, *, code='', estimate=None):
         # Known usage counts as reported. A refused request used nothing. Otherwise estimate.
@@ -328,6 +411,7 @@ class Model:
             metered_calls=metered_calls+?, prompt_tokens=prompt_tokens+?,
             completion_tokens=completion_tokens+? WHERE day=?""",
             (failed, reserve, total, charge - reserve, int(total > 0), prompt, output, day))
+        self.receipt = total, prompt, output, charge
         return charge
 
     def _count_cached(self, day, result):
@@ -350,7 +434,7 @@ class Model:
         endpoint, body, reserve = self._request(system, payload, images)
         self._reserve(day, reserve, len(images))
         failed, total, prompt, output, code = 1, 0, 0, 0, ''
-        pictures = 2048 * len(images)
+        estimate = self._estimate(reserve, images)
         try:
             result = self._send(endpoint, body, self.timeout)
             total, prompt, output = _meter(result)
@@ -360,10 +444,11 @@ class Model:
             return answer
         except ModelError as error:
             code = error.code
+            if error.unsent:
+                estimate = 0
             raise
         finally:
-            self._settle(day, reserve, failed, total, prompt, output, code=code,
-                         estimate=(reserve - self.max_output - pictures) // 3 + pictures)
+            self._settle(day, reserve, failed, total, prompt, output, code=code, estimate=estimate)
 
 
 def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX_TIMEOUT):
@@ -405,6 +490,7 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
         else:
             # Messages shape: ClaudeModel returns (body, reserve).
             from . import anthropic
+            body = _encode(dict(fields, system=anthropic.reusable(system)))
             options = {'connect': clone._connect} if clone._connect is not None else {}
             result = anthropic._post(clone.key, body, timeout, **options)
             tokens = sum(anthropic._meter(result))

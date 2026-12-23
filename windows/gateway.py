@@ -110,7 +110,7 @@ class Pipe:
         self.state = threading.Lock()
         self.next = 0
         self.calls = {}
-        self.operations = threading.BoundedSemaphore(4)
+        self.operations = threading.BoundedSemaphore(5)  # two chat calls, a long call, the model list, a login
         self.started = Future()
         self.closed = False
 
@@ -276,6 +276,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', ('text/plain' if path.startswith(CALLBACK+'?') else 'application/json')+'; charset=utf-8')
         self.send_header('Content-Length',str(len(payload)))
         self.send_header('Cache-Control','no-store')
+        if (reply.get('headers') or {}).get('x-not-sent'):
+            self.send_header('X-Not-Sent', '1')
         self.send_header('Referrer-Policy','no-referrer')
         self.end_headers()
         self.wfile.write(payload)

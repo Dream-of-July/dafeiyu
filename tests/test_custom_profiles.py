@@ -92,7 +92,7 @@ class ProfileTests(unittest.TestCase):
         states=[]
         def protect():
             states.append(a.meter_gate.locked())
-        a.meter_gate=threading.Lock()
+        a.meter_gate=studio.CallGate()
         a.stop=a.halt=threading.Event()
         a.live=a.moderator=a.inbox=NS(revoke=protect)
         a.forge=NS(invalidate=protect)

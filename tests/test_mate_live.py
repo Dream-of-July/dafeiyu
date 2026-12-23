@@ -661,6 +661,7 @@ class Worker(TestCase):
         self.assertEqual(self.texts(),['分享测试 '+item['url']])
         self.assertIn('标题：测试标题',self.calls[0][1].text)
         self.assertNotIn(item['url'],self.calls[0][1].text)
+        self.assertIs(self.model.background,True)
         state = self.live.mate.attention._rooms['10']
         self.assertIsNone(state.lull)
         self.now += 300
@@ -674,6 +675,13 @@ class Worker(TestCase):
         self.add()
         self.step()
         self.assertFalse(self.db.execute("SELECT 1 FROM lines WHERE mid='3'").fetchone())
+
+    def test_a_reply_is_not_background_work(self):
+        self.add()
+        self.script.append(dict(say=['收到测试']))
+        self.drain()
+        self.assertEqual(len(self.sent),1)
+        self.assertFalse(hasattr(self.model,'background'))
 
     def test_failed_picture_and_real_picture(self):
         self.album()

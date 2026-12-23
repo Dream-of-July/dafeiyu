@@ -225,13 +225,16 @@ class Life:
 
 
 class Silent:
-    """A connection whose packets are dropped. Its send buffer is full, so it never becomes writable."""
+    """A connection whose packets are dropped. It never becomes writable."""
     def __init__(self):
+        if sys.platform == 'win32':  # There an unconnected socket is not writable, and a full one finds room again.
+            self.peer = self.other = socket.socket()
+            self.fileno = self.peer.fileno
+            return
         self.peer, self.other = socket.socketpair()
         self.fileno = self.peer.fileno
         self.peer.setblocking(False)
-        # Windows moves what was sent to the other side a little later, which makes room again.
-        while select.select([], [self.peer], [], .2)[1]:
+        while select.select([], [self.peer], [], 0)[1]:
             with suppress(BlockingIOError):
                 self.peer.send(bytes(65536))
 

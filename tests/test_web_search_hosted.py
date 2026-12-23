@@ -84,10 +84,10 @@ class Hosted(unittest.TestCase):
         threading.Thread(target=server.serve_forever,kwargs=dict(poll_interval=.01),daemon=True).start()
         self.addCleanup(server.shutdown)
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        meter = self.enterContext(closing(sqlite3.connect(':memory:',isolation_level=None,check_same_thread=False)))
+        meter = self.enterContext(closing(sqlite3.connect(':memory:',isolation_level=None,check_same_thread=False,cached_statements=0)))
         meter.execute('CREATE TABLE ops(ts,lane,task,outcome,prompt,completion,charged)')
         self.app = NS(home=home,controls=dict(controls.DEFAULTS),settings=dict(studio.DEFAULTS),
-                      meter=meter,meter_gate=threading.Lock(),session=dict(lane='offline'))
+                      meter=meter,meter_gate=studio.CallGate(),session=dict(lane='offline'))
         self.pool = studio.Pool(self.app)
         profile = dict(name='test',format='openai',style='chat',model='test-model',key=self.key,
                        base='http://127.0.0.1:%d/proxy/v1'%server.server_port)
@@ -258,6 +258,18 @@ class Hosted(unittest.TestCase):
         self.assertEqual(self.usage()['search_calls'],5)
         self.assertEqual(self.usage()['failures'],5)
 
+    def test_a_refused_search_costs_no_tokens_and_cache_reads_are_counted(self):
+        for self.status in (400,401,429):
+            self.search()
+        self.assertEqual((self.usage()['charged_tokens'],self.usage()['reserved_tokens']),(0,0))
+        self.status=200
+        self.reply['usage']['input_tokens_details']=dict(cached_tokens=90)
+        self.search()
+        self.assertEqual((self.usage()['charged_tokens'],self.usage()['cached_tokens']),(118,90))
+        self.status=503
+        self.search()
+        self.assertGreater(self.usage()['charged_tokens'],118+1536)  # it may have searched for more than its reserve
+
     def test_timeout(self):
         self.delay=.15
         with patch('luo.web_search_hosted.TIMEOUT',.04):
@@ -312,6 +324,42 @@ class Hosted(unittest.TestCase):
         self.assertCountEqual([r.get('reason',r['backend']) for r in results],['cap','openai'])
         self.assertEqual(len(self.requests),1)
         self.assertEqual(self.usage()['search_calls'],1)
+
+    def test_two_searches_run_at_once_and_each_pays_for_itself(self):
+        both=threading.Barrier(2,timeout=5)
+        def post(endpoint,key,body,*args,**kw):
+            both.wait()  # breaks unless the other search is under way too
+            reply=response()
+            if '上海' in json.loads(body)['input']:
+                time.sleep(.05)
+                reply['usage']=dict(input_tokens=1000,output_tokens=1,total_tokens=1001)
+            return reply
+        with patch.object(model,'_post',side_effect=post):
+            threads=[threading.Thread(target=self.search,args=(topic,)) for topic in ('北京','上海')]
+            for t in threads:t.start()
+            for t in threads:t.join(6)
+        self.assertEqual(self.app.meter.execute('SELECT outcome,prompt,completion,charged FROM ops ORDER BY prompt').fetchall(),
+                         [('ok',101,17,118),('ok',1000,1,1001)])
+        usage=self.usage()
+        self.assertEqual((usage['search_calls'],usage['reserved_tokens'],usage['charged_tokens']),(2,0,1119))
+
+    def test_two_refused_searches_both_pause(self):
+        first,second=threading.Event(),threading.Event()
+        def post(endpoint,key,body,*args,**kw):
+            if json.loads(body)['model']=='one':
+                first.set();second.wait(5)
+            else:second.set();t.join(5)
+            raise model.ModelError('unsupported_model')
+        with patch.object(model,'_post',side_effect=post) as sent:
+            self.app.settings['searchModel']='one'
+            t=threading.Thread(target=self.search)
+            t.start();first.wait(5)
+            self.app.settings['searchModel']='two'
+            self.search()
+            for name in ('one','two'):
+                self.app.settings['searchModel']=name
+                self.assertEqual(self.search()['reason'],'unsupported_model')
+        self.assertEqual(sent.call_count,2)
 
     def test_official_never_uses_gateway_credential(self):
         self.app.controls['apiProfile']=''

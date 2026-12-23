@@ -24,6 +24,25 @@ class Recall(unittest.TestCase):
                       dict(message_type='private'),dict(message='转述'),dict(self_id='2'),dict(sender=dict(user_id='88')),
                       dict(message=[dict(type='reply',data=dict(id=1)),dict(type='text',data=dict(text=self.text))])]:
             self.assertFalse(recall.verified(dict(self.row,**patch),'99','10','22','55',self.now,self.text))
+    def test_a_review_is_background_work(self):
+        import sqlite3
+        from types import SimpleNamespace
+        seen=[]
+        meter=sqlite3.connect(':memory:',check_same_thread=False)
+        self.addCleanup(meter.close)
+        meter.execute('CREATE TABLE ops(ts,task)')
+        app=SimpleNamespace(halt=threading.Event(),controls=dict(moderateRecall=True),meter=meter,
+            live=SimpleNamespace(_pending={}),moderator=SimpleNamespace(status=lambda room:dict(available=True)))
+        def generate(*args):
+            seen.append(pool.background)
+            app.halt.set()
+            return {}
+        pool=SimpleNamespace(client=SimpleNamespace(),generate=generate)
+        review=recall.Review(app,lambda:pool)
+        review.add(('10','22','55',int(time.time()),self.text,1),lambda:True)
+        worker=threading.Thread(target=review.run,daemon=True)
+        worker.start();worker.join(5)
+        self.assertEqual(seen,[True])
     def test_no_rpc_escape(self):
         bot=object.__new__(onebot.OneBot)
         bot._current=object()

@@ -725,6 +725,8 @@ class Live:
                 return
             client = getattr(engine.model, 'delegate', engine.model)
             job.model = str(getattr(client, 'model', ''))[:100]
+            if job.share:
+                client.background = True
             previous = getattr(client, 'guard', None)
             if hasattr(client, 'guard'):
                 client.guard = lambda: not self._blocked(job) and (not previous or previous())

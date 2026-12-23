@@ -130,7 +130,7 @@ def search(query, guard, *, fresh=False):
             raise model.ModelError('no_key')
         name = settings['searchModel'] or default
         target = (base,name,slot)
-        cooldowns = getattr(app,'_search_unsupported',{})
+        cooldowns = vars(app).setdefault('_search_unsupported',{})
         if cooldowns.get(target,0)>time.monotonic():
             raise model.ModelError('unsupported_model')
         url = urlsplit(api_profiles.base_url(base))
@@ -150,18 +150,17 @@ def search(query, guard, *, fresh=False):
         try:
             response = model._post(endpoint,key,body,TIMEOUT,unsupported=_unsupported,**connection)
             total,prompt,output = model._meter(response,responses=True)
+            meter._count_cached(day,response)
             result = _parse(response)
             outcome = 'ok'
             return result
         except model.ModelError as exc:
             outcome = exc.code
             if outcome=='unsupported_model':
-                stamp = time.monotonic()
-                app._search_unsupported = {k:v for k,v in cooldowns.items() if v>stamp}
-                app._search_unsupported[target] = stamp+3600
+                cooldowns[target] = time.monotonic()+3600
             raise
         finally:
-            charge = meter._settle(day,reserve,int(outcome!='ok'),total,prompt,output)
+            charge = meter._settle(day,reserve,int(outcome!='ok'),total,prompt,output,code=outcome)
             app.meter.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
                               (now,'openai','自主搜索',outcome,prompt,output,charge))
             app.meter.commit()

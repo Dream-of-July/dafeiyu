@@ -200,7 +200,7 @@ def run_test(links,ident,receipt,clock=time.monotonic,*,direct_home=None):
                 request = dict(messages=[dict(role='system', content=''), dict(role='user',
                     content='Reply with exactly this JSON and nothing else: {"ok":"pong"}')],
                     max_tokens=16, stream=False, response_format=dict(type='json_object'))
-                raw = _fetch(row, key, _paid_request(request, row), 20)
+                raw = _ask(row, key, _paid_request(request, row), 20)
                 text = _paid_reply(raw, row['style'])['choices'][0]['message']['content']
                 if not isinstance(text, str) or not text.strip() or key in text:
                     return fail('format')
@@ -273,7 +273,7 @@ def _profile_connection(url, timeout):
     return conn
 
 
-def _paid_request(request, route):
+def _paid_request(request, route, *, long=False):
     style, name = route['style'], route['model']
     cap = request['max_tokens']
     if style == 'chat':
@@ -300,34 +300,78 @@ def _paid_request(request, route):
     if style == 'responses':
         return dict(model=name, instructions=system, input=messages, store=False, stream=False,
                     max_output_tokens=cap, text=dict(format=dict(type='json_object')))
-    return dict(model=name, system=system, messages=messages, max_tokens=cap, stream=False)
+    request = dict(model=name, system=system, messages=messages, max_tokens=cap, stream=False)
+    if 'id' not in route:  # other services may refuse these fields
+        from . import anthropic
+        if long:
+            request['system'] = anthropic.reusable(system)
+        if not anthropic._NO_EFFORT.match(name):
+            request['output_config'] = dict(effort='medium')
+    return request
 
 
-def _paid_reply(result, style):
+# Saved profiles whose provider refused a JSON format setting, until the next start.
+_no_format = set()
+_FORMAT_COMPLAINT = re.compile(rb'response_format|json_object|json_schema|json[ _-]?mode|text\.format|'
+                               rb'json.{0,40}(?:support|available|enabled)|(?:support|available).{0,40}json', re.I)
+
+
+def _tolerant(text, want_move=False):
+    """The JSON object inside prose, a fence or thoughts. Keep in step with web/profile_gateway.mjs."""
+    def find(part):
+        start = part.find('{')
+        while start >= 0:
+            try:
+                return part[start:json.JSONDecoder().raw_decode(part, start)[1]]
+            except (ValueError, RecursionError):
+                start = part.find('{', start + 1)
+        return ''
+    text = re.sub(r'<think>.*?</think>', '', text, flags=re.I | re.S).strip()
+    first = find(text)
+    if first != text:
+        for inner in re.findall(r'```[a-z]*\s*(.*?)\s*```', text, re.I | re.S):
+            if find(inner):
+                return find(inner)
+    if not first and want_move and text and text[0] not in '{[':
+        return json.dumps(dict(move='answer', text=text), ensure_ascii=False)
+    return first or text
+
+
+def _paid_reply(result, style, *, partial=False):
+    """``partial`` also takes the text of a reply that was cut off at the output cap."""
     if style == 'chat':
         choice = result['choices'][0]
         message = choice['message']
-        if (choice.get('finish_reason') != 'stop' or message.get('role') == 'tool'
+        cut = partial and choice.get('finish_reason') == 'length'
+        if (not cut and choice.get('finish_reason') != 'stop' or message.get('role') == 'tool'
                 or message.get('tool_calls') or message.get('refusal')):
             raise client.ModelError('incomplete')
+        if cut and message.get('content') is None:  # thinking used up the whole cap
+            message['content'] = ''
         return result
     if style == 'messages':
         from . import anthropic
-        if result.get('type') != 'message' or result.get('role') != 'assistant' or result.get('stop_reason') != 'end_turn':
+        cut = partial and result.get('stop_reason') == 'max_tokens'
+        if (result.get('type') != 'message' or result.get('role') != 'assistant'
+                or not cut and result.get('stop_reason') != 'end_turn'):
             raise client.ModelError('incomplete')
         text = ''.join(b['text'] for b in result['content'] if b['type'] == 'text')
         prompt, output = anthropic._meter(result)
     else:
-        if result.get('status') != 'completed' or result.get('error'):
+        cut = (partial and result.get('status') == 'incomplete'
+               and (result.get('incomplete_details') or {}).get('reason') == 'max_output_tokens')
+        if not cut and result.get('status') != 'completed' or result.get('error'):
             raise client.ModelError('incomplete')
         parts = [b for m in result.get('output', []) if m['type'] == 'message'
                  and m.get('role', 'assistant') == 'assistant' for b in m['content']]
         if any(b['type'] == 'refusal' for b in parts):
             raise client.ModelError('incomplete')
         text = ''.join(b['text'] for b in parts if b['type'] == 'output_text') or result.get('output_text')
+        text = text or '' if cut else text
         _, prompt, output = client._meter(result, responses=True)
-    return dict(choices=[dict(finish_reason='stop', message=dict(content=text))],
-                usage=dict(prompt_tokens=prompt, completion_tokens=output, total_tokens=prompt+output))
+    return dict(choices=[dict(finish_reason='length' if cut else 'stop', message=dict(content=text))],
+                usage=dict(prompt_tokens=prompt, completion_tokens=output, total_tokens=prompt+output,
+                           prompt_tokens_details=dict(cached_tokens=client._cached(result))))
 
 
 def _saved(home, ident, receipt):
@@ -356,7 +400,7 @@ def profile_models(home, ident, receipt):
     return dict(models=list(ids))
 
 
-def _fetch(route, key, request, timeout, limit=131072, *, connect=None):
+def _fetch(route, key, request, timeout, limit=131072, *, connect=None, unsupported=None):
     url = urlsplit(base_url(route['base']))
     style = route['style']
     suffix = 'models' if request is None else {'chat':'chat/completions', 'responses':'responses', 'messages':'messages'}[style]
@@ -370,7 +414,23 @@ def _fetch(route, key, request, timeout, limit=131072, *, connect=None):
         connection = http.client.HTTPSConnection(url.hostname, port=url.port, timeout=timeout)
         connection._create_connection = connect
     return client._post(target, key, client._encode(request) if request is not None else None, timeout, limit,
-                        auth=auth, catalog=request is None, connection=connection)
+                        auth=auth, catalog=request is None, connection=connection, unsupported=unsupported)
+
+
+def _ask(route, key, request, timeout, limit=131072, **options):
+    """Once more without the JSON format setting when a saved profile's provider refuses that."""
+    plain = {k: v for k, v in request.items() if k not in ('response_format', 'text')}
+    if 'id' not in route or plain == request:
+        return _fetch(route, key, request, timeout, limit, **options)
+    saved, start = (route['id'], route['base'], route['model']), time.monotonic()
+    if saved not in _no_format:
+        try:
+            return _fetch(route, key, request, timeout, limit, unsupported=_FORMAT_COMPLAINT.search, **options)
+        except client.ModelError as error:
+            if error.code != 'unsupported_model':
+                raise
+        _no_format.add(saved)
+    return _fetch(route, key, plain, max(.05, start + timeout - time.monotonic()), limit, **options)
 
 
 class PaidModel(client.Model):
@@ -392,16 +452,22 @@ class PaidModel(client.Model):
     def _send(self, selected, body, timeout, limit=131072):
         route, key = selected
         style = route['style']
-        request = _paid_request(json.loads(body), route)
+        long = limit == client.DEV_RESPONSE_BYTES  # only complete() asks for this much
+        request = json.loads(body)
+        want_move = not long and bool(re.search(r'\bmove\b', request['messages'][0]['content'], re.A))
+        request = _paid_request(request, route, long=long)
         options = {'connect': self.connect} if self.connect is not None else {}
-        result = _fetch(route, key, request, timeout, limit, **options)
+        result = _ask(route, key, request, timeout, limit, **options)
         try:
-            reply = _paid_reply(result, style)
-            text = reply['choices'][0]['message']['content']
+            reply = _paid_reply(result, style, partial=long)
+            choice = reply['choices'][0]
+            text = choice['message']['content']
             if not isinstance(text, str) or key in text:
                 raise client.ModelError('invalid_output')
-            if style == 'messages' or 'id' in route:
-                reply['choices'][0]['message']['content'] = re.sub(
+            if 'id' in route and choice['finish_reason'] == 'stop':
+                choice['message']['content'] = _tolerant(text, want_move)
+            elif style == 'messages':
+                choice['message']['content'] = re.sub(
                     r'^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$', r'\1', text, flags=re.I)
             return reply
         except (AttributeError, KeyError, IndexError, TypeError):

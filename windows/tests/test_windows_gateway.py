@@ -347,7 +347,9 @@ class Gateway(unittest.TestCase):
                                                  lambda port: socket.create_server(('127.0.0.1', port))))
             log = stack.enter_context(tempfile.TemporaryFile())
             response = {}
-            seen = []
+            seen, unsent = [], []
+            body = dict(model='gpt-6.1-terra',stream=False,max_tokens=1536,response_format={'type':'json_object'},
+                        messages=[{'role':'system','content':'Synthetic only'},{'role':'user','content':'Fixture'}])
 
             def upstream(payload):
                 url = payload['url']
@@ -367,6 +369,7 @@ class Gateway(unittest.TestCase):
                 with closing(HTTPConnection('127.0.0.1', gateway.PORT, timeout=8)) as connection:
                     connection.request('POST' if post else 'GET', path, content, headers)
                     reply = connection.getresponse()
+                    unsent.append(reply.getheader('X-Not-Sent'))
                     return reply.status, reply.getheader('Location'), reply.read()
 
             @contextmanager
@@ -381,10 +384,12 @@ class Gateway(unittest.TestCase):
             with start() as key:
                 self.assertEqual(send('/health')[0], 403)
                 self.assertEqual(send('/auth/callback?state=invalid')[0], 400)
+                self.assertEqual(send('/v1/chat/completions',key=key,post=True,content=body)[0], 503)
+                self.assertEqual(unsent.pop(), '1')
                 self.assertFalse(seen)
-                status, _, body = send('/authorize', key=key, post=True)
+                status, _, page = send('/authorize', key=key, post=True)
                 self.assertEqual(status, 200)
-                authorization = urlsplit(json.loads(body)['url'])
+                authorization = urlsplit(json.loads(page)['url'])
                 self.assertEqual(authorization.netloc, 'auth.openai.com')
                 query = parse_qs(authorization.query)
                 self.assertEqual(query['redirect_uri'], ['http://127.0.0.1:18766/auth/callback'])
@@ -420,11 +425,29 @@ class Gateway(unittest.TestCase):
 
             with start() as key:
                 self.assertTrue(json.loads(send('/health',key=key)[2])['subscription'])
-                body = dict(model='gpt-6.1-terra',stream=False,max_tokens=1536,response_format={'type':'json_object'},
-                            messages=[{'role':'system','content':'Synthetic only'},{'role':'user','content':'Fixture'}])
                 code, _, content = send('/v1/chat/completions',key=key,post=True,content=body)
-                self.assertEqual(code,200,content)
+                self.assertEqual((code,unsent.pop()),(200,None),content)
                 self.assertIn('synthetic answer', json.loads(content)['choices'][0]['message']['content'])
+
+    def test_two_chat_calls_leave_room_for_a_long_call_the_model_list_and_a_login(self):
+        together, finished, kinds = gateway.threading.Barrier(5), gateway.threading.Semaphore(0), []
+
+        def upstream(_payload):
+            try:
+                together.wait(5)  # breaks unless all five are under way
+            except gateway.threading.BrokenBarrierError:
+                raise OSError from None
+            return dict(status=200, body='')
+
+        with tempfile.TemporaryFile() as source, patch.object(gateway, 'upstream', upstream):
+            for number in range(1, 6):
+                source.write(json.dumps(dict(kind='request', id=number, op='fetch', payload={})).encode() + b'\n')
+            source.seek(0)
+            pipe = gateway.Pipe(source, None, *({},) * (gateway.Pipe.__init__.__code__.co_argcount - 3))
+            pipe.send = lambda reply: (kinds.append(reply['kind']), finished.release())
+            pipe.read()
+            self.assertTrue(all(finished.acquire(timeout=6) for _ in range(5)))
+        self.assertEqual(kinds, ['reply'] * 5)
 
     def test_rejects_non_provider_https_and_other_auth_paths_before_opening_a_socket(self):
         for url in ('https://127.0.0.1/internal','https://auth.openai.com/admin',

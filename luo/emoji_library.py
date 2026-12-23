@@ -551,6 +551,7 @@ def recognize_one(app,pool_factory,cursor=0):
     rooms=sorted(album.collect)
     if not rooms:return cursor
     pool=pool_factory(app)
+    pool.background=True
     pool.client.timeout=12
     now=int(time.time())
     if not _available(app,pool,now,False):return cursor

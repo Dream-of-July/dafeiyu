@@ -76,11 +76,10 @@ class Worker:
             finally:
                 if submitted and outcome not in UNSENT:
                     spent = tokens or ((len(system) + len(payload)) // 2 if outcome in BAD_ANSWER else 0)
-                    with self.app.meter_gate:
-                        self.app.meter.execute(
-                            "INSERT INTO ops VALUES(?,?,?,?,?,?,?)",
-                            (int(now), self.app.session["lane"], TASK, outcome, spent, 0, spent))
-                        self.app.meter.commit()
+                    self.app.meter.execute(
+                        "INSERT INTO ops VALUES(?,?,?,?,?,?,?)",
+                        (int(now), self.app.session["lane"], TASK, outcome, spent, 0, spent))
+                    self.app.meter.commit()
                     if spent and self.app.dev:
                         self.app.dev.ledger.charge(spent)
         return ask

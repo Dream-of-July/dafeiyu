@@ -72,6 +72,12 @@ class CardWorkerTest(unittest.TestCase):
         self.assertGreater(self.vibe()[1], 0)
         self.assertIsNone(self.worker.step(NOW + 1))
 
+    def test_it_writes_its_cost_without_a_place_among_the_chat_calls(self):
+        self.app.meter_gate = None
+        self.talk()
+        self.assertEqual(self.worker.step(NOW)["status"], "ok")
+        self.assertEqual(self.charged, [1234])
+
     def test_switches_activity_and_the_daily_cap_hold_it_back(self):
         self.talk()
         for change in (lambda a: a.controls.update(mate=False), lambda a: a.controls.update(background=False),

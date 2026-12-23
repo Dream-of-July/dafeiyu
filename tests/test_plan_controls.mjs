@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import {Readable} from 'node:stream';
 import {EventEmitter} from 'node:events';
+import {generateKeyPairSync,sign} from 'node:crypto';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -20,18 +21,25 @@ const now=()=>Math.floor(Date.now()/1000);
 const plan=(overrides={})=>write('subscription.json',{eligible:true,scope:'resource.invoke chatgpt.tokens.use.direct',expires:now()+3000,access_token:'local-sub',...overrides});
 const config=(route,extra={})=>write('controls.json',{route,retry:true,cooldown:60,channelModel:'gpt-5.1',apiModel:'gpt-5-mini',...extra});
 const body={model:terra,stream:false,max_tokens:1536,response_format:{type:'json_object'},messages:[{role:'system',content:'format'},{role:'user',content:'data'}]};
-let listener, mode='ok';
+let listener, mode='ok', fields;
+const pair=generateKeyPairSync('rsa',{modulusLength:2048});
+const part=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+let nonce;
+const identity=()=>{
+ const text=part({alg:'RS256',kid:'k'})+'.'+part({iss:'https://auth.openai.com',sub:'a',aud:'c',exp:now()+600,nonce});
+ return text+'.'+sign('RSA-SHA256',Buffer.from(text),pair.privateKey).toString('base64url');
+};
 const original={server:http.createServer,fetch:globalThis.fetch,argv:process.argv,umask:process.umask()};
-const seen=[],refreshed=[];
+const seen=[],refreshed=[],writeFile=fs.writeFileSync;
 async function rpc(url='/health',value,headers={}){
  const payload=value===undefined?'':JSON.stringify(value);
  const req=Readable.from(payload?[Buffer.from(payload)]:[]);
- Object.assign(req,{url,method:url==='/health'?'GET':'POST',headers:{host:'127.0.0.1:18766',authorization:'Bearer local-host','content-type':'application/json','content-length':String(Buffer.byteLength(payload)),...headers}});
+ Object.assign(req,{url,method:url==='/health'||url.startsWith('/auth/')?'GET':'POST',headers:{host:'127.0.0.1:18766',authorization:'Bearer local-host','content-type':'application/json','content-length':String(Buffer.byteLength(payload)),...headers}});
  const res=new EventEmitter();
- res.writeHead=status=>{res.status=status};
- res.end=out=>{res.data=JSON.parse(out)};
+ res.writeHead=(status,sent)=>{res.status=status;fields=res.sent=sent};
+ res.end=out=>{res.data=out&&JSON.parse(out)};
  await listener(req,res);
- return [res.status,res.data];
+ return [res.status,res.data,res.sent];
 }
 const call=async(value=body)=>(await rpc('/v1/chat/completions',value))[0];
 const health=async()=>(await rpc())[1];
@@ -42,17 +50,20 @@ try {
  http.createServer=fn=>{listener=fn;return{listen(port,host){assert.equal(port,18766);assert.equal(host,'127.0.0.1')}}};
  globalThis.fetch=async(url,opts)=>{
    assert.equal(opts.redirect,'error');
+   if(url.endsWith('/jwks.json'))return Response.json({keys:[{...pair.publicKey.export({format:'jwk'}),kid:'k'}]});
+   if(url.endsWith('/oauth/token')&&opts.body.get('code'))return Response.json({access_token:'local-sub',refresh_token:'first',
+     expires_in:3600,scope:'resource.invoke chatgpt.tokens.use.direct',id_token:identity()});
    if(url.endsWith('/oauth/token')){
      refreshed.push(opts.body.get('refresh_token'));
      if(mode==='token-down')throw new TypeError('fetch failed');
      if(mode==='token-spent')return Response.json({error:'invalid_grant'},{status:400});
-     return Response.json({access_token:'local-sub',refresh_token:'second',expires_in:3600,scope:'resource.invoke chatgpt.tokens.use.direct',
+     return Response.json({access_token:mode==='full-disk'?'renewed':'local-sub',refresh_token:'second',expires_in:3600,scope:'resource.invoke chatgpt.tokens.use.direct',
        id_token:'x.'+Buffer.from(JSON.stringify({sub:mode==='other-person'?'b':'a'})).toString('base64url')+'.x'});
    }
    assert.ok(/^https:\/\/api\.openai\.com\/v1\/(models|chat\/completions|responses)$/.test(url));
-   const sub=opts.headers.Authorization==='Bearer local-sub';
-   assert.ok(sub||opts.headers.Authorization==='Bearer local-api');
-   seen.push({url,sub,body:opts.body?JSON.parse(opts.body):null});
+   const key=opts.headers.Authorization,sub=['Bearer local-sub','Bearer renewed'].includes(key);
+   assert.ok(sub||key==='Bearer local-api');
+   seen.push({url,sub,key,body:opts.body?JSON.parse(opts.body):null});
    if(url.endsWith('/models')){
      assert.equal(opts.body,undefined);
      if(mode==='catalog-error')return Response.json({error:'not for display'},{status:403});
@@ -73,6 +84,13 @@ try {
    if(mode==='quota')return Response.json({error:{code:'subscription_sharing_usage_limit_exceeded'}},{status:429});
    const fail='data: '+JSON.stringify({type:'response.failed',response:{error:{code:'server_error'}}})+'\n\n';
    if(mode==='error')return new Response(fail);
+   if(mode==='down')return Response.json({},{status:503});
+   if(mode==='long'){
+     const delta=Buffer.from('data: '+JSON.stringify({type:'response.output_text.delta',delta:'x',padding:'p'.repeat(220)})+'\n\n');
+     const end=Buffer.from('data: '+JSON.stringify({type:'response.completed',response:{status:'completed',
+       usage:{input_tokens:50,output_tokens:8300,total_tokens:8350,input_tokens_details:{cached_tokens:40}}}})+'\n\n');
+     return {ok:true,status:200,body:[...Array(8300).fill(delta),end.subarray(0,30),end.subarray(30)]};
+   }
    if(mode==='partial')return new Response('data: {"type":"response.output_item.added"}\n\n'+fail);
    return Response.json({status:'completed',output_text:'{}'});
  };
@@ -235,6 +253,97 @@ try {
  const asked=refreshed.length;
  assert.equal(await call(),503);
  assert.equal(refreshed.length,asked);
+ // On a full disk the renewed login is used from memory and saved once there is room.
+ const files=()=>fs.readdirSync(data).filter(x=>x!=='route-status.json'&&x!=='plan-issue.json').sort();
+ plan({...old,access_token:'spent'});mode='full-disk';refreshed.length=0;
+ const kept=files();
+ fs.writeFileSync=(name,...rest)=>{writeFile(name,'{',...rest.slice(1));throw Object.assign(Error('full'),{code:'ENOSPC'})};
+ for(let i=0;i<2;i++){assert.equal(await call(),200);assert.equal(seen.at(-1).key,'Bearer renewed')}
+ assert.equal((await health()).subscription,true);
+ fs.writeFileSync=writeFile;
+ assert.deepEqual([read('subscription.json').refresh_token,files()],['first',kept]);
+ assert.equal(await call(),200);
+ assert.equal(read('subscription.json').refresh_token,'second');
+ assert.deepEqual(refreshed,['first']);
+ // A login that was removed or replaced meanwhile does not come back from memory.
+ plan({...old,access_token:'spent'});fs.writeFileSync=()=>{throw Error('full')};
+ assert.equal(await call(),200);
+ fs.writeFileSync=writeFile;
+ fs.rmSync(path.join(data,'subscription.json'));
+ assert.equal(await call(),503);
+ plan();
+ assert.equal(await call(),200);assert.equal(seen.at(-1).key,'Bearer local-sub');
+ plan(old);mode='token-spent';
+ assert.equal(await call(),503);
+ // Only a refusal made here says that no provider was asked.
+ assert.equal(fields['x-not-sent'],'1');
+ fs.rmSync(path.join(data,'subscription.json'));
+ assert.equal(await call(),503);assert.equal(fields['x-not-sent'],'1');
+ config('api');assert.equal(await call(),503);assert.equal(fields['x-not-sent'],'1');
+ config('auto',{retry:'true'});assert.equal(await call(),503);assert.equal(fields['x-not-sent'],'1');
+ config('subscription');
+ for(mode of ['down','error','quota']){
+   plan();const asked=seen.length;
+   assert.ok([429,503].includes(await call()));assert.equal(seen.length,asked+1);assert.equal(fields['x-not-sent'],undefined);
+ }
+ plan();mode='ok';
+ const three=await Promise.all([1,2,3].map(()=>rpc('/v1/chat/completions',body)));
+ assert.deepEqual(three.map(x=>[x[0],x[2]['x-not-sent']]).sort(),[[200,undefined],[200,undefined],[503,'1']]);
+ assert.equal((await health()).busy,false);
+ assert.equal(await call(),200);
+ // Two calls at once: what one learns about the account survives what the other does.
+ const provider=globalThis.fetch,open=[];
+ let refresh=null;
+ globalThis.fetch=async(url,opts)=>{
+   if(url.endsWith('/oauth/token')&&refresh){refresh.asked.resolve();await refresh.done.promise}
+   if(url.endsWith('/responses')){const door=Promise.withResolvers();open.push(door);mode=await door.promise}
+   return provider(url,opts)
+ };
+ const arrive=async n=>{for(let i=0;open.length<n;i++){assert.ok(i<1000);await new Promise(r=>setTimeout(r,2))}};
+ const blocked=()=>read('subscription.json').blockedUntil-now();
+ config('subscription',{cooldown:600});plan({sub:'a'});
+ let first=call(),second=call();
+ await arrive(2);assert.equal((await health()).busy,true);
+ open[0].resolve('quota');assert.equal(await first,429);
+ open[1].resolve('error');assert.equal(await second,503);
+ assert.ok(Math.abs(blocked()-600)<=1); // not the 15 seconds of the brief error
+ // One call ends the allowance while the other renews the login.
+ open.length=0;plan({sub:'a'});first=call();await arrive(1);
+ write('subscription.json',{...read('subscription.json'),...old});
+ refresh={asked:Promise.withResolvers(),done:Promise.withResolvers()};mode='ok';second=call();await refresh.asked.promise;
+ open[0].resolve('quota');assert.equal(await first,429);
+ mode='ok';refresh.done.resolve();await arrive(2);open[1].resolve('ok');assert.equal(await second,200);
+ assert.equal(read('subscription.json').refresh_token,'second');
+ assert.ok(Math.abs(blocked()-600)<=1);
+ // The other call has renewed the login before this one learns of the used-up allowance.
+ open.length=0;plan({sub:'a',access_token:'local-sub'});first=call();await arrive(1);
+ write('subscription.json',{...read('subscription.json'),...old});
+ refresh=null;mode='full-disk';second=call();await arrive(2);
+ assert.equal(read('subscription.json').access_token,'renewed');
+ open[1].resolve('ok');assert.equal(await second,200);
+ open[0].resolve('quota');assert.equal(await first,429);
+ assert.ok(Math.abs(blocked()-600)<=1);
+ assert.equal(read('subscription.json').access_token,'renewed');
+ globalThis.fetch=provider;config('subscription');mode='ok';
+ // A long self-development answer passes 2 MB, and reading it costs time in proportion to its length.
+ plan();mode='long';
+ const began=performance.now();
+ const [long,written]=await rpc('/v1/chat/completions',{...body,max_tokens:8000});
+ assert.equal(long,200);
+ assert.equal(written.choices[0].message.content.length,8300);
+ assert.equal(written.usage.prompt_tokens_details.cached_tokens,40);
+ assert.ok(performance.now()-began<8000);
+ // After a sign-in, a used-up allowance is not reported as a sign-in problem.
+ fs.rmSync(path.join(data,'subscription.json'));
+ mode='catalog-full';
+ const login=new URL((await rpc('/authorize'))[1].url).searchParams;
+ nonce=login.get('nonce');
+ assert.equal((await health()).status,'pending');
+ assert.equal((await rpc('/auth/callback?client_id=c&code=x&state='+login.get('state')))[0],303);
+ assert.equal(read('subscription.json').eligible,true);
+ mode='quota';assert.equal(await call(),429);
+ const waiting=await health();
+ assert.deepEqual([waiting.subscription,waiting.authorized,waiting.status],[false,true,'']);
  console.log('offline model controls, isolation, quota, retry, catalog and authorization checks passed');
 }finally{
  http.createServer=original.server;globalThis.fetch=original.fetch;process.argv=original.argv;process.umask(original.umask);

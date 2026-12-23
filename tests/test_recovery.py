@@ -1,21 +1,38 @@
 """One bad moment must not end anything for good. Synthetic peers only."""
-from contextlib import closing
+from contextlib import closing, suppress
+import http.client
 import json
 from pathlib import Path
 import queue
+import re
+import select
 import socket
 import sqlite3
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import patch
 
-from luo import anthropic, bridge, directory, live, names, onebot, public_reader, qq_broker, qq_policy, research, storage, timeline
+from luo import anthropic, api_profiles, bridge, directory, live, model, names, onebot, public_reader, qq_broker, qq_policy, research, storage, timeline
 
 
 BOT, ROOM, PEER = '1000001', '2000001', '1000002'
+
+
+def fill(sock, far):
+    """Leave no room to write. Windows takes one send of any size as long as there is some room."""
+    limit = sock.gettimeout()
+    sock.setblocking(False)
+    # A fixed size keeps Windows from making more room later.
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+    far.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    while select.select([], [sock], [], .3)[1]:
+        with suppress(BlockingIOError):
+            sock.send(bytes(65536))
+    sock.settimeout(limit)
 
 
 def frame(data, op=1, final=True):
@@ -152,12 +169,14 @@ class Connection(TestCase):
 
     def test_a_receiver_that_never_reads_is_given_up(self):
         with patch.object(onebot, 'WRITE_TIMEOUT', .1):
-            wire, _ = self.wire()
+            wire, far = self.wire()
+        fill(wire.out, far)
         with self.assertRaises(TimeoutError):
             wire.sendall(b'\x82'+bytes(8 << 20))
 
     def test_dropping_the_line_ends_a_write_that_waits(self):
-        wire, _ = self.wire()
+        wire, far = self.wire()
+        fill(wire.out, far)
         threading.Timer(.2, wire.drop).start()
         began = time.monotonic()
         with self.assertRaises(OSError):
@@ -167,6 +186,7 @@ class Connection(TestCase):
     def test_a_waiting_write_does_not_hold_up_the_next_connection(self):
         near, far = socket.socketpair()
         self.addCleanup(far.close)
+        fill(near, far)
         halt, writing, ended = threading.Event(), threading.Event(), []
         wire = onebot.OneBot('ws://127.0.0.1:1/', 'token', BOT, ['2000001'], lambda e: None, halt, lambda s: None)
 
@@ -473,7 +493,149 @@ class Reading(TestCase):
 
 class Effort(TestCase):
     def test_only_models_that_accept_it_get_an_effort_setting(self):
-        for name in ('claude-haiku-4-5', 'claude-sonnet-4-5-20250929', 'claude-3-7-sonnet-20250219', 'claude-sonnet-4-20250514', 'claude-opus-4-1'):
+        for name in ('claude-haiku-4-5', 'claude-sonnet-4-5-20250929', 'claude-3-7-sonnet-20250219', 'claude-sonnet-4-20250514', 'claude-opus-4-1',
+                     'claude-opus-4-1-20250805'):
             self.assertTrue(anthropic._NO_EFFORT.match(name), name)
         for name in (anthropic.DEFAULT_MODEL, 'claude-haiku-5-5', 'claude-opus-4-5', 'claude-opus-5-6', 'claude-sonnet-4-6'):
             self.assertFalse(anthropic._NO_EFFORT.match(name), name)
+
+    def test_the_gateway_uses_the_same_rule(self):
+        gateway = (Path(__file__).resolve().parents[1] / 'web/plan.mjs').read_text('utf-8')
+        self.assertEqual(re.search(r'noEffort=/\^(.+)/;', gateway).group(1), anthropic._NO_EFFORT.pattern)
+
+    def test_the_request_carries_it_only_then(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        for name, effort in ((anthropic.DEFAULT_MODEL, dict(effort='medium')), ('claude-haiku-4-5', None)):
+            client = anthropic.ClaudeModel(db, env=dict(LUO_ALLOW_REMOTE='1', ANTHROPIC_API_KEY='k', LUO_CLAUDE_MODEL=name))
+            self.assertEqual(json.loads(client._request('s', {}, [])[0]).get('output_config'), effort)
+
+
+class Provider(TestCase):
+    """The routes that work without the gateway, against a provider on this machine."""
+    def setUp(self):
+        self.asked, self.answer, self.pause = [], None, 0
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                owner.asked.append((self.path, body))
+                status, reply = owner.answer(body)
+                data = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if owner.pause:  # a first piece, then silence
+                    time.sleep(owner.pause)
+                    self.wfile.write(data[:5])
+                    self.wfile.flush()
+                    owner.quiet.wait(5)
+                    return
+                self.wfile.write(data)
+        self.quiet = threading.Event()
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, kwargs=dict(poll_interval=.01), daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.quiet.set)
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.enterContext(patch.object(api_profiles, '_no_format', set()))
+
+    def client(self, style='chat', **route):
+        route = dict(id='a'*32, base=f'http://127.0.0.1:{self.server.server_port}/v1', model='m', style=style) | route
+        env = dict(LUO_ALLOW_REMOTE='1', LUO_BASE_URL='https://api.openai.com/v1', LUO_MODEL='m')
+        return api_profiles.PaidModel(NS(meter=self.db), env, selection=(route, 'vendor-key-1'))
+
+    @staticmethod
+    def reply(style, text, cut=False):
+        if style == 'chat':
+            return dict(choices=[dict(finish_reason='length' if cut else 'stop', message=dict(role='assistant', content=text))],
+                        usage=dict(prompt_tokens=50, completion_tokens=9, total_tokens=59, prompt_tokens_details=dict(cached_tokens=40)))
+        if style == 'responses':
+            return dict(status='incomplete' if cut else 'completed', output_text=text,
+                        incomplete_details=dict(reason='max_output_tokens') if cut else None,
+                        usage=dict(input_tokens=50, output_tokens=9, total_tokens=59, input_tokens_details=dict(cached_tokens=40)))
+        return dict(type='message', role='assistant', content=[dict(type='text', text=text)], stop_reason='max_tokens' if cut else 'end_turn',
+                    usage=dict(input_tokens=10, cache_read_input_tokens=40, output_tokens=9))
+
+    def test_a_provider_without_json_mode_is_asked_once_more_and_remembered(self):
+        for style, field in (('chat', 'response_format'), ('responses', 'text')):
+            with self.subTest(style=style):
+                self.asked.clear()
+                self.answer = lambda body: ((400, dict(error=dict(message="'response_format' of type 'json_object' is not supported")))
+                                            if field in body else (200, self.reply(style, '{"say":["好"]}')))
+                client = self.client(style, model=style)
+                for total in (2, 3):
+                    self.assertEqual(client.generate('s', {}, [], 1), dict(say=['好']))
+                    self.assertEqual([field in body for _, body in self.asked], [True, False, False][:total])
+        usage = client.usage(1)
+        self.assertEqual((usage['calls'], usage['failures'], usage['charged_tokens'], usage['cached_tokens']), (4, 0, 4*59, 4*40))
+
+    def test_any_other_refusal_is_final(self):
+        self.answer = lambda body: (400, dict(error=dict(message='context length exceeded')))
+        with self.assertRaisesRegex(model.ModelError, 'http_400'):
+            self.client().generate('s', {}, [], 1)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_the_object_is_found_inside_prose_a_fence_or_thoughts(self):
+        cases = {'好的：\n```json\n{"say":["a}b"]}\n```\n以上。': dict(say=['a}b']), '<think>{"say":[]}</think>\n{"say":["x"]}': dict(say=['x']),
+                 '结果 {坏} 是 {"say":[{"a":1}]}，完': dict(say=[{'a': 1}]), '{"say":["```{}```"]}': dict(say=['```{}```'])}
+        for text, wanted in cases.items():
+            for style in ('chat', 'responses', 'messages'):
+                with self.subTest(text=text, style=style):
+                    self.answer = lambda body: (200, self.reply(style, text))
+                    self.assertEqual(self.client(style).generate('s', {}, [], 1), wanted)
+        self.answer = lambda body: (200, self.reply('chat', '你好呀'))
+        with self.assertRaisesRegex(model.ModelError, 'invalid_output'):
+            self.client().generate('s', {}, [], 1)
+        self.assertEqual(self.client().generate('输出{"move":"answer","text":""}', {}, [], 1), dict(move='answer', text='你好呀'))
+
+    def test_only_a_long_step_keeps_the_text_of_a_cut_reply(self):
+        for style in ('chat', 'responses', 'messages'):
+            with self.subTest(style=style):
+                self.answer = lambda body: (200, self.reply(style, '{"tool":"write","args":{"a":{}', cut=True))
+                client = self.client(style)
+                self.assertEqual(model.complete(client, 's', 'text'), ('{"tool":"write","args":{"a":{}', 59))
+                with self.assertRaisesRegex(model.ModelError, 'incomplete'):
+                    client.generate('s', {}, [], 1)
+
+    def test_a_step_that_only_thought_is_empty_and_not_a_broken_line(self):
+        self.answer = lambda body: (200, self.reply('chat', None, cut=True))
+        self.assertEqual(model.complete(self.client(), 's', 'text'), ('', 59))
+        with self.assertRaisesRegex(model.ModelError, 'incomplete'):
+            self.client().generate('s', {}, [], 1)
+
+    def test_only_claude_itself_gets_an_effort_and_a_cache_mark(self):
+        self.answer = lambda body: (200, self.reply('messages', '{}'))
+        saved = self.client('messages')
+        official = self.client('messages', model=anthropic.DEFAULT_MODEL)
+        del official.selection[0]['id']
+        for client, effort in ((saved, None), (official, dict(effort='medium'))):
+            client.generate('固定', {}, [], 1)
+            model.complete(client, '固定', 'text')
+            (_, chat), (_, step) = self.asked[-2:]
+            self.assertEqual((chat['system'], chat.get('output_config'), step.get('output_config')), ('固定', effort, effort))
+            self.assertEqual(step['system'], [dict(type='text', text='固定', cache_control=dict(type='ephemeral'))] if effort else '固定')
+            self.assertNotIn('cache_control', str(step['messages']))
+
+    def test_claude_ends_at_its_deadline_and_reuses_the_instructions_of_a_long_step(self):
+        client = anthropic.ClaudeModel(self.db, env=dict(LUO_ALLOW_REMOTE='1', ANTHROPIC_API_KEY='k', LUO_TIMEOUT='2'))
+        client._connect = lambda address, timeout, source=None: socket.create_connection(self.server.server_address, timeout)
+        self.answer = lambda body: (200, self.reply('messages', '{"ok":1}'))
+        with patch.object(http.client, 'HTTPSConnection', http.client.HTTPConnection):
+            self.assertEqual(client.generate('固定', {}, [], 1), dict(ok=1))
+            self.assertEqual(model.complete(client, '固定', 'text'), ('{"ok":1}', 59))
+            (path, chat), (_, step) = self.asked
+            self.assertEqual((path, chat['system']), ('/v1/messages', '固定'))
+            self.assertEqual(step['system'], [dict(type='text', text='固定', cache_control=dict(type='ephemeral'))])
+            self.assertEqual(step['messages'], [dict(role='user', content='text')])
+            self.pause = 1.7
+            began = time.monotonic()
+            with self.assertRaisesRegex(model.ModelError, 'timeout'):
+                client.generate('固定', {}, [], 1)
+            self.assertLess(time.monotonic()-began, 3)

@@ -1,7 +1,10 @@
-"""Plain-text user messages and cache accounting. No network."""
+"""Plain-text user messages, cache accounting and the charge of failed calls. No network outside this machine."""
 import json
+import socket
 import sqlite3
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 from luo import anthropic, model
@@ -45,6 +48,52 @@ class TextPayloadTests(unittest.TestCase):
                 self.client.generate('系统', model.TextPayload(TEXT), [], NOW)
         row = self.client.usage(NOW)
         self.assertEqual((row['cached_tokens'], row['prompt_tokens'], row['charged_tokens']), (640, 2700, 2760))
+
+    def test_a_failed_claude_call_is_charged_for_what_it_can_have_used(self):
+        client = anthropic.ClaudeModel(self.db, env={'LUO_ALLOW_REMOTE': '1', 'ANTHROPIC_API_KEY': 'k', 'LUO_MAX_OUTPUT': '1536'})
+        cut = dict(type='message', role='assistant', content=[], stop_reason='max_tokens', usage=dict(input_tokens=50, output_tokens=1500))
+        spent = 0
+        for outcome, low, high in ((model.ModelError('http_429'), 0, 0), (model.ModelError('http_400'), 0, 0),
+                                   (model.ModelError('timeout'), 1, 100), (model.ModelError('http_502'), 1, 100), (cut, 1550, 1550)):
+            with mock.patch.object(anthropic, '_post', side_effect=[outcome]), self.assertRaises(model.ModelError):
+                client.generate('系统', model.TextPayload(TEXT), [], NOW)
+            row = client.usage(NOW)
+            self.assertTrue(low <= row['charged_tokens'] - spent <= high, (outcome, row))
+            self.assertEqual(row['reserved_tokens'], 0)
+            spent = row['charged_tokens']
+        self.assertEqual((row['calls'], row['failures'], row['metered_calls']), (5, 5, 1))
+
+    def test_a_refusal_by_her_own_gateway_costs_no_tokens(self):
+        marked, asked = [True], []
+
+        class Refuse(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+
+            def do_POST(self):
+                asked.append(self.rfile.read(int(self.headers['Content-Length'])))
+                self.send_response(503)
+                if marked[0]:
+                    self.send_header('X-Not-Sent', '1')
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+        server = HTTPServer(('127.0.0.1', 0), Refuse)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=.01), daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        def refused(port):
+            client = model.Model(self.db, env={'LUO_BASE_URL': f'http://127.0.0.1:{port}/v1', 'LUO_MODEL': 'm'},
+                                 connect=lambda address, timeout, source=None: socket.create_connection(server.server_address, timeout))
+            before = client.usage(NOW)['charged_tokens']
+            with self.assertRaisesRegex(model.ModelError, 'http_503'):
+                client.generate('系统', model.TextPayload(TEXT), [], NOW)
+            return client.usage(NOW)['charged_tokens'] - before
+        self.assertEqual(refused(18766), 0)
+        self.assertGreater(refused(18767), 0)  # another service cannot say so
+        marked[0] = False
+        self.assertGreater(refused(18766), 0)  # the provider may have worked
+        self.assertEqual((len(asked), self.client.usage(NOW)['calls']), (3, 3))
 
     def test_older_ledger_gains_the_column(self):
         db = sqlite3.connect(':memory:')

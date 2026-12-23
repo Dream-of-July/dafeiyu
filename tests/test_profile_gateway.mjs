@@ -94,6 +94,16 @@ async function endpoint(){
         res.statusCode=400;
         return res.end(JSON.stringify({error:{message:"Invalid parameter: 'response_format' of type 'json_object' is not supported with this model."}}));
       }
+      if(['cut','cached','tool','thought'].includes(mode)){
+        const text=mode==='cached'?'{}':mode==='thought'?null:' {"tool":"write","args":{"note":{"a":1}',reason=mode==='cached'?'stop':'length';
+        return res.end(JSON.stringify(req.url==='/sub/v1/messages'?{type:'message',role:'assistant',content:[{type:'text',text}],
+            stop_reason:mode==='cached'?'end_turn':'max_tokens',usage:{input_tokens:3,cache_read_input_tokens:2,output_tokens:4}}:
+          req.url==='/sub/v1/responses'?{status:mode==='cached'?'completed':'incomplete',output_text:text,
+            ...(mode==='cached'?{}:{incomplete_details:{reason:'max_output_tokens'}}),
+            usage:{input_tokens:5,output_tokens:4,total_tokens:9,input_tokens_details:{cached_tokens:2}}}:
+          {choices:[{message:{role:'assistant',content:text,...(mode==='tool'?{tool_calls:[{}]}:{})},finish_reason:reason}],
+            usage:{prompt_tokens:5,completion_tokens:4,total_tokens:9,prompt_tokens_details:{cached_tokens:2}}}));
+      }
       const result=req.url==='/sub/v1/messages'?{
         type:'message',role:'assistant',content:[{type:'thinking',thinking:hidden},{type:'text',text:response('messages')}],
         stop_reason:'end_turn',usage:{input_tokens:3,cache_read_input_tokens:2,output_tokens:4}
@@ -347,6 +357,28 @@ try{
   assert.ok(!Object.hasOwn(local.at(-1).body,'response_format'));
   mode='ok';
   await success(chat);
+
+  // Every style reports what the provider read from its cache, and keeps the start of a coding step cut off at the cap.
+  for(const p of [chat,responses,messages]){
+    config(p);
+    mode='cached';
+    assert.equal((await call())[1].usage.prompt_tokens_details.cached_tokens,2,p.style);
+    mode='cut';
+    const [cutStatus,cut]=await rpc('/v1/chat/completions',{...fixture,max_tokens:8000});
+    assert.equal(cutStatus,200);
+    assert.equal(cut.choices[0].finish_reason,'length');
+    assert.equal(cut.choices[0].message.content.trim(),'{"tool":"write","args":{"note":{"a":1}',p.style);
+    assert.equal(cut.usage.total_tokens,9);
+    assert.ok(typeof (local.at(-1).body.system??'')==='string'&&!('output_config' in local.at(-1).body));
+  }
+  config(chat);
+  // Thinking used up the whole cap: an empty step, not a broken line.
+  mode='thought';
+  const [thoughtStatus,thought]=await rpc('/v1/chat/completions',{...fixture,max_tokens:8000});
+  assert.deepEqual([thoughtStatus,thought.choices[0].finish_reason,thought.choices[0].message.content,thought.usage.total_tokens],[200,'length','',9]);
+  mode='tool';
+  assert.equal((await rpc('/v1/chat/completions',{...fixture,max_tokens:8000}))[1].choices[0].message.content,'');
+  mode='ok';
 
   // /health names the lane after the active custom profile (public name + model only).
   config(chat);

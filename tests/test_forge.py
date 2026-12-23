@@ -44,6 +44,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.f.invoke(KEY,1,'甲乙'),'乙甲')
         self.assertEqual(self.f.snapshot()['tools'][0]['calls'],1)
         self.assertNotIn('code',self.f.snapshot()['jobs'][0])
+    def test_a_build_leaves_a_place_for_replies(self):
+        self.build()
+        self.assertIs(self.pool.background,True)
     def test_fault_rolls_back_and_queues_one_repair(self):
         self.build()
         self.build(draft('if text == "broken":\n        return str(1 // 0)\n    return text[::-1]'))
