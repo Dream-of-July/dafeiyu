@@ -3,7 +3,6 @@ from contextlib import ExitStack, contextmanager
 from getpass import getpass
 from pathlib import Path
 import argparse
-import base64
 import json
 import os
 import shutil
@@ -124,21 +123,22 @@ class Installation:
                     shutil.copyfile(folder / name, target)
                 (stage / 'run.py').write_bytes(ENTRY)
                 stage.rename(destination)
+        entry = (f'"%~dp0bootstrap/{generation}/python/python.exe" -I -S -B -X utf8 '
+                 f'"%~dp0bootstrap/{generation}/run.py" --root "%~dp0."')
         script = (
             '@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n'
-            f'"%~dp0bootstrap/{generation}/python/python.exe" -I -S -B -X utf8 '
-            f'"%~dp0bootstrap/{generation}/run.py" --root "%~dp0." %*\r\n'
-            'set "DAFEIYU_EXIT=%errorlevel%"\r\n'
-            'if not "%DAFEIYU_EXIT%"=="0" exit /b %DAFEIYU_EXIT%\r\n'
-            'if /i "%~1"=="uninstall" (\r\n'
-            '  rd /s /q "%~dp0bootstrap"\r\n'
-            '  del /q "%~f0"\r\n'
-            '  exit /b 0\r\n'
-            ')\r\n'
-            'exit /b 0\r\n'
+            'if /i "%~1"=="uninstall" goto cleanup\r\n'
+            f'{entry} %*\r\n'
+            'exit /b %errorlevel%\r\n'
+            ':cleanup\r\n'
+            f'{entry} uninstall --launcher-cleanup\r\n'
+            'if errorlevel 1 exit /b %errorlevel%\r\n'
+            'rd /s /q "%~dp0bootstrap"\r\n'
+            'if exist "%~dp0bootstrap" exit /b 1\r\n'
+            'del /q "%~f0" & exit /b 0\r\n'
         )
         atomic_write(self.root / MANAGER, script.encode('ascii'))
-        self._shortcuts(destination)
+        self._shortcuts()
 
     @staticmethod
     def _manager_matches(folder, destination):
@@ -159,36 +159,18 @@ class Installation:
         except (OSError, ValueError):
             return False
 
-    def _shortcuts(self, destination):
+    def _shortcuts(self):
         system = Path(os.environ['SystemRoot']) / 'System32'
         powershell = system / 'WindowsPowerShell/v1.0/powershell.exe'
-        def quoted(path):
-            return "'" + str(path).replace("'", "''") + "'"
-
-        runtime = quoted(destination / 'python/python.exe')
-        entry = quoted(destination / 'run.py')
-        root = quoted(self.root)
-        start = f"& {runtime} -I -S -B -X utf8 {entry} --root {root} start; exit $LASTEXITCODE"
-        uninstall = (
-            f"& {runtime} -I -S -B -X utf8 {entry} --root {root} uninstall; "
-            "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "
-            f"Remove-Item -LiteralPath (Join-Path {root} 'bootstrap') -Force -Recurse -ErrorAction Stop; "
-            f"Remove-Item -LiteralPath (Join-Path {root} '{MANAGER}') -Force -ErrorAction Stop; "
-            "exit 0"
-        )
-        def encoded(command):
-            # PowerShell's UTF-16 command argument preserves apostrophes and
-            # non-ASCII characters in Windows account and installation paths.
-            return base64.b64encode(command.encode('utf-16-le')).decode('ascii')
-
         script = (
             "$ErrorActionPreference = 'Stop'; "
             "$shell = New-Object -ComObject WScript.Shell; "
             "foreach ($name in @('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')) { "
-            "$command = if ($name -eq 'Dafeiyu.lnk') { $env:DAFEIYU_LINK_START } else { $env:DAFEIYU_LINK_UNINSTALL }; "
+            "$action = if ($name -eq 'Dafeiyu.lnk') { 'start' } else { 'uninstall' }; "
             "$link = $shell.CreateShortcut((Join-Path $env:DAFEIYU_LINK_ROOT $name)); "
-            "$link.TargetPath = $env:DAFEIYU_LINK_POWERSHELL; "
-            "$link.Arguments = '-NoLogo -NoProfile -EncodedCommand ' + $command; "
+            "$link.TargetPath = $env:DAFEIYU_LINK_CMD; "
+            "$quote = [string][char]34; "
+            "$link.Arguments = '/d /s /c ' + $quote + $quote + $env:DAFEIYU_LINK_MANAGER + $quote + ' ' + $action + $quote; "
             "$link.WorkingDirectory = $env:DAFEIYU_LINK_ROOT; $link.Save() }"
         )
         for name in SHORTCUTS:
@@ -198,9 +180,8 @@ class Installation:
                 pass
         result = subprocess.run(
             [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-            env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root),
-                 'DAFEIYU_LINK_POWERSHELL': str(powershell), 'DAFEIYU_LINK_START': encoded(start),
-                 'DAFEIYU_LINK_UNINSTALL': encoded(uninstall)},
+            env={**os.environ, 'DAFEIYU_LINK_ROOT': str(self.root), 'DAFEIYU_LINK_CMD': str(system / 'cmd.exe'),
+                 'DAFEIYU_LINK_MANAGER': str(self.root / MANAGER)},
             capture_output=True, timeout=15,
         )
         if result.returncode:
@@ -423,13 +404,13 @@ class Installation:
             native.private_mkdir(folder)
         return CredentialVault(folder)
 
-    def uninstall(self):
+    def uninstall(self, *, launcher_cleanup=False):
         with locked(self.operation), locked(self.runtime):
             self._state()
             self.state_path.unlink(missing_ok=True)
             # A profile's data and vault deliberately stay available for a reinstall.
             bootstrap = self.root / 'bootstrap'
-            bundled = Path(sys.executable).resolve().is_relative_to(bootstrap.resolve())
+            bundled = launcher_cleanup or Path(sys.executable).resolve().is_relative_to(bootstrap.resolve())
             for name in SHORTCUTS if bundled else (MANAGER, *SHORTCUTS):
                 (self.root / name).unlink(missing_ok=True)
             for folder in (self.releases,) if bundled else (self.releases, bootstrap):
@@ -451,7 +432,8 @@ def command_line(argv=None):
     for action in ('start', 'restart'):
         commands.add_parser(action).add_argument('--no-browser', action='store_true')
     commands.add_parser('setup').add_argument('--stdin', action='store_true')
-    for action in ('rollback', 'status', 'smoke', 'stop', 'uninstall'):
+    commands.add_parser('uninstall').add_argument('--launcher-cleanup', action='store_true', help=argparse.SUPPRESS)
+    for action in ('rollback', 'status', 'smoke', 'stop'):
         commands.add_parser(action)
     for action in ('credential-set', 'credential-status', 'credential-delete'):
         sub = commands.add_parser(action)
@@ -486,7 +468,7 @@ def command_line(argv=None):
         elif args.command == 'setup':
             installation.setup(from_stdin=args.stdin)
         elif args.command == 'uninstall':
-            installation.uninstall()
+            installation.uninstall(launcher_cleanup=args.launcher_cleanup)
         else:
             with locked(installation.operation), locked(installation.runtime):
                 try:
