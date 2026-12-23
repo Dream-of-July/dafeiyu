@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 
 from . import onebot_catalog as baseline
 
@@ -46,10 +47,64 @@ def decode(raw):
     return catalog, shapes
 
 
+def _open_windows(path):
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class FileAttributeTagInfo(ctypes.Structure):
+        _fields_ = [('FileAttributes', wintypes.DWORD), ('ReparseTag', wintypes.DWORD)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel.GetFileType.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+
+    generic_read = 0x80000000
+    share_read_write_delete = 0x7
+    open_existing = 3
+    open_reparse_point = 0x00200000
+    handle = kernel.CreateFileW(
+        os.fsdecode(path), generic_read, share_read_write_delete, None,
+        open_existing, open_reparse_point, None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = FileAttributeTagInfo()
+        file_attribute_tag_info = 9
+        if not kernel.GetFileInformationByHandleEx(
+            handle, file_attribute_tag_info, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        file_attribute_reparse_point = 0x400
+        file_type_disk = 1
+        if info.FileAttributes & file_attribute_reparse_point or kernel.GetFileType(handle) != file_type_disk:
+            raise ValueError('只接受普通文件')
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except (OSError, ValueError):
+        kernel.CloseHandle(handle)
+        raise
+    return fd
+
+
 def load(path=LOCAL):
     try:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            if sys.platform == 'win32':
+                fd = _open_windows(path)
+            else:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             return (dict(VERSION=baseline.VERSION, SOURCE=baseline.SOURCE, SHA512='', ACTIONS=baseline.ACTIONS),
                     dict(SOURCE=baseline.SOURCE, SPEC_DIGEST=baseline.SPEC_DIGEST, OPEN_PARAMS=baseline.OPEN_PARAMS,
