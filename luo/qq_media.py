@@ -7,6 +7,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from platforms import native
 from . import preview_image, qq
 
 # Cross-border links are slow and large screenshots take long to stream: give each
@@ -106,6 +107,9 @@ def _fetch(ref,until):
     if left<1:
         return None,'reference_timeout'
     conn=http.client.HTTPSConnection(ref[0],timeout=min(ATTEMPT_TIMEOUT,left))
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is not None:
+        conn._create_connection = broker.connector('media', (ref[0], 443))
     try:
         deadline=min(time.monotonic()+ATTEMPT_DEADLINE,until)
         conn.request('GET',ref[1],headers={'Accept':'image/*','Connection':'close'})

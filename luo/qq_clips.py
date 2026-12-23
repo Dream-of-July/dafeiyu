@@ -15,6 +15,7 @@ import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 
+from platforms import native
 from . import qq_media
 from .public_reader import _public_ip
 
@@ -144,16 +145,22 @@ def _fetch(url, limit, active):
             raise TimeoutError
         return seconds
 
-    answers = socket.getaddrinfo(host+'.', 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
-    ips = [ipaddress.ip_address(row[4][0]) for row in answers]
-    if not ips or not all(_public_ip(ip) for ip in ips):
-        return b''
-    ip = min(ips, key=lambda x: x.version)
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is not None:
+        raw = broker.connect('media', host)
+    else:
+        answers = socket.getaddrinfo(host+'.', 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+        ips = [ipaddress.ip_address(row[4][0]) for row in answers]
+        if not ips or not all(_public_ip(ip) for ip in ips):
+            return b''
+        ip = min(ips, key=lambda x: x.version)
+        raw = socket.socket(socket.AF_INET if ip.version == 4 else socket.AF_INET6, socket.SOCK_STREAM)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_default_certs()
-    with socket.socket(socket.AF_INET if ip.version == 4 else socket.AF_INET6, socket.SOCK_STREAM) as raw:
+    with raw:
         raw.settimeout(min(10,remaining()))
-        raw.connect((str(ip), 443))
+        if broker is None:
+            raw.connect((str(ip), 443))
         raw.settimeout(min(10,remaining()))
         with ctx.wrap_socket(raw, server_hostname=host) as tls:
             tls.settimeout(min(12,remaining()))

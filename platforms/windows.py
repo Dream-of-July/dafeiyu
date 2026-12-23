@@ -17,6 +17,18 @@ _SHARE_READ_WRITE, _SHARE_DELETE = 3, 4
 _OPEN, _CREATE_NEW, _OPEN_ALWAYS = 3, 1, 4
 _REPARSE, _BACKUP = 0x00200000, 0x02000000
 _FILE_ATTRIBUTE_DIRECTORY = 0x10
+_broker = None
+
+
+def set_network_broker(broker):
+    global _broker
+    if not fenced() or _broker is not None:
+        raise PermissionError('an isolated process can install its network broker once')
+    _broker = broker
+
+
+def network_broker():
+    return _broker
 
 
 def _api(dll, name, result, *args):
@@ -96,7 +108,9 @@ def _ancestors(path):
         raise ValueError('expected a local volume')
     with ExitStack() as stack:
         for parent in reversed(path.parents):
-            handle = _open(parent, _READ_ATTRIBUTES, _SHARE_READ_WRITE, _OPEN, True)
+            # A metadata-only handle pins the path without granting the
+            # AppContainer read access to unshared parent directories.
+            handle = _open(parent, 0, _SHARE_READ_WRITE, _OPEN, True)
             stack.callback(_close, handle)
         yield path
 

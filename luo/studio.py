@@ -987,7 +987,7 @@ class Studio:
             code='changed'
         connected=bool(self.transport and self.transport.connected and code=='ready')
         details={} if self.native_runtime is None else {
-            'windowsUnavailable': ['工具工坊', '自我更新', '手机访问', '特殊图片格式'],
+            'windowsUnavailable': ['工具工坊', '自我更新', '手机访问', '特殊图片格式', '模型订阅登录和自定义云端接口'],
         }
         return dict(app='ALuo',version='1.1' if self.native_runtime is not None else VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
@@ -1119,6 +1119,13 @@ class Studio:
         if route=='chat-owner':return self.chats.owner(p)
         room=p.get('room','')
         check(type(room) is str)
+        if getattr(self, 'native_runtime', None) is not None:
+            if route.startswith('ws-') or route.startswith('forge-'):
+                raise Problem('Windows 暂不支持工具工坊和自我更新', 409)
+            if route in ('api-profile','profile-models','profile-test','model-options'):
+                raise Problem('Windows 暂不支持模型订阅登录和自定义云端接口', 409)
+            if route == 'controls' and p.get('credentials'):
+                raise Problem('请在 Windows 安装目录的设置命令中更新凭据', 409)
         if route.startswith('forge-'):
             try:
                 f=self.forge

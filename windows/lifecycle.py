@@ -25,11 +25,14 @@ BOOTSTRAP = (
     'windows/lifecycle.py', 'windows/package.py', 'windows/credentials.py',
     'windows/sandbox.py', 'windows/socket_broker.py', 'windows/supervisor.py',
     'platforms/__init__.py', 'platforms/windows.py', 'platforms/base.py',
-    'luo/__init__.py', 'luo/autowire.py', 'luo/bridge.py', 'luo/liveconfig.py',
-    'luo/names.py', 'luo/outside.py', 'luo/owner.py', 'luo/tool_runtime.py',
 )
 ENTRY = (b'from pathlib import Path\nimport sys\nsys.path.insert(0, str(Path(__file__).resolve().parent))\n'
          b'from windows.lifecycle import command_line\nraise SystemExit(command_line())\n')
+
+
+def bootstrap_files(source):
+    return (*BOOTSTRAP, *(file.relative_to(source).as_posix()
+                         for file in sorted((source / 'luo').glob('*.py'))))
 
 
 @contextmanager
@@ -120,7 +123,7 @@ class Installation:
             with tempfile.TemporaryDirectory(prefix='.manager-', dir=bootstrap) as temporary:
                 stage = Path(temporary) / 'manager'
                 shutil.copytree(folder / 'runtime', stage / 'python')
-                for name in BOOTSTRAP:
+                for name in bootstrap_files(folder):
                     target = stage / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(folder / name, target)

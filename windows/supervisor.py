@@ -42,7 +42,11 @@ def binding_routes(binding):
         target = (base.hostname, base.port)
     else:
         target = hosts[endpoint['lane']]
-    return {'qq': ('127.0.0.1', bridge.parse_url(binding['url'])[0]), 'model': target}
+    qq_target = ('127.0.0.1', bridge.parse_url(binding['url'])[0])
+    if any(host == '127.0.0.1' and port == 8000
+           for host, port in (qq_target, target)):
+        raise ValueError('OneBot 和本机模型请使用各自的服务端口')
+    return {'qq': qq_target, 'model': target}
 
 
 def grant_read(folder, sid):
@@ -54,6 +58,26 @@ def grant_read(folder, sid):
     )
     if result.returncode:
         raise OSError('Windows could not protect the installed application')
+
+
+def network_http(operation, value, timeout):
+    from luo import public_browse, public_reader, web_lookup
+
+    if type(timeout) not in (int, float) or not 0 < timeout <= 12:
+        raise ValueError('invalid network deadline')
+    end = time.monotonic() + timeout
+    if operation == 'page':
+        return public_reader._request(value, end, lambda: True)
+    if operation == 'browse':
+        return public_browse._request(value, end)
+    if operation == 'search':
+        kind, query = value
+        if kind not in ('summary', 'wiki', 'news', 'nasa', 'cna') or web_lookup.safe_query(query) != query:
+            raise ValueError('invalid public search')
+        result = (web_lookup._cna(query, lambda: True, end) if kind == 'cna'
+                  else web_lookup._get(kind, query, end, lambda: True))
+        return 200, 'application/json', json.dumps(result).encode('utf-8')
+    raise ValueError('network operation is not approved')
 
 
 def _fetch(port, path):
@@ -117,6 +141,11 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
             if ref is not None:
                 credentials[name] = installation.vault().get(name)
     payload = json.dumps([binding, credentials, routes], ensure_ascii=False).encode('utf-8')
+    media = ()
+    if routes:
+        from luo import qq_media
+
+        media = tuple(qq_media._FRIEND)
     executable = folder / 'runtime' / 'python.exe'
     profile = sha256(os.fsencode(str(installation.root).casefold())).hexdigest()[:32]
     with AppContainer(profile) as container, open_workbench(0 if probe else port) as listener:
@@ -149,7 +178,8 @@ def workbench(folder, installation, *, probe=False, port=8000, stop_requested=la
                             responses.write(len(payload).to_bytes(4, 'big') + payload)
                             responses.flush()
                             serve_sockets(requests, responses, pid, routes, listener=listener,
-                                          stopping=lambda: stopping.is_set() or stop_requested())
+                                          stopping=lambda: stopping.is_set() or stop_requested(),
+                                          http=network_http if routes else None, media=media)
                         except (OSError, KeyError):
                             pass
 

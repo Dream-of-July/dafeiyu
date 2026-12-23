@@ -1,13 +1,17 @@
 """Pass only sockets opened for routes approved by the Windows supervisor."""
 from contextlib import contextmanager
-import ipaddress
-from queue import Queue
+from io import FileIO
+import json
+from ipaddress import ip_address
+from queue import Empty, Queue
 import socket
 import threading
 
 
-_ROUTES = {'qq': b'Q', 'model': b'M', 'workbench': b'W'}
+_ROUTES = {'qq': b'Q', 'model': b'M', 'workbench': b'W', 'media': b'I'}
 _MAX_SHARE = 4096
+_MAX_REPLY = 2 * 1024 * 1024
+_MAX_REQUEST = 4096
 
 
 def open_workbench(port):
@@ -23,16 +27,21 @@ def open_workbench(port):
 
 
 def _read(stream, count):
-    data = stream.read(count)
-    if len(data) != count:
-        raise ConnectionError('the supervisor channel closed')
-    return data
+    data = bytearray()
+    while len(data) < count:
+        block = stream.read(count - len(data))
+        if not block:
+            raise ConnectionError('the supervisor channel closed')
+        data.extend(block)
+    return bytes(data)
 
 
 class SocketClient:
     def __init__(self, requests, responses):
         self.requests = requests
-        self.responses = responses
+        # A daemon may be waiting in ReadFile while the service exits. Holding
+        # the buffered standard stream's lock would make Python abort on exit.
+        self.responses = FileIO(responses.fileno(), 'rb', closefd=False)
         self.lock = threading.Lock()
         self.pending = {}
         self.number = 0
@@ -42,22 +51,24 @@ class SocketClient:
     def _receive(self):
         try:
             while True:
-                header = _read(self.responses, 6)
+                header = _read(self.responses, 8)
                 number = header[:4]
                 size = int.from_bytes(header[4:], 'big')
-                if size > _MAX_SHARE:
-                    raise ConnectionError('invalid supervisor socket')
+                if size > _MAX_REPLY:
+                    raise ConnectionError('oversized supervisor response')
                 payload = _read(self.responses, size)
                 with self.lock:
-                    self.pending[number].put(payload)
-        except (OSError, KeyError):
+                    reply = self.pending.get(number)
+                    if reply is not None:
+                        reply.put(payload)
+        except OSError:
             with self.lock:
                 self.closed = True
                 for reply in self.pending.values():
                     reply.put(None)
 
     @contextmanager
-    def _request(self, code):
+    def _request(self, code, argument=b'', timeout=None):
         reply = Queue()
         with self.lock:
             if self.closed:
@@ -65,10 +76,13 @@ class SocketClient:
             self.number += 1
             number = self.number.to_bytes(4, 'big')
             self.pending[number] = reply
-            self.requests.write(code + number)
+            self.requests.write(code + number + len(argument).to_bytes(2, 'big') + argument)
             self.requests.flush()
         try:
-            data = reply.get()
+            try:
+                data = reply.get(timeout=timeout)
+            except Empty:
+                raise TimeoutError('the approved connection timed out') from None
             if data is None:
                 raise ConnectionError('the supervisor channel closed')
             yield number, data
@@ -76,9 +90,9 @@ class SocketClient:
             with self.lock:
                 del self.pending[number]
 
-    def connect(self, route):
-        with self._request(_ROUTES[route]) as (number, payload):
-            if not payload:
+    def connect(self, route, host=''):
+        with self._request(_ROUTES[route], host.encode('ascii')) as (number, payload):
+            if not 0 < len(payload) <= _MAX_SHARE:
                 raise ConnectionError('the supervisor refused the route')
             connection = None
             try:
@@ -91,19 +105,30 @@ class SocketClient:
                 raise
             finally:
                 with self.lock:
-                    self.requests.write(b'A' + number)
+                    self.requests.write(b'A' + number + b'\0\0')
                     self.requests.flush()
 
     def stopping(self):
         with self._request(b'S') as (_, payload):
             return payload == b'1'
 
+    def fetch(self, operation, value, timeout):
+        request = json.dumps([operation, value, timeout], ensure_ascii=True).encode('ascii')
+        if len(request) > _MAX_REQUEST:
+            raise ValueError('oversized network request')
+        with self._request(b'H', request, timeout + .25) as (_, payload):
+            if not payload:
+                raise ConnectionError('the supervisor refused the HTTP request')
+            size = int.from_bytes(payload[:2], 'big')
+            header = json.loads(payload[2:2+size])
+            return *header, payload[2+size:]
+
     def connector(self, route, expected=None):
         """Adapt an approved endpoint for http.client or the OneBot client."""
         def dial(address, timeout=None, source_address=None):
             if source_address is not None or expected is not None and address != expected:
                 raise ConnectionError('the supervisor refused the address')
-            connection = self.connect(route)
+            connection = self.connect(route, address[0] if route == 'media' else '')
             try:
                 connection.settimeout(timeout)
                 return connection
@@ -117,11 +142,12 @@ def _connect(address):
     host, port = address
     if host == '127.0.0.1':
         return socket.create_connection(address, timeout=3)
-    for family, kind, proto, _, target in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
-        ip = ipaddress.ip_address(target[0])
-        ip = getattr(ip, 'ipv4_mapped', None) or ip
-        if not ip.is_global or ip.is_multicast:
-            continue
+    from luo.public_reader import _public_ip
+
+    resolved = socket.getaddrinfo(host + '.', port, type=socket.SOCK_STREAM)
+    if any(not _public_ip(ip_address(row[4][0])) for row in resolved):
+        raise ConnectionError('the approved address did not resolve publicly')
+    for family, kind, proto, _, target in resolved:
         connection = socket.socket(family, kind, proto)
         try:
             connection.settimeout(3)
@@ -132,7 +158,7 @@ def _connect(address):
     raise ConnectionError('no approved address accepted the connection')
 
 
-def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=None):
+def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=None, http=None, media=()):
     """Keep each route's connection attempts independent and bound pending sockets."""
     addresses = {_ROUTES[name]: address for name, address in routes.items()}
     workbench = _ROUTES['workbench']
@@ -149,14 +175,14 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
 
     def send(number, payload):
         with output:
-            responses.write(number + len(payload).to_bytes(2, 'big') + payload)
+            responses.write(number + len(payload).to_bytes(4, 'big') + payload)
             responses.flush()
 
-    def connect(route, number, peer):
+    def connect(route, number, peer, address):
         shared = False
         try:
-            if peer is None and route in addresses:
-                peer = _connect(addresses[route])
+            if peer is None and address is not None:
+                peer = _connect(address)
             if peer is None:
                 send(number, b'')
                 return
@@ -179,10 +205,28 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
                 with state:
                     active.discard(route)
 
+    def fetch(number, argument):
+        try:
+            result = http(*json.loads(argument))
+            status, mime, body = result
+            metadata = json.dumps([status, mime]).encode('ascii')
+            packet = len(metadata).to_bytes(2, 'big') + metadata + body
+            send(number, packet if len(packet) <= _MAX_REPLY else b'')
+        except (OSError, TypeError, ValueError, OverflowError):
+            send(number, b'')
+        finally:
+            with state:
+                in_flight.discard(number)
+
+    in_flight = set()
     # Daemon dialers cannot keep the process alive if a system DNS call stalls.
     try:
         while (code := requests.read(1)):
             number = _read(requests, 4)
+            size = int.from_bytes(_read(requests, 2), 'big')
+            if size > _MAX_REQUEST:
+                raise ConnectionError('oversized supervisor request')
+            argument = _read(requests, size)
             if code == b'A':
                 with state:
                     route, peer = pending.pop(number)
@@ -192,17 +236,30 @@ def serve_sockets(requests, responses, pid, routes, *, listener=None, stopping=N
             if code == b'S':
                 send(number, b'1' if stopping is not None and stopping() else b'0')
                 continue
-            with state:
-                allowed = (code in addresses or code == workbench) and code not in active and number not in pending
+            if code == b'H':
+                with state:
+                    allowed = http is not None and number not in in_flight and len(in_flight) < 4
+                    if allowed:
+                        in_flight.add(number)
                 if allowed:
-                    active.add(code)
+                    threading.Thread(target=fetch, args=(number, argument), daemon=True).start()
+                else:
+                    send(number, b'')
+                continue
+            host = argument.decode('ascii', errors='replace')
+            address = (host, 443) if code == b'I' and host in media else addresses.get(code)
+            route = (code, host) if code == b'I' else code
+            with state:
+                allowed = (address is not None or code == workbench) and route not in active and number not in pending
+                if allowed:
+                    active.add(route)
             if not allowed:
                 send(number, b'')
                 continue
             peer = None
             if code == workbench:
                 peer, listener = listener, None
-            threading.Thread(target=connect, args=(code, number, peer), daemon=True).start()
+            threading.Thread(target=connect, args=(route, number, peer, address), daemon=True).start()
     finally:
         with state:
             closed = True

@@ -8,6 +8,7 @@ import ipaddress
 import json
 import re
 import socket
+from platforms import native
 import ssl
 import threading
 import time
@@ -73,6 +74,9 @@ def _remaining(end):
 def _request(url,end):
     if not _permitted(url):
         raise ValueError('not an approved public address')
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is not None:
+        return broker.fetch('browse', url, min(12, _remaining(end)))
     p=urlsplit(url)
     ips=[ipaddress.ip_address(r[4][0]) for r in socket.getaddrinfo(p.hostname,443,type=socket.SOCK_STREAM)]
     if not ips or any(not i.is_global or i.is_multicast or i.is_reserved or i.is_loopback

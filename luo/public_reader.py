@@ -12,6 +12,7 @@ import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import quote, unquote, unquote_plus, urljoin, urlsplit
 
+from platforms import native
 from . import bili_card, public_browse as public
 
 GUIDE = (
@@ -169,6 +170,11 @@ def _request(url,end,guard):
         check=_item(url)
         if not check or check['url']!=url:
             raise ValueError('unsafe request')
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is not None:
+        result = broker.fetch('page', url, min(12, _check(guard, end)))
+        _check(guard, end)
+        return result
     return _send(p,p.path+('?'+p.query if p.query else ''),end,guard)
 
 

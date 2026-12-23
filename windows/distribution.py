@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 from . import package
-from .lifecycle import BOOTSTRAP, ENTRY
+from .lifecycle import ENTRY, bootstrap_files
 
 
 def copy_runtime(destination):
@@ -36,7 +36,7 @@ def build(source, version, destination):
         bootstrap = bundle / 'bootstrap'
         runtime = bundle / 'python'
         copy_runtime(runtime)
-        for name in BOOTSTRAP:
+        for name in bootstrap_files(source):
             target = bootstrap / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / name, target)

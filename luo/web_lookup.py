@@ -5,6 +5,7 @@ import time
 import unicodedata
 from urllib.parse import quote, urlsplit
 
+from platforms import native
 from . import public_reader as reader
 from . import model, web_search_hosted
 
@@ -67,6 +68,11 @@ def safe_query(q, personal_names=()):
 def _get(kind,q,end,guard):
     """Build the full request here, including every parameter. Never follow a returned URL."""
     if not q or q!=safe_query(q):return {}
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is not None:
+        _, _, body = broker.fetch('search', [kind, q], min(12, reader._check(guard,end)))
+        reader._check(guard,end)
+        return json.loads(body)
     lang='zh' if _HAN.search(q) else 'en'
     host=lang+('.wikinews.org' if kind=='news' else '.wikipedia.org')
     deadline=min(end,time.monotonic()+2.1)
@@ -141,6 +147,11 @@ def _items(kind,q,doc):
 def _cna(q,guard,end):
     """One contemporary or archived article. Follow only a typed same-publisher news ID."""
     if not q or q!=safe_query(q):return None
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is not None:
+        _, _, body = broker.fetch('search', ['cna', q], min(12, reader._check(guard,end)))
+        reader._check(guard,end)
+        return json.loads(body)
     p=urlsplit(_CNA+'/search/hysearchws.aspx?q='+quote(q,safe=''))
     status,mime,data=reader._send(p,p.path+'?'+p.query,min(end,time.monotonic()+2.1),guard)
     if status!=200 or mime.partition(';')[0].strip().lower()!='text/html' or len(data)>384*1024:return None

@@ -1,5 +1,6 @@
 """One metered Responses request for a sanitized public topic. No chat context."""
 import json
+import http.client
 import re
 import time
 from urllib.parse import urlsplit
@@ -96,7 +97,17 @@ def search(query, guard, *, fresh=False):
         cap = settings['searchDaily']
         if not cap:
             raise model.ModelError('cap')
-        base,default,slot,key = controls.openai_api(app.home,app.controls)
+        runtime = getattr(app, 'native_runtime', None)
+        connection = {}
+        if runtime is None:
+            base,default,slot,key = controls.openai_api(app.home,app.controls)
+        elif app.session.get('lane') == 'terra':
+            base,default,slot,key = 'https://api.openai.com/v1',app.session['model'],'windows',app.session['key']
+            client = http.client.HTTPSConnection('api.openai.com', timeout=TIMEOUT)
+            client._create_connection = runtime.model
+            connection['connection'] = client
+        else:
+            raise model.ModelError('no_key')
         if not key:
             raise model.ModelError('no_key')
         name = settings['searchModel'] or default
@@ -119,7 +130,7 @@ def search(query, guard, *, fresh=False):
         outcome = 'bad_response'
         total = prompt = output = 0
         try:
-            response = model._post(endpoint,key,body,TIMEOUT,unsupported=_unsupported)
+            response = model._post(endpoint,key,body,TIMEOUT,unsupported=_unsupported,**connection)
             total,prompt,output = model._meter(response,responses=True)
             result = _parse(response)
             outcome = 'ok'

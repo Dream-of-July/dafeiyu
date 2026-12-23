@@ -28,6 +28,7 @@ def main():
     from luo import studio
 
     client = SocketClient(requests, responses)
+    native.set_network_broker(client)
 
     class Runtime:
         qq = staticmethod(client.connector('qq', tuple(routes.get('qq', ()))))
@@ -71,5 +72,7 @@ if __name__ == '__main__':
         # user data. Log only the exception class and installed code locations.
         locations = ' > '.join(f'{Path(frame.filename).name}:{frame.lineno}'
                                for frame in traceback.extract_tb(error.__traceback__))
-        sys.stderr.write(f'{type(error).__name__}: {locations}\n')
+        cause = error.__cause__ or error
+        sys.stderr.write(f'{type(error).__name__} ({type(cause).__name__}, '
+                         f'winerror={getattr(cause, "winerror", None)}): {locations}\n')
         raise SystemExit(1) from None
