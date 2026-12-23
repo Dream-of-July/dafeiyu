@@ -118,6 +118,7 @@ def read_manifest(raw):
 
 
 def extract(package, expected, destination):
+    expected = expected.lower()
     if not DIGEST.fullmatch(expected):
         raise ValueError('Expected the Windows package SHA-256')
     with package.open('rb') as source:

@@ -38,7 +38,7 @@ class Package(unittest.TestCase):
             expected = package.build(ROOT, '1.0.0', archive)
             extracted = folder / 'release'
             extracted.mkdir()
-            result = package.extract(archive, expected, extracted)
+            result = package.extract(archive, expected.upper(), extracted)
             package.verify(extracted, result)
             (extracted / 'luo' / 'json.py').write_bytes(b'')
             with self.assertRaisesRegex(ValueError, 'Unexpected files'):
@@ -184,6 +184,15 @@ class NativeInstallation(unittest.TestCase):
             vault.get('qq')
         self.cli('credential-delete', 'qq')
         self.assertEqual(self.cli('credential-status', 'qq').stdout.strip(), 'missing')
+
+    def test_retry_after_release_files_were_promoted(self):
+        self.cli('install', self.initial, '--sha256', self.checksum)
+        staged = self.root / 'releases' / '1.0.2'
+        staged.mkdir()
+        package.extract(self.next, self.next_digest, staged)
+        self.state('1.0.0')
+        self.cli('upgrade', self.next, '--sha256', self.next_digest)
+        self.state('1.0.2', '1.0.0')
 
     def test_foreign_directory_keeps_its_contents(self):
         self.root.mkdir()

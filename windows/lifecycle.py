@@ -120,12 +120,14 @@ class Installation:
             state = json.loads(stream.read(4097))
         if not isinstance(state, dict) or state.keys() != {'active', 'previous'} or state['active'] is None:
             raise ValueError('Invalid or unsupported version state')
-        for entry in filter(None, state.values()):
+        for entry in state.values():
+            if entry is None:
+                continue
             if (not isinstance(entry, dict) or entry.keys() != {'version', 'manifest'}
                     or not isinstance(entry['manifest'], str) or not package.DIGEST.fullmatch(entry['manifest'])):
                 raise ValueError('Invalid release reference')
             package.version_parts(entry['version'])
-        if state['previous'] == state['active'] or (state['previous'] is not None and not state['previous']):
+        if state['previous'] == state['active']:
             raise ValueError('Invalid rollback reference')
         return state
 
@@ -209,6 +211,7 @@ class Installation:
                 stage = Path(temporary) / 'release'
                 stage.mkdir()
                 reference = package.extract(archive, checksum, stage)
+                package.verify(stage, reference)
                 if old is not None and not upgrade:
                     if old != reference:
                         raise ValueError('Use upgrade to install a different release')
@@ -314,6 +317,8 @@ def command_line(argv=None):
     args = parser.parse_args(argv)
     if sys.platform != 'win32':
         parser.error('Use this entry point on Windows')
+    if sys.version_info < (3, 11):
+        parser.error('Install Python 3.11 or later before running the Windows installer')
     root = args.root or Path(os.environ['LOCALAPPDATA']) / 'Dafeiyu'
     try:
         installation = Installation(root, create=args.command == 'install')
@@ -347,7 +352,7 @@ def command_line(argv=None):
                     print('configured' if vault is not None and vault.contains(args.name) else 'missing')
                 elif vault is not None:
                     vault.delete(args.name)
-    except (OSError, ValueError, zipfile.BadZipFile) as error:
+    except (OSError, ValueError, subprocess.TimeoutExpired, zipfile.BadZipFile) as error:
         parser.exit(1, f'{error}\n')
     except KeyboardInterrupt:
         return 0
