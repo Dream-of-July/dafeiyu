@@ -36,6 +36,7 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     }
     const out = await res.json().catch(() => null);
     if (phone && res.status === 401) location.replace('/pair'); // Removed on the Mac, or not used for a long time.
+    if (out?.error === '登录已过期，请重新登录。' && !held()) location.replace('/'); // Only in Docker, see docker/console_proxy.py.
     if (res.status === 403 && out?.error === '请重新打开工作台') {
       const next = held() ? await renew() : reopen();
       if (next && next !== used) { token = next; behind = true; return api(route, body, {timeout}); }

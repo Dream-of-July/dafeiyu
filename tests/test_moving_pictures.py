@@ -67,18 +67,18 @@ class Moving(unittest.TestCase):
     def setUp(self):
         preview_image._model_grid.cache_clear()
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_the_model_sees_more_than_the_first_frame(self):
         seen=base64.b64decode(preview_image.model_image(uri(gif([RED,GREEN,BLUE]))).split(',')[1])
         self.assertEqual(cells(seen,3,1),['red','green','blue'])
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_every_moment_is_there_in_order(self):
         grid=preview_image.grid(gif([RED,GREEN,BLUE]))
         self.assertEqual(preview_image.moments(grid),3)
         self.assertEqual(cells(grid,3,1),['red','green','blue'])
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_a_long_animation_keeps_its_start_its_end_and_what_is_held(self):
         # The green caption is one frame out of sixty, but it stays up for most of the time.
         grid=preview_image.grid(gif([RED]*40+[(GREEN,600)]+[WHITE]*18+[BLUE],wait=4))
@@ -86,7 +86,7 @@ class Moving(unittest.TestCase):
         self.assertEqual((got[0],got[-1],len(got)),('red','blue',9))
         self.assertIn('green',got)
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_the_model_is_given_the_grid_and_told_what_it_is(self):
         moving=preview_image.model_image(uri(gif([RED,BLUE])))
         plain=uri(preview_image.preview(gif([GREEN])),'jpeg')
@@ -116,7 +116,7 @@ class Moving(unittest.TestCase):
         self.assertEqual(model._with_note(b'{}',[plain]),b'{}')
         self.assertEqual(model._with_note(b'{}',[moving]).decode(),'{}\n\n'+preview_image.explain([moving]))
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_a_still_file_stays_one_picture(self):
         data=gif([RED])
         self.assertEqual(preview_image.grid(data),b'')
@@ -125,7 +125,7 @@ class Moving(unittest.TestCase):
         jpeg=uri(preview_image.preview(data),'jpeg')
         self.assertEqual(preview_image.model_image(jpeg),jpeg)
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_without_the_system_tool_it_is_the_first_frame_as_before(self):
         run=subprocess.run
         def broken(args,**kw):
@@ -136,14 +136,14 @@ class Moving(unittest.TestCase):
         self.assertEqual(cells(still,1,1),['red'])
         self.assertEqual(preview_image.moments(still),0)
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_out_of_time_it_shows_what_it_has(self):
         with patch.object(preview_image,'_SPARE',99):
             some=preview_image.grid(gif([RED]+[GREEN]*40+[BLUE]))
         self.assertEqual(preview_image.moments(some),2)
         self.assertEqual(cells(some,3,1)[:2],['red','green'])
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_a_photo_seen_in_passing_keeps_a_readable_short_side(self):
         def png(w,h):
             part=lambda t,d:struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))
@@ -165,14 +165,14 @@ class Moving(unittest.TestCase):
             broken=uri(png(1501,2400),'png')
             self.assertEqual(preview_image.glimpse(broken),broken)
 
-    @unittest.skipIf(sys.platform == 'win32', 'Requires a successful macOS animation grid to cache')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Requires a successful macOS animation grid to cache')
     def test_one_picture_is_laid_out_once(self):
         picture=uri(gif([RED,BLUE]))
         with patch.object(preview_image,'grid',wraps=preview_image.grid) as made:
             self.assertEqual(preview_image.model_image(picture),preview_image.model_image(picture))
         self.assertEqual(made.call_count,1)
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_a_gif_with_one_frame_is_converted_once(self):
         picture,started=uri(gif([RED])),[]
         run=subprocess.run
@@ -186,7 +186,7 @@ class Moving(unittest.TestCase):
         self.assertTrue(first.startswith('data:image/jpeg;'))
         self.assertEqual((before>0,len(started)),(True,before))
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_an_animation_that_ran_out_of_time_is_tried_again(self):
         picture,run=uri(gif([RED,BLUE])),subprocess.run
         def slow(args,**kw):
@@ -196,7 +196,7 @@ class Moving(unittest.TestCase):
         seen=base64.b64decode(preview_image.model_image(picture).split(',')[1])
         self.assertEqual(preview_image.moments(seen),2)
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_a_small_picture_is_not_enlarged(self):
         def size(jpeg):
             with tempfile.TemporaryDirectory() as folder:
@@ -220,7 +220,7 @@ class Moving(unittest.TestCase):
         for data in (b'',b'GIF89a',good[:40],b'GIF89a'+bytes(400),'text'):
             self.assertEqual(preview_image.grid(data),b'')
 
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_a_large_download_keeps_its_moments(self):
         data=gif([RED,GREEN,BLUE]*40,size=400)
         self.assertGreater(len(data),qq_media.qq._MAX_IMAGE)
@@ -246,7 +246,7 @@ class Moving(unittest.TestCase):
 
 
 class Library(unittest.TestCase):
-    @unittest.skipIf(sys.platform == 'win32', 'Uses macOS image conversion or animation grid tools')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses macOS image conversion or animation grid tools')
     def test_a_grid_is_never_collected_as_a_sticker(self):
         fx=fixture.Checks()
         fx.setUp()

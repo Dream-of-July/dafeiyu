@@ -73,13 +73,18 @@ function askModel(app, key, value) {
     <div class="foot">${app.ui.name.error ? html`<span class="said err" role="alert">${app.ui.name.error}</span>` : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go">下一步</button></div></form>`, {closed: () => app.draw()});
 }
 
+const SETUP = {
+  Windows: '要更换线路，请先停止工作台，再运行 Manage-Dafeiyu.cmd setup。',
+  'Docker 版': '要更换线路，请在装有 Docker 的电脑上重新运行设置，步骤见 docs/DOCKER.md。',
+};
+
 export default {
   title: '模型',
   enter: app => { if (!app.catalog && app.S?.modelLink?.available && app.S.modelLink.status !== 'node_missing') load(app); },
   view(app) {
     const S = app.S;
     if (!S.modelLink && ['local', 'terra', 'claude', 'custom'].includes(S.session?.lane)) {
-      return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: S.windowsUnavailable ? '要更换线路，请先停止工作台，再运行 Manage-Dafeiyu.cmd setup。' : '要更换线路，请先停止工作台，再运行 Setup.command。'}))}</div>`};
+      return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: SETUP[S.platform] || '要更换线路，请先停止工作台，再运行 Setup.command。'}))}</div>`};
     }
     if (!S.controls) return {body: html`<div class="page model">${empty('无法载入模型设置', '请重新启动后再试。', html`<a class="btn" href="#settings/system">打开“维护”</a>`)}</div>`};
     if (S.modelLink?.subscriptionOnly) return {body: html`<div class="page model">${plan(app)}${details(app)}</div>`};

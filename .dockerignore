@@ -1,8 +1,17 @@
-.git
-data-live
-*.sqlite*
-*.secret
-live.json
-__pycache__
-*.pyc
-docs/superpowers
+# Only what the image needs. Settings and keys kept beside the code must never get into it.
+*
+!docker
+!luo
+!mac
+!platforms
+!tests
+!web
+!windows
+!*.command
+!LICENSE
+!NOTICE.md
+**/__pycache__
+**/*.pyc
+**/*.secret
+**/live.json
+**/links.json

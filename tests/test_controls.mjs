@@ -741,10 +741,14 @@ await check('advanced reply limit has an exact route and usage limits confirm be
   globalThis.location = {origin: 'http://127.0.0.1:19090'};
   try {
     has(advanced(app), '单条私聊长度上限', '适用于群聊和私聊。私聊最短为 10 分钟。', '~/Library/Application Support/ALuo/data-live/live.json', '钥匙串');
-    app.S.windowsUnavailable = ['自我更新'];
+    Object.assign(app.S, {platform: 'Windows', unavailable: ['自我更新']});
     has(advanced(app), '%LOCALAPPDATA%\\Dafeiyu\\data-live\\live.json', '当前 Windows 用户');
     lacks(advanced(app), 'Library', '钥匙串');
-    delete app.S.windowsUnavailable;
+    app.S.platform = 'Docker 版';
+    has(advanced(app), '/data/data-live/live.json');
+    lacks(advanced(app), 'Library', 'LOCALAPPDATA');
+    delete app.S.platform;
+    delete app.S.unavailable;
   }
   finally {
     if (original === undefined) delete globalThis.location;

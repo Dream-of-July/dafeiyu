@@ -368,11 +368,11 @@ await check('revoking a scope or tool sends its exact route only after confirmat
   assert.deepEqual(calls.filter(decision), entries.map(([, , expected]) => expected));
 });
 
-await check('Windows has no workshop, but permissions are asked for, given and taken back', async () => {
+for (const platform of ['Windows', 'Docker 版']) await check(platform + ' has no workshop, but permissions are asked for, given and taken back', async () => {
   const {app, answer, calls, view} = workbench({...inventory, tools: [], qq: {...inventory.qq, requests: [request]}}, null);
-  app.S.windowsUnavailable = ['工具工坊', '自我更新'];
+  Object.assign(app.S, {platform, unavailable: ['工具工坊', '自我更新']});
   const page = view();
-  has(page, 'Windows 暂不支持工具工坊', '请求权限：更新&lt;示例&gt;', '已授予的权限', '所有群聊和私聊');
+  has(page, platform + ' 暂不支持工具工坊', '请求权限：更新&lt;示例&gt;', '已授予的权限', '所有群聊和私聊');
   assert.equal(page.match(/data-do="revoke"/g)?.length, 2);
   lacks(page, 'type="radio"', 'type="checkbox" role="switch"');
   await answer(todos(app)[0], true);

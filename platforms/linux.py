@@ -22,7 +22,7 @@ from .base import (
     private_stat, replace, terminate_group, unlink,
 )
 
-INPUT_LIMIT = 24 * 1024 * 1024
+INPUT_LIMIT = 48 * 1024 * 1024  # the video limit in luo/qq_clips.py
 JPEG_LIMIT = 1024 * 1024
 
 _fenced = None
@@ -152,7 +152,9 @@ def _parse_arp(text):
     for line in text.splitlines()[1:]:
         fields = line.split()
         if len(fields) >= 4 and re.fullmatch(r'(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}', fields[3]):
-            found[fields[0]] = ':'.join(part.zfill(2).lower() for part in fields[3].split(':'))
+            mac = ':'.join(part.zfill(2).lower() for part in fields[3].split(':'))
+            if mac != '00:00:00:00:00:00':  # still being looked up
+                found[fields[0]] = mac
     return found
 
 
@@ -332,6 +334,11 @@ def _jpeg_ok(path):
         return False
 
 
+# JPEG has no transparency, and black writing on a sticker needs a light ground.
+_WHITE = 'format=rgba,split[a][b];[a]drawbox=c=white:t=fill:replace=1[w];[w][b]overlay=format=auto'
+_FIT = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease"
+
+
 def _still(ffmpeg, folder, source_suffix, data, deadline):
     source = folder / ('input' + source_suffix)
     source.write_bytes(data)
@@ -352,8 +359,7 @@ def _still(ffmpeg, folder, source_suffix, data, deadline):
                     current = multi[0]
     out = folder / 'still.jpg'
     _run([ffmpeg, '-v', 'error', '-i', str(current), '-frames:v', '1',
-          '-vf', 'scale=1280:1280:force_original_aspect_ratio=decrease',
-          '-q:v', '4', '-y', str(out)], deadline, folder)
+          '-vf', f'{_WHITE},{_FIT}', '-q:v', '4', '-y', str(out)], deadline, folder)
     if not _jpeg_ok(out):
         return b''
     return out.read_bytes()
@@ -366,9 +372,12 @@ def _video(ffmpeg, folder, data, deadline):
     if not probe:
         return b''
     try:
-        shown = _run([probe, '-v', 'error', '-show_entries', 'format=duration',
-                      '-of', 'json', str(source)], deadline, folder)
-        duration = float(json.loads(shown.stdout)['format']['duration'])
+        shown = _run([probe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                      'format=duration:stream=duration', '-of', 'json', str(source)], deadline, folder)
+        doc = json.loads(shown.stdout)
+        duration = float(doc['format']['duration'])
+        # The sound may go on after the last picture.
+        pictured = min(duration, float(doc['streams'][0].get('duration') or duration))
     except Exception:
         return b''
     if not 1 <= duration <= 3600:
@@ -376,13 +385,13 @@ def _video(ffmpeg, folder, data, deadline):
     pictures = []
     for fraction in (0.1, 0.5, 0.9):
         out = folder / f'frame{len(pictures)}.jpg'
-        try:
-            _run([ffmpeg, '-v', 'error', '-ss', f'{duration * fraction:.3f}', '-i', str(source),
-                  '-frames:v', '1', '-vf', 'scale=1280:1280:force_original_aspect_ratio=decrease',
-                  '-q:v', '4', '-y', str(out)], deadline, folder)
-        except Exception:
-            return b''
-        if not _jpeg_ok(out):
+        # Few pictures a second can leave nothing after this point, so look further back.
+        for at in (pictured * fraction, pictured * fraction / 2, 0):
+            _run([ffmpeg, '-v', 'error', '-ss', f'{at:.3f}', '-i', str(source), '-frames:v', '1',
+                  '-vf', _FIT, '-q:v', '4', '-y', str(out)], deadline, folder)
+            if _jpeg_ok(out):
+                break
+        else:
             return b''
         pictures.append(out.read_bytes())
     result = int(round(duration)).to_bytes(4, 'big')
@@ -426,7 +435,7 @@ def _grid(ffmpeg, folder, data, deadline):
             # Unknown length: sample by time with a hard cap on extracted frames.
             try:
                 _run([ffmpeg, '-v', 'error', '-i', str(source), '-vf',
-                      'fps=2,scale=426:426:force_original_aspect_ratio=decrease',
+                      f'fps=2,{_WHITE},scale=426:426:force_original_aspect_ratio=decrease',
                       '-frames:v', '45', '-y', str(frames_dir / 'f%03d.jpg')], deadline, folder)
             except Exception:
                 return b''
@@ -439,7 +448,7 @@ def _grid(ffmpeg, folder, data, deadline):
             expr = '+'.join(f'eq(n\\,{idx})' for idx in indices)
             try:
                 _run([ffmpeg, '-v', 'error', '-i', str(source), '-vf',
-                      f"select='{expr}',scale=426:426:force_original_aspect_ratio=decrease",
+                      f"select='{expr}',{_WHITE},scale=426:426:force_original_aspect_ratio=decrease",
                       '-fps_mode', 'vfr', '-frames:v', str(len(indices)), '-y',
                       str(frames_dir / 'f%03d.jpg')], deadline, folder)
             except Exception:
@@ -457,7 +466,7 @@ def _grid(ffmpeg, folder, data, deadline):
         target = sequence / f's{index:03d}.jpg'
         try:
             _run([ffmpeg, '-v', 'error', '-i', str(frame), '-frames:v', '1',
-                  '-vf', 'scale=426:426:force_original_aspect_ratio=decrease,pad=426:426:(ow-iw)/2:(oh-ih)/2',
+                  '-vf', f'{_WHITE},scale=426:426:force_original_aspect_ratio=decrease,pad=426:426:(ow-iw)/2:(oh-ih)/2',
                   '-q:v', '4', '-y', str(target)], deadline, folder)
         except Exception:
             return b''

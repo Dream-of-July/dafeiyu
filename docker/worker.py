@@ -8,6 +8,7 @@ constant-time ``X-Dafeiyu-Internal`` check.
 """
 import hmac
 import json
+import signal
 import socket
 import struct
 import sys
@@ -34,7 +35,7 @@ class MediaClient:
         self.control.set_inheritable(False)
 
     def decode(self, operation, data, seconds):
-        if operation not in OP_CODES or not 24 <= len(data) <= 24 * 1024 * 1024:
+        if operation not in OP_CODES or not 24 <= len(data) <= 48 * 1024 * 1024:
             return b''
         payload = bytes([OP_CODES[operation]]) + bytes(data)
         client, server = socket.socketpair()
@@ -99,6 +100,9 @@ def main():
 
     from luo import studio
 
+    # docker/broker.py says why.
+    studio.Studio.edition = ('Docker 版', ['工具工坊', '自我更新'])
+
     # Guard the server class passed to ThreadingHTTPServer BEFORE studio.start()
     # so even the early startup /health thread requires X-Dafeiyu-Internal, while
     # leaving studio.Handler untouched for PhoneHandler (which subclasses it).
@@ -158,8 +162,11 @@ def main():
         except Exception as error:
             sys.stderr.write(f'dafeiyu: phone pairing unavailable: {type(error).__name__}\n')
 
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
         try:
             srv.serve_forever(poll_interval=.2)
+        except KeyboardInterrupt:
+            pass
         finally:
             srv.studio.shutdown()
 

@@ -39,14 +39,14 @@ function parts(app) {
   return [{name: 'QQ', text: wired ? '已连接' : qq.head.replace(/^QQ /, ''), sub: wired ? '' : /^QQ 连接已/.test(qq.line) ? '无法接收消息，正在自动重新连接。如果持续无法连接，请在 SnowLuma 中检查 QQ 是否在线。' : qq.line, bad: !wired},
     {name: '模型', text: model.tone === 'bad' ? model.head.replace(/^模型/, '') : model.tone === 'warn' ? '可用，但存在问题' : '正常', to: 'settings/model', bad: model.tone === 'bad'},
     {name: '表情库', text: alarm.includes('album') ? '未启动' : '正常', sub: alarm.includes('album') ? '请重新启动后再试。' : '', bad: alarm.includes('album')},
-    {name: '能力', text: S.windowsUnavailable?.includes('工具工坊') ? 'Windows 暂不支持' : alarm.includes('workshop') ? '未启动' : '正常', sub: alarm.includes('workshop') ? '请重新启动后再试。' : '', bad: alarm.includes('workshop')}];
+    {name: '能力', text: S.unavailable?.includes('工具工坊') ? '暂不支持' : alarm.includes('workshop') ? '未启动' : '正常', sub: alarm.includes('workshop') ? '请重新启动后再试。' : '', bad: alarm.includes('workshop')}];
 }
 const health = app => parts(app).map(x => x.to ? link(x.to, x.name, html`<span class="${x.bad ? 'bad-text' : ''}">${x.text}</span>`) : row(x.name, html`<span class="value ${x.bad ? 'bad-text' : ''}">${x.text}</span>`, {sub: x.sub, key: 'part-' + x.name}));
 
 function upkeep(app, v) {
   const r = app.S.restart, history = ended(app).slice(0, 8);
-  if (app.S.windowsUnavailable?.includes('自我更新')) {
-    return group('重新启动与版本', html`<div class="row"><span class="main"><small>Windows 暂不支持自我更新。请用 Windows 安装包升级，或用管理命令重新启动、恢复上一版本。</small></span></div>`);
+  if (app.S.unavailable?.includes('自我更新')) {
+    return group('重新启动与版本', html`<div class="row"><span class="main"><small>${app.S.platform === 'Windows' ? 'Windows 暂不支持自我更新。请用 Windows 安装包升级，或用管理命令重新启动、恢复上一版本。' : 'Docker 版暂不支持自我更新。升级和重新启动请在装有 Docker 的电脑上操作，步骤见 docs/DOCKER.md。'}</small></span></div>`);
   }
   if (!r) return group('重新启动与版本', html`<div class="row"><span class="main"><small>当前版本不支持在此重新启动，请在这台 Mac 上操作。</small></span></div>`);
   return group('重新启动与版本', html`${v.does === 'restart' ? '' : row('重新启动', html`${said(app, 'restart')}${button('重新启动', 'restart', '', {disabled: v.busy || r.probation?.running, busy: app.note('restart').busy})}`, {sub: '约 30 秒内无法接收或回复消息。', key: 'restart'})}

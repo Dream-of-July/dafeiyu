@@ -56,7 +56,7 @@ def preexec_for(name, *, with_limits=True, media_limits=False, umask=0o077):
     def apply():
         drop_to(uid, gid, umask=umask)
         if media_limits:
-            limits(cpu=30, nofile=128, nproc=256, fsize=32 * 1024 * 1024)
+            limits(cpu=30, nofile=128, nproc=256, fsize=64 * 1024 * 1024)
         elif with_limits:
             limits()
 
@@ -65,13 +65,12 @@ def preexec_for(name, *, with_limits=True, media_limits=False, umask=0o077):
 
 def check_bwrap():
     """Probe bwrap in the same unprivileged user context tools/tests run under."""
-    if os.environ.get('DAFEIYU_BWRAP') == '0':
+    if os.environ.get('DAFEIYU_BWRAP') != '1':
         return False
     binary = shutil.which('bwrap')
     if not binary:
         return False
-    command = [binary, '--ro-bind', '/', '/', '--unshare-user', '--unshare-pid',
-               '--unshare-ipc', '--die-with-parent', '/bin/true']
+    command = bwrap_wrap(binary) + ['/bin/true']  # exactly what a real run needs
     preexec = preexec_for('workshop', with_limits=False) if os.geteuid() == 0 else None
     try:
         done = subprocess.run(command, capture_output=True, timeout=5,

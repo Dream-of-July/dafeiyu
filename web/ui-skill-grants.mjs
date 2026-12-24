@@ -43,7 +43,7 @@ export function grants(app) {
   const own = abilities(app).filter(x => x.kind === 'forge' && x.t.route?.granted && x.t.route.access === 'gated'), used = list(qq.receipts).slice(0, 8);
   const tail = c?.total ? `QQ 操作中，${c.free} 种可直接执行，${c.grant} 种需要批准${c.sealed ? `，${c.sealed} 种不开放` : ''}。` : '';
   return html`${cards.length ? group('待处理', cards, {key: 'todos'}) : ''}
-    ${app.S.windowsUnavailable?.includes('工具工坊') ? '' : lookup(app)}
+    ${app.S.unavailable?.includes('工具工坊') ? '' : lookup(app)}
     ${places.length || own.length ? html`<section class="group" data-key="given"><header><h2>已授予的权限</h2></header>
       ${places.map(p => html`<div class="card place-card" data-key="${p.scope}"><div class="place-head">${where(p)}<b class="cut">${p.name}</b></div>
         ${p.rows.map(g => row(g.title || g.action, html`${said(app, 'grant-' + g.id)}${button('撤销', 'revoke', g.id, {busy: app.note('grant-' + g.id).busy})}`, {key: g.id, sub: g.at ? `${when(g.at, app.now, app.zone)}授予`.replace(/(\d)授/, '$1 授') : ''}))}</div>`)}

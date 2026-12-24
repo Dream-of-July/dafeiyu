@@ -45,7 +45,7 @@ def _own_addresses():
 
 
 class DockerPhones(Phones):
-    desktop = 'Docker'
+    desktop = 'Docker 主机'
 
     def __init__(self, home, port, *, advertise=None, observed=None):
         super().__init__(home, port)

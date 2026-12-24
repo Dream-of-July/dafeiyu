@@ -5,57 +5,53 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  CAPS: >-
+    --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN
+    --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL
 jobs:
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        tier: [uid-drop, bwrap]
     steps:
       - uses: actions/checkout@v7
-      - name: Build image
-        run: docker build -t dafeiyu:test .
+      - name: Build the image beside settings and keys that must stay out of it
+        run: |
+          mkdir config
+          touch config/live.json config/model.secret console.token .env luo/live.json
+          docker build -t dafeiyu:local .
+          docker run --rm --entrypoint find dafeiyu:local /opt/dafeiyu-base \
+            '(' -name '*.secret' -o -name '*.token' -o -name '.env' -o -name live.json -o -name config ')' | tee found
+          test ! -s found
+          rm -r config console.token .env luo/live.json found
       - name: Unit and live container isolation tests
         run: |
-          docker run --rm --entrypoint python3 --cap-drop ALL \
-            --cap-add SETUID --cap-add SETGID --cap-add CHOWN \
-            --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL \
-            -e DAFEIYU_BWRAP=${{ matrix.tier == 'bwrap' && '1' || '0' }} \
-            dafeiyu:test \
+          docker run --rm --entrypoint python3 $CAPS dafeiyu:local \
             -B -m unittest discover -s docker/tests -p 'test_*.py' -v
       - name: Shared Python and Node suites (Linux-runnable subset)
         run: |
-          docker run --rm --entrypoint bash --cap-drop ALL \
-            --cap-add SETUID --cap-add SETGID --cap-add CHOWN \
-            --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL \
-            dafeiyu:test -c '
+          docker run --rm --entrypoint bash $CAPS dafeiyu:local -c '
               set -e
               for t in tests/test_*.py; do
                 n=$(basename "$t" .py)
                 case "$n" in
                   test_fence|test_manager_start|test_install_fallback|test_orphan_gateway|test_film|test_phones|test_setup|test_devagent|test_workshop|test_workshop_tools|test_selfupdate|test_local_connection)
-                    echo "skip (macOS/Windows-only): $n"; continue;;
+                    echo "skip (needs macOS or the workshop): $n"; continue;;
                 esac
-                PYTHONPATH=.:tests python3 -B -m unittest "$n" || exit 1
+                PYTHONPATH=.:tests python3 -B -m unittest discover -s tests -p "$n.py" || exit 1
               done
               chmod -R go-rwx web tests
               for t in tests/test_*.mjs; do node "$t" || exit 1; done
             '
-      - name: Smoke the runtime with Compose
+      - name: Set up and start as docs/DOCKER.md says
         run: |
-          if [ "${{ matrix.tier }}" = "bwrap" ]; then
-            COMPOSE="docker compose -f docker-compose.yml -f docker-compose.bwrap.yml"
-          else
-            COMPOSE="docker compose -f docker-compose.yml"
-          fi
-          $COMPOSE up -d --no-build
-          sed_ok=0
+          printf '100001\n100002\n200001\nsubscription\n\n' | docker compose run --rm -T dafeiyu setup
+          docker compose up -d --no-build
+          docker compose exec -T dafeiyu python3 docker/setup.py show-token | grep -qE '^[0-9a-f]{64}$'
           for i in $(seq 1 60); do
-            if $COMPOSE exec -T dafeiyu python3 docker/setup.py smoke; then sed_ok=1; break; fi
+            if docker compose exec -T dafeiyu python3 docker/setup.py smoke; then ok=1; break; fi
             sleep 2
           done
-          test "$sed_ok" -eq 1
-          $COMPOSE exec -T dafeiyu python3 docker/setup.py status
-          $COMPOSE down -v
+          test "$ok" = 1
+          docker compose exec -T dafeiyu python3 docker/setup.py status
+          docker compose down -v

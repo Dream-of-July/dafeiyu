@@ -1,14 +1,16 @@
 """Container PID 1: directories, config import, releases, bridges, workers.
 
 Tier selection:
-- root + bwrap probe passes      -> docker-bwrap
-- root without bwrap             -> docker-uid (UID drop + RLIMITs)
+- root                           -> docker-uid (UID drop + RLIMITs)
+- root, DAFEIYU_BWRAP=1 and the
+  bwrap probe passes             -> docker-bwrap
 - non-root (cannot drop 3 UIDs)  -> refuse, unless DAFEIYU_ALLOW_SINGLE_USER=1
-                                    (docker-single-user: no workshop/selfupdate)
+                                    (docker-single-user: pictures are decoded in the app)
 
 CLI helper subcommands (setup, status, show-token, rollback, smoke) are also
 dispatched here so ``docker compose run --rm dafeiyu setup`` works directly.
 """
+import hashlib
 import http.client
 import http.server
 import ipaddress
@@ -31,6 +33,7 @@ from docker.broker import Broker, MediaServer
 from docker.console_proxy import Facade, serve as serve_facade
 from docker.manager import Manager
 from docker.netbridge import start_bridges
+from docker.setup import binding
 
 DATA = Path(os.environ.get('DAFEIYU_DATA') or '/data')
 BASE = Path(os.environ.get('DAFEIYU_BASE') or '/opt/dafeiyu-base')
@@ -82,15 +85,23 @@ def _atomic_private(path, data, uid=10001, gid=10001):
     os.replace(tmp, path)
 
 
-def _chown(path, uid, gid, mode=None):
+def _chown(path, uid, gid, mode):
     if os.geteuid() != 0:
         return
+    if path.is_symlink():
+        # Root would hand over whatever the link points to.
+        raise SystemExit(f'dafeiyu: {path} 是一个链接，已停止启动。请把它换回普通文件夹。')
     try:
         os.chown(path, uid, gid)
-        if mode is not None:
-            os.chmod(path, mode)
+        os.chmod(path, mode)
     except OSError:
         pass
+
+
+def bind_address():
+    """With host networking there is no port mapping to keep the login page off the local network."""
+    host = os.environ.get('DAFEIYU_NETWORK_MODE') == 'host'
+    return os.environ.get('DAFEIYU_BIND') or ('127.0.0.1' if host else '0.0.0.0')
 
 
 def init_dirs(manager):
@@ -103,6 +114,7 @@ def init_dirs(manager):
     (DATA / 'run').mkdir(mode=0o711, exist_ok=True)
     _chown(DATA / 'run', 0, 0, 0o711)
     run_tmp = DATA / 'run/tmp'
+    shutil.rmtree(run_tmp, ignore_errors=True)  # what the last run left
     run_tmp.mkdir(parents=True, mode=0o700, exist_ok=True)
     _chown(run_tmp, 10001, 10001, 0o700)
     gateway = DATA / 'run/gateway'
@@ -127,59 +139,51 @@ def init_dirs(manager):
 
 
 def import_config(manager):
+    """Copy new or changed files from /config. An unchanged one must not undo what the workbench saved."""
     home = manager.HOME
+    record = manager.ROOT / 'imported.json'
+    seen = manager.read_or(record, {})
     sdk = None
-    if CONFIG.is_dir():
-        for source in sorted(CONFIG.iterdir()):
-            if source.name == '_sdk_local.json':
-                sdk = source
+    for source in sorted(CONFIG.iterdir()) if CONFIG.is_dir() else ():
+        if source.name == '_sdk_local.json':
+            sdk = source
+            continue
+        if source.name != 'live.json' and not source.name.endswith('.secret'):
+            continue
+        try:
+            if source.is_symlink() or not source.is_file() or source.stat().st_size > 65536:
+                raise ValueError('not a small regular file')
+            doc = source.read_bytes()
+            digest = hashlib.sha256(doc).hexdigest()
+            if seen.get(source.name) == digest and (home / source.name).exists():
                 continue
-            if source.name == 'live.json' or source.name.endswith('.secret'):
-                if source.is_file() and not source.is_symlink() and source.stat().st_size <= 65536:
-                    try:
-                        doc = source.read_bytes()
-                        if source.name == 'live.json':
-                            json.loads(doc)
-                        _atomic_private(home / source.name, doc)
-                    except (OSError, ValueError):
-                        log(f'配置导入失败：{source.name}，已跳过。')
+            if source.name == 'live.json':
+                json.loads(doc)
+            _atomic_private(home / source.name, doc)
+            seen[source.name] = digest
+            log(f'已导入 {source.name}。')
+        except (OSError, ValueError):
+            log(f'配置导入失败：{source.name}，已跳过。')
+    if seen:
+        manager.write(record, seen)
     if (home / 'live.json').exists():
         return sdk
-    bot = os.environ.get('DAFEIYU_BOT_QQ', '').strip()
-    owner = os.environ.get('DAFEIYU_OWNER_QQ', '').strip()
-    rooms = [r.strip() for r in os.environ.get('DAFEIYU_ROOMS', '').split(',') if r.strip()]
-    if not bot or not owner or not rooms:
-        log('尚未配置：请挂载 /config、运行 setup，或设置 DAFEIYU_ 环境变量。')
+    answers = dict(bot=os.environ.get('DAFEIYU_BOT_QQ', ''), owner=os.environ.get('DAFEIYU_OWNER_QQ', ''),
+                   rooms=os.environ.get('DAFEIYU_ROOMS', ''))
+    if not all(answers.values()):
+        log('尚未配置。请运行 docker compose run --rm dafeiyu setup。')
         return sdk
-    lane = os.environ.get('DAFEIYU_MODEL_LANE') or 'local'
-    models = {'terra': 'gpt-6.1-terra', 'claude': 'claude-sonnet-5-5'}
-    model_key = _secret_from_env('DAFEIYU_MODEL_KEY')
-    if lane in models and not model_key:
-        log(f'线路 {lane} 需要 DAFEIYU_MODEL_KEY 或 DAFEIYU_MODEL_KEY_FILE，未生成配置。')
+    try:
+        files = binding(lane=os.environ.get('DAFEIYU_MODEL_LANE') or 'local',
+                        key=_secret_from_env('DAFEIYU_MODEL_KEY'), access=_secret_from_env('DAFEIYU_ONEBOT_TOKEN'),
+                        model=os.environ.get('DAFEIYU_MODEL_NAME', ''),
+                        owner_name=os.environ.get('DAFEIYU_OWNER_NAME', ''),
+                        owner_pronoun=os.environ.get('DAFEIYU_OWNER_PRONOUN', ''), **answers)
+    except ValueError as error:
+        log(f'环境变量里的配置有误，未生成配置：{error}')
         return sdk
-    if lane == 'local':
-        provider = {'lane': 'local', 'model': os.environ.get('DAFEIYU_MODEL_NAME') or 'local',
-                    'base': f"http://127.0.0.1:{_env_port('DAFEIYU_MODEL_LOCAL_PORT', 11434)}/v1",
-                    'consent': True}
-    else:
-        provider = {'lane': lane, 'model': os.environ.get('DAFEIYU_MODEL_NAME') or models.get(lane, lane),
-                    'consent': True}
-    if model_key:
-        provider['key'] = {'file': 'model.secret'}
-        _atomic_private(home / 'model.secret', (model_key.strip() + '\n').encode())
-    access = _secret_from_env('DAFEIYU_ONEBOT_TOKEN')
-    doc = {'enabled': True, 'send': True, 'old_sender_stopped': True,
-           'bot': bot, 'owner': owner, 'rooms': rooms,
-           'url': f"ws://127.0.0.1:{_env_port('DAFEIYU_ONEBOT_LOCAL_PORT', 3001)}/",
-           'provider': provider}
-    if os.environ.get('DAFEIYU_OWNER_NAME'):
-        doc['owner_name'] = os.environ['DAFEIYU_OWNER_NAME']
-    if os.environ.get('DAFEIYU_OWNER_PRONOUN'):
-        doc['owner_pronoun'] = os.environ['DAFEIYU_OWNER_PRONOUN']
-    if access:
-        doc['access'] = {'file': 'snowluma.secret'}
-        _atomic_private(home / 'snowluma.secret', (access.strip() + '\n').encode())
-    _atomic_private(home / 'live.json', json.dumps(doc, ensure_ascii=False).encode())
+    for name, data in files.items():
+        _atomic_private(home / name, data)
     log('已从环境变量生成配置。')
     return sdk
 
@@ -198,7 +202,7 @@ def console_token():
             pass
     token = secrets.token_hex(32)
     _atomic_private(path, (token + '\n').encode(), uid=0, gid=0)
-    log('已生成控制台口令，请用 show-token 查看。')
+    log('已生成工作台口令。查看：docker compose exec dafeiyu python3 docker/setup.py show-token')
     return token
 
 
@@ -295,20 +299,18 @@ def spawn_worker(manager, release, tier, broker, media, internal_port):
 
 
 def stop_worker(proc, grace=8):
-    if proc is None or proc.poll() is not None:
+    """End the worker and its model gateway, also when the worker itself has already crashed."""
+    if proc is None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
+    for sign, seconds in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, sign)
         except (ProcessLookupError, PermissionError):
             pass
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def oauth_proxy(port):
@@ -352,7 +354,7 @@ def oauth_proxy(port):
 
         do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = _reject
 
-    server = http.server.ThreadingHTTPServer(('0.0.0.0', port), OAuth)
+    server = http.server.ThreadingHTTPServer((bind_address(), port), OAuth)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True, name='dafeiyu-oauth').start()
     return server
@@ -426,8 +428,7 @@ def main():
         log('当前不是 root：无法建立三用户隔离，已拒绝启动。或显式设置 DAFEIYU_ALLOW_SINGLE_USER=1。')
         return 2
     if os.geteuid() == 0:
-        bwrap_pref = os.environ.get('DAFEIYU_BWRAP')
-        use_bwrap = False if bwrap_pref == '0' else fence_mod.check_bwrap()
+        use_bwrap = fence_mod.check_bwrap()
         tier = 'docker-bwrap' if use_bwrap else 'docker-uid'
     else:
         use_bwrap = False
@@ -483,7 +484,7 @@ def main():
     facade = Facade(token, internal_port, tier,
                     allowed_hosts=[h.strip() for h in os.environ.get('DAFEIYU_ALLOWED_HOSTS', '').split(',') if h.strip()],
                     behind_https=os.environ.get('DAFEIYU_BEHIND_HTTPS') == '1')
-    facade_server = serve_facade(facade, public_port)
+    facade_server = serve_facade(facade, public_port, bind=bind_address())
     oauth_server = None
     if os.environ.get('DAFEIYU_OAUTH_CALLBACK_PROXY') == '1':
         oauth_server = oauth_proxy(_env_port('DAFEIYU_OAUTH_PROXY_PORT', 18769))

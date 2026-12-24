@@ -5,3 +5,8 @@ luo/_sdk_local.json
 *.secret
 /live.json
 /links.json
+/config/
+/.env
+*.token
+docker-compose.override.yml
+/dafeiyu-backup.tar.gz

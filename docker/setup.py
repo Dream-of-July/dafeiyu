@@ -63,87 +63,94 @@ def _probe_healthz():
         return None, None
 
 
+def binding(*, bot, owner, rooms, lane, key='', access='', model='', owner_name='', owner_pronoun=''):
+    """live.json and its key files as {name: bytes}, live.json last. Raises ValueError in plain words."""
+    from luo import liveconfig
+    if lane == 'subscription':
+        key = secrets.token_urlsafe(32)  # local gateway authentication only, as in mac/setup.py
+        provider = dict(lane='local', model=liveconfig.MODELS['terra'], base='http://127.0.0.1:18766/v1')
+    elif lane == 'local':
+        provider = dict(lane=lane, model=model or 'local',
+                        base=f"http://127.0.0.1:{_env_port('DAFEIYU_MODEL_LOCAL_PORT', 11434)}/v1")
+    elif lane in liveconfig.MODELS:
+        provider = dict(lane=lane, model=liveconfig.MODELS[lane])
+        if not key:
+            raise ValueError(f'线路 {lane} 需要模型密钥。')
+    else:
+        raise ValueError('模型线路只能填 subscription、terra、claude 或 local。')
+    provider['consent'] = True
+    doc = dict(enabled=True, send=True, old_sender_stopped=True, bot=bot.strip(), owner=owner.strip(),
+               rooms=[r.strip() for r in rooms.replace('，', ',').split(',') if r.strip()],
+               url=f"ws://127.0.0.1:{_env_port('DAFEIYU_ONEBOT_LOCAL_PORT', 3001)}/", provider=provider)
+    files = {}
+    for name, value, place, field in (('model.secret', key, provider, 'key'), ('snowluma.secret', access, doc, 'access')):
+        value = value.strip()
+        if value:
+            if not (value.isascii() and value.isprintable() and ' ' not in value and len(value) <= 4096):
+                raise ValueError('密钥和口令只能用英文、数字和符号，不能有空格。')
+            place[field] = {'file': name}
+            files[name] = (value + '\n').encode()
+    if key.strip() and key.strip() == access.strip():
+        raise ValueError('模型密钥和 OneBot 口令不能相同。')
+    doc.update({k: v for k, v in (('owner_name', owner_name), ('owner_pronoun', owner_pronoun)) if v})
+    try:
+        liveconfig._validate(doc)
+    except (ValueError, TypeError):
+        raise ValueError('请检查 QQ 号和群号。机器人和主人不能是同一个号，群号不能重复。') from None
+    files['live.json'] = json.dumps(doc, ensure_ascii=False).encode()
+    return files
+
+
 def cmd_setup():
+    answers = dict(
+        bot=_ask('机器人的 QQ 号：', 'DAFEIYU_BOT_QQ'),
+        owner=_ask('你自己的 QQ 号：', 'DAFEIYU_OWNER_QQ'),
+        rooms=_ask('她要去的群号（多个用逗号分开）：', 'DAFEIYU_ROOMS'),
+        lane=_ask('模型线路。用 ChatGPT 订阅填 subscription，用 OpenAI 密钥填 terra，用 Claude 密钥填 claude，用自己的本机模型填 local：',
+                  'DAFEIYU_MODEL_LANE') or 'local')
+    if answers['lane'] != 'subscription':
+        answers['key'] = _ask('模型密钥（local 没有就直接回车）：', 'DAFEIYU_MODEL_KEY', secret=True)
+    answers['access'] = _ask('OneBot 口令（没有就直接回车）：', 'DAFEIYU_ONEBOT_TOKEN', secret=True)
+    try:
+        files = binding(model=os.environ.get('DAFEIYU_MODEL_NAME', ''), **answers)
+    except ValueError as error:
+        print(f'{error} 没有写入任何内容，请重新运行。')
+        return 2
     HOME.mkdir(parents=True, mode=0o700, exist_ok=True)
     if os.geteuid() == 0:
         os.chown(HOME, 10001, 10001)
         os.chmod(HOME, 0o700)
-    bot = _ask('机器人 QQ 号：', 'DAFEIYU_BOT_QQ')
-    owner = _ask('主人 QQ 号：', 'DAFEIYU_OWNER_QQ')
-    rooms_raw = _ask('授权群号（逗号分隔）：', 'DAFEIYU_ROOMS')
-    rooms = [r.strip() for r in rooms_raw.split(',') if r.strip()]
-    if not bot or not owner or not rooms:
-        print('配置不完整，未写入。')
-        return 2
-    onebot_port = _env_port('DAFEIYU_ONEBOT_LOCAL_PORT', 3001)
-    model_port = _env_port('DAFEIYU_MODEL_LOCAL_PORT', 11434)
-    lane = _ask('模型线路（local/subscription/terra/claude，ChatGPT 订阅选 subscription）：', 'DAFEIYU_MODEL_LANE') or 'local'
-    models = {'terra': 'gpt-6.1-terra', 'claude': 'claude-sonnet-5-5'}
-    if lane == 'subscription':
-        provider = {'lane': 'local', 'model': models['terra'],
-                    'base': 'http://127.0.0.1:18766/v1', 'consent': True}
-    elif lane == 'local':
-        provider = {'lane': 'local', 'model': os.environ.get('DAFEIYU_MODEL_NAME') or 'local',
-                    'base': f'http://127.0.0.1:{model_port}/v1', 'consent': True}
-    else:
-        provider = {'lane': lane, 'model': os.environ.get('DAFEIYU_MODEL_NAME') or models.get(lane, lane),
-                    'consent': True}
-    key = _ask('模型密钥（直连 terra/claude 必填，订阅/本机可留空）：', 'DAFEIYU_MODEL_KEY', secret=True)
-    if lane in models and not key:
-        print(f'线路 {lane} 需要模型密钥，未写入。')
-        return 2
-    if key:
-        provider['key'] = {'file': 'model.secret'}
-        _private(HOME / 'model.secret', (key + '\n').encode())
-    access = _ask('OneBot 口令（可留空）：', 'DAFEIYU_ONEBOT_TOKEN', secret=True)
-    doc = {'enabled': True, 'send': True, 'old_sender_stopped': True,
-           'bot': bot, 'owner': owner, 'rooms': rooms,
-           'url': f'ws://127.0.0.1:{onebot_port}/', 'provider': provider}
-    if access:
-        doc['access'] = {'file': 'snowluma.secret'}
-        _private(HOME / 'snowluma.secret', (access + '\n').encode())
-    _private(HOME / 'live.json', json.dumps(doc, ensure_ascii=False).encode())
-    print('已写入配置。重启容器后生效：docker compose restart')
+    for name, data in files.items():
+        _private(HOME / name, data)
+    print('已保存。运行 docker compose up -d --force-recreate 后生效。')
     return 0
 
 
 def cmd_status():
     from docker.manager import Manager
-    live = HOME / 'live.json'
-    token = DATA / '.console.token'
-    manager = Manager(DATA)
     code, health = _probe_healthz()
-    print('数据目录：' + str(DATA))
-    print('已配置：' + ('是' if live.is_file() else '否（请先运行 setup 或挂载 /config）'))
-    print('控制台口令：' + ('已生成' if token.is_file() else '未生成（启动时生成）'))
-    if isinstance(health, dict):
-        print(f'运行档位：{health.get("tier", "unknown")}（健康状态：{code}）')
-    else:
-        print('运行档位：未运行或无法探测 /healthz')
-    print('当前版本：' + (manager.current_release() or '无'))
-    trial = manager.pending()
-    if trial:
-        print(f'试用中自更新：{trial.get("patch_id")} -> {trial.get("to_release")}')
-    if os.environ.get('DAFEIYU_ONEBOT_UPSTREAM'):
-        print('OneBot 桥接：127.0.0.1:' + str(_env_port('DAFEIYU_ONEBOT_LOCAL_PORT', 3001))
-              + ' -> ' + os.environ['DAFEIYU_ONEBOT_UPSTREAM'])
-    if os.environ.get('DAFEIYU_MODEL_UPSTREAM'):
-        print('模型桥接：127.0.0.1:' + str(_env_port('DAFEIYU_MODEL_LOCAL_PORT', 11434))
-              + ' -> ' + os.environ['DAFEIYU_MODEL_UPSTREAM'])
-    if os.environ.get('DAFEIYU_NETWORK_MODE') == 'host':
-        print('手机扫码：host 模式')
-    elif os.environ.get('DAFEIYU_LAN_ADVERTISE_IP'):
-        print('手机扫码：bridge 模式（广播地址 ' + os.environ['DAFEIYU_LAN_ADVERTISE_IP'] + '）')
-    elif Path('/.dockerenv').exists():
-        print('手机扫码：当前是 bridge 模式且未设 DAFEIYU_LAN_ADVERTISE_IP，扫码不可用。')
-        print('请设置 DAFEIYU_LAN_ADVERTISE_IP=局域网IP/前缀 并映射 18768 端口，或改用 host 网络。')
+    print('设置：' + ('已完成' if (HOME / 'live.json').is_file() else '还没有。请运行 docker compose run --rm dafeiyu setup。'))
+    print('工作台：' + ('已就绪' if code == 200 else '正在启动或出了问题' if isinstance(health, dict)
+                     else '没有运行。请运行 docker compose logs dafeiyu 查看原因。'))
+    print('版本：' + (Manager(DATA).current_release() or '无'))
+    for name, variable in (('QQ 连接', 'DAFEIYU_ONEBOT_UPSTREAM'), ('本机模型', 'DAFEIYU_MODEL_UPSTREAM')):
+        if os.environ.get(variable):
+            print(f'{name}：转到 {os.environ[variable]}')
+    if os.environ.get('DAFEIYU_LAN_ADVERTISE_IP'):
+        print('手机访问：用 ' + os.environ['DAFEIYU_LAN_ADVERTISE_IP'])
+    elif os.environ.get('DAFEIYU_NETWORK_MODE') != 'host':
+        print('手机访问：还没有设置局域网地址，步骤见 docs/DOCKER.md。')
     return 0
 
 
 def cmd_show_token():
     path = DATA / '.console.token'
-    if not path.is_file():
-        print('尚未生成口令。')
+    for _ in range(60):  # right after the first start
+        if path.is_file():
+            break
+        time.sleep(.5)
+    else:
+        print('尚未生成口令。请运行 docker compose logs dafeiyu 查看原因。')
         return 1
     print(path.read_text().strip())
     return 0
@@ -182,7 +189,7 @@ def cmd_smoke():
     if body is not None:
         print(json.dumps(body, ensure_ascii=False))
         return 0 if code == 200 and body.get('ok') is True else 1
-    print('未就绪。容器是否在运行？')
+    print('还没有就绪。')
     return 1
 
 

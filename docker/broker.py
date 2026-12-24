@@ -35,10 +35,14 @@ MAX_MESSAGE = 65536
 MAX_CALLS = 8
 TEST_SECONDS = 600
 TOOL_SECONDS = 900
-SYNC_FILE_LIMIT = 1024 * 1024
+SYNC_FILE_LIMIT = 32 * 1024 * 1024  # RLIMIT_FSIZE of the tools
 SYNC_TOTAL_LIMIT = 64 * 1024 * 1024
 GENERIC = '隔离服务拒绝了请求。'
-SINGLE = 'docker-single-user 降级模式：工具工坊与自更新已禁用。'
+# Tools and update tests run code that group members can shape. Until a run has its own user,
+# no way to ports other than 80 and 443, and none to this container's own services, the app
+# may not start one. Only docker/tests turns this on.
+OFF = 'Docker 版暂不支持工具工坊和自我更新。'
+MEDIA_LIMIT = 48 * 1024 * 1024  # the video limit in luo/qq_clips.py
 OP_CODES = {'still': 0, 'video': 1, 'grid': 2}
 CODE_OPS = {v: k for k, v in OP_CODES.items()}
 
@@ -270,7 +274,9 @@ def _hash_fd(fd):
 
 
 def _snapshot_writable(root):
-    """Map relative file path -> (size, sha256) for writable subdirs (excl. state/tmp)."""
+    """Map relative file path -> (size, sha256) for writable subdirs (excl. state/tmp).
+
+    A file that cannot be synced has no digest, so it never looks deleted."""
     snap = {}
 
     def walk(dir_fd, parts, depth):
@@ -295,7 +301,10 @@ def _snapshot_writable(root):
                         walk(child, (*parts, name), depth + 1)
                     finally:
                         os.close(child)
-                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= SYNC_FILE_LIMIT:
+                elif stat.S_ISREG(info.st_mode):
+                    snap[rel] = (info.st_size, None)
+                    if info.st_nlink != 1 or info.st_size > SYNC_FILE_LIMIT:
+                        continue
                     try:
                         fd = os.open(name, _O_SAFE, dir_fd=dir_fd)
                     except OSError:
@@ -431,12 +440,13 @@ def _chown_tree(path, uid, gid, dir_mode=0o755, file_mode=0o644):
 
 
 class Broker:
-    def __init__(self, manager, release, *, single_user=False, use_bwrap=False,
+    def __init__(self, manager, release, *, workshop=False, single_user=False, use_bwrap=False,
                  on_restart=None, qq_status=None, base=None):
         self.m = manager
         self.base = Path(base) if base is not None else manager.BASE
         self.release = Path(release)
         self.single_user = single_user
+        self.workshop = workshop and not single_user
         self.use_bwrap = use_bwrap and not single_user
         self.bwrap = shutil.which('bwrap') if self.use_bwrap else None
         self.on_restart = on_restart or (lambda: None)
@@ -547,8 +557,8 @@ class Broker:
 
     def dispatch(self, req, fds, cancelled):
         op = req.pop('op')
-        if op in ('tool', 'test', 'install', 'restart', 'rollback') and self.single_user:
-            raise Refused(SINGLE)
+        if op in ('tool', 'test', 'install', 'restart', 'rollback') and not self.workshop:
+            raise Refused(OFF)
         if op == 'tool':
             require(set(req) == {'memory_mb'} and len(fds) in (4, 5))
             return self.tool(fds, req['memory_mb'], cancelled)
@@ -644,7 +654,7 @@ class Broker:
                     os.close(fd)
                 except OSError:
                     pass
-            fds = []
+            fds.clear()  # The caller closes what is left in this list. By then the numbers belong to others.
             over = fence_mod.watch_memory(child, memory, cancelled, TOOL_SECONDS)
             fence_mod.kill_group(child)
             with self.sync_lock:
@@ -935,7 +945,7 @@ class MediaServer:
             with sock:
                 sock.settimeout(25)
                 size = struct.unpack('!I', _recv_exact(sock, 4))[0]
-                if not 1 < size <= 24 * 1024 * 1024 + 1:
+                if not 1 < size <= MEDIA_LIMIT + 1:
                     return
                 payload = _recv_exact(sock, size)
                 operation = CODE_OPS.get(payload[0])

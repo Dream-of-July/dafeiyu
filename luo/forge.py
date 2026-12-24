@@ -101,6 +101,12 @@ def public(row):
     return dict(**extra,kind=extensions.kind(row),action=row.get('action',''),scope='原会话' if row['origin'] else '全部会话',**{k:row[k] for k in ('id','key','title','spec','version','status','note','source','attempts','time','calls','passed')},
                 waiting_until=max(row.get('resume_at') or 0,row.get('retry_after') or 0))
 
+def port(app):
+    """The name of a platform without an isolated process for her code. Empty on a Mac."""
+    if getattr(app,'native_runtime',None) is not None:return 'Windows'
+    return (getattr(app,'edition',None) or ('',))[0]
+
+
 class Forge(extensions.Extensions):
     def __init__(self,app,factory):
         self.app,self.factory=app,factory
@@ -254,8 +260,8 @@ class Forge(extensions.Extensions):
         return self.data['enabled'] and not self._reason()
 
     def buildable(self):
-        # Every check of new code needs a child process, and the Windows container allows none.
-        return getattr(self.app,'native_runtime',None) is None
+        # Every check of new code needs an isolated child process. Windows and Docker have none yet.
+        return not port(self.app)
 
     def snapshot(self):
         with self.lock:
@@ -353,7 +359,7 @@ class Forge(extensions.Extensions):
         with self.lock:
             d=self.data
             require(self.enabled(),self._reason() or '已关闭自研工具')
-            require(self.buildable(),'Windows 暂不支持自研工具')
+            require(self.buildable(),port(self.app)+' 暂不支持自研工具')
             validate_spec(key,title,spec)
             require(discover or key!='custom_pending_pick','请换一个名称')
             require(kind!='text' or not key.startswith(('custom_harness','custom_qq_','custom_driver_','custom_stage_','custom_protocol_','custom_flow_','custom_reader_','custom_search_')),'请使用能力开发入口')

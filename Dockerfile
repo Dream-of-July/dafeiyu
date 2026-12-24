@@ -13,7 +13,7 @@ ENV PYTHONUNBUFFERED=1 \
 COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates git ffmpeg libheif-examples webp bubblewrap \
+        ca-certificates tzdata tzdata-legacy tini git ffmpeg libheif-examples webp bubblewrap \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 dafeiyu && groupadd -g 10002 workshop && groupadd -g 10003 media \
     && useradd -u 10001 -g 10001 -m -d /home/dafeiyu dafeiyu \
@@ -30,7 +30,6 @@ RUN chmod -R a+rX /opt/dafeiyu-base \
     && chmod -R 0755 /opt/dafeiyu-media \
     && chmod 0644 /opt/dafeiyu-media/media_helper.py /opt/dafeiyu-media/platforms/*.py \
     && python3 -m compileall -q /opt/dafeiyu-base/platforms /opt/dafeiyu-base/docker \
-    && rm -rf /opt/dafeiyu-base/.git \
     && chmod 0755 /opt/dafeiyu-base
 
 VOLUME ["/data"]
@@ -39,4 +38,5 @@ EXPOSE 18765 18768
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python3 -c "import http.client,os,sys; p=int(os.environ.get('DAFEIYU_PORT') or 18765); c=http.client.HTTPConnection('127.0.0.1',p,timeout=3); c.request('GET','/healthz'); sys.exit(0 if c.getresponse().status==200 else 1)"
 
-ENTRYPOINT ["python3", "-I", "-B", "/opt/dafeiyu-base/docker/supervisor.py"]
+# tini collects the processes that a stopped decoder leaves behind.
+ENTRYPOINT ["tini", "--", "python3", "-I", "-B", "/opt/dafeiyu-base/docker/supervisor.py"]

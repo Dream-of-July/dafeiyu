@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-LIMIT = 24 * 1024 * 1024
+LIMIT = 48 * 1024 * 1024
 
 
 def main():

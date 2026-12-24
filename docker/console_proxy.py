@@ -27,10 +27,40 @@ _LOGIN_HEADERS = (
     ('Cache-Control', 'no-store'),
     ('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
 )
-LOGIN = ('<!doctype html><meta charset="utf-8"><title>大肥鱼工作台</title>'
-         '<form method="post" action="/__login__">'
-         '<input type="password" name="token" required autocomplete="current-password">'
-         '<button type="submit">登录</button></form>')
+_LOGIN = """<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 大肥鱼</title>
+<style>
+:root{color-scheme:light dark;--text:#1d1d1f;--quiet:#5f6368;--back:#eef3fb;--card:#fff;--line:#c6ccd6;--blue:#1f5bd6;--red:#b3261e}
+@media(prefers-color-scheme:dark){:root{--text:#f5f5f7;--quiet:#a9afb9;--back:#121722;--card:#1d2431;--line:#465064;--red:#ff9a92}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;background:var(--back);color:var(--text);font:16px/1.5 system-ui,sans-serif}
+form{width:100%%;max-width:360px;padding:28px;border-radius:20px;background:var(--card)}
+h1{margin:0 0 20px;font-size:24px;line-height:1.3}
+label{display:block;margin-bottom:6px}
+input,button{width:100%%;min-height:44px;border-radius:12px;font:inherit}
+input{padding:0 12px;border:1px solid var(--line);background:transparent;color:inherit}
+button{margin-top:16px;border:0;background:var(--blue);color:#fff;font-weight:600}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+p{margin:8px 0 0;color:var(--red)}
+small{display:block;margin-top:20px;font-size:13px;color:var(--quiet)}
+code{display:block;margin-top:4px;overflow-wrap:anywhere;user-select:all}
+</style>
+<form method="post" action="/__login__">
+<h1>登录大肥鱼工作台</h1>
+<label for="token">口令</label>
+<input id="token" type="password" name="token" required autofocus autocomplete="current-password"%s>
+<button>登录</button>
+<small>口令在首次启动时自动生成。在装有 Docker 的电脑上，进入大肥鱼的文件夹运行这条命令查看：<code>docker compose exec dafeiyu python3 docker/setup.py show-token</code></small>
+</form>
+</html>
+"""
+
+
+def login_page(problem=''):
+    return (_LOGIN % (f' aria-describedby="problem" aria-invalid="true"><p id="problem" role="alert">{problem}</p' if problem else '')).encode()
 
 
 class Facade:
@@ -57,11 +87,10 @@ class Facade:
         with self.lock:
             return self._secret, self._ready
 
-    def allowed_host(self, host, port):
+    def allowed_host(self, host):
+        # Any port of this computer: Docker may publish 18765 as another one.
         host = (host or '').lower()
-        if host in self.allowed:
-            return True
-        return host in {f'127.0.0.1:{port}', f'localhost:{port}', f'[::1]:{port}'}
+        return host in self.allowed or bool(re.fullmatch(r'(127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}', host))
 
     def cookie_value(self, expiry):
         mac = hmac.new(self.signing, str(expiry).encode(), hashlib.sha256).hexdigest()
@@ -79,7 +108,7 @@ class Facade:
                 except ValueError:
                     return False
                 expected = hmac.new(self.signing, str(expiry).encode(), hashlib.sha256).hexdigest()
-                return expiry > time.time() and hmac.compare_digest(mac, expected)
+                return expiry > time.time() and hmac.compare_digest(mac.encode(), expected.encode())
         return False
 
     def _prune_locked(self, now):
@@ -128,7 +157,9 @@ def make_handler(facade, public_port, internal_secret=None):
         facade.set_worker(internal_secret, True)
 
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = 'HTTP/1.1'
+        # One request per connection, like the workbench itself. An answer given before the
+        # body was read must not leave that body to be taken for the next request.
+        protocol_version = 'HTTP/1.0'
 
         def log_message(self, *args):
             pass
@@ -148,7 +179,7 @@ def make_handler(facade, public_port, internal_secret=None):
             if not hosts or len(hosts) != 1:
                 return False
             host = hosts[0].strip()
-            if not facade.allowed_host(host, public_port):
+            if not facade.allowed_host(host):
                 return False
             origins = self.headers.get_all('Origin')
             if origins:
@@ -177,10 +208,11 @@ def make_handler(facade, public_port, internal_secret=None):
                 )
             if not self._host_ok():
                 return self._reply(403, '来源不被允许。已拒绝。'.encode())
-            if not facade.valid_cookie(self.headers.get('Cookie')):
-                return self._reply(200, LOGIN.encode(), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
             if path == '/subscription-return':
+                # Coming from the sign-in site, the browser withholds the login cookie here.
                 return self._reply(200, _SUBSCRIPTION_RETURN.encode(), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
+            if not facade.valid_cookie(self.headers.get('Cookie')):
+                return self._reply(200, login_page(), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
             self._proxy()
 
         def do_POST(self):
@@ -189,8 +221,10 @@ def make_handler(facade, public_port, internal_secret=None):
                     return self._reply(403, '来源不被允许。已拒绝。'.encode())
                 self._login()
                 return
-            if not self._host_ok() or not facade.valid_cookie(self.headers.get('Cookie')):
-                return self._reply(403, '请先登录。'.encode())
+            if not self._host_ok():
+                return self._reply(403, '来源不被允许。已拒绝。'.encode())
+            if not facade.valid_cookie(self.headers.get('Cookie')):
+                return self._reply(401, '{"error": "登录已过期，请重新登录。"}'.encode(), 'application/json')
             self._proxy()
 
         def _non_login_write(self):
@@ -204,16 +238,20 @@ def make_handler(facade, public_port, internal_secret=None):
 
         def _login(self):
             ip = self.client_address[0]
-            if facade.throttled(ip):
-                return self._reply(429, '尝试太频繁，请稍后再试。'.encode(), extra=_LOGIN_HEADERS)
+            late = facade.throttled(ip)
             length, err = _parse_content_length(self.headers, 4096)
             if err is not None:
                 return self._reply(err, '请求长度无效。'.encode(), extra=_LOGIN_HEADERS)
             body = self.rfile.read(length) if length else b''
             token = parse_qs(body.decode('utf8', 'replace')).get('token', [''])[0]
-            if not hmac.compare_digest(token.encode(), facade.token):
+            right = hmac.compare_digest(token.encode(), facade.token)
+            # Behind a proxy everybody has the same address, so others must not lock the owner
+            # out. A token chosen by hand may be short enough to guess, and always waits.
+            if late and not (right and len(facade.token) >= 32):
+                return self._reply(429, login_page('尝试次数过多，请在 1 分钟后重试。'), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
+            if not right:
                 facade.record_failure(ip)
-                return self._reply(401, '口令不对。未登录，工作台未打开。'.encode(), extra=_LOGIN_HEADERS)
+                return self._reply(401, login_page('口令不正确，请重新输入。'), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
             expiry = int(time.time()) + 12 * 3600
             cookie = f'{_COOKIE}={facade.cookie_value(expiry)}; HttpOnly; SameSite=Strict; Path=/'
             if facade.behind_https:
@@ -256,8 +294,8 @@ def make_handler(facade, public_port, internal_secret=None):
     return Handler
 
 
-def serve(facade, port, internal_secret=None):
-    server = ThreadingHTTPServer(('0.0.0.0', port), make_handler(facade, port, internal_secret))
+def serve(facade, port, internal_secret=None, *, bind='127.0.0.1'):
+    server = ThreadingHTTPServer((bind, port), make_handler(facade, port, internal_secret))
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

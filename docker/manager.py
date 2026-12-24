@@ -60,6 +60,8 @@ class Manager:
         self.UNHEALTHY = self.HOME / 'selfupdate-unhealthy.json'
         self.BASE_RECORD = self.ROOT / 'base_release.json'
         self.mac = _load_mac_manager(self.BASE)
+        # A Mac never runs these files, so there they do not count as part of the release.
+        self.mac.TYPES['docker'] = {'.py', '.yml', '.md', '.mjs'}
 
     # -- tiny 0600 JSON state (supervisor is the only writer) ----------------
     def write(self, path, value):
@@ -142,7 +144,10 @@ class Manager:
             for rel in self.contents(source):
                 dest = temp / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes((Path(source) / rel).read_bytes())
+                with dest.open('xb') as f:
+                    f.write((Path(source) / rel).read_bytes())
+                    f.flush()
+                    os.fsync(f.fileno())
             if sdk_local:
                 src = Path(sdk_local)
                 if src.is_file() and not src.is_symlink():
@@ -151,10 +156,19 @@ class Manager:
                     dest.write_bytes(src.read_bytes())
             name = self.fingerprint(temp)
             target = self.RELEASES / name
+            if target.exists() and not self.intact(name):
+                # A power cut can leave a file of it empty. This source is the same version, intact.
+                target.rename(Path(folder) / 'damaged')
             if not target.exists():
                 _chmod_tree(temp, dir_mode=0o755, file_mode=0o644, uid=0, gid=0)
                 os.replace(temp, target)
             return name, target
+
+    def intact(self, name):
+        try:
+            return self.fingerprint(self.release_path(name)) == name
+        except (Failure, OSError, ValueError, SyntaxError, self.mac.Failure):
+            return False
 
     def install_tree(self, source, note='', *, sdk_local=None, push=True, cancelled=None):
         name, _target = self.stage(source, sdk_local=sdk_local)

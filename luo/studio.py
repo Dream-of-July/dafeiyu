@@ -331,6 +331,8 @@ def atomic(path,data):
 
 class Studio:
     native_runtime = None
+    # A port's name and the abilities it leaves out. docker/worker.py sets this.
+    edition = None
 
     def __init__(self,home,*,native_runtime=None):
         self.native_runtime=native_runtime
@@ -485,7 +487,7 @@ class Studio:
                 self.timeline.forget(uid,ts)
         self.inbox.start()
         self.live.start()
-        if self.native_runtime is None:
+        if self.native_runtime is None and self.edition is None:
             self._open_dev()
         for target in (self._listen,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run):
             t=threading.Thread(target=target,daemon=True)
@@ -1052,16 +1054,21 @@ class Studio:
         result.public=self.browse
         return result
 
+    def limits(self):
+        """The platform's name and the abilities it lacks. None on a Mac, which has them all."""
+        if self.native_runtime is None:
+            return self.edition
+        return 'Windows',['工具工坊','自我更新']+([] if self.phones else ['手机访问'])+(
+            ['JP2 和缺少系统解码器的 HEIC 或 AVIF','动图多帧预览'] if native.IMAGE_TOOLS
+            else ['特殊图片格式','视频画面'])
+
     def health(self, *, readiness=False):
         code=self.wiring
         if not readiness and self.plan and not liveconfig.exists_unchanged(self.home,self.plan):
             code='changed'
         connected=bool(self.transport and self.transport.connected and code=='ready' and not readiness)
-        details={} if self.native_runtime is None else {
-            'windowsUnavailable': ['工具工坊', '自我更新'] + ([] if self.phones else ['手机访问']) + (
-                ['JP2 和缺少系统解码器的 HEIC 或 AVIF', '动图多帧预览'] if native.IMAGE_TOOLS
-                else ['特殊图片格式', '视频画面']),
-        }
+        limits=self.limits()
+        details={} if limits is None else {'platform':limits[0],'unavailable':limits[1]}
         return dict(app='ALuo',version='1.1' if self.native_runtime is not None else VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
                     enabled=sum(self.modes.get(r)!='mute' for r in self.rooms),**details)
@@ -1201,11 +1208,11 @@ class Studio:
         if route=='chat-owner':return self.chats.owner(p)
         room=p.get('room','')
         check(type(room) is str)
+        name=forge.port(self)
+        # QQ permissions are not part of the workshop.
+        if name and route.startswith(('ws-','forge-')) and route not in ('forge-qq','forge-qq-confirm','forge-qq-revoke'):
+            raise Problem(name+' 暂不支持工具工坊和自我更新', 409)
         if getattr(self, 'native_runtime', None) is not None:
-            if route in ('forge-qq','forge-qq-confirm','forge-qq-revoke'):
-                pass  # QQ permissions are not part of the workshop.
-            elif route.startswith('ws-') or route.startswith('forge-'):
-                raise Problem('Windows 暂不支持工具工坊和自我更新', 409)
             if route in ('api-profile','profile-models','profile-test') or route=='model-options' and not self.links:
                 raise Problem('请在 Windows 安装目录的设置命令中更换模型线路', 409)
             if route == 'controls' and p.get('credentials'):

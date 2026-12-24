@@ -14,17 +14,20 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from docker import broker as docker_broker
 from docker import fence as docker_fence
+from docker import setup, supervisor
 from docker.broker import Broker, Refused, protected
 from docker.console_proxy import Facade, serve
 from docker.manager import Manager
 from docker.netbridge import parse_upstream
 from docker.phone_worker import DockerHostListener, DockerListener, DockerPhones, bridge_observed
 from docker.supervisor import _parse_advertise
-from luo import selfupdate
+from luo import liveconfig, selfupdate
 
 
 class _Dummy(BaseHTTPRequestHandler):
@@ -128,12 +131,14 @@ class TestConsoleProxy(unittest.TestCase):
         self.assertEqual(response.status, 405)
 
     def test_bad_token_rejected(self):
-        response, _ = self._request(
+        response, body = self._request(
             'POST', '/__login__', body='token=wrong',
             headers={'Host': f'127.0.0.1:{self.port}',
                      'Content-Type': 'application/x-www-form-urlencoded'},
         )
         self.assertEqual(response.status, 401)
+        self.assertIn('口令不正确'.encode(), body)
+        self.assertIn(b'name="token"', body)
 
     def test_good_token_proxies_and_subscription_return(self):
         cookie = self._login()
@@ -141,9 +146,43 @@ class TestConsoleProxy(unittest.TestCase):
         self.assertEqual(body, b'internal:yes')
         # Worker secret updates dynamically without rebinding port 18765.
         self.facade.set_worker('rotated-secret', True)
-        response, body = self._request('GET', '/subscription-return', headers={'Host': f'127.0.0.1:{self.port}', 'Cookie': cookie})
+        # The browser comes from the sign-in site and sends no cookie along.
+        response, body = self._request('GET', '/subscription-return')
         self.assertEqual(response.status, 200)
         self.assertIn(b'/#connection', body)
+
+    def test_an_expired_login_is_told_apart_from_a_refusal(self):
+        response, body = self._request('POST', '/api/state', body='{}')
+        self.assertEqual(response.status, 401)
+        self.assertEqual(json.loads(body), {'error': '登录已过期，请重新登录。'})
+        self.assertIn('登录已过期，请重新登录。', (Path(__file__).resolve().parents[2] / 'web/ui-api.mjs').read_text())
+
+    def test_docker_may_publish_another_port(self):
+        self.assertTrue(all(map(self.facade.allowed_host, ('127.0.0.1:9000', 'localhost:80', '[::1]:9000'))))
+        self.assertFalse(any(map(self.facade.allowed_host, ('127.0.0.1.evil.example:9000', '10.0.0.1:18765', ''))))
+
+    def test_strangers_cannot_lock_the_owner_out(self):
+        def enter(token):
+            return self._request('POST', '/__login__', body='token=' + token,
+                                 headers={'Host': f'127.0.0.1:{self.port}'})[0].status
+        self.assertEqual([enter('wrong') for _ in range(6)], [401] * 5 + [429])
+        self.assertEqual(enter('test-token-123'), 429)  # short enough to guess
+        self.facade.token = b'0123456789abcdef' * 4
+        self.assertEqual(enter('wrong'), 429)
+        self.assertEqual(enter('0123456789abcdef' * 4), 303)
+
+    def test_a_refused_body_is_never_taken_for_the_next_request(self):
+        hidden = 'POST /api/ws-rollback HTTP/1.1\r\nX-Pad: '
+        with socket.create_connection(('127.0.0.1', self.port), timeout=3) as sock:
+            sock.sendall((f'POST /x HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: keep-alive\r\n'
+                          f'Content-Length: {len(hidden)}\r\n\r\n{hidden}').encode())
+            answer = b''
+            try:
+                while part := sock.recv(4096):
+                    answer += part
+            except ConnectionResetError:
+                pass
+        self.assertEqual(answer.count(b'HTTP/1.'), 1)
 
     def test_bad_host_and_origin_smuggling_rejected(self):
         for headers in (
@@ -236,10 +275,10 @@ class TestProtectedAndSingleUser(unittest.TestCase):
         files = protected(root, commands=False)
         self.assertIn(Path('docker/broker.py'), files)
 
-    def test_single_user_refuses_work(self):
+    def test_no_code_of_hers_runs_here_yet(self):
         with tempfile.TemporaryDirectory() as folder:
             manager = Manager(Path(folder))
-            broker = Broker(manager, Path(folder), single_user=True)
+            broker = Broker(manager, Path(folder))
             try:
                 for op in ('tool', 'test', 'install', 'restart', 'rollback'):
                     with self.assertRaises(Refused, msg=op):
@@ -253,7 +292,88 @@ class TestProtectedAndSingleUser(unittest.TestCase):
         self.assertIsInstance(docker_fence.check_bwrap(), bool)
 
 
+class TestToolFiles(unittest.TestCase):
+    def test_only_a_deleted_file_is_removed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            workspace, box = root / 'workspace', root / 'box'
+            for tree in (workspace, box):
+                (tree / 'state').mkdir(parents=True)
+                for name in ('grown', 'linked', 'changed', 'deleted'):
+                    (tree / 'state' / name).write_text('old')
+            before = docker_broker._snapshot_writable(box)
+            with (box / 'state/grown').open('wb') as out:
+                out.truncate(docker_broker.SYNC_FILE_LIMIT + 1)
+            (box / 'state/second').hardlink_to(box / 'state/linked')
+            (box / 'state/changed').write_text('new')
+            (box / 'state/deleted').unlink()
+            docker_broker._sync_back(box, workspace, before)
+            self.assertEqual({p.name: p.read_text() for p in (workspace / 'state').iterdir()},
+                             {'grown': 'old', 'linked': 'old', 'changed': 'new'})
+
+
+class TestConfiguration(unittest.TestCase):
+    WHO = dict(bot='100001', owner='100002', rooms='200001，200002')
+
+    def test_every_line_the_wizard_offers_is_accepted_by_the_app(self):
+        for lane, key in (('subscription', ''), ('local', ''), ('terra', 'k-1'), ('claude', 'k-1')):
+            with self.subTest(lane):
+                files = setup.binding(lane=lane, key=key, access='qq-1', model='my-model', **self.WHO)
+                doc = json.loads(files['live.json'])
+                liveconfig._validate(doc)
+                self.assertEqual(list(files)[-1], 'live.json')
+                self.assertEqual(doc['rooms'], ['200001', '200002'])
+                # Without this file the model gateway ends at once.
+                self.assertEqual(doc['provider'].get('key'), {'file': 'model.secret'} if lane != 'local' else None)
+                self.assertEqual('model.secret' in files, lane != 'local')
+
+    def test_a_wrong_answer_is_refused_before_anything_is_written(self):
+        for change in (dict(bot='abc'), dict(rooms=''), dict(owner='100001'), dict(rooms='200001,200001'),
+                       dict(lane='gpt'), dict(lane='terra'), dict(access='口令'), dict(lane='terra', key='same', access='same')):
+            with self.subTest(change), self.assertRaises(ValueError) as caught:
+                setup.binding(**{**self.WHO, 'lane': 'local', **change})
+            self.assertRegex(str(caught.exception), '[一-龥]')
+
+    def test_a_restart_keeps_what_the_workbench_saved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config, manager = Path(folder) / 'config', Manager(Path(folder) / 'data')
+            config.mkdir()
+            manager.HOME.mkdir(parents=True)
+            source, live = config / 'live.json', manager.HOME / 'live.json'
+            with patch.object(supervisor, 'CONFIG', config), patch.object(supervisor, 'log'):
+                for written, wanted in (('{"a": 1}', '{"a": 1}'), (None, '{"saved": 1}'), ('{"a": 2}', '{"a": 2}')):
+                    if written:
+                        source.write_text(written)
+                    else:
+                        live.write_text('{"saved": 1}')
+                    supervisor.import_config(manager)
+                    self.assertEqual(live.read_text(), wanted)
+
+    def test_host_networking_keeps_the_login_page_on_this_computer(self):
+        for env, wanted in (({}, '0.0.0.0'), ({'DAFEIYU_NETWORK_MODE': 'host'}, '127.0.0.1'),
+                            ({'DAFEIYU_NETWORK_MODE': 'host', 'DAFEIYU_BIND': '0.0.0.0'}, '0.0.0.0')):
+            with patch.dict('os.environ', env, clear=True):
+                self.assertEqual(supervisor.bind_address(), wanted)
+
+    def test_root_never_hands_over_what_a_link_points_to(self):
+        with tempfile.TemporaryDirectory() as folder:
+            link = Path(folder) / 'workshop'
+            link.symlink_to(folder)
+            with patch('os.geteuid', return_value=0), patch('os.chown') as chown, self.assertRaises(SystemExit):
+                supervisor._chown(link, 10001, 10001, 0o700)
+            chown.assert_not_called()
+
+
 class TestManagerStage(unittest.TestCase):
+    def test_a_release_damaged_by_a_power_cut_is_replaced(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            manager = Manager(Path(folder))
+            name, target = manager.stage(root)
+            (target / 'luo/studio.py').write_bytes(b'')
+            self.assertEqual(manager.stage(root), (name, target))
+            self.assertEqual((target / 'luo/studio.py').read_bytes(), (root / 'luo/studio.py').read_bytes())
+
     def test_stage_repo_and_restack_and_gateway(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as folder:

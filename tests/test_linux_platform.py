@@ -1,7 +1,7 @@
 """Linux platform layer: parsers, hooks, permissions and synthetic media.
 
-Media cases run wherever ffmpeg is present (so a macOS checkout still proves
-the decoder); live /proc and network cases are Linux-only and skip elsewhere.
+The decoder, /proc and network cases need Linux and skip elsewhere: a Mac runs this file
+before it takes any change of her own, whatever ffmpeg it has.
 All fixtures are synthetic bytes made by ffmpeg lavfi — no real chat data.
 """
 import os
@@ -27,6 +27,7 @@ ROUTE = (
 ARP = (
     'IP address       HW type     Flags       HW address            Mask     Device\n'
     '192.168.1.1      0x1         0x2         aa:bb:cc:dd:ee:ff     *        wlan0\n'
+    '192.168.1.9      0x1         0x0         00:00:00:00:00:00     *        wlan0\n'
 )
 IP_JSON = '[{"ifname":"wlan0","addr_info":[{"family":"inet","local":"192.168.1.50","prefixlen":24}]}]'
 
@@ -125,7 +126,7 @@ class TestLiveLinux(unittest.TestCase):
         self.assertIn('lo', names)
 
 
-@unittest.skipUnless(FFMPEG, 'ffmpeg is required for synthetic media')
+@unittest.skipUnless(IS_LINUX and FFMPEG and shutil.which('ffprobe'), 'needs Linux with ffmpeg and ffprobe')
 class TestDecodeMedia(unittest.TestCase):
     def test_still_jpeg(self):
         result = native.decode_media('still', synthetic('jpeg'), 10)
@@ -141,6 +142,36 @@ class TestDecodeMedia(unittest.TestCase):
             self.assertTrue(rest[4:7] == b'\xff\xd8\xff')
             rest = rest[4 + size:]
         self.assertEqual(rest, b'')
+
+    def make(self, suffix, *args):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / ('made' + suffix)
+            subprocess.run([FFMPEG, '-v', 'error', '-f', 'lavfi', *args, str(out)], timeout=20, check=True)
+            return out.read_bytes()
+
+    def pixels(self, jpeg, *, at='0:0'):
+        done = subprocess.run([FFMPEG, '-v', 'error', '-i', 'pipe:0', '-vf', f'crop=1:1:{at}', '-frames:v', '1',
+                               '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'], input=jpeg, capture_output=True, timeout=20)
+        return done.stdout[0]
+
+    def test_a_transparent_picture_gets_a_light_ground_and_is_not_enlarged(self):
+        data = self.make('.png', '-i', 'color=c=black@0.0:s=64x48,format=rgba,drawbox=x=16:y=12:w=32:h=24:c=black:t=fill:replace=1',
+                         '-frames:v', '1')
+        jpeg = native.decode_media('still', data, 10)[4:]
+        self.assertGreater(self.pixels(jpeg), 240)
+        self.assertLess(self.pixels(jpeg, at='32:24'), 16)
+        size = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', '-'],
+                              input=jpeg, capture_output=True, timeout=20).stdout
+        self.assertEqual(size.strip(), b'64,48')
+
+    def test_videos_with_few_pictures_or_longer_sound_are_read(self):
+        for name, args in (
+            ('sound goes on', ['-i', 'testsrc=s=64x48:r=8:d=2', '-f', 'lavfi', '-i', 'sine=d=6', '-c:a', 'aac']),
+            ('one picture a second', ['-i', 'testsrc=s=64x48:r=1:d=2']),
+        ):
+            with self.subTest(name):
+                result = native.decode_media('video', self.make('.mp4', *args), 10)
+                self.assertEqual(result.count(b'\xff\xd8\xff'), 3)
 
     def test_grid_gif(self):
         result = native.decode_media('grid', synthetic('gif'), 10)

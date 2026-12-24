@@ -788,6 +788,11 @@ await check('a phone never sends a key, and goes back to pairing once it was rem
     assert.deepEqual(went, []);
     await assert.rejects(phone('state'));
     assert.deepEqual(went, ['/pair']);
+    globalThis.fetch = async () => ({ok: false, status, json: async () => ({error: '登录已过期，请重新登录。'})});
+    await assert.rejects(transport('t', {held: () => true})('state'), {message: '登录已过期，请重新登录。'});
+    assert.deepEqual(went, ['/pair'], 'unsaved text was thrown away');
+    await assert.rejects(mac('state'));
+    assert.deepEqual(went, ['/pair', '/']);
   } finally { globalThis.fetch = real; delete globalThis.location; }
 });
 await check('the code is drawn dark on white with room around it', async () => {

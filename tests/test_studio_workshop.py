@@ -122,9 +122,16 @@ class Routes(Base):
             self.refused(400, 'ws-submit', goal=goal)
         self.refused(404, 'ws-nothing')
 
-    def test_windows_answers_only_permission_requests(self):
+    def test_windows_and_docker_answer_only_permission_requests(self):
+        for name, port in (('Windows', dict(native_runtime=object())),
+                           ('Docker', dict(edition=('Docker 版', ['工具工坊', '自我更新'])))):
+            with self.subTest(name):
+                self.only_permission_requests(name, port)
+
+    def only_permission_requests(self, name, port):
         self.s = self.make(workshop=False)
-        self.s.native_runtime = object()
+        for key, value in port.items():
+            setattr(self.s, key, value)
         self.s.state = lambda room: 'state'
         broker = self.s.forge.qq
         broker.requests = [dict(id='r1', action='set_group_kick'), dict(id='r2', action='set_group_leave')]
@@ -135,7 +142,7 @@ class Routes(Base):
         self.act('forge-qq-revoke', action='set_group_kick', scope='42')
         self.assertEqual(broker.revoked, [('set_group_kick', '42')])
         for route in ('ws-state', 'ws-grant', 'ws-submit', 'forge-request', 'forge-design', 'forge-grant', 'forge-search'):
-            self.assertIn('Windows', self.refused(409, route))
+            self.assertIn(name, self.refused(409, route))
 
     def test_a_job_from_a_phone_is_remembered_as_one(self):
         mac = self.act('ws-submit', goal='在 Mac 上说的')['jobs'][-1]['id']

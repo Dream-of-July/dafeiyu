@@ -101,7 +101,7 @@ class LiveContainerIntegration(unittest.TestCase):
         from docker.manager import Manager
 
         self.base = Path(os.environ.get('DAFEIYU_BASE') or Path(__file__).resolve().parents[2])
-        self.use_bwrap = (os.environ.get('DAFEIYU_BWRAP') != '0') and fence.check_bwrap()
+        self.use_bwrap = fence.check_bwrap()
         self.tmp = tempfile.TemporaryDirectory(prefix='dfy-it-')
         self.data = Path(self.tmp.name)
         os.chmod(self.data, 0o711)
@@ -136,7 +136,7 @@ class LiveContainerIntegration(unittest.TestCase):
             os.chown(p, 10001, 10001)
             os.chmod(p, 0o600)
 
-        self.broker = Broker(self.manager, self.release, single_user=False,
+        self.broker = Broker(self.manager, self.release, workshop=True,
                              use_bwrap=self.use_bwrap, base=self.base)
         self.broker.start()
         self.media = MediaServer(self.release, single_user=False, use_bwrap=self.use_bwrap)
@@ -154,7 +154,10 @@ class LiveContainerIntegration(unittest.TestCase):
         os.write(rpc_in_w, job.encode())
         os.close(rpc_in_w)
         try:
-            result = self.broker.tool([out_w, err_w, rpc_out_w, rpc_in_r], memory_mb, lambda: False)
+            fds = [out_w, err_w, rpc_out_w, rpc_in_r]
+            result = self.broker.tool(fds, memory_mb, lambda: False)
+            # The caller closes what is left here, and by now the numbers belong to other threads.
+            self.assertEqual(fds, [])
             out = os.read(out_r, 65536).decode('utf8', 'replace')
             err = os.read(err_r, 65536).decode('utf8', 'replace')
             return result, out, err

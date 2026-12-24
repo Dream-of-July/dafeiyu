@@ -2,12 +2,13 @@
 
 <img src="docs/images/cover.webp" alt="大肥鱼。会接梗，也会装没看见。专为 QQ 聊天打造的 Harness。">
 
-给你的 QQ 群养个 AI 群友。聊起来，就像群里真有这么个人。<br>她跑在你自己的 Mac 上，用你的 QQ 小号和模型。
+给你的 QQ 群养个 AI 群友。聊起来，就像群里真有这么个人。<br>她跑在你自己的 Mac 上，用你的 QQ 小号和模型。Windows、Linux 和 NAS 有预览版。
 
 [**功能**](#她会什么) · [**试玩**](#试玩) · [**对比榜**](#对比榜) · [**安装**](#安装) · [安全](SECURITY.md) · [配置说明](docs/CONFIG.md)
 
 [![版本](https://img.shields.io/github/v/release/Dream-of-July/dafeiyu?label=%E7%89%88%E6%9C%AC&color=1f5bd6)](https://github.com/Dream-of-July/dafeiyu/releases/latest)
 ![macOS](https://img.shields.io/badge/macOS-Apple_Silicon-1f5bd6)
+![预览](https://img.shields.io/badge/预览-Windows_·_Docker-1f5bd6)
 ![Python](https://img.shields.io/badge/Python-3.11%2B-1f5bd6)
 ![依赖](https://img.shields.io/badge/Python_依赖-0-1f5bd6)
 ![许可](https://img.shields.io/badge/代码-MIT-1f5bd6)
@@ -54,6 +55,14 @@
 每个群一本，分开记，约好的事专门有一栏。工作台能翻最近 7 天，她说话时会参考最近两天的。
 
 <img src="docs/images/diary.webp" alt="大肥鱼的手写日记，写着做过的事、想法和约定。">
+
+### 你发的视频，她也看
+
+群里甩来一个视频，她按长短挑 6 到 36 格画面看，变化大的地方多瞄几眼。听不到声音，WebM 和超过 48 MB 的看不了。
+
+### 是管理员的话，说一声她就动手
+
+「大肥鱼，禁言阿岳十分钟」，她办完会说清是谁、多久。禁言、解禁、撤回、改群名和头衔，群友开口就行。踢人、退群这种收不回的，要你先授权。
 
 ### 缺什么工具，自己写
 
@@ -137,14 +146,14 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 - 她听不了语音消息，视频只看得到一部分画面，听不到声音。
 - 默认能用 **34 个通用动作**，包括聊天、看群资料和记录、戳一戳、改群名、禁言、解禁和撤回。踢人、设管理员和退群这 3 个要你先授权。群友也能请她直接操作，开关与限额见[安全说明](SECURITY.md)。表情回应、精华、群文件、群公告和 QQ 空间等扩展动作需要[另外生成](NOTICE.md)。
-- 她在 [macOS 沙盒](SECURITY.md)里运行，但工具能联网，能访问任意主机的 80 和 443 端口，**包括局域网里的设备**。
+- Mac 上她在 [macOS 沙盒](SECURITY.md)里运行，但工具能联网，能访问任意主机的 80 和 443 端口，**包括局域网里的设备**。
 - 名字「大肥鱼」和形象写在代码里，设置里能改性格和作息。
 
 **先备好这些**
 
 | | |
 | --- | --- |
-| **电脑** | Apple 芯片的 Mac。Windows 版还是预览，没在真实电脑上验收过，[装法和限制看这里](docs/WINDOWS-PORT.md)。用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
+| **电脑** | Apple 芯片的 Mac。Windows 版还是预览，没在真实电脑上验收过，[装法和限制看这里](docs/WINDOWS-PORT.md)。Linux 和 NAS 用 Docker 装，也是预览，还没接真实的 QQ 验收过，暂时没有工具工坊和自我更新，[看这里](docs/DOCKER.md)。Mac 上用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
 | **QQ** | 一个小号，登录在 OneBot 11 程序上，打开**正向 WebSocket** 并设好口令，[照这里做](docs/CONFIG.md#接-qq) |
 | **模型** | ChatGPT 订阅、API 密钥，或兼容 OpenAI 接口的本机地址，任选一种 |
 | **Node.js 22+** | 用 ChatGPT 订阅，或想让她改自己的代码时才需要 |
@@ -177,7 +186,7 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 <img src="docs/images/how.svg" alt="QQ 群通过 OneBot 11 接入沙盒里的大肥鱼。她连接工作台、工具和模型，沙盒外的管理进程负责安装、重启和回退。">
 
-运行时只用 Python 标准库，无需安装第三方 Python 包。她怎么接话、记人和写工具在 `luo/`，工作台在 `web/`，安装、沙盒和回退在 `mac/`，测试和合成数据在 `tests/`。
+运行时只用 Python 标准库，无需安装第三方 Python 包。她怎么接话、记人和写工具在 `luo/`，工作台在 `web/`，安装、沙盒和回退在 `mac/`，Docker 版在 `docker/`，测试和合成数据在 `tests/`。
 
 ## 许可
 

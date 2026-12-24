@@ -82,8 +82,8 @@ function unsent(app) {
 
 export function todos(app) {
   if (!app.S) return [];
-  const workshop = !app.S.windowsUnavailable?.includes('工具工坊');
-  const pending = app.S.windowsUnavailable?.includes('自我更新') ? [] : updates(app);
+  const workshop = !app.S.unavailable?.includes('工具工坊');
+  const pending = app.S.unavailable?.includes('自我更新') ? [] : updates(app);
   return [...permissions(app), ...(workshop ? tools(app) : []), ...pending,
     ...(workshop ? repairs(app) : []), ...unsent(app)].filter(t => !answered(app).has(t.key));
 }
