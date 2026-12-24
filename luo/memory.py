@@ -87,7 +87,7 @@ def withdrawn(db, room, mid):
 
 def withdraw(db, room, mid, ts):
     """Keep ids and receipts, but remove retrievable content in one transaction."""
-    from . import cards
+    from . import cards, voice_text
     db.execute('INSERT OR IGNORE INTO withdrawn VALUES(?,?,?)', (room, mid, ts))
     body = first(db, 'SELECT body FROM lines WHERE room=? AND mid=?', room, mid).get('body') or ''
     db.execute("UPDATE lines SET body='' WHERE room=? AND mid=?", (room, mid))
@@ -97,7 +97,7 @@ def withdraw(db, room, mid, ts):
     db.execute("DELETE FROM drafts WHERE room=? AND trigger=? AND stage='ready'", (room, head))
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='display_media'").fetchone():
         db.execute('DELETE FROM display_media WHERE room=? AND mid=?', (room, mid))
-    cards.withdraw(db, room, mid, body)
+    cards.withdraw(db, room, mid, voice_text.HEARD.sub(r'\1', body))
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='biography'").fetchone():
         from . import biography
         biography.withdraw(db, room, mid)

@@ -1,6 +1,8 @@
 """Room-local aliases and short display names for the transcript."""
 
+import json
 import re
+import sqlite3
 import time
 import unicodedata as ud
 
@@ -83,11 +85,36 @@ def _has_cards(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='display_names'").fetchone()
 
 
+def fixes(db) -> dict:
+    """uid -> (names that are not this person, what to call them), as the owner corrected it.
+    The aliases themselves stay as they are, so a correction can be corrected again."""
+    found = {}
+    for uid, wrong, right in _fix_rows(db, 'uid,wrong,call'):
+        found.setdefault(uid, (set(), right))[0].add(_alias_key(wrong))
+    return found
+
+
+def _fix_rows(db, columns):
+    try:
+        return db.execute(f'SELECT {columns} FROM name_fixes ORDER BY at DESC,rowid DESC').fetchall()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != 'no such table: name_fixes':
+            raise
+        return []
+
+
+def _preferred(db, room, uid, fixed):
+    if uid in fixed:
+        return fixed[uid][1]
+    row = db.execute('''SELECT preferred FROM aliases WHERE room=? AND uid=? AND preferred<>''
+                        ORDER BY updated DESC,alias LIMIT 1''', (room, uid)).fetchone()
+    return row[0] if row else ''
+
+
 def call(db, room, uid, *, owner='') -> str:
-    preferred = db.execute('''SELECT preferred FROM aliases WHERE room=? AND uid=? AND preferred<>''
-                              ORDER BY updated DESC,alias LIMIT 1''', (room, uid)).fetchone()
+    preferred = _preferred(db, room, uid, fixes(db))
     if preferred:
-        return clean(preferred[0], owner=bool(owner and uid == owner))
+        return clean(preferred, owner=bool(owner and uid == owner))
     if _has_cards(db):
         card = db.execute('SELECT name FROM display_names WHERE room=? AND uid=?', (room, uid)).fetchone()
         if card:
@@ -108,11 +135,14 @@ def table(db, room, codes, *, owner='', bot_name='') -> dict:
         return label.replace(' ', '').casefold()
 
     bot_label = identity(clean(bot_name, owner=True))
+    fixed = fixes(db)
     for ident, uid, preferred, card in db.execute(f'''SELECT h.id,h.user,
           (SELECT preferred FROM aliases a WHERE a.room=h.room AND a.uid=h.user AND preferred<>''
            ORDER BY updated DESC,alias LIMIT 1), {'d.name' if cards else 'NULL'}
           FROM handles h {join} WHERE h.room=? AND h.id IN ({slots})''',
           (room, *(code[1:] for code in codes))):
+        if uid in fixed:
+            preferred = fixed[uid][1]
         label = clean(preferred or card, owner=bool(owner and uid == owner))
         if identity(label) != bot_label:
             labels[f'p{ident}'] = label
@@ -143,10 +173,17 @@ def _alias_key(alias):
 
 def mentioned(db, room, text) -> dict:
     text = _alias_key(text)
-    found = {}
-    for alias, uid, ident in db.execute('''SELECT a.alias,a.uid,h.id FROM aliases a
-            LEFT JOIN handles h ON h.room=a.room AND h.user=a.uid WHERE a.room=?''', (room,)):
+    found, fixed = {}, fixes(db)
+    rows = db.execute('''SELECT a.alias,a.uid,h.id FROM aliases a
+            LEFT JOIN handles h ON h.room=a.room AND h.user=a.uid WHERE a.room=?''', (room,)).fetchall()
+    for uid, (_, right) in fixed.items():
+        row = db.execute('SELECT id FROM handles WHERE room=? AND user=?', (room, uid)).fetchone()
+        if row:
+            rows.append((right, uid, row[0]))
+    for alias, uid, ident in rows:
         key = _alias_key(alias)
+        if uid in fixed and key in fixed[uid][0]:
+            continue
         if len(key) >= 2 and key in text and clean(alias):
             found.setdefault(key, {})[uid] = (alias, ident)
     return {alias: f'p{ident}' for matches in found.values() if len(matches) == 1
@@ -165,3 +202,109 @@ def set_aliases(db, room, uid, aliases, preferred='', source='seed'):
     values = dict.fromkeys(x.strip() for x in (*aliases, preferred) if x.strip())
     db.execute('DELETE FROM aliases WHERE room=? AND uid=?', (room, uid))
     _add_aliases(db, room, uid, values, preferred.strip(), source)
+
+
+def _bearers(db, rooms, wrong):
+    """Who is shown or known under this name: {uid: rooms where it is their display name}."""
+    key, fixed, found = _alias_key(wrong), fixes(db), {}
+    cards = _has_cards(db)
+    for room in rooms:
+        people = {}
+        for uid, alias, preferred in db.execute('SELECT uid,alias,preferred FROM aliases WHERE room=?', (room,)):
+            people.setdefault(uid, set()).update((_alias_key(alias), _alias_key(preferred)))
+        for uid, (_, right) in fixed.items():
+            if db.execute('SELECT 1 FROM handles WHERE room=? AND user=?', (room, uid)).fetchone():
+                people.setdefault(uid, set()).add(_alias_key(right))
+        if cards:
+            for uid, card in db.execute('SELECT uid,name FROM display_names WHERE room=?', (room,)):
+                # She sees the cleaned label, so that is the name the owner complains about.
+                people.setdefault(uid, set()).update((_alias_key(card), _alias_key(clean(card, owner=True))))
+        for uid, words in people.items():
+            if key in words - (fixed[uid][0] if uid in fixed else set()):
+                shown = found.setdefault(uid, set())
+                if _alias_key(call(db, room, uid)) == key:
+                    shown.add(room)
+    return found
+
+
+def _known_as(db, uid, right):
+    key = _alias_key(right)
+    words = [w for w, in db.execute('SELECT alias FROM aliases WHERE uid=?', (uid,))]
+    if _has_cards(db):
+        words += [w for w, in db.execute('SELECT name FROM display_names WHERE uid=?', (uid,))]
+    return any(key in _alias_key(w) for w in words)
+
+
+def _rewrite(value, wrong, right):
+    if isinstance(value, str):
+        # The longer of the two first, so that a name inside the other is not replaced twice.
+        words = sorted((wrong, right), key=len, reverse=True)
+        return re.sub('|'.join(map(re.escape, words)), lambda _: right, value)
+    if isinstance(value, list):
+        return [_rewrite(x, wrong, right) for x in value]
+    if isinstance(value, dict):
+        return {k: _rewrite(v, wrong, right) for k, v in value.items()}
+    return value
+
+
+def _repair_notes(db, room, wrong, right):
+    """What she wrote down herself while she showed this person under the wrong name. Chat lines stay."""
+    changed = 0
+    if len(wrong) < 2:
+        return changed
+    for name, columns in (('room_cards', ('ongoing',)), ('self_diary', ('did', 'views', 'promises'))):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone():
+            continue
+        for column in columns:
+            for row, text in db.execute(f'SELECT rowid,{column} FROM {name} WHERE room=?', (room,)).fetchall():
+                new = json.dumps(_rewrite(json.loads(text), wrong, right), ensure_ascii=False, separators=(',', ':'))
+                if json.loads(new) != json.loads(text):
+                    changed += 1
+                    db.execute(f'UPDATE {name} SET {column}=? WHERE rowid=?', (new, row))
+    return changed
+
+
+def correct(db, rooms, wrong, right, about='', *, skip=()):
+    """The owner said ``wrong`` is not this person's name, ``right`` is. Returns (status, detail)."""
+    if not _alias_key(wrong) or not clean(right) or _alias_key(wrong) == _alias_key(right):
+        return 'invalid', ''
+    right = clean(right)
+    found = {uid: shown for uid, shown in _bearers(db, rooms, wrong).items() if uid not in skip}
+    everyone = found
+    if len(found) > 1:
+        found = {uid: shown for uid, shown in found.items() if _known_as(db, uid, right)} or found
+    if len(found) != 1:
+        if found:
+            return 'ambiguous', len(found)
+        return ('swapped' if _bearers(db, rooms, right).keys() - set(skip) else 'unknown'), ''
+    (uid, shown), = found.items()
+    db.execute("""CREATE TABLE IF NOT EXISTS name_fixes(uid TEXT NOT NULL, key TEXT NOT NULL, wrong TEXT NOT NULL,
+        call TEXT NOT NULL, about TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(uid,key))""")
+    # A note may mean somebody else who is shown under the same name in that room.
+    others = set().union(*(rooms for who, rooms in everyone.items() if who != uid))
+    changed = sum(_repair_notes(db, room, wrong.strip(), right) for room in sorted(shown - others))
+    db.execute('DELETE FROM name_fixes WHERE uid=? AND key IN (?,?)', (uid, _alias_key(right), _alias_key(wrong)))
+    db.execute('INSERT INTO name_fixes VALUES(?,?,?,?,?,?)', (uid, _alias_key(wrong), wrong.strip(), right,
+               about, int(time.time())))
+    return 'ok', changed
+
+
+MIXED_UP = re.compile('[记认叫搞弄][错混]|[记搞弄]反|不[是叫].*[，, ]?(?:是|叫)|(?:不是|不叫).*本[人身]|别叫|改叫|记忆|称呼')
+
+
+def hint(text):
+    """Told only while the owner may be correcting her. Nobody else's prompt changes."""
+    return (f'{owner_info.name}要是在说你认错了人、叫错了名字，就把谁该叫什么、弄混的那个名字其实是谁写进 need，当场就能改。'
+            '没改之前别说改好了。' if MIXED_UP.search(text or '') else '')
+
+
+def notes(db, text, room=None) -> list:
+    """Who a corrected name really is, for a prompt whose transcript mentions either name."""
+    text, result, fixed = _alias_key(text), [], fixes(db)
+    for uid, wrong, about in _fix_rows(db, 'uid,wrong,about'):
+        right = fixed[uid][1]
+        if room and not db.execute('SELECT 1 FROM handles WHERE room=? AND user=?', (room, uid)).fetchone():
+            continue
+        if about and (_alias_key(wrong) in text or _alias_key(right) in text):
+            result.append(f'{wrong}：{about}，跟{right}不是同一个人')
+    return result[:3]

@@ -451,6 +451,13 @@ class OneBot:
         plan=frame(action,room,uid,params,mid=mid)
         return self._admin_call(plan['action'],room,plan['params'],guard,private_peer=uid if room is None else '',extension=True)
 
+    def voice_text(self,room,uid,mid,guard):
+        """QQ's own transcript of one voice message that just arrived in this conversation."""
+        if uid==self.bot or _mid(mid)!=mid or not mid.lstrip('-').isdigit():raise ValueError('scope')
+        data=self._admin_call('fetch_ptt_text',room,dict(message_id=int(mid)),guard,
+                              private_peer='' if room else uid,extension=True)
+        return data.get('text') if type(data) is dict else ''
+
     def bound_protocol(self,action,plan,room,uid,mid,guard):
         from . import protocol
         if room not in self.rooms or uid==self.bot or not callable(guard) or not guard():raise ValueError('inactive')
@@ -492,7 +499,8 @@ class OneBot:
         if private_peer:
             from .snow_tools import frame
             if room is not None or private_peer==self.bot:raise ValueError('private')
-            if approval is None and not card:frame(action,None,private_peer,params)
+            hearing=action=='fetch_ptt_text' and set(params)=={'message_id'}
+            if approval is None and not card and not hearing:frame(action,None,private_peer,params)
             elif not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts:
                 raise ValueError('private')
         elif room not in self.rooms:raise ValueError('inactive')

@@ -10,7 +10,7 @@ import threading
 from types import SimpleNamespace
 
 from . import storage, owner as owner_info
-from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, selfupdate, timeline, turns, video, voice
+from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
 from .quote import request_quote
 
@@ -118,10 +118,10 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT):
     lines, own, photos = [], [], []
     for seq, mid, ts, text, answer, sent, receipt, status in rows:
         job = current.get(mid)
-        if ts <= cutoff and (not job or job.video):
+        if ts <= cutoff and (not job or job.video or getattr(job,'voice',False)):
             continue
         if not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
-            body = _clean(job.text if job else text)
+            body = _clean(voice_text.fill(job.text, job.heard) if getattr(job,'heard','') else job.text if job else text)
             if job:
                 for i in range(max(len(job.images), len(pictures.get(mid, {})))):
                     if i in pictures.get(mid, {}):
@@ -299,9 +299,11 @@ class Turn:
         self.burst, self.sent, self.trace = [], [], []
         self.pictures = {}
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
+        self.voices = getattr(getattr(self.app,'timeline',None),'voices',None)
         self.scope = timeline.channel(None,self.uid)
         self.used_films = {}
         self.video_until = 0
+        self.listened = set()
         self.unsupported = False
         self.session = self.request = None
         self.refreshed = False
@@ -316,7 +318,7 @@ class Turn:
         waited = self.lookup is not None
         return (self.app.controls.get('mate') and self.box._allowed(self.last, ignore_age=waited)
                 and all(entry.sent > self.box._cutoff(self.uid) for entry in self.used_films.values())
-                and all(not j.video or j.ts > self.box._cutoff(self.uid) for j in self.burst)
+                and all(not (j.video or getattr(j,'voice',False)) or j.ts > self.box._cutoff(self.uid) for j in self.burst)
                 and all(not self.box._recalled(self.uid, getattr(j, 'used_quote', ''))
                         for j in self.burst[:-1]))
 
@@ -431,6 +433,15 @@ class Turn:
                 capacity -= len(imgs)
         self.pictures = pictures
 
+    def _hear(self):
+        # Kept apart from j.text: spoken words are no typed request, quote or permission.
+        news = False
+        for j in self.burst:
+            item = self.voices.get(self.scope,j.mid) if self.voices and getattr(j,'voice',False) else None
+            if item and item.text and not getattr(j,'heard',''):
+                j.heard, news = item.text, True
+        return news
+
     def _parse(self, raw, view, own, sources, allow, question, retry):
         if not allow and isinstance(raw, dict) and str(raw.get('need') or '').strip():
             return None, 'need'
@@ -464,14 +475,21 @@ class Turn:
         failures = 0
         while self.guard():
             self._images()
+            self._hear()
             now = base._now()
             view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone)
-            watched = self.films and video.pending(self.films,self.scope,video.relevant(view,self.last.mid))
-            if watched:
-                if not self.video_until:
-                    self.video_until = base.time.monotonic()+video._WAIT
+            watched = self.films and video.pending(self.films,self.scope,video.relevant(view,self.last.mid)) or {}
+            hearing = self.voices and video.pending(self.voices,self.scope,voice_text.unheard(view,self.last.mid)) or {}
+            if not watched and not hearing and self._hear():
+                continue
+            if watched or hearing:
+                if not self.video_until or hearing.keys()-self.listened:
+                    self.video_until = max(self.video_until,base.time.monotonic()+max(
+                        video._WAIT if watched else 0,voice_text.WAIT if hearing else 0))
+                self.listened.update(hearing)
                 burst = self.burst
-                while video.waiting(self.films,self.scope,watched):
+                while (video.waiting(self.films,self.scope,watched) or
+                       video.waiting(self.voices,self.scope,hearing)):
                     remaining = self.video_until-base.time.monotonic()
                     if remaining <= 0:
                         break
@@ -484,27 +502,32 @@ class Turn:
                     return
                 if self.burst is not burst:
                     continue  # A recalled message may have held slots or hidden an earlier picture.
+                self._hear()
                 now = base._now()
                 view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone)
             photos = [self.pictures[mid][idx-1] for _,mid,idx in view.images]
             view,images,used,unseen = video.attach(view,photos,self.films,self.scope,self.last.mid,self.zone)
             self.used_films.update(used)
-            if all(j.display_only for j in self.burst) and not any(j.mid in used for j in self.burst):
+            if (all(j.display_only for j in self.burst) and not any(
+                    j.mid in used or getattr(j,'heard','') for j in self.burst)):
                 self.unsupported = True
                 return
             diary, silent = _diary(self.box, self.burst[0], now)
             question = any(_QUESTION.search(j.text) for j in self.burst)
             required = bool(facts or silent and question)
+            allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
+            mixed = (names.hint('\n'.join(j.text for j in self.burst))
+                     if allow and self.uid == str(self.app.july) else '')
             shared = self.box._shared(self.uid, now)
             self.shared_notes = shared['notes']
             prompt = mate.user(view, private=True, clock=localtime.now_line(now, self.zone),
                 why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
-                people=[_person(self.box, self.uid, self.name, self.relationship, now, shared)],
-                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,video._MISSING if unseen else '',
+                people=[_person(self.box, self.uid, self.name, self.relationship, now, shared),
+                        *self.box._name_notes(self.uid, view.text)],
+                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,mixed,voice_text.hint(view,self.last.mid),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
             self.attached = tuple(images)
             self.view = view
-            allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
             if not self.guard():
                 return
             started = base.time.monotonic()
@@ -642,7 +665,8 @@ class Turn:
     def _collect(self, need):
         from . import mate_tools
         j = self.last
-        recent = tuple(dict(who=line.name, said=line.text) for line in self.view.lines if not line.new)
+        recent = tuple(dict(who=line.name, said=line.text) for line in self.view.lines
+                       if not line.new or voice_text.HEARD.search(line.text))
         # 「查查这个」 often points at a shared card, a picture or a quoted line.
         raw = next((job.raw for job in reversed(self.burst) if job.raw), None)
         quote = next((q for job in reversed(self.burst) if job.quoted and (q := self.box._quoted(job))), None)

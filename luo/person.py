@@ -266,8 +266,11 @@ def forget(db, uid, bot, owner, cutoff, *, directory=None):
         for room, alias, preferred in db.execute('SELECT room,alias,preferred FROM aliases WHERE uid=?', (uid,)):
             labels[room].update((clean(alias), clean(preferred)))
         codes = dict(db.execute('SELECT room,id FROM handles WHERE user=?', (uid,)))
+        fixed = names.fixes(db).get(uid)
         for room in codes:
-            labels.setdefault(room, set())
+            labels.setdefault(room, set()).update({fixed[1]} if fixed else ())
+        if fixed:  # The name itself stays, like the aliases. Who the other one is does not.
+            db.execute("UPDATE name_fixes SET about='' WHERE uid=?", (uid,))
         for words in labels.values():
             words.update({names.clean(word, owner=uid == owner) for word in words})
         rooms.update(labels)

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, live, localtime,
                mate, memory, model, names, person, preview_image, public_feed, qq, qq_faces, qq_policy,
-               recall, rhythm, scene, selfupdate, stickers, timeline as transcript, tone, turns, video, voice)
+               recall, rhythm, scene, selfupdate, stickers, timeline as transcript, tone, turns, video, voice, voice_text)
 from .engine import Config, initiative_level
 
 _CRISIS = re.compile(r'想去?死(?![你您他她它我])|不想再?活|活不下去|自杀|轻生|割腕|跳楼|吞药|吃药')
@@ -172,6 +172,7 @@ class _Turn:
     query: object = None
     trace: list = field(default_factory=list)
     watching: dict = field(default_factory=dict)
+    hearing: dict = field(default_factory=dict)
 
     @property
     def look(self):
@@ -197,6 +198,7 @@ class MateLive:
         self.waiting = []
         self.looking, self.slots = [], threading.BoundedSemaphore(2)
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
+        self.voices = getattr(getattr(self.app,'timeline',None),'voices',None)
         # The reply being sent in each room. Incoming messages still take priority.
         self.outbox, self.current = {}, None
         self.seen, self.called, self.crisis, self.last_tool = {}, {}, {}, {}
@@ -270,6 +272,8 @@ class MateLive:
         for r in self.live.rooms if room is None else (room,):
             if self.films:
                 self.films.drop(transcript.channel(r,None))
+            if self.voices:
+                self.voices.drop(transcript.channel(r,None))
             state = self.attention._rooms[r]
             missed = dict(state.missed)
             due = {k:p for k,p in state.pending.items() if p.reason == 'missed'}
@@ -380,7 +384,8 @@ class MateLive:
         for turn in self.waiting[:]:
             if (time.monotonic() >= turn.batch.video_until
                     or not video.waiting(self.films,transcript.channel(turn.room,None),turn.watching)
-                    or not self._guard(turn) or getattr(self.app,'manual',{}).get('mediaPaused')):
+                    and not video.waiting(self.voices,transcript.channel(turn.room,None),turn.hearing)
+                    or not self._guard(turn) or not turn.hearing and getattr(self.app,'manual',{}).get('mediaPaused')):
                 self.waiting.remove(turn)
                 self.ready.append(turn)
         for turn in self.looking[:]:
@@ -535,6 +540,11 @@ class MateLive:
             self.films.submit(transcript.channel(room,None),mid,
                 lambda: not self.live._stopped and self.live._epoch[room] == epoch and self.live._member()
                 and self._connection() == connection and self.app.live_allowed(room))
+        if self.voices and voice_text.spoken(raw.get('message')):
+            epoch, connection = job.epoch, self.connection
+            self.voices.submit(room,uid,mid,ev.at,
+                lambda: not self.live._stopped and self.live._epoch[room] == epoch and self.live._member()
+                and self._connection() == connection and self.app.live_allowed(room))
         if engine.review:
             self.app.review.add(engine.review,lambda:not self.live._blocked(job))
         with self.live._cv:
@@ -614,7 +624,7 @@ class MateLive:
                 t.cfg = engine.cfg
                 t.join = getattr(self.app,'settings',{}).get('join',12)
                 meta = self.metadata.get((t.room,t.mid))
-                t.trigger_text = meta[2] if meta else self._line(t.room,t.mid).get('body','')
+                t.trigger_text = meta[2] if meta else voice_text.typed(self._line(t.room,t.mid).get('body',''))
             else:
                 engine.controls = t.controls
                 engine.cfg = t.cfg
@@ -696,14 +706,23 @@ class MateLive:
                     timeline=getattr(self.app,'timeline',None))
         view = scene.build(self.db,room,now,**args)
         scope = transcript.channel(room,None)
-        if self.films and t.look.reason == 'addressed' and not t.watching:
-            watching = video.pending(self.films,scope,video.relevant(view,t.mid))
-            if watching:
+        if not t.watching and not t.hearing:
+            watching, hearing = {}, {}
+            if self.films and t.look.reason == 'addressed':
+                watching = video.pending(self.films,scope,video.relevant(view,t.mid))
+            if self.voices and t.look.reason in ('addressed','talk','missed'):
+                quiet_ones = voice_text.unheard(view,t.mid)
+                hearing = video.pending(self.voices,scope,quiet_ones)
+                if any((item := self.voices.get(scope,mid)) and item.text for mid in quiet_ones-hearing.keys()):
+                    self.db.commit()  # The words came in just now. Read the line again.
+                    view = scene.build(self.db,room,now,**args)
+            if watching or hearing:
                 if not t.batch.video_until:
-                    t.batch.video_until = time.monotonic()+video._WAIT
+                    t.batch.video_until = time.monotonic()+max(video._WAIT if watching else 0,
+                                                               voice_text.WAIT if hearing else 0)
                 if time.monotonic() < t.batch.video_until:
                     # Yield this turn. Other rooms and incoming stop requests keep moving.
-                    t.watching = watching
+                    t.watching, t.hearing = watching, hearing
                     with self.live._cv:
                         self.waiting.append(t)
                     return None
@@ -790,7 +809,7 @@ class MateLive:
                 people.append(view.names[code]+'：'+'；'.join(parts).replace('。；','。'))
             if len(people)==5:
                 break
-        return people
+        return people+names.notes(self.db,view.text,room)
 
     def _diary(self,t,now,zone=localtime.DEFAULT):
         room = t.room
@@ -970,6 +989,10 @@ class MateLive:
         extra = [video._MISSING_PHOTO] if failed_image else []
         if 'unseen_video' in missing:
             extra.append(video._MISSING)
+        if allow and cfg.july and self._uid(room,t.peer) == cfg.july and (mixed := names.hint(t.trigger_text)):
+            extra.append(mixed)
+        if spoken := voice_text.hint(view,t.mid):
+            extra.append(spoken)
         if choices:
             extra.append('只判断这条消息。可选 moderation（'+'、'.join(choices)+'）、category（abuse、spam、harassment）、signal、evidence（原文连续片段）。')
         facts = (t.found.text or '没查成：'+t.found.error) if t.found else ''
@@ -1076,9 +1099,9 @@ class MateLive:
         recent = tuple(dict(who=x.who,said=x.text) for x in view.lines[-12:])
         own = [x for x in view.lines if x.who==t.peer and x.seq>t.batch.baseline]
         if own:
-            text = '\n'.join(self.metadata.get((t.room,x.mid),(None,None,x.text))[2] for x in own[-6:])
+            text = '\n'.join(self.metadata.get((t.room,x.mid),(None,None,voice_text.typed(x.text)))[2] for x in own[-6:])
         else:
-            text = trigger[2] if trigger else self._line(t.room,t.mid)['body']
+            text = trigger[2] if trigger else voice_text.typed(self._line(t.room,t.mid)['body'])
         target = next((x for x in view.lines if x.mid==t.mid),None)
         quote = view.by_n(target.reply) if target else None
         mids = [x.mid for x in own]

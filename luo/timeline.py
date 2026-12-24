@@ -35,6 +35,8 @@ class Timeline:
         from .video import Previews
         self.clips=clips
         self.films=Previews(self)
+        from .voice_text import Transcripts
+        self.voices=Transcripts(self)
         self.lock=threading.RLock()
         self.path=app.home/('timeline-'+key(app.bot)[:16]+'.json')
         self.media={}
@@ -91,6 +93,7 @@ class Timeline:
     def forget(self,uid,cutoff):
         scope=channel(None,uid)
         self.films.drop(scope,cutoff=cutoff)
+        self.voices.drop(scope,cutoff=cutoff)
         with self.lock:
             removed={h for h,row in self.rows.items() if row.get('scope')==scope
                      and not row.get('deleted') and row['ts']<=cutoff}
@@ -225,6 +228,7 @@ class Timeline:
             with self.lock:
                 self.clips.drop(h)
                 self.films.drop(scope,mid)
+                self.voices.drop(scope,mid)
                 self.media={k:v for k,v in self.media.items() if k[0]!=h}
                 self.rows[h]=dict(scope=scope,ts=ts,parts=[],deleted=True)
                 self._dirty=True
@@ -293,6 +297,7 @@ class Timeline:
             if parts:
                 line['parts']=parts
                 line[text]=re.sub(r'\[(?:视频|语音|文件|引用消息，未展开|引用|分享|卡片|戳一戳)(?:未解析| · [^\]]*)?\]','',line.get(text,'')).strip()
+                line[text]=re.sub(r'\[语音，转成文字：([^\]]*)\]',r'转成文字：\1',line[text])
                 for p in parts:
                     if p.get('link'):line[text]=line[text].replace(p['link'],'').strip()
         for h,z in meta.items():

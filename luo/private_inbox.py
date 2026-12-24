@@ -17,7 +17,7 @@ from platforms import native
 from . import storage, owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
-from . import localtime, person, rhythm, timeline, tone, names
+from . import localtime, person, rhythm, timeline, tone, names, voice_text
 
 _LIMIT = 60
 _MEDIA={'video':'[视频]','short_video':'[视频]','record':'[语音]','voice':'[语音]',
@@ -284,6 +284,9 @@ class Inbox:
                     films = getattr(getattr(self.studio,'timeline',None),'films',None)
                     if films:
                         films.drop(timeline.channel(None,key))
+                    voices = getattr(getattr(self.studio,'timeline',None),'voices',None)
+                    if voices:
+                        voices.drop(timeline.channel(None,key))
 
     def toggle(self,enabled):
         if type(enabled) is not bool:
@@ -434,6 +437,7 @@ class Inbox:
             job = SimpleNamespace(uid=uid,mid=mid,ts=ts,text=text,images=images,quoted=quoted,
                 packet=packet if getattr(self.studio,'timeline',None) and not packet.get('_notice') else None,display_only=display_only,
                 video=member and any(k in ('video','short_video') for k in kinds),
+                voice=member and voice_text.spoken(body),
                 notice='poke' if packet.get('_notice')=='poke' else '',
                 pace_plain=uid==str(self.studio.july) and all(k=='text' for k in kinds),
                 generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
@@ -677,6 +681,7 @@ class Inbox:
                        (j.uid,j.mid,max(j.ts-86400,cutoff+1))).fetchall()
         log=getattr(self.studio,'timeline',None)
         films = (getattr(j,'video',False) and self.studio.controls.get('mate') and getattr(log,'films',None))
+        voices = getattr(j,'voice',False) and self.studio.controls.get('mate') and getattr(log,'voices',None)
         if log is not None and j.packet is not None:
             try:
                 # Serialize capture with the cutoff write. A late attachment
@@ -687,11 +692,14 @@ class Inbox:
                         if films and not j.stop:
                             films.submit(timeline.channel(None,j.uid),j.mid,
                                 lambda: self.studio.controls.get('mate') and self._allowed(j,ignore_age=True))
+                        if voices and not j.stop:
+                            voices.submit(None,j.uid,j.mid,j.ts,
+                                lambda: self.studio.controls.get('mate') and self._allowed(j,ignore_age=True))
             except Exception:pass
             finally:j.packet=None
         if j.stop:
             return self._update(j,'resumed' if j.boundary=='resume' else 'stopped')
-        if j.display_only and not films:
+        if j.display_only and not films and not voices:
             return self._update(j,'unsupported')
         if self._receipts_ready:
             from . import mate_private
@@ -700,6 +708,15 @@ class Inbox:
         rows=[(text,answer) for text,answer,mid,receipt in rows
               if not self._recalled(j.uid,mid) and not self._recalled(j.uid,receipt)]
         return rows
+
+    def heard(self,uid,mid,text):
+        """QQ's transcript of a voice message goes into the message it belongs to."""
+        with self._sql,self.db:
+            row=self.db.execute('SELECT text,ts FROM inbox WHERE uid=? AND mid=?',(uid,mid)).fetchone()
+            if (row is None or row[1]<=self._cutoff(uid) or self._recalled(uid,mid)
+                    or not voice_text.UNHEARD.search(row[0])):return False
+            self.db.execute('UPDATE inbox SET text=? WHERE uid=? AND mid=?',(voice_text.fill(row[0],text),uid,mid))
+            return True
 
     def _pictures(self,j,rows,trace,*,loaded=None,capacity=3,remember=True):
         imgs=[]
@@ -944,6 +961,17 @@ class Inbox:
             except sqlite3.Error:
                 pass
         return dict(into=[],notes=(),call='')
+
+    def _name_notes(self,uid,text):
+        # Who somebody is was told by the owner. Only the owner hears it back in private.
+        path = getattr(self.studio,'path',None)
+        if path is not None and uid==str(self.studio.july):
+            try:
+                with closing(storage.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                    return names.notes(db,text)
+            except sqlite3.Error:
+                pass
+        return []
 
     def _mood(self,uid):
         return owner_info.name if uid==str(self.studio.july) else rhythm.closeness_label(self._closeness(uid,_now())) or '初次接触'
