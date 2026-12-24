@@ -443,8 +443,6 @@ await check('requests carry the token, stay on this machine and fail in Chinese'
     assert(limits[0] > 20000, `gave up after ${limits[0]} ms`);
     clearTimeout(alive);
     assert.equal(words('timeout', 409), '模型响应超时。请重试。');
-    const hint = readFileSync(new URL('../docker/phone_worker.py', import.meta.url), 'utf8').match(/'(还没有设置局域网地址[^']*)'/)[1];
-    assert.equal(words(hint, 409), hint, 'the owner reads what to do before turning phones on in Docker');
 
     const memory = new Map();
     let reloads = 0;

@@ -7,7 +7,9 @@ OneBot E2E, and self-update rollback live in ``test_container_integration.py``.
 import http.client
 import ipaddress
 import json
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -265,6 +267,17 @@ class TestPhoneVerify(unittest.TestCase):
             finally:
                 phones.close()
         self.assertTrue(issubclass(DockerHostListener, DockerListener.__bases__[0]))
+
+
+class TestWords(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'needs Node.js')
+    def test_the_page_shows_why_phones_cannot_be_turned_on(self):
+        # The page replaces sentences that look like an error of a program.
+        hint = DockerPhones._absent(type('Phones', (), {'observed': True})())
+        page = Path(__file__).resolve().parents[2] / 'web/ui-api.mjs'
+        code = f'import {{words}} from {json.dumps(page.as_uri())}; process.stdout.write(words({json.dumps(hint)}, 409))'
+        done = subprocess.run(['node', '--input-type=module', '-e', code], capture_output=True, timeout=30, check=True)
+        self.assertEqual(done.stdout.decode(), hint)
 
 
 class TestProtectedAndSingleUser(unittest.TestCase):
