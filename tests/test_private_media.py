@@ -78,7 +78,8 @@ class PrivateMedia(unittest.TestCase):
             self.net.side_effect=None
             self.net.return_value.getresponse.return_value=reply
             self.assertEqual(qq_media.load(ref),expected)
-            self.net.assert_called_with('c2cpicdw.qpic.cn',timeout=qq_media.ATTEMPT_TIMEOUT)
+            self.net.assert_called_with('c2cpicdw.qpic.cn',timeout=qq_media.CONNECT_TIMEOUTS[0])
+            self.net.return_value.sock.settimeout.assert_called_with(qq_media.ATTEMPT_TIMEOUT)
 
     def test_retry_transient_only(self):
         ref=qq_media.private_reference(dict(url=CDN))

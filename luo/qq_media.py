@@ -3,6 +3,7 @@ from collections import Counter
 import http.client
 import logging
 import re
+import socket
 import threading
 import time
 from urllib.parse import urlsplit
@@ -13,6 +14,10 @@ from . import preview_image, qq
 # Cross-border links are slow and large screenshots take long to stream: give each
 # attempt real room, retry transient failures with backoff, and stay inside a total
 # budget (callers may pass a tighter deadline). Every failure is logged.
+# A few of the addresses behind one QQ host name accept a connection and never finish the
+# handshake, which takes about a second when it works. Leave those early for another address,
+# and be more patient later for a link that is really slow.
+CONNECT_TIMEOUTS=(4,4,8,30)
 ATTEMPT_TIMEOUT=30
 ATTEMPT_DEADLINE=45
 TOTAL_BUDGET=100
@@ -101,17 +106,41 @@ def private_reference(data):
     return target(data.get('url'),private=True) or target(data.get('file'),private=True)
 
 
-def _fetch(ref,until):
+def _dialer(tried):
+    """Connect as http.client does, but turn to the addresses in tried last."""
+    def dial(address,timeout=None,source_address=None):
+        rows=socket.getaddrinfo(*address,type=socket.SOCK_STREAM)
+        failure=OSError('no address')
+        try:
+            for ip in sorted(dict.fromkeys(row[4][0] for row in rows),key=tried.__contains__):
+                tried.add(ip)
+                try:
+                    return socket.create_connection((ip,address[1]),timeout,source_address)
+                except OSError as e:
+                    failure=e
+            raise failure
+        finally:
+            failure=None  # Its traceback holds this frame and, through it, the picture.
+    return dial
+
+
+def _fetch(ref,until,connect=CONNECT_TIMEOUTS[0],tried=None):
     """Return (bytes, reason). Only None in place of bytes is retryable."""
     left=until-time.monotonic()
     if left<1:
         return None,'reference_timeout'
-    conn=http.client.HTTPSConnection(ref[0],timeout=min(ATTEMPT_TIMEOUT,left))
+    conn=http.client.HTTPSConnection(ref[0],timeout=min(connect,left))
     broker = getattr(native, 'network_broker', lambda: None)()
     if broker is not None:
         conn._create_connection = broker.connector('media', (ref[0], 443))
+    elif tried is not None:
+        conn._create_connection=_dialer(tried)
     try:
         deadline=min(time.monotonic()+ATTEMPT_DEADLINE,until)
+        conn.connect()
+        # A silent wait leaves about 6 seconds, enough for another try.
+        left=max(1,until-time.monotonic())
+        conn.sock.settimeout(min(ATTEMPT_TIMEOUT,left,max(8,left-6)))
         conn.request('GET',ref[1],headers={'Accept':'image/*','Connection':'close'})
         resp=conn.getresponse()
         if resp.status in _TRANSIENT_STATUS:return None,'reference_http'
@@ -139,10 +168,10 @@ def _fetch(ref,until):
 
 
 def _download(ref,until):
-    reason='reference_timeout'
+    reason,tried='reference_timeout',set()
     for attempt in range(1+RETRIES):
         started=time.monotonic()
-        result,reason=_fetch(ref,until)
+        result,reason=_fetch(ref,until,CONNECT_TIMEOUTS[min(attempt,len(CONNECT_TIMEOUTS)-1)],tried)
         if result is not None:
             if reason:
                 _log.warning('qq image %s failed (not retryable): %s',ref[0],reason)

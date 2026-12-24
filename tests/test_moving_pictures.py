@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import test_emoji_library as fixture
 from luo import anthropic, model, preview_image, qq_media
 
@@ -232,7 +232,9 @@ class Moving(unittest.TestCase):
                 part,self.left=self.left[:n],self.left[n:]
                 return part
         class Connection:
+            sock=Mock()
             def __init__(self,*a,**k):pass
+            def connect(self):pass
             def request(self,*a,**k):pass
             def getresponse(self):return Reply()
             def close(self):pass

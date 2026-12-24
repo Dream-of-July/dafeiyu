@@ -104,6 +104,7 @@ class DynamicInbox(unittest.TestCase):
         late, steady, asked = [0.], time.monotonic, []
         class Stalled:
             def __init__(conn, host, timeout): conn.timeout = timeout
+            def connect(conn): conn.sock = Obj(settimeout=lambda seconds: setattr(conn, 'timeout', seconds))
             def request(conn, *args, **kwargs): pass
             def close(conn): pass
             def getresponse(conn):
@@ -121,6 +122,7 @@ class DynamicInbox(unittest.TestCase):
                 patch.object(qq_media.http.client,'HTTPSConnection',Stalled):
             self.read(self.event(msg=[*pictures,dict(type='text',data=dict(text='看看这个'))]))
         # One allowance for the whole message, then the gateway is asked for each picture.
+        self.assertGreater(late[0],onebot.IMAGE_BUDGET/2)  # They really stalled.
         self.assertLessEqual(late[0],onebot.IMAGE_BUDGET+1)
         self.assertEqual(asked,['a'*32+'.jpg','b'*32+'.jpg'])
         self.assertEqual(self.sent,[A])
