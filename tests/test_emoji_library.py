@@ -22,7 +22,7 @@ def good(_):
 
 class Checks(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent)
+        self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.home=Path(self.temp.name)
         self.db=sqlite3.connect(':memory:')

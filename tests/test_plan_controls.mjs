@@ -4,11 +4,10 @@ import http from 'node:http';
 import {Readable} from 'node:stream';
 import {EventEmitter} from 'node:events';
 import {generateKeyPairSync,sign} from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
 
-const here=path.dirname(fileURLToPath(import.meta.url));
-const data=fs.mkdtempSync(path.join(here,'test_plan_tmp-'));
+const data=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'test_plan_tmp-'));
 const terra='gpt-6.1-terra';
 const visible=['gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol',terra,'gpt-6.1-sol','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-5.6-luna'];
 const general=[...visible,'gpt-4o','gpt-4o-mini-2024-07-18','gpt-4.1','gpt-4.1-mini','gpt-4.1-2025-04-14',

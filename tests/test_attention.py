@@ -654,9 +654,9 @@ class AttentionTests(unittest.TestCase):
                             for i in range(50_000)))
             db.executemany('INSERT INTO notes(room,mid,peer) VALUES(?,?,?)',
                            (('r', str(i), f'p{i - 1}') for i in range(0, 50_000, 5)))
-            start = time.perf_counter()
+            start = time.process_time()  # Other programs on this computer do not count.
             counts = replay(db)
-            elapsed = time.perf_counter() - start
+            elapsed = time.process_time() - start
         self.assertLess(elapsed, 5)
         self.assertEqual(sum(counts['reasons'].values()), sum(counts['hours'].values()))
 

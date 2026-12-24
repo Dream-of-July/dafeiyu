@@ -5,11 +5,10 @@ import {randomBytes,createHash} from 'node:crypto';
 import {EventEmitter,once} from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
-import {fileURLToPath} from 'node:url';
 
-const here=path.dirname(fileURLToPath(import.meta.url));
 const original={createServer:http.createServer,fetch:globalThis.fetch,argv:process.argv,mask:process.umask()};
 const hex=()=>randomBytes(16).toString('hex');
 const owner='local-'+hex(),sub='subscription-'+hex(),paid='official-'+hex(),claude='anthropic-'+hex();
@@ -20,7 +19,7 @@ const fixture={model:baseModel,max_tokens:1536,stream:false,response_format:{typ
   messages:[{role:'system',content:'Return JSON.'},{role:'user',content:[{type:'text',text:'synthetic input'},
     {type:'image_url',image_url:{url:'data:image/png;base64,QQ=='}}]}]};
 const servers=[],remote=[],local=[],errors=[],allowed=new Set();
-const directory=fs.mkdtempSync(path.join(here,'test-profile-'));
+const directory=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'test-profile-'));
 const write=(name,value)=>fs.writeFileSync(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value),{mode:0o600});
 const plan=()=>write('subscription.json',{access_token:sub,eligible:true,expires:Math.floor(Date.now()/1000)+1800,
                                          scope:'resource.invoke chatgpt.tokens.use.direct'});

@@ -955,7 +955,7 @@ def cleanup_start(worker, port, nonce):
             os.killpg(worker.pid, 0)
             time.sleep(0.05)
         os.killpg(worker.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # macOS says the second while the last of the group is still ending.
         pass
     worker.wait(timeout=2)
     clear_leftovers()

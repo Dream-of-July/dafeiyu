@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import patch
 import sqlite3
 import threading
+from concurrent.futures import wait as finished
 import time
 
 from test_owner_name import use_legacy_owner as setUpModule
@@ -1528,6 +1529,8 @@ class Worker(TestCase):
                 turn.yield_inbox = False
                 self.live._process(self.db, turn.room, 'mate', turn)
             else:
+                # A lookup runs on a real thread, which may be slower to start than this clock.
+                finished([t.query for t in self.live.mate.looking], timeout=.05)
                 self.now += step
 
     def broken(self):
@@ -1608,8 +1611,10 @@ class Worker(TestCase):
 
     def test_one_picture_after_another_does_not_hold_up_an_answer(self):
         import base64
-        started = self.now
+        started, waits = self.now, threading.Event()
         def load(*args, **kw):
+            waits.wait(5)  # The clock moves only while she waits, however slow this computer is.
+            waits.clear()
             self.now += 2
             if self.now < started+200:
                 self.add([self.PICTURE], uid='105')
@@ -1618,6 +1623,7 @@ class Worker(TestCase):
         wait = self.live._cv.wait
         def advance(timeout):
             if self.live._loading():
+                waits.set()
                 return wait(timeout)
             self.now += timeout
         self.live._cv.wait = advance

@@ -139,7 +139,7 @@ def _query(args, timeout, cancelled, cwd=None):
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # It ended by itself just now.
                 pass
             proc.wait()
         proc.stdout.close()

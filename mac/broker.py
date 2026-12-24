@@ -78,7 +78,7 @@ def receive(sock, fds):
 def kill_group(child):
     try:
         os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # macOS says the second while the last of the group is still ending.
         pass
     child.wait()
 

@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from test_selfupdate import STUB, fake_tree, free_port, load_manager, selfupdate
-from mac import links as link, fence
+from mac import broker, links as link, fence
 
 
 LISTENER = """
@@ -181,3 +181,34 @@ class OrphanGateway(unittest.TestCase):
              patch.object(os, 'kill') as kill:
             link.reap_leftovers()
             kill.assert_not_called()
+
+
+class EndingGroup(unittest.TestCase):
+    """While the last process of a group ends, macOS answers a signal with "not permitted"."""
+
+    def setUp(self):
+        real = os.killpg
+
+        def killpg(group, sig):
+            try:
+                real(group, sig)
+            except OSError:
+                pass
+            raise PermissionError(1, 'Operation not permitted')
+        self.enterContext(patch.object(os, 'killpg', killpg))
+
+    def test_a_finished_step_keeps_its_result(self):
+        self.assertEqual(broker.run_group(['/bin/echo', 'done'], '/', {}, 5, lambda: False, True), (0, 'done\n'))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            broker.run_group(['/bin/sleep', '20'], '/', {}, .2, lambda: False)
+
+    def test_a_slow_query_ends_as_usual(self):
+        with self.assertRaisesRegex(RuntimeError, 'unavailable'):
+            link._query(['/bin/sleep', '20'], .2, lambda: False)
+
+    def test_a_failed_start_is_cleaned_up(self):
+        manager = load_manager(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        with (patch.object(manager, 'clear_leftovers') as cleared, patch.object(manager, 'wait_free', return_value={}),
+              subprocess.Popen(['/usr/bin/true'], start_new_session=True) as worker):
+            self.assertEqual(manager.cleanup_start(worker, 1, 'fixture'), {})
+        cleared.assert_called_once_with()
