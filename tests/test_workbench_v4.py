@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_manual_controls3 as fixture
-from luo import cards, controls, directory, memory, rhythm, studio, timeline
+from luo import __version__, cards, controls, directory, memory, rhythm, studio, timeline
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOM = fixture.ROOM
@@ -35,7 +35,7 @@ class Workbench(unittest.TestCase):
                                           controls=values, **extra), status)
 
     def test_the_page_names_the_public_version(self):
-        self.assertEqual(self.app.state('')['version'], '1.1')
+        self.assertEqual(self.app.state('')['version'], __version__)
         self.assertEqual(self.app.health()['version'], '1.0')  # The installer compares this one with its releases.
 
     def test_feeling_is_recent_strongest_and_nameless(self):

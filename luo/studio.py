@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo, available_timezones
 
 from platforms import native
 from platforms.base import atomic_write
-from . import storage, owner as owner_info
+from . import __version__, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import outside
 from . import forge, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
@@ -1069,7 +1069,7 @@ class Studio:
         connected=bool(self.transport and self.transport.connected and code=='ready' and not readiness)
         limits=self.limits()
         details={} if limits is None else {'platform':limits[0],'unavailable':limits[1]}
-        return dict(app='ALuo',version='1.1' if self.native_runtime is not None else VERSION,fenced=fenced(),wiring=code,connected=connected,
+        return dict(app='ALuo',version=__version__ if self.native_runtime is not None else VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
                     enabled=sum(self.modes.get(r)!='mute' for r in self.rooms),**details)
 
@@ -1129,7 +1129,7 @@ class Studio:
             if paid:
                 model_link.update(available=True,selected='api',activeModel=paid[0]['model'])
         # The installer compares /health with the prefix of its releases, so only the page gets the public number.
-        return dict(self.health(),version='1.1',owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
+        return dict(self.health(),version=__version__,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
                     forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
                     providers=controls.configured(self.home,self.controls),apiProfiles=controls.public_profiles(self.home,self.controls),
                     controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
