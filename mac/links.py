@@ -85,13 +85,10 @@ def configure(root):
     NODE = find_node(doc.get('node'))
     REPO = SSH = DOCKER = None
     ENV.pop('DOCKER_HOST', None)
-    ENV['PATH'] = _PATH
     if doc:
         REPO = Path(doc['repo'])
         SSH = Path(doc['ssh_config'])
         DOCKER = doc['docker']
-        # The repository's compose wrapper invokes docker by name.
-        ENV['PATH'] = str(Path(DOCKER).parent) + os.pathsep + _PATH
         ENV['DOCKER_HOST'] = 'unix://' + doc['docker_socket']
 
 
@@ -120,11 +117,11 @@ def binding_ports(home):
 
 def need(ok):
     if not ok: raise RuntimeError('local service unavailable')
-def _query(args, timeout, cancelled, cwd=None):
+def _query(args, timeout, cancelled):
     if cancelled is None:
-        return subprocess.check_output(args, cwd=cwd, timeout=timeout, **NOIO)
+        return subprocess.check_output(args, timeout=timeout, **NOIO)
     need(not cancelled())
-    proc = subprocess.Popen(args, cwd=cwd, start_new_session=True, stdout=subprocess.PIPE, **NOIO)
+    proc = subprocess.Popen(args, start_new_session=True, stdout=subprocess.PIPE, **NOIO)
     deadline = time.monotonic() + timeout
     try:
         while not cancelled() and time.monotonic() < deadline:
@@ -146,7 +143,11 @@ def _query(args, timeout, cancelled, cwd=None):
 
 
 def docker(service, cancelled=None):
-    ref=_query([str(REPO/'scripts/compose'),'ps','--all','--quiet',service],5,cancelled,cwd=REPO).decode().strip()
+    """Asks Docker alone and opens no file under REPO: in a folder such as Documents that would wait for a permission,
+    asked of whatever program started this one, which may have quit long ago."""
+    labels=dict(service=service,oneoff='False',**{'project.working_dir':REPO})
+    ref=_query([DOCKER,'ps','--all','--quiet','--no-trunc',
+                *(x for k,v in labels.items() for x in ('--filter',f'label=com.docker.compose.{k}={v}'))],5,cancelled).decode().strip()
     need(len(ref)==64 and ref.isalnum())
     fields='{{json .State.Status}} {{json .Config.Labels}} {{json .NetworkSettings.Networks}} {{json .HostConfig.RestartPolicy.Name}}'
     raw=_query([DOCKER,'inspect','--format',fields,ref],4,cancelled).decode()
@@ -162,8 +163,6 @@ def check_cutover(cancelled=None):
     need((REPO/'runtime/supervisor.owner-stop').is_file())
     state,_,restart=docker('core',cancelled)
     need(state=='exited' and restart=='no')
-    flags=json.loads((REPO/'runtime/data/runtime_features.json').read_text())
-    need(flags['single_main_turn']['capability_requests']['auto_build'] is False)
 def port_up(port):
     with socket.socket() as sock:
         sock.settimeout(.2)

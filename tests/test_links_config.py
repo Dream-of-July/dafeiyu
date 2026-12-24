@@ -97,16 +97,21 @@ class LinksConfig(unittest.TestCase):
         repo = Path(self.config['repo'])
         self.assertEqual(links.ENV['DOCKER_HOST'], 'unix://' + self.config['docker_socket'])
         runtime = repo / 'runtime'
-        (runtime / 'data').mkdir(parents=True)
-        (runtime / 'supervisor.owner-stop').touch()
-        (runtime / 'data/runtime_features.json').write_text(json.dumps(
-            dict(single_main_turn=dict(capability_requests=dict(auto_build=False)))))
+        runtime.mkdir(parents=True)
+        (runtime / 'supervisor.owner-stop').touch(mode=0)  # looked at, never opened
         labels = {'com.docker.compose.project.working_dir': str(repo), 'com.docker.compose.service': 'core'}
         inspect = ' '.join(json.dumps(x) for x in ('exited', labels, {}, 'no')).encode()
         with patch.object(links, '_query', side_effect=[b'a'*64, inspect]) as query:
             links.check_cutover()
-            self.assertEqual(query.call_args_list[0].args[0][0], str(repo / 'scripts/compose'))
-            self.assertEqual(query.call_args_list[1].args[0][0], self.config['docker'])
+            for call in query.call_args_list:
+                self.assertEqual(call.args[0][0], self.config['docker'])
+                self.assertFalse(call.kwargs)
+            self.assertIn(f'label=com.docker.compose.project.working_dir={repo}', query.call_args_list[0].args[0])
+            self.assertIn('label=com.docker.compose.service=core', query.call_args_list[0].args[0])
+        for state, restart in (('running', 'no'), ('exited', 'always')):
+            other = ' '.join(json.dumps(x) for x in (state, labels, {}, restart)).encode()
+            with patch.object(links, '_query', side_effect=[b'a'*64, other]), self.assertRaises(RuntimeError):
+                links.check_cutover()
         address = ipaddress.IPv4Address('172.18.0.2')
         args = links.tunnel_args(address)
         self.assertEqual(args[2], self.config['ssh_config'])
