@@ -103,7 +103,7 @@ def invoke(root, prompt, model, endpoint, deadline, stop, scene_finished, gatewa
                 break
             except subprocess.TimeoutExpired:
                 if stop.is_set() or scene_finished.is_set() or monotonic() >= deadline:
-                    with suppress(ProcessLookupError):
+                    with suppress(ProcessLookupError, PermissionError):
                         os.killpg(proc.pid, signal.SIGKILL)
                     proc.communicate()
                     if stop.is_set():

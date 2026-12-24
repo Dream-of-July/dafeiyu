@@ -165,6 +165,7 @@ def collect(*, compose=False):
     print(summary)
     if choice == '1':
         print('仅使用 ChatGPT 订阅，启动后请在工作台登录。已保存的付费线路将停用。')
+        print('要用 API 密钥的话，启动后在「设置 → 模型」里填好密钥，再把模型线路选成「仅使用付费接口」。')
     print('确认后，启用时会回复消息，并允许所选模型处理聊天内容和图片，可能产生费用。')
     files['live.json'] = (json.dumps(doc, ensure_ascii=False, indent=2) + '\n').encode()
     return files

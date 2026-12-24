@@ -4,7 +4,7 @@ import {clock, num} from './ui-dom.mjs';
 const WIRE = {
   missing: ['未连接 QQ', '连接 QQ 后，她才能接收群消息。'], disabled: ['QQ 接入已关闭', '请在本机配置中打开，然后重新启动。'],
   invalid: ['QQ 接入配置有误', '无法接收消息。请检查本机配置。'], secret_unavailable: ['无法读取 QQ 凭证', '无法接收消息。请检查本机配置。'],
-  cutover_pending: ['等待确认旧机器人已停止', '没有旧机器人，或已将它停止时：先停止大肥鱼，再重新设置。问到旧机器人时输入 y，然后打开大肥鱼。'], changed: ['QQ 配置已更改', '重新启动后生效。'],
+  cutover_pending: ['等待确认旧机器人已停止', '没有旧机器人，或已将它停止时：先双击 Stop.command，再双击 Setup.command，问到旧机器人时输入 y，最后双击 Open.command。'], changed: ['QQ 配置已更改', '重新启动后生效。'],
 };
 const NET = {
   starting: '正在连接 QQ。', verifying: '正在验证 QQ 账号。', reconnecting: '正在重新连接。恢复后将继续接收消息。',
