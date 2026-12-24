@@ -15,6 +15,16 @@ from .base import (
 
 IMAGE_TOOLS = True
 
+_REAL_GIT = ("/Library/Developer/CommandLineTools/usr/bin/git",
+             "/Applications/Xcode.app/Contents/Developer/usr/bin/git")
+
+
+def git_executable():
+    import shutil
+
+    return next((path for path in _REAL_GIT if os.access(path, os.X_OK)), None) \
+        or shutil.which('git', path='/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin')
+
 
 def data_home():
     return Path.home() / 'Library/Application Support/ALuo/data-live'

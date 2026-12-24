@@ -1,0 +1,191 @@
+"""Linux platform layer: parsers, hooks, permissions and synthetic media.
+
+Media cases run wherever ffmpeg is present (so a macOS checkout still proves
+the decoder); live /proc and network cases are Linux-only and skip elsewhere.
+All fixtures are synthetic bytes made by ffmpeg lavfi — no real chat data.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from platforms import linux as native
+
+FFMPEG = shutil.which('ffmpeg')
+IS_LINUX = sys.platform.startswith('linux')
+ROUTE = (
+    'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n'
+    'eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n'
+    'wlan0\t00000000\t0101A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0\n'
+    'eth0\t0101A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n'
+)
+ARP = (
+    'IP address       HW type     Flags       HW address            Mask     Device\n'
+    '192.168.1.1      0x1         0x2         aa:bb:cc:dd:ee:ff     *        wlan0\n'
+)
+IP_JSON = '[{"ifname":"wlan0","addr_info":[{"family":"inet","local":"192.168.1.50","prefixlen":24}]}]'
+
+
+def synthetic(kind):
+    with tempfile.TemporaryDirectory() as folder:
+        out = Path(folder) / ('sample.' + {'jpeg': 'jpg', 'gif': 'gif', 'webp': 'webp', 'mp4': 'mp4'}[kind])
+        if kind == 'jpeg':
+            args = ['color=c=red:s=64x48', '-frames:v', '1']
+        elif kind == 'gif':
+            args = ['testsrc=s=64x48:r=4', '-t', '1']
+        elif kind == 'webp':
+            args = ['testsrc=s=64x48:r=4', '-t', '1']
+        else:
+            args = ['testsrc=s=64x48:r=8', '-t', '2', '-pix_fmt', 'yuv420p']
+            command = [FFMPEG, '-y', '-f', 'lavfi', '-i', args[0], '-t', '2', '-r', '8',
+                       '-pix_fmt', 'yuv420p', str(out)]
+            subprocess.run(command, capture_output=True, timeout=20, check=True)
+            return out.read_bytes()
+        subprocess.run([FFMPEG, '-y', '-f', 'lavfi', '-i', args[0], *args[1:], str(out)],
+                       capture_output=True, timeout=20, check=True)
+        return out.read_bytes()
+
+
+class TestParsers(unittest.TestCase):
+    def test_route_default_sorted_by_metric(self):
+        rows = native._parse_route(ROUTE)
+        self.assertEqual(rows[0], (50, 'wlan0', '192.168.1.1'))
+        self.assertEqual(len(rows), 2)
+
+    def test_arp(self):
+        self.assertEqual(native._parse_arp(ARP), {'192.168.1.1': 'aa:bb:cc:dd:ee:ff'})
+
+    def test_ip_json(self):
+        self.assertEqual(native._parse_ip_json(IP_JSON), [('wlan0', '192.168.1.50', 24)])
+
+    def test_identity_stable(self):
+        a = native._identity('192.168.1.1', 'aa:bb:cc:dd:ee:ff')
+        b = native._identity('192.168.1.1', 'AA:BB:CC:DD:EE:FF')
+        self.assertEqual(a, b)
+        self.assertEqual(len(a), 32)
+
+    def test_sample_indices_span_full_clip(self):
+        self.assertEqual(native._sample_indices(5, 9), [0, 1, 2, 3, 4])
+        idx = native._sample_indices(17, 9)
+        self.assertEqual(len(idx), 9)
+        self.assertEqual((idx[0], idx[-1]), (0, 16))
+        self.assertEqual(idx, sorted(set(idx)))
+
+
+class TestHooks(unittest.TestCase):
+    def tearDown(self):
+        native.set_fenced(False)
+        native.set_media_decoder(None)
+        native.set_network_provider(None)
+
+    def test_hooks(self):
+        native.set_fenced(True)
+        self.assertTrue(native.fenced())
+        native.set_media_decoder(lambda op, data, seconds: b'x')
+        self.assertEqual(native.decode_media('still', b'x' * 24, 5), b'x')
+        native.set_network_provider(lambda: ('192.168.1.50', 24, 'id'))
+        self.assertEqual(native.network(), ('192.168.1.50', 24, 'id'))
+
+    def test_rejects_oversize_and_bad_op(self):
+        self.assertEqual(native.decode_media('nope', b'x' * 24, 5), b'')
+        self.assertEqual(native.decode_media('still', b'x' * (24 * 1024 * 1024 + 1), 5), b'')
+        self.assertEqual(native.decode_media('still', b'short', 5), b'')
+
+
+@unittest.skipUnless(IS_LINUX, 'live /proc checks are Linux-only')
+class TestLiveLinux(unittest.TestCase):
+    def test_private_file_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'secret'
+            path.write_bytes(b'x')
+            os.chmod(path, 0o600)
+            self.assertTrue(native.private_path(path, exact=0o600))
+            os.chmod(path, 0o644)
+            self.assertFalse(native.private_path(path, exact=0o600))
+            self.assertTrue(native.git_executable() is None or Path(native.git_executable()).is_file())
+
+    def test_process_group_rss_self_tree(self):
+        self.assertGreater(native.process_group_rss(os.getpid()), 0)
+
+    def test_network_shape(self):
+        seen = native.network()
+        if seen is not None:
+            ip, prefix, identity = seen
+            self.assertTrue(0 <= prefix <= 32)
+            self.assertTrue(len(identity) in (0, 32))
+
+    def test_iface_addresses_parses_proc_net_dev(self):
+        rows = native._iface_addresses()
+        names = {name for name, _ip, _prefix in rows}
+        self.assertIn('lo', names)
+
+
+@unittest.skipUnless(FFMPEG, 'ffmpeg is required for synthetic media')
+class TestDecodeMedia(unittest.TestCase):
+    def test_still_jpeg(self):
+        result = native.decode_media('still', synthetic('jpeg'), 10)
+        self.assertEqual(int.from_bytes(result[:4], 'big'), len(result) - 4)
+        self.assertEqual(result[4:7], b'\xff\xd8\xff')
+
+    def test_video_three_frames(self):
+        result = native.decode_media('video', synthetic('mp4'), 10)
+        self.assertIn(int.from_bytes(result[:4], 'big'), (2,))
+        rest = result[4:]
+        for _ in range(3):
+            size = int.from_bytes(rest[:4], 'big')
+            self.assertTrue(rest[4:7] == b'\xff\xd8\xff')
+            rest = rest[4 + size:]
+        self.assertEqual(rest, b'')
+
+    def test_grid_gif(self):
+        result = native.decode_media('grid', synthetic('gif'), 10)
+        self.assertGreaterEqual(int.from_bytes(result[:4], 'big'), 2)
+        self.assertEqual(int.from_bytes(result[4:8], 'big'), len(result) - 8)
+        self.assertTrue(result[8:11] == b'\xff\xd8\xff')
+
+    def test_grid_webp_with_anim_dump(self):
+        encoders = subprocess.run([FFMPEG, '-hide_banner', '-encoders'], capture_output=True,
+                                  text=True, timeout=10).stdout
+        if 'libwebp' not in encoders and 'webp' not in encoders:
+            self.skipTest('ffmpeg has no WebP encoder to build a fixture')
+        if not shutil.which('anim_dump'):
+            self.skipTest('anim_dump is not installed')
+        result = native.decode_media('grid', synthetic('webp'), 10)
+        self.assertGreaterEqual(int.from_bytes(result[:4], 'big'), 2)
+        self.assertEqual(int.from_bytes(result[4:8], 'big'), len(result) - 8)
+        self.assertEqual(result[8:11], b'\xff\xd8\xff')
+
+    def test_grid_webp_without_anim_dump(self):
+        encoders = subprocess.run([FFMPEG, '-hide_banner', '-encoders'], capture_output=True,
+                                  text=True, timeout=10).stdout
+        if 'libwebp' not in encoders and 'webp' not in encoders:
+            self.skipTest('ffmpeg has no WebP encoder to build a fixture')
+        from unittest.mock import patch
+        real_which = shutil.which
+        with patch.object(native.shutil, 'which', side_effect=lambda name, *a, **kw: None if name == 'anim_dump' else real_which(name, *a, **kw)):
+            result = native.decode_media('grid', synthetic('webp'), 10)
+        self.assertEqual(result, b'')
+
+    @unittest.skipUnless(shutil.which('heif-enc') and shutil.which('heif-convert'), 'libheif tools required')
+    def test_still_heic(self):
+        with tempfile.TemporaryDirectory() as folder:
+            jpg = Path(folder) / 'a.jpg'
+            subprocess.run([FFMPEG, '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=64x48',
+                            '-frames:v', '1', str(jpg)], capture_output=True, timeout=20, check=True)
+            heic = Path(folder) / 'a.heic'
+            done = subprocess.run([shutil.which('heif-enc'), str(jpg), '-o', str(heic)],
+                                  capture_output=True, timeout=20)
+            if done.returncode or not heic.is_file():
+                self.skipTest('heif-enc could not build a fixture')
+            result = native.decode_media('still', heic.read_bytes(), 10)
+            self.assertEqual(int.from_bytes(result[:4], 'big'), len(result) - 4)
+            self.assertEqual(result[4:7], b'\xff\xd8\xff')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -46,13 +46,40 @@ from pathlib import Path
 from . import owner as owner_info
 from . import outside
 
-_spec = importlib.util.spec_from_file_location('aluo_fence', Path(__file__).resolve().parents[1] / 'mac/fence.py')
-_fence = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_fence)
-SANDBOX_EXEC = _fence.EXEC
-HOST_PORTS = _fence.HOST_PORTS
-_quote = _fence.quote
-_group_footprint = _fence._group_footprint
+_fence = None
+
+
+def _load_fence():
+    """The Seatbelt profile exists only for a standalone macOS run; a broker owns the fence elsewhere."""
+    global _fence
+    if _fence is None:
+        spec = importlib.util.spec_from_file_location('aluo_fence', Path(__file__).resolve().parents[1] / 'mac/fence.py')
+        _fence = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_fence)
+    return _fence
+
+
+if sys.platform == 'darwin' and not outside.enabled():
+    _load_fence()
+
+SANDBOX_EXEC = _fence.EXEC if _fence else ''
+HOST_PORTS = _fence.HOST_PORTS if _fence else (18765, 18766, 18767, 18768)
+
+
+def _quote(path):
+    if _fence:
+        return _fence.quote(path)
+    return json.dumps(os.fspath(path), ensure_ascii=False)
+
+
+def _group_footprint(pid):
+    if _fence:
+        return _fence._group_footprint(pid)
+    try:
+        from platforms import native
+        return native.process_group_rss(pid)
+    except Exception:
+        return 0
 
 NAME_RE = re.compile(r"[a-z][a-z0-9_]{1,39}\Z")
 TEST_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
@@ -71,13 +98,13 @@ RUNTIME_DIR = ".runtime"
 HOOK_SNAPSHOT_DIR = "_hooks"  # under published/; tool names cannot start with "_"
 
 # Top-level workspace entries only the host may write.
-PROTECTED = _fence.PROTECTED
+PROTECTED = _fence.PROTECTED if _fence else ('.git', '.runtime', 'published', 'active.json', 'incidents.jsonl', 'prompt_overlay.md')
 
 REAL_GIT = ("/Library/Developer/CommandLineTools/usr/bin/git",
             "/Applications/Xcode.app/Contents/Developer/usr/bin/git")
 GIT_IDENTITY = ("Dafeiyu Workshop", "workshop@dafeiyu.local")
 
-SANDBOX_ENV_PATH = _fence.PATH
+SANDBOX_ENV_PATH = _fence.PATH if _fence else '/usr/local/bin:/usr/bin:/bin'
 
 STUB_SOURCE = Path(__file__).with_name("workshop_stub.py")
 
@@ -357,8 +384,9 @@ class Workshop:
         self.service_wall = float(service_wall)
         self._lock = threading.RLock()
         self._python = os.path.realpath(sys.executable)
-        # /usr/bin/git only looks up the real one, with a cache and Xcode settings the fence hides.
-        self._git = next((path for path in REAL_GIT if os.access(path, os.X_OK)), None) \
+        from platforms import native as _native
+        self._git = _native.git_executable() \
+            or next((path for path in REAL_GIT if os.access(path, os.X_OK)), None) \
             or shutil.which("git", path=SANDBOX_ENV_PATH)
         self._ensure_workspace()
 
@@ -677,10 +705,10 @@ class Workshop:
     # ------------------------------------------------------------------
 
     def sandbox_profile(self) -> str:
-        return _fence.tool_profile(self.workspace)
+        return _load_fence().tool_profile(self.workspace)
 
     def _sandbox_env(self) -> dict:
-        return _fence.env(self.workspace, self.workspace / "state" / "tmp")
+        return _load_fence().env(self.workspace, self.workspace / "state" / "tmp")
 
     def _base_job(self, mode: str) -> dict:
         return {
@@ -696,7 +724,7 @@ class Workshop:
 
     def _spawn(self, job: dict, *, timeout: float | None, services: dict | None = None, stdin: str = "") -> _Run:
         timeout = self.wall if timeout is None else float(timeout)
-        if not os.path.exists(SANDBOX_EXEC):
+        if not outside.enabled() and not os.path.exists(SANDBOX_EXEC):
             return _Run(problem="sandbox-exec is not available on this machine", infra=True)
         try:
             job_line = json.dumps(job, ensure_ascii=False).encode("utf-8", "replace") + b"\n"

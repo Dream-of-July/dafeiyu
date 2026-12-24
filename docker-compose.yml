@@ -1,0 +1,60 @@
+# 大肥鱼 Docker（默认严格档）：无特权、默认 AppArmor/seccomp、不挂 docker.sock。
+# 工作台只发布到宿主机回环；远程访问请前置 TLS 反代或走 SSH/Tailscale。
+services:
+  dafeiyu:
+    build: .
+    image: dafeiyu:local
+    container_name: dafeiyu
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER, KILL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:18765:18765"
+      # 手机扫码（bridge 模式）：设置 DAFEIYU_LAN_ADVERTISE_IP 后取消下面一行的注释。
+      # - "18768:18768"
+      # ChatGPT 订阅 OAuth 回调：设置 DAFEIYU_OAUTH_CALLBACK_PROXY=1 后取消注释，
+      # 并在 ChatGPT 登录页使用 http://127.0.0.1:18766/auth/callback。
+      # - "127.0.0.1:18766:18769"
+    environment:
+      # DAFEIYU_ONEBOT_UPSTREAM: napcat:3001   # NapCat/SnowLuma 联动见 docs/DOCKER.md
+      # DAFEIYU_MODEL_UPSTREAM: host.docker.internal:11434
+      # DAFEIYU_LAN_ADVERTISE_IP: 192.168.1.50/24
+      # DAFEIYU_ALLOWED_HOSTS: 192.168.1.50:18765
+      # 可选：改用 Docker Secret 固定控制台口令（默认启动自动生成到 /data/.console.token）：
+      # DAFEIYU_CONSOLE_TOKEN_FILE: /run/secrets/console_token
+    # secrets:
+    #   - console_token
+    volumes:
+      - dafeiyu-data:/data
+      # 只读配置导入示例（取消注释后把 live.json/*.secret 放在 ./config 里）：
+      # - ./config:/config:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import http.client,os,sys; p=int(os.environ.get('DAFEIYU_PORT') or 18765); c=http.client.HTTPConnection('127.0.0.1',p,timeout=3); c.request('GET','/healthz'); sys.exit(0 if c.getresponse().status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  # NapCat 联动示例（与大肥鱼分离部署；OneBot 实现不在本镜像内）：
+  # napcat:
+  #   image: mlikiowa/napcat-docker:latest
+  #   environment:
+  #     - ACCOUNT=你的机器人QQ号
+  #   ports:
+  #     - "127.0.0.1:3001:3001"
+  #   volumes:
+  #     - napcat-config:/app/napcat/config
+  #     - napcat-data:/app/.config/QQ
+  # 然后给 dafeiyu 设置 DAFEIYU_ONEBOT_UPSTREAM=napcat:3001，并在
+  # NapCat 的 websocket 配置里开 3001 端口、填相同口令。
+
+volumes:
+  dafeiyu-data:
+  # napcat-config:
+  # napcat-data:
+
+# secrets:
+#   console_token:
+#     file: ./console.token

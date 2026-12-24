@@ -1,16 +1,54 @@
-"""Linux shares the POSIX file layer. A Linux sandbox is not enabled here."""
+"""Linux platform services: pure standard-library network, media and process helpers.
+
+No sandbox is installed here by this module alone; a supervisor (for example
+the Docker runtime) may register ``fenced`` plus media/network providers
+through the ``set_*`` hooks, mirroring ``windows/worker.py``.
+"""
 from pathlib import Path
+import hashlib
+import ipaddress
+import json
 import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
 
 from .base import (
     directory, directory_info, enforce_private, enforce_private_path, lock_exclusive, open_file,
     prepare_database, private_directory, private_file, private_mkdir, private_path, private_permissions,
     private_stat, replace, terminate_group, unlink,
 )
-from .macos import network
+
+INPUT_LIMIT = 24 * 1024 * 1024
+JPEG_LIMIT = 1024 * 1024
+
+_fenced = None
+_media_decoder = None
+_network_provider = None
+
+_PRIVATE = tuple(map(ipaddress.ip_network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 
 
-IMAGE_TOOLS = False
+def set_fenced(value):
+    global _fenced
+    _fenced = bool(value)
+
+
+def set_media_decoder(fn):
+    global _media_decoder
+    _media_decoder = fn
+
+
+def set_network_provider(fn):
+    global _network_provider
+    _network_provider = fn
+
+
+def fenced():
+    return bool(_fenced)
 
 
 def data_home():
@@ -18,9 +56,469 @@ def data_home():
     return root / 'dafeiyu/data-live'
 
 
-def fenced():
-    return False
+def git_executable():
+    return shutil.which('git') or ('/usr/bin/git' if os.access('/usr/bin/git', os.X_OK) else None)
+
+
+def _proc_table():
+    """(pid, ppid, pgid, VmRSS bytes) for every readable process under /proc."""
+    rows = []
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return rows
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            text = Path('/proc', name, 'status').read_text(errors='replace')
+        except OSError:
+            continue
+        fields = {}
+        for line in text.splitlines():
+            key, _, value = line.partition(':')
+            fields[key.strip()] = value.strip()
+        rss = fields.get('VmRSS', '')
+        try:
+            ppid = int(fields.get('PPid', '0'))
+            pgid = ppid
+            try:
+                stat_text = Path('/proc', name, 'stat').read_text()
+                pgid = int(stat_text[stat_text.rfind(')') + 2:].split()[2])
+            except Exception:
+                pgid = int(fields.get('NSpgid', '0').split()[0] or 0)
+            # VmRSS is in kB.
+            size = int(rss.split()[0]) * 1024 if rss else 0
+        except (ValueError, IndexError):
+            continue
+        rows.append((int(name), ppid, pgid, size))
+    return rows
+
+
+def process_group_rss(pid):
+    """Resident bytes of a process and its descendants, plus its process group."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return 0
+    rows = _proc_table()
+    if not rows:
+        return 0
+    children = {}
+    for child, ppid, _pgid, _rss in rows:
+        children.setdefault(ppid, []).append(child)
+    members = {pid}
+    stack = [pid]
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in members:
+                members.add(child)
+                stack.append(child)
+    group = next((pgid for row, _ppid, pgid, _rss in rows if row == pid), None)
+    if group:
+        members.update(row for row, _ppid, pgid, _rss in rows if pgid == group)
+    return sum(rss for row, _ppid, _pgid, rss in rows if row in members)
+
+
+def _prefix_from_mask(mask):
+    return ipaddress.IPv4Network((0, mask)).prefixlen if isinstance(mask, str) and re.fullmatch(r'\d+\.\d+\.\d+\.\d+', mask) else None
+
+
+def _hex_ip(value):
+    packed = struct.pack('<I', int(value, 16))
+    return str(ipaddress.IPv4Address(packed))
+
+
+def _parse_route(text):
+    """Default routes from /proc/net/route as (metric, iface, gateway) rows."""
+    rows = []
+    for line in text.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 8:
+            continue
+        iface, destination, gateway, flags, _refcnt, _use, metric, mask = fields[:8]
+        try:
+            if int(destination, 16) != 0 or int(mask, 16) != 0 or not int(flags, 16) & 0x2:
+                continue
+            rows.append((int(metric), iface, _hex_ip(gateway)))
+        except ValueError:
+            continue
+    return sorted(rows)
+
+
+def _parse_arp(text):
+    """IPv4 -> MAC from /proc/net/arp."""
+    found = {}
+    for line in text.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 4 and re.fullmatch(r'(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}', fields[3]):
+            found[fields[0]] = ':'.join(part.zfill(2).lower() for part in fields[3].split(':'))
+    return found
+
+
+def _parse_ip_json(text):
+    """(iface, address, prefixlen) rows from ``ip -4 -j addr`` output."""
+    rows = []
+    try:
+        doc = json.loads(text)
+    except (TypeError, ValueError):
+        return rows
+    for entry in doc if isinstance(doc, list) else []:
+        for addr in entry.get('addr_info', []) if isinstance(entry, dict) else []:
+            if addr.get('family') == 'inet' and addr.get('local'):
+                rows.append((str(entry.get('ifname', '')), str(addr['local']), int(addr.get('prefixlen', 24))))
+    return rows
+
+
+def _iface_addresses():
+    """(iface, ip, prefixlen) via SIOCGIFADDR/SIOCGIFNETMASK, else ``ip -4 -j addr``."""
+    rows = []
+    try:
+        import fcntl
+        import socket
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            ifaces = []
+            try:
+                ifaces = [line.split(':', 1)[0].strip().split('@')[0]
+                          for line in Path('/proc/net/dev').read_text().splitlines()[2:] if ':' in line]
+            except OSError:
+                pass
+            for iface in ifaces:
+                if not iface or len(iface) >= 16:
+                    continue
+                def query(request):
+                    packed = struct.pack('256s', iface.encode())
+                    return fcntl.ioctl(probe.fileno(), request, packed)
+                try:
+                    ip = socket.inet_ntoa(query(0x8915)[20:24])
+                    mask = socket.inet_ntoa(query(0x891B)[20:24])
+                    prefix = _prefix_from_mask(mask)
+                    if prefix is not None:
+                        rows.append((iface, ip, prefix))
+                except OSError:
+                    continue
+        finally:
+            probe.close()
+    except (OSError, ImportError):
+        rows = []
+    if not rows:
+        try:
+            out = subprocess.run(['ip', '-4', '-j', 'addr'], capture_output=True, timeout=3,
+                                 env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}).stdout
+            rows = _parse_ip_json(out.decode('utf8', 'replace'))
+        except Exception:
+            rows = []
+    return rows
+
+
+def _identity(gateway, mac):
+    mac = (mac or '').lower()
+    if mac and re.fullmatch(r'(?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}', mac):
+        canonical = ':'.join(part.zfill(2) for part in mac.split(':'))
+        return hashlib.sha256(f'{gateway} {canonical}'.encode()).hexdigest()[:32]
+    return ''
+
+
+def network(*, cancelled=lambda: False, rank=lambda ip, identity: (), run=None):
+    """(address, prefix length, identity of the network), or None without a usable one."""
+    if _network_provider is not None:
+        try:
+            observed = _network_provider()
+        except TypeError:
+            try:
+                observed = _network_provider(cancelled=cancelled, rank=rank)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        return observed
+    try:
+        if cancelled():
+            return None
+        try:
+            routes = _parse_route(Path('/proc/net/route').read_text())
+        except OSError:
+            routes = []
+        try:
+            arp = _parse_arp(Path('/proc/net/arp').read_text())
+        except OSError:
+            arp = {}
+        if not arp:
+            try:
+                out = subprocess.run(['ip', 'neigh'], capture_output=True, timeout=3,
+                                     env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}).stdout.decode('utf8', 'replace')
+                for line in out.splitlines():
+                    fields = line.split()
+                    if 'lladdr' in fields:
+                        idx = fields.index('lladdr')
+                        if idx + 1 < len(fields):
+                            mac = fields[idx + 1].lower()
+                            if re.fullmatch(r'(?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2}', mac):
+                                arp[fields[0]] = ':'.join(part.zfill(2) for part in mac.split(':'))
+            except Exception:
+                pass
+        addresses = {}
+        for iface, ip, prefix in _iface_addresses():
+            try:
+                addresses.setdefault(iface, []).append((ip, prefix))
+            except Exception:
+                continue
+        found = []
+        for order, (metric, iface, gateway) in enumerate(routes):
+            for ip, prefix in addresses.get(iface, []):
+                try:
+                    address = ipaddress.IPv4Address(ip)
+                except ValueError:
+                    continue
+                if address.is_loopback or address.is_link_local or address.is_unspecified:
+                    continue
+                if not any(address in block for block in _PRIVATE):
+                    continue
+                identity = _identity(gateway, arp.get(gateway, ''))
+                found.append((rank(str(address), identity), metric, order, str(address), prefix, identity))
+        return min(found)[3:] if found else None
+    except Exception:
+        return None
 
 
 def image_command(kind, *args, folder, timeout):
     raise OSError('Native image conversion is not configured')
+
+
+def _env(folder):
+    return {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(folder), 'TMPDIR': str(folder),
+            'LC_ALL': 'C'}
+
+
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError('media decode deadline exceeded')
+    return left
+
+
+def _run(args, deadline, folder):
+    return subprocess.run(args, capture_output=True, timeout=_remaining(deadline),
+                          env=_env(folder), cwd=str(folder), stdin=subprocess.DEVNULL)
+
+
+def _sample_indices(total, limit=9):
+    """Evenly spaced frame indices spanning 0..total-1."""
+    if total <= 0:
+        return []
+    if total <= limit:
+        return list(range(total))
+    return sorted({round(i * (total - 1) / (limit - 1)) for i in range(limit)})
+
+
+def _is_heic(data):
+    return len(data) >= 12 and data[4:8] == b'ftyp' and data[8:12] in {
+        b'heic', b'heix', b'heim', b'heis', b'mif1', b'hevc', b'hevx', b'msf1'}
+
+
+def _is_animated_webp(data):
+    return (len(data) >= 21 and data[:4] == b'RIFF' and data[8:12] == b'WEBP'
+            and ((data[12:16] == b'VP8X' and bool(data[20] & 2)) or b'ANIM' in data[:4096]))
+
+
+def _jpeg_ok(path):
+    try:
+        if path.stat().st_size > JPEG_LIMIT or path.stat().st_size < 24:
+            return False
+        with path.open('rb') as stream:
+            return stream.read(3) == b'\xff\xd8\xff'
+    except OSError:
+        return False
+
+
+def _still(ffmpeg, folder, source_suffix, data, deadline):
+    source = folder / ('input' + source_suffix)
+    source.write_bytes(data)
+    current = source
+    if _is_heic(data):
+        heif = shutil.which('heif-convert')
+        if heif:
+            converted = folder / 'converted.jpg'
+            try:
+                _run([heif, str(source), str(converted)], deadline, folder)
+            except Exception:
+                pass
+            if converted.is_file() and converted.stat().st_size:
+                current = converted
+            else:
+                multi = sorted(folder.glob('converted-*.jpg'))
+                if multi and multi[0].stat().st_size:
+                    current = multi[0]
+    out = folder / 'still.jpg'
+    _run([ffmpeg, '-v', 'error', '-i', str(current), '-frames:v', '1',
+          '-vf', 'scale=1280:1280:force_original_aspect_ratio=decrease',
+          '-q:v', '4', '-y', str(out)], deadline, folder)
+    if not _jpeg_ok(out):
+        return b''
+    return out.read_bytes()
+
+
+def _video(ffmpeg, folder, data, deadline):
+    source = folder / 'input.mp4'
+    source.write_bytes(data)
+    probe = shutil.which('ffprobe')
+    if not probe:
+        return b''
+    try:
+        shown = _run([probe, '-v', 'error', '-show_entries', 'format=duration',
+                      '-of', 'json', str(source)], deadline, folder)
+        duration = float(json.loads(shown.stdout)['format']['duration'])
+    except Exception:
+        return b''
+    if not 1 <= duration <= 3600:
+        return b''
+    pictures = []
+    for fraction in (0.1, 0.5, 0.9):
+        out = folder / f'frame{len(pictures)}.jpg'
+        try:
+            _run([ffmpeg, '-v', 'error', '-ss', f'{duration * fraction:.3f}', '-i', str(source),
+                  '-frames:v', '1', '-vf', 'scale=1280:1280:force_original_aspect_ratio=decrease',
+                  '-q:v', '4', '-y', str(out)], deadline, folder)
+        except Exception:
+            return b''
+        if not _jpeg_ok(out):
+            return b''
+        pictures.append(out.read_bytes())
+    result = int(round(duration)).to_bytes(4, 'big')
+    for picture in pictures:
+        result += len(picture).to_bytes(4, 'big') + picture
+    return result
+
+
+def _grid(ffmpeg, folder, data, deadline):
+    source = folder / 'input.bin'
+    source.write_bytes(data)
+    frames = []
+    if _is_animated_webp(data):
+        dump = shutil.which('anim_dump')
+        if not dump:
+            return b''
+        work = folder / 'dump'
+        work.mkdir()
+        try:
+            _run([dump, '-folder', str(work), str(source)], deadline, work)
+        except Exception:
+            return b''
+        found = sorted(p for p in work.rglob('*') if p.is_file() and p.suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp'})
+        if not found:
+            return b''
+        frames = [found[i] for i in _sample_indices(len(found), 9)]
+    else:
+        probe = shutil.which('ffprobe')
+        frames_dir = folder / 'frames'
+        frames_dir.mkdir()
+        total = 0
+        if probe:
+            try:
+                shown = _run([probe, '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                              '-show_entries', 'stream=nb_read_frames', '-of', 'json', str(source)],
+                             deadline, folder)
+                total = int(json.loads(shown.stdout)['streams'][0]['nb_read_frames'])
+            except Exception:
+                total = 0
+        if total < 2:
+            # Unknown length: sample by time with a hard cap on extracted frames.
+            try:
+                _run([ffmpeg, '-v', 'error', '-i', str(source), '-vf',
+                      'fps=2,scale=426:426:force_original_aspect_ratio=decrease',
+                      '-frames:v', '45', '-y', str(frames_dir / 'f%03d.jpg')], deadline, folder)
+            except Exception:
+                return b''
+            found = sorted(frames_dir.glob('*.jpg'))
+            if len(found) < 2:
+                return b''
+            frames = [found[i] for i in _sample_indices(len(found), 9)]
+        else:
+            indices = _sample_indices(total, 9)
+            expr = '+'.join(f'eq(n\\,{idx})' for idx in indices)
+            try:
+                _run([ffmpeg, '-v', 'error', '-i', str(source), '-vf',
+                      f"select='{expr}',scale=426:426:force_original_aspect_ratio=decrease",
+                      '-fps_mode', 'vfr', '-frames:v', str(len(indices)), '-y',
+                      str(frames_dir / 'f%03d.jpg')], deadline, folder)
+            except Exception:
+                return b''
+            frames = sorted(frames_dir.glob('*.jpg'))[:9]
+    if len(frames) < 2:
+        return b''
+    cells = len(frames)
+    cols = 3 if cells >= 3 else cells
+    rows = -(-cells // cols)
+    # Normalise every sampled frame to a JPEG first; tile then needs one stream.
+    sequence = folder / 'sequence'
+    sequence.mkdir()
+    for index, frame in enumerate(frames):
+        target = sequence / f's{index:03d}.jpg'
+        try:
+            _run([ffmpeg, '-v', 'error', '-i', str(frame), '-frames:v', '1',
+                  '-vf', 'scale=426:426:force_original_aspect_ratio=decrease,pad=426:426:(ow-iw)/2:(oh-ih)/2',
+                  '-q:v', '4', '-y', str(target)], deadline, folder)
+        except Exception:
+            return b''
+        if not _jpeg_ok(target):
+            return b''
+    out = folder / 'grid.jpg'
+    try:
+        _run([ffmpeg, '-v', 'error', '-framerate', '1', '-i', str(sequence / 's%03d.jpg'),
+              '-vf', f'tile={cols}x{rows}:margin=8:padding=8', '-frames:v', '1',
+              '-q:v', '4', '-y', str(out)], deadline, folder)
+    except Exception:
+        return b''
+    if not _jpeg_ok(out):
+        return b''
+    return cells.to_bytes(4, 'big') + out.stat().st_size.to_bytes(4, 'big') + out.read_bytes()
+
+
+def _local_decode(operation, data, seconds):
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        return b''
+    deadline = time.monotonic() + max(1, min(int(seconds), 20))
+    suffix = '.bin'
+    if data[:3] == b'\xff\xd8\xff':
+        suffix = '.jpg'
+    elif data[:8] == b'\x89PNG\r\n\x1a\n':
+        suffix = '.png'
+    elif data[:6] in (b'GIF87a', b'GIF89a'):
+        suffix = '.gif'
+    elif data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        suffix = '.webp'
+    elif _is_heic(data):
+        suffix = '.heic'
+    try:
+        with tempfile.TemporaryDirectory(prefix='dfy-media-') as name:
+            folder = Path(name)
+            if operation == 'still':
+                jpeg = _still(ffmpeg, folder, suffix, data, deadline)
+                return len(jpeg).to_bytes(4, 'big') + jpeg if jpeg else b''
+            if operation == 'video':
+                return _video(ffmpeg, folder, data, deadline)
+            if operation == 'grid':
+                return _grid(ffmpeg, folder, data, deadline)
+    except Exception:
+        return b''
+    return b''
+
+
+def decode_media(operation, data, seconds):
+    if operation not in ('still', 'video', 'grid') or not isinstance(data, (bytes, bytearray)):
+        return b''
+    data = bytes(data)
+    if not 24 <= len(data) <= INPUT_LIMIT or not seconds or seconds < 1:
+        return b''
+    if _media_decoder is not None:
+        try:
+            result = _media_decoder(operation, data, seconds)
+        except Exception:
+            return b''
+        return result if isinstance(result, (bytes, bytearray)) else b''
+    return _local_decode(operation, data, min(seconds, 20))
+
+
+IMAGE_TOOLS = bool(shutil.which('ffmpeg'))

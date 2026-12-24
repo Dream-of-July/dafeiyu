@@ -4,6 +4,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import msvcrt
 import os
+import shutil
 from pathlib import Path, PureWindowsPath
 import stat
 
@@ -445,6 +446,14 @@ def trusted_chain(chain):
         stack.callback(free_chain, result)
         # Not valid at this time, a false signature, an untrusted root, or no root at all
         return not result.contents.error & (0x1 | 0x8 | 0x20 | 0x10000)
+
+
+def git_executable():
+    return shutil.which('git')
+
+
+def process_group_rss(pid):
+    return 0  # Windows supervisors terminate the job; there is no /proc tree to poll.
 
 
 def data_home():

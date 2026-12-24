@@ -1,0 +1,8 @@
+# 可选强化档：在默认 Compose 之上启用 bwrap 探测与嵌套。
+# Ubuntu 24.04+ 若开启 apparmor_restrict_unprivileged_userns，宿主机需允许后才生效；
+# 不生效时守护进程自动退回 docker-uid 档，工作台 /healthz 会标明当前档位。
+services:
+  dafeiyu:
+    environment:
+      DAFEIYU_BWRAP: "1"
+    # 不放宽默认 AppArmor/seccomp。宿主机禁止非特权 userns 时自动退回 uid 档。

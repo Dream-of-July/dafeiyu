@@ -1,0 +1,8 @@
+.git
+data-live
+*.sqlite*
+*.secret
+live.json
+__pycache__
+*.pyc
+docs/superpowers

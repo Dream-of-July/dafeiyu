@@ -1,0 +1,61 @@
+name: docker
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [uid-drop, bwrap]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build -t dafeiyu:test .
+      - name: Unit and live container isolation tests
+        run: |
+          docker run --rm --entrypoint python3 --cap-drop ALL \
+            --cap-add SETUID --cap-add SETGID --cap-add CHOWN \
+            --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL \
+            -e DAFEIYU_BWRAP=${{ matrix.tier == 'bwrap' && '1' || '0' }} \
+            dafeiyu:test \
+            -B -m unittest discover -s docker/tests -p 'test_*.py' -v
+      - name: Shared Python and Node suites (Linux-runnable subset)
+        run: |
+          docker run --rm --entrypoint bash --cap-drop ALL \
+            --cap-add SETUID --cap-add SETGID --cap-add CHOWN \
+            --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL \
+            dafeiyu:test -c '
+              set -e
+              for t in tests/test_*.py; do
+                n=$(basename "$t" .py)
+                case "$n" in
+                  test_fence|test_manager_start|test_install_fallback|test_orphan_gateway|test_film|test_phones|test_setup|test_devagent|test_workshop|test_workshop_tools|test_selfupdate|test_local_connection)
+                    echo "skip (macOS/Windows-only): $n"; continue;;
+                esac
+                PYTHONPATH=.:tests python3 -B -m unittest "$n" || exit 1
+              done
+              chmod -R go-rwx web tests
+              for t in tests/test_*.mjs; do node "$t" || exit 1; done
+            '
+      - name: Smoke the runtime with Compose
+        run: |
+          if [ "${{ matrix.tier }}" = "bwrap" ]; then
+            COMPOSE="docker compose -f docker-compose.yml -f docker-compose.bwrap.yml"
+          else
+            COMPOSE="docker compose -f docker-compose.yml"
+          fi
+          $COMPOSE up -d --no-build
+          sed_ok=0
+          for i in $(seq 1 60); do
+            if $COMPOSE exec -T dafeiyu python3 docker/setup.py smoke; then sed_ok=1; break; fi
+            sleep 2
+          done
+          test "$sed_ok" -eq 1
+          $COMPOSE exec -T dafeiyu python3 docker/setup.py status
+          $COMPOSE down -v

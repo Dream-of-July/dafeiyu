@@ -182,7 +182,7 @@ def copy_request(tmp, source, dest, cancelled):
 
 def protected(tree, *, commands=True):
     files = {}
-    for name in ('mac', 'platforms', 'windows'):
+    for name in ('mac', 'platforms', 'windows', 'docker'):
         folder = tree / name
         require(not folder.is_symlink())
         for path in folder.rglob('*'):

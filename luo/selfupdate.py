@@ -33,9 +33,9 @@ from . import outside
 
 
 # The platform implementations and tool process limits are install-only.
-_INSTALL_DIRS = ('mac/', 'platforms/', 'windows/')
+_INSTALL_DIRS = ('mac/', 'platforms/', 'windows/', 'docker/')
 _INSTALL_FILES = {'luo/tool_runtime.py'}
-PROTECTED = ('mac/**', 'platforms/**', 'windows/**', 'luo/tool_runtime.py', '*.command', 'luo/selfupdate.py', 'luo/qq_policy.py',
+PROTECTED = ('mac/**', 'platforms/**', 'windows/**', 'docker/**', 'luo/tool_runtime.py', '*.command', 'luo/selfupdate.py', 'luo/qq_policy.py',
              'luo/workshop.py', 'luo/workshop_stub.py', 'luo/liveconfig.py', 'luo/owner.py',
              'luo/api_profiles.py', 'luo/controls.py', 'luo/macos_link.py',
              'luo/phones.py', 'web/profile_gateway.mjs')

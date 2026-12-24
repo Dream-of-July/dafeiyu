@@ -172,7 +172,23 @@ def grid(data,seconds=_SECONDS):
     seconds=min(seconds,_SECONDS)
     if not native.IMAGE_TOOLS or seconds<2 or not isinstance(data,bytes) or not 24<=len(data)<=MAX_FILE or not moving(data):return b''
     if hasattr(native, 'decode_media'):
-        return b''  # The Windows decoder returns a first-frame preview for still and animated images.
+        # Windows answers b'' here and keeps its first-frame preview. Linux may
+        # return [4B cells][4B len][jpeg]; anything else falls back the same way.
+        try:
+            result = native.decode_media('grid', data, int(seconds))
+        except Exception:
+            return b''
+        if not result or len(result) < 8:
+            return b''
+        cells = int.from_bytes(result[:4], 'big')
+        size = int.from_bytes(result[4:8], 'big')
+        jpeg = result[8:]
+        if not 2 <= cells <= 9 or size != len(jpeg) or not jpeg.startswith(b'\xff\xd8\xff'):
+            return b''
+        try:
+            return _marked(jpeg, _MARK + str(cells).encode())
+        except (ValueError, AttributeError):
+            return b''
     try:
         with tempfile.TemporaryDirectory(prefix='dfy-preview-') as folder:
             src,out=Path(folder)/'image',Path(folder)/'grid.jpg'
