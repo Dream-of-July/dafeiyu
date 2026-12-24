@@ -193,11 +193,13 @@ def cmd_setup():
 
 def cmd_status():
     from docker.manager import Manager
+    from luo import __version__
     code, health = _probe_healthz()
     print('设置：' + ('已完成' if (HOME / 'live.json').is_file() else '还没有。请运行 docker compose run --rm dafeiyu setup。'))
     print('工作台：' + ('已就绪' if code == 200 else '正在启动或出了问题' if isinstance(health, dict)
                      else '没有运行。请运行 docker compose logs dafeiyu 查看原因。'))
-    print('版本：' + (Manager(DATA).current_release() or '无'))
+    release = Manager(DATA).current_release()
+    print(f'版本：{__version__}' + (f'（安装编号 {release.partition("-")[2]}）' if release else ''))
     host = os.environ.get('DAFEIYU_NETWORK_MODE') == 'host'
     for name, variable, port in UPSTREAMS:
         value = os.environ.get(variable)

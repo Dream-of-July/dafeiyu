@@ -2,7 +2,7 @@
 
 这是预览版，在 x86-64 和 ARM64 的 Linux 上都能用。自动测试用的是合成数据，还没有接真实的 QQ 验收过。
 
-聊天、看图看视频、管群、日记和手机访问都有。**工具工坊和自我更新暂时没有**，原因写在[最后一节](#工具工坊和自我更新为什么没有)。
+聊天、看图看视频、管群、日记和手机访问都有。看视频只看开头、中间和结尾三张画面，听不到声音。**工具工坊和自我更新暂时没有**，原因写在[最后一节](#工具工坊和自我更新为什么没有)。
 
 ## 安装
 
@@ -31,7 +31,9 @@ ssh -L 18765:127.0.0.1:18765 -L 18766:127.0.0.1:18766 用户名@服务器地址
 
 ## 接 QQ
 
-QQ 小号要登录在 NapCat 或 SnowLuma 这类 OneBot 11 程序上，并打开**正向 WebSocket**、设好口令，[照这里做](CONFIG.md#接-qq)。监听地址要填 `0.0.0.0`，填 `127.0.0.1` 的话她连不上。
+OneBot 类程序都不是腾讯官方提供的，用它们登录 QQ **有封号风险**，请用小号。
+
+QQ 小号要登录在 NapCat 或 SnowLuma 这类 OneBot 11 程序上，并打开**正向 WebSocket**、设好口令，[照这里做](CONFIG.md#接-qq)。监听地址要填 `0.0.0.0`，填 `127.0.0.1` 的话她连不上。能连上这个端口的人就能操作这个 QQ 号，**不要对公网开放**，云服务器要在防火墙或安全组里挡住它。
 
 然后在 `dafeiyu` 文件夹里新建一个 `.env` 文件，告诉她去哪里连：
 
@@ -85,6 +87,17 @@ DAFEIYU_LAN_IP=192.168.1.50
 运行 `docker compose up -d`，再到工作台的「设置 → 手机」扫码。局域网的掩码不是 `255.255.255.0` 时，再加一行 `DAFEIYU_LAN_ADVERTISE_IP=192.168.1.50/16`，斜杠后面换成你的网段长度。
 
 手机和她之间也是没有加密的 HTTP，只在信得过的 WiFi 里用。`DAFEIYU_LAN_IP` 不要写成 `0.0.0.0`。Docker 会挡住真实的来源地址，她不一定分得清连接是不是来自同一个 WiFi，但没配对过的手机进不来。
+
+## 停下、重新启动和卸载
+
+在 `dafeiyu` 文件夹里运行：
+
+| 想做什么 | 命令 |
+| --- | --- |
+| 停下她 | `docker compose stop` |
+| 再打开 | `docker compose up -d` |
+| 重新启动 | `docker compose restart` |
+| 卸载，保留聊天记录和设置 | `docker compose down` |
 
 ## 升级和退回
 
@@ -144,12 +157,14 @@ services:
 
 也可以在 `docker-compose.override.yml` 的 `environment` 里写 `DAFEIYU_BOT_QQ`、`DAFEIYU_OWNER_QQ`、`DAFEIYU_ROOMS`、`DAFEIYU_MODEL_LANE`，用 `local` 时加上 `DAFEIYU_MODEL_NAME`。密钥用 `DAFEIYU_MODEL_KEY_FILE` 和 `DAFEIYU_ONEBOT_TOKEN_FILE` 指向 Docker Secret。启动时只有还没设置过才会用到它们，运行 `setup` 时它们是默认的回答。
 
-工作台放在 HTTPS 反向代理后面时，在 `.env` 里写上域名，并说明外面是 HTTPS：
+工作台放在 HTTPS 反向代理后面时（只在局域网或 VPN 里用），在 `.env` 里写上域名，并说明外面是 HTTPS：
 
 ```ini
 DAFEIYU_ALLOWED_HOSTS=bot.example.com
 DAFEIYU_BEHIND_HTTPS=1
 ```
+
+代理要把原来的地址一起传过来，不然登录时会提示「来源不被允许」。nginx 加一行 `proxy_set_header Host $http_host;`。
 
 ## 安全
 

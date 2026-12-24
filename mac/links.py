@@ -144,8 +144,8 @@ def _query(args, timeout, cancelled):
 
 def docker(service, cancelled=None):
     """Asks Docker alone and opens no file under REPO: in a folder such as Documents that would wait for a permission,
-    asked of whatever program started this one, which may have quit long ago."""
-    labels=dict(service=service,oneoff='False',**{'project.working_dir':REPO})
+    asked of whatever program started this one, which may have quit long ago. More than one container, one-off runs included, is no answer."""
+    labels=dict(service=service,**{'project.working_dir':REPO})
     ref=_query([DOCKER,'ps','--all','--quiet','--no-trunc',
                 *(x for k,v in labels.items() for x in ('--filter',f'label=com.docker.compose.{k}={v}'))],5,cancelled).decode().strip()
     need(len(ref)==64 and ref.isalnum())

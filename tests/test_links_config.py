@@ -103,11 +103,15 @@ class LinksConfig(unittest.TestCase):
         inspect = ' '.join(json.dumps(x) for x in ('exited', labels, {}, 'no')).encode()
         with patch.object(links, '_query', side_effect=[b'a'*64, inspect]) as query:
             links.check_cutover()
-            for call in query.call_args_list:
-                self.assertEqual(call.args[0][0], self.config['docker'])
-                self.assertFalse(call.kwargs)
-            self.assertIn(f'label=com.docker.compose.project.working_dir={repo}', query.call_args_list[0].args[0])
-            self.assertIn('label=com.docker.compose.service=core', query.call_args_list[0].args[0])
+            listing, detail = (call.args[0] for call in query.call_args_list)
+            self.assertEqual(listing, [
+                self.config['docker'], 'ps', '--all', '--quiet', '--no-trunc',
+                '--filter', 'label=com.docker.compose.service=core',
+                '--filter', f'label=com.docker.compose.project.working_dir={repo}'])
+            self.assertEqual((detail[0], detail[-1]), (self.config['docker'], 'a'*64))
+        for found in (b'', b'a'*64 + b'\n' + b'b'*64):  # none, or a second one left by "compose run"
+            with patch.object(links, '_query', side_effect=[found, inspect]), self.assertRaises(RuntimeError):
+                links.check_cutover()
         for state, restart in (('running', 'no'), ('exited', 'always')):
             other = ' '.join(json.dumps(x) for x in (state, labels, {}, restart)).encode()
             with patch.object(links, '_query', side_effect=[b'a'*64, other]), self.assertRaises(RuntimeError):

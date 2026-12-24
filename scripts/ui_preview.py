@@ -72,6 +72,7 @@ def assets(name="full"):
         files["/demo-icon/" + icon.name] = ("image/svg+xml", icon.read_bytes())
     # Real group numbers are digits, and the addresses accept nothing else.
     state = json.loads((FIXTURES / "ui_state.json").read_text(encoding="utf-8").replace("sample-room-", "9000"))
+    state["version"] = re.search(r"__version__ = '(.+)'", (ROOT / "luo" / "__init__.py").read_text())[1]
     script = "window.localView = " + json.dumps(scenario(state, name), ensure_ascii=False) + ";"
     files["/local-view.js"] = ("text/javascript", script.encode())
     html = (WEB / "index.html").read_text(encoding="utf-8")

@@ -5,6 +5,7 @@ Live three-user isolation, bwrap, media, netbridge, plan.mjs, phone pairing,
 OneBot E2E, and self-update rollback live in ``test_container_integration.py``.
 """
 import http.client
+import io
 import ipaddress
 import json
 import shutil
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -29,7 +31,7 @@ from docker.manager import Manager
 from docker.netbridge import parse_upstream, start_bridges
 from docker.phone_worker import DockerHostListener, DockerListener, DockerPhones, bridge_observed
 from docker.supervisor import _parse_advertise
-from luo import liveconfig, selfupdate
+from luo import __version__, liveconfig, selfupdate
 
 
 class _Dummy(BaseHTTPRequestHandler):
@@ -278,6 +280,16 @@ class TestWords(unittest.TestCase):
         code = f'import {{words}} from {json.dumps(page.as_uri())}; process.stdout.write(words({json.dumps(hint)}, 409))'
         done = subprocess.run(['node', '--input-type=module', '-e', code], capture_output=True, timeout=30, check=True)
         self.assertEqual(done.stdout.decode(), hint)
+
+    def test_status_names_the_version_people_know(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(setup, 'DATA', Path(folder)), \
+                patch.object(setup, 'HOME', Path(folder) / 'data-live'), \
+                patch.object(setup, '_probe_healthz', return_value=(200, {})):
+            for names, more in (([], ''), (['1.0-' + 'a'*20], '（安装编号 ' + 'a'*20 + '）')):
+                (Path(folder) / 'releases.json').write_text(json.dumps(names))
+                with redirect_stdout(io.StringIO()) as said:
+                    setup.cmd_status()
+                self.assertIn(f'版本：{__version__}{more}\n', said.getvalue())
 
 
 class TestProtectedAndSingleUser(unittest.TestCase):

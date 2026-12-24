@@ -57,7 +57,7 @@
 | `owner_name`、`owner_pronoun` | 她怎么称呼你。代词填她、他或 TA |
 | `rooms`、`aliases` | 她能去的群，和你给群起的名字 |
 | `old_sender_stopped` | 同一个 QQ 号上没有别的机器人在跑。不是 `true` 时她只等着，不说话，免得一条消息回两遍 |
-| `provider` | 模型线路。`18766` 是自带的网关，用 ChatGPT 订阅时填它 |
+| `provider` | 模型线路。`18766` 是自带的网关，用 ChatGPT 订阅时填它。这时也要有 `model.secret`，里面放一串自己随机生成的字符，只用来连本机的网关 |
 
 检查有没有写对：
 
