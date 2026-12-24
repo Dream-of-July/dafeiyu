@@ -258,6 +258,9 @@ function Get-NetNeighbor { [CmdletBinding()] param($InterfaceIndex, $IPAddress) 
 function Get-NetIPAddress { param($InterfaceIndex, $AddressFamily, $AddressState) [pscustomobject]@{IPAddress='192.168.10.6'; PrefixLength=24} }
 """
         with patch.object(phone, '_SURVEY', cmdlets + phone._SURVEY):
-            rows = phone.survey() or phone.survey()  # The first PowerShell of a fresh machine can take over 5 s.
+            for _ in range(8):  # PowerShell can take over 5 s to start on a busy machine. Its speed is not tested here.
+                rows = phone.survey()
+                if rows is not None:
+                    break
         self.assertEqual(rows[0], phone.PUBLIC)
         self.assertEqual([row[:2] for row in rows[1:]], [('192.168.10.6', 24)])
