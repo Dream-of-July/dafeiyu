@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -163,6 +164,15 @@ class TestDecodeMedia(unittest.TestCase):
         size = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', '-'],
                               input=jpeg, capture_output=True, timeout=20).stdout
         self.assertEqual(size.strip(), b'64,48')
+
+    def test_a_large_photo_is_scaled_without_drawing_on_it_first(self):
+        data = self.make('.jpg', '-i', 'color=c=red:s=4000x3000', '-frames:v', '1')
+        with patch.object(native, '_run', wraps=native._run) as run:
+            jpeg = native.decode_media('still', data, 10)[4:]
+        self.assertNotIn('overlay', ' '.join(map(str, run.call_args.args[0])))
+        size = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', '-'],
+                              input=jpeg, capture_output=True, timeout=20).stdout
+        self.assertEqual(size.strip(), b'1280,960')
 
     def test_videos_with_few_pictures_or_longer_sound_are_read(self):
         for name, args in (

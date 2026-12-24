@@ -358,8 +358,11 @@ def _still(ffmpeg, folder, source_suffix, data, deadline):
                 if multi and multi[0].stat().st_size:
                     current = multi[0]
     out = folder / 'still.jpg'
+    with current.open('rb') as stream:
+        photo = stream.read(3) == b'\xff\xd8\xff'
+    # A photo has no transparency either, and the ground at its full size takes several times the memory.
     _run([ffmpeg, '-v', 'error', '-i', str(current), '-frames:v', '1',
-          '-vf', f'{_WHITE},{_FIT}', '-q:v', '4', '-y', str(out)], deadline, folder)
+          '-vf', _FIT if photo else f'{_WHITE},{_FIT}', '-q:v', '4', '-y', str(out)], deadline, folder)
     if not _jpeg_ok(out):
         return b''
     return out.read_bytes()
