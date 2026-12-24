@@ -26,7 +26,8 @@ def main():
     size = int.from_bytes(_read(responses, 4), 'big')
     if not 0 < size <= 73728:
         raise ValueError('invalid startup configuration')
-    binding, credentials, routes, port = json.loads(_read(responses, size))
+    # A later release may send more when it goes back to this one.
+    binding, credentials, routes, port, *_ = json.loads(_read(responses, size))
     reset_tzpath([str(root / 'runtime' / 'tzdb')])
     from zoneinfo import ZoneInfo
     ZoneInfo('Asia/Shanghai')

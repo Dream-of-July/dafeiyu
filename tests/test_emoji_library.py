@@ -16,6 +16,11 @@ def png(c=0):
             +chunk(b'IDAT',zlib.compress(bytes([0,c,c,c])))+chunk(b'IEND',b''))
 
 
+def gif(c):
+    frame=b'\x21\xf9\x04\x00\x0a\x00\x00\x00'+b'\x2c'+struct.pack('<4HB',0,0,1,1,0)+b'\x02\x02\x44\x01\x00'
+    return b'GIF89a'+struct.pack('<2H3B',1,1,0x80,0,0)+bytes([0,0,0,c,c,c])+frame*2+b'\x3b'
+
+
 def good(_):
     return dict(safe=True,no_person=True,no_sensitive=True,sticker=True,intent='无语')
 
@@ -142,6 +147,47 @@ class Checks(unittest.TestCase):
                 self.assertTrue(self.observe(data=png(3)))
                 self.assertFalse(self.observe(data=png(4)))
                 self.assertTrue(self.gallery.preview('10',second))
+
+    def files(self):
+        return {p.name for p in self.gallery.root.iterdir()}-{'catalog.json'}
+
+    def test_the_last_group_that_removes_a_sticker_takes_its_files_along(self):
+        self.gallery.doc.update(collect=['10','30'],autoRooms=['10','30'],protected=[]);self.gallery._save();self.reload()
+        # Two animations with one first picture.
+        one,two=gif(1),gif(2)
+        still=png(9)
+        with patch.object(lib.preview_image,'moments',return_value=''),patch.object(lib.preview_image,'preview',return_value=still):
+            key,=self.observe(data=one,reviewer=good)
+            other,=self.observe(data=two,reviewer=good)
+            self.assertEqual(self.observe('30',data=one,reviewer=good),[key])
+            shared='still-'+hashlib.sha256(still).hexdigest()+'.png'
+            names={k:hashlib.sha256(d).hexdigest()+'.gif' for k,d in ((key,one),(other,two))}
+            self.assertEqual(self.files(),{*names.values(),shared})
+            self.gallery.review('10',key,'removed')
+            self.assertEqual(self.files(),{*names.values(),shared})
+            self.assertTrue(self.gallery.resolve(key,'30'))
+            self.gallery.review('30',key,'removed')
+            self.assertEqual(self.files(),{names[other],shared})
+            self.assertTrue(self.gallery.resolve(other,'10'))
+            self.reload()
+            self.assertEqual(self.gallery.page('10')['total'],1)
+            # A group that never had it may still collect it, looks at it anew and can send it.
+            self.gallery.doc.update(collect=['10','20','30'],autoRooms=['10','20','30']);self.gallery._save();self.reload()
+            self.assertFalse(self.observe('10',data=one))
+            seen=[]
+            self.assertEqual(self.observe('20',data=one,reviewer=lambda uri:seen.append(uri) or good(uri)),[key])
+            self.assertEqual(len(seen),1)
+            self.assertTrue(self.gallery.resolve(key,'20'))
+            self.gallery.review('20',key,'removed')
+            self.gallery.review('10',other,'removed')
+        self.assertEqual(self.files(),set())
+        self.assertEqual(self.gallery._size(),0)
+
+    def test_a_removal_that_was_not_saved_keeps_the_file(self):
+        key,=self.observe()
+        with patch.object(self.gallery,'_save',side_effect=OSError),self.assertRaises(OSError):
+            self.gallery.review('10',key,'removed')
+        self.assertTrue(self.gallery.preview('10',key))
 
     def test_strict_tags_and_provenance(self):
         self.assertEqual(intent_for('笑，得意'),'')

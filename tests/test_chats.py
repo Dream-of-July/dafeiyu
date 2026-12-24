@@ -14,7 +14,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, call, patch
 
 from private_permissions import assert_private_file, set_shared_read
-from luo import emoji_library, liveconfig, moderation, onebot, phones, private_inbox, qq_faces, selfupdate, studio
+from luo import chats, emoji_library, liveconfig, moderation, onebot, phones, private_inbox, qq_faces, selfupdate, studio
 from test_private_media import frame
 
 BOT, OWNER, PEER, EXTRA = ('99000000000000000' + str(i) for i in range(4))
@@ -458,6 +458,24 @@ class Windows(Home):
         self.assertEqual(self.live.read_bytes(), before)
         self.assertTrue(self.app.live_allowed(OLD))
         self.supervisor.assert_called_once()
+
+    def test_a_change_that_could_not_be_written_is_taken_back_there_too(self):
+        self.post('chat-choices', kind='groups')
+        before = self.live.read_bytes()
+        write = chats.atomic_write
+        def full(module, name, data, *, before_replace=None, **how):
+            if name != 'live.json':
+                return write(module, name, data, before_replace=before_replace, **how)
+            before_replace()
+            raise OSError('no space left')
+        with patch.object(chats, 'atomic_write', full):
+            self.error(409, 'chat-groups', dict(chosen=[NEW]), '无法保存群聊名单，请检查配置')
+            first, back = self.supervisor.mock_calls
+            self.assertEqual((first.args[0]['rooms'], back.args[0]), ([NEW], dict(rooms=[OLD, KEPT], aliases=self.binding['aliases'], owner=OWNER)))
+            self.assertEqual(self.live.read_bytes(), before)
+            self.assertTrue(self.app.live_allowed(OLD))
+            self.supervisor.side_effect = [None, OSError]
+            self.error(409, 'chat-groups', dict(chosen=[NEW]), '无法保存群聊名单，但重新启动后可能会生效。请在重新启动后核对')
 
     def test_a_half_written_change_of_the_owner_is_taken_back_there_too(self):
         write, failed = emoji_library._write, []

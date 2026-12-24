@@ -303,6 +303,7 @@ class Library:
                 g.clear()
                 g.update(old)
                 raise
+            if not self._in_use(rec):self._reclaim(rec)
             return self._meta(room,key)
 
     def _view(self,room):
@@ -397,12 +398,17 @@ class Library:
             rec=entries.get(digest)
             if rec and room in rec['groups']:return ''
             if rec and (rec['source']=='legacy' or rec.get('origin_only')):return ''
-            if not rec and (len(self._kept())>=_LIMIT or self._size()+len(data)>_BYTES):return ''
+            fresh=not rec or not self._in_use(rec)
+            if fresh and (len(self._kept())>=_LIMIT or self._size()+len(data)>_BYTES):return ''
             name=_filename(data,digest)
+            if fresh:_write(self.root/name,data)
             if not rec:
-                _write(self.root/name,data)
                 rec=dict(source='learned',file=name,size=len(data),groups={})
                 entries[digest]=rec
+            elif fresh:
+                # Another group had removed it, and its files with it.
+                for g in rec['groups'].values():g['still']=False
+                for k in ('frame','frame_size','ext','vision'):rec.pop(k,None)
             restricted=room in self.protected and room not in self.enabled
             was_local=bool(rec.get('origin_only'))
             if room in self.protected and room in self.enabled:rec['origin_only']=True
@@ -419,7 +425,21 @@ class Library:
 
     def _kept(self):
         # A removed sticker stays on record, so it is not collected again, but takes no place from a new one.
-        return [x for x in self.doc['entries'].values() if not all(g.get('removed') for g in x['groups'].values())]
+        return [x for x in self.doc['entries'].values() if self._in_use(x)]
+
+    @staticmethod
+    def _in_use(rec):
+        return not all(g.get('removed') for g in rec['groups'].values())
+
+    @staticmethod
+    def _files(rec):
+        return {rec['file'],*(('still-'+rec['frame']+'.'+rec['ext'],) if 'frame' in rec else ())}
+
+    def _reclaim(self,rec):
+        # Two animations may begin with the same picture.
+        for name in self._files(rec).difference(*map(self._files,self._kept())):
+            try:(self.root/name).unlink()
+            except OSError:pass
 
     def _size(self):
         return sum(x['size']+x.get('frame_size',0) for x in self._kept())

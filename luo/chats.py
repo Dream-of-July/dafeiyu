@@ -246,16 +246,26 @@ class Chats:
 
     def _bind(self, edit, what):
         """Publish an edited live.json and return it with the one it replaced. The running plan is invalid from here on."""
+        given = None
+        def ready():
+            nonlocal given
+            if self._current() and self._hand_over(doc):
+                given = old
+            return given is not None
         try:
             with liveconfig._directory(self.app.home) as (fd, _):
                 old = _read(fd, liveconfig._CONFIG, liveconfig._LIMIT)
                 doc = dict(old)
                 edit(doc)
                 liveconfig._validate(doc, native_provider=getattr(self.app, 'native_runtime', None) is not None)
-                _replace(fd, liveconfig._CONFIG, doc, liveconfig._LIMIT,
-                         lambda: self._current() and self._hand_over(doc))
+                _replace(fd, liveconfig._CONFIG, doc, liveconfig._LIMIT, ready)
             return doc, old
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            try:
+                if given is not None:  # Or the next start would apply what is reported as not saved.
+                    self._hand_over(given)
+            except (OSError, ValueError):
+                raise Problem(f'无法保存{what}，但重新启动后可能会生效。请在重新启动后核对', 409) from None
             raise Problem(f'无法保存{what}，请检查配置', 409) from None
 
     def _hand_over(self, doc):
