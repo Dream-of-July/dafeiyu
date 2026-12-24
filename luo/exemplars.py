@@ -42,7 +42,7 @@ def select(home, room, now, incoming):
                 native.private_stat(pinned, path.name)
         s = path.lstat()
         parent = home.lstat()
-        entries = _index(path, (s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_ino, parent.st_mode, parent.st_uid))
+        entries = _index(path, (s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_mode, s.st_nlink, s.st_ino, parent.st_mode, parent.st_uid))
     except (OSError, ValueError, RecursionError):
         return []
     query = _bigrams(incoming)

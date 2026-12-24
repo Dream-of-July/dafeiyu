@@ -45,7 +45,7 @@ def _own_addresses():
 
 
 class DockerPhones(Phones):
-    desktop = 'Docker 主机'
+    desktop = 'Linux'
 
     def __init__(self, home, port, *, advertise=None, observed=None):
         super().__init__(home, port)
@@ -59,6 +59,9 @@ class DockerPhones(Phones):
             except Exception:
                 return None
         return super()._look(epoch)
+
+    def _absent(self):
+        return '还没有设置局域网地址，步骤见 docs/DOCKER.md' if self.observed else super()._absent()
 
     def _apply(self, observed):
         if not self.on or not observed:

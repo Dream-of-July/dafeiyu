@@ -124,7 +124,7 @@ class Routes(Base):
 
     def test_windows_and_docker_answer_only_permission_requests(self):
         for name, port in (('Windows', dict(native_runtime=object())),
-                           ('Docker', dict(edition=('Docker 版', ['工具工坊', '自我更新'])))):
+                           ('Docker', dict(edition=('Docker', ['工具工坊', '自我更新'])))):
             with self.subTest(name):
                 self.only_permission_requests(name, port)
 

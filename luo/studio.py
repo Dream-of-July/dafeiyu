@@ -1209,8 +1209,9 @@ class Studio:
         room=p.get('room','')
         check(type(room) is str)
         name=forge.port(self)
-        # QQ permissions are not part of the workshop.
-        if name and route.startswith(('ws-','forge-')) and route not in ('forge-qq','forge-qq-confirm','forge-qq-revoke'):
+        if route in ('forge-qq','forge-qq-confirm','forge-qq-revoke'):
+            pass  # QQ permissions are not part of the workshop.
+        elif name and (route.startswith('ws-') or route.startswith('forge-')):
             raise Problem(name+' 暂不支持工具工坊和自我更新', 409)
         if getattr(self, 'native_runtime', None) is not None:
             if route in ('api-profile','profile-models','profile-test') or route=='model-options' and not self.links:

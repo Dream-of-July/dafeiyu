@@ -101,7 +101,7 @@ def main():
     from luo import studio
 
     # docker/broker.py says why.
-    studio.Studio.edition = ('Docker 版', ['工具工坊', '自我更新'])
+    studio.Studio.edition = ('Docker', ['工具工坊', '自我更新'])
 
     # Guard the server class passed to ThreadingHTTPServer BEFORE studio.start()
     # so even the early startup /health thread requires X-Dafeiyu-Internal, while

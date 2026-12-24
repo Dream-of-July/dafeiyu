@@ -539,7 +539,7 @@ print(json.dumps(res))
             dst = cand / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes((self.base / rel).read_bytes())
-        note = cand / 'README.md'
+        note = cand / 'NOTICE.md'
         note.write_text(note.read_text() + '\n<!-- synthetic patch -->\n')
 
         # Inject a ticket directly (full unittest suite is exercised by CI)

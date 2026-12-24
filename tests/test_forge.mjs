@@ -368,7 +368,7 @@ await check('revoking a scope or tool sends its exact route only after confirmat
   assert.deepEqual(calls.filter(decision), entries.map(([, , expected]) => expected));
 });
 
-for (const platform of ['Windows', 'Docker 版']) await check(platform + ' has no workshop, but permissions are asked for, given and taken back', async () => {
+for (const platform of ['Windows', 'Docker']) await check(platform + ' has no workshop, but permissions are asked for, given and taken back', async () => {
   const {app, answer, calls, view} = workbench({...inventory, tools: [], qq: {...inventory.qq, requests: [request]}}, null);
   Object.assign(app.S, {platform, unavailable: ['工具工坊', '自我更新']});
   const page = view();

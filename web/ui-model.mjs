@@ -75,7 +75,7 @@ function askModel(app, key, value) {
 
 const SETUP = {
   Windows: '要更换线路，请先停止工作台，再运行 Manage-Dafeiyu.cmd setup。',
-  'Docker 版': '要更换线路，请在装有 Docker 的电脑上重新运行设置，步骤见 docs/DOCKER.md。',
+  Docker: '要更换线路，请在装有 Docker 的电脑上重新运行设置，步骤见 docs/DOCKER.md。',
 };
 
 export default {

@@ -28,7 +28,7 @@ function background(app) {
 }
 const FILES = {
   Windows: [['数据', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\'], ['接入配置', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\live.json'], ['密钥', '已加密，仅限当前 Windows 用户读取']],
-  'Docker 版': [['数据', '容器内 /data/data-live/'], ['接入配置', '容器内 /data/data-live/live.json'], ['密钥', '仅限容器内的主程序读取']],
+  Docker: [['数据', '容器内 /data/data-live/'], ['接入配置', '容器内 /data/data-live/live.json'], ['密钥', '仅限容器内的主程序读取']],
 };
 const files = app => FILES[app.S.platform]
   || [['数据', '~/Library/Application Support/ALuo/data-live/'], ['接入配置', '~/Library/Application Support/ALuo/data-live/live.json'], ['密钥', '钥匙串，或仅限本人读取的单独文件']];

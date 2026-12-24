@@ -744,7 +744,7 @@ await check('advanced reply limit has an exact route and usage limits confirm be
     Object.assign(app.S, {platform: 'Windows', unavailable: ['自我更新']});
     has(advanced(app), '%LOCALAPPDATA%\\Dafeiyu\\data-live\\live.json', '当前 Windows 用户');
     lacks(advanced(app), 'Library', '钥匙串');
-    app.S.platform = 'Docker 版';
+    app.S.platform = 'Docker';
     has(advanced(app), '/data/data-live/live.json');
     lacks(advanced(app), 'Library', 'LOCALAPPDATA');
     delete app.S.platform;
