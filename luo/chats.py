@@ -249,8 +249,12 @@ class Chats:
         given = None
         def ready():
             nonlocal given
-            if self._current() and self._hand_over(doc):
+            try:
+                if self._current() and self._hand_over(doc):
+                    given = old
+            except TimeoutError:  # It may have been stored all the same.
                 given = old
+                raise
             return given is not None
         try:
             with liveconfig._directory(self.app.home) as (fd, _):

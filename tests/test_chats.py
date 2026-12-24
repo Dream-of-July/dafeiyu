@@ -477,6 +477,12 @@ class Windows(Home):
             self.supervisor.side_effect = [None, OSError]
             self.error(409, 'chat-groups', dict(chosen=[NEW]), '无法保存群聊名单，但重新启动后可能会生效。请在重新启动后核对')
 
+    def test_an_answer_that_came_too_late_is_taken_back_there_too(self):
+        self.post('chat-choices', kind='groups')
+        self.supervisor.side_effect = [TimeoutError, None]
+        self.error(409, 'chat-groups', dict(chosen=[NEW]), '无法保存群聊名单，请检查配置')
+        self.assertEqual([c.args[0]['rooms'] for c in self.supervisor.mock_calls], [[NEW], [OLD, KEPT]])
+
     def test_a_half_written_change_of_the_owner_is_taken_back_there_too(self):
         write, failed = emoji_library._write, []
         def broken(path, data):

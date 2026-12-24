@@ -183,6 +183,21 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.files(),set())
         self.assertEqual(self.gallery._size(),0)
 
+    def test_a_refused_sticker_stays_refused_after_its_removal(self):
+        self.gallery.doc.update(collect=['10','30'],autoRooms=['10','30'],protected=[]);self.gallery._save();self.reload()
+        key,=self.observe(reviewer=lambda uri:{**good(uri),'safe':False})
+        self.gallery.review('10',key,'removed')
+        self.observe('30',reviewer=lambda uri:self.fail('asked again'))
+        self.assertFalse(self.gallery.resolve(key,'30'))
+        self.assertEqual(self.gallery.stats('30')['locked'],1)
+
+    def test_a_missing_file_is_written_again(self):
+        self.gallery.doc.update(collect=['10','30'],protected=[]);self.gallery._save();self.reload()
+        key,=self.observe()
+        for name in self.files():(self.gallery.root/name).unlink()
+        self.observe('30')
+        self.assertTrue(self.gallery.preview('30',key))
+
     def test_a_removal_that_was_not_saved_keeps_the_file(self):
         key,=self.observe()
         with patch.object(self.gallery,'_save',side_effect=OSError),self.assertRaises(OSError):

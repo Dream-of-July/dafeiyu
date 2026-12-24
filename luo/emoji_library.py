@@ -401,14 +401,14 @@ class Library:
             fresh=not rec or not self._in_use(rec)
             if fresh and (len(self._kept())>=_LIMIT or self._size()+len(data)>_BYTES):return ''
             name=_filename(data,digest)
-            if fresh:_write(self.root/name,data)
+            if fresh or not (self.root/name).exists():_write(self.root/name,data)
             if not rec:
                 rec=dict(source='learned',file=name,size=len(data),groups={})
                 entries[digest]=rec
             elif fresh:
                 # Another group had removed it, and its files with it.
                 for g in rec['groups'].values():g['still']=False
-                for k in ('frame','frame_size','ext','vision'):rec.pop(k,None)
+                for k in ('frame','frame_size','ext',*(['vision'] if rec.get('vision')!='deny' else [])):rec.pop(k,None)
             restricted=room in self.protected and room not in self.enabled
             was_local=bool(rec.get('origin_only'))
             if room in self.protected and room in self.enabled:rec['origin_only']=True
