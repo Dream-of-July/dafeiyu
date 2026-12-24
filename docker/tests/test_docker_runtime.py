@@ -24,7 +24,7 @@ from docker import setup, supervisor
 from docker.broker import Broker, Refused, protected
 from docker.console_proxy import Facade, serve
 from docker.manager import Manager
-from docker.netbridge import parse_upstream
+from docker.netbridge import parse_upstream, start_bridges
 from docker.phone_worker import DockerHostListener, DockerListener, DockerPhones, bridge_observed
 from docker.supervisor import _parse_advertise
 from luo import liveconfig, selfupdate
@@ -278,11 +278,14 @@ class TestProtectedAndSingleUser(unittest.TestCase):
     def test_no_code_of_hers_runs_here_yet(self):
         with tempfile.TemporaryDirectory() as folder:
             manager = Manager(Path(folder))
-            broker = Broker(manager, Path(folder))
+            asked = []
+            broker = Broker(manager, Path(folder), on_restart=lambda: asked.append(1))
             try:
-                for op in ('tool', 'test', 'install', 'restart', 'rollback'):
+                for op in ('tool', 'test', 'install', 'rollback'):
                     with self.assertRaises(Refused, msg=op):
                         broker.dispatch({'op': op}, [], lambda: False)
+                # Other groups or another owner take effect with a restart, which installs nothing.
+                self.assertEqual((broker.dispatch({'op': 'restart'}, [], lambda: False), asked), ({}, [1]))
                 state = broker.dispatch({'op': 'state'}, [], lambda: False)
                 self.assertIn('previous', state)
             finally:
@@ -329,10 +332,78 @@ class TestConfiguration(unittest.TestCase):
 
     def test_a_wrong_answer_is_refused_before_anything_is_written(self):
         for change in (dict(bot='abc'), dict(rooms=''), dict(owner='100001'), dict(rooms='200001,200001'),
-                       dict(lane='gpt'), dict(lane='terra'), dict(access='口令'), dict(lane='terra', key='same', access='same')):
+                       dict(lane='gpt'), dict(lane=''), dict(lane='terra'), dict(model=''), dict(model='两个 词'),
+                       dict(access='口令'), dict(lane='terra', key='same', access='same')):
             with self.subTest(change), self.assertRaises(ValueError) as caught:
-                setup.binding(**{**self.WHO, 'lane': 'local', **change})
+                setup.binding(**{**self.WHO, 'lane': 'local', 'model': 'm', **change})
             self.assertRegex(str(caught.exception), '[一-龥]')
+
+    def wizard(self, home, said, secrets=(), env=None):
+        """Run setup with these answers; returns (exit code, live.json, what it asked)."""
+        said, secrets, asked = iter(said), iter(secrets), []
+
+        def answer(source):
+            return lambda prompt='': (asked.append(prompt), next(source))[1]
+        with patch.object(setup, 'HOME', home), patch.dict('os.environ', env or {}, clear=True), \
+                patch('builtins.input', answer(said)), patch.object(setup.getpass, 'getpass', answer(secrets)), \
+                patch('builtins.print'):
+            code = setup.cmd_setup()
+        self.assertEqual((list(said), list(secrets)), ([], []))
+        live = home / 'live.json'
+        return code, json.loads(live.read_text()) if live.exists() else None, asked
+
+    def test_changing_the_model_keeps_everything_else(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder) / 'data-live'
+            code, doc, _ = self.wizard(home, ['100001', '100002', '200001', 'terra'], ['k-1', 'qq-1'])
+            self.assertEqual((code, doc['provider']['lane']), (0, 'terra'))
+            saved = {**doc, 'rooms': ['200001', '200002'], 'aliases': {'200001': '小鱼塘', '200002': '厨房'},
+                     'owner_name': '小七', 'owner_pronoun': '她'}
+            (home / 'live.json').write_text(json.dumps(saved))
+            code, doc, asked = self.wizard(home, ['', '', '', 'local', 'qwen3:8b'], ['', ''])
+            self.assertEqual((code, doc['provider']['model']), (0, 'qwen3:8b'))
+            self.assertIn('200001,200002', asked[2])
+            for name in ('bot', 'owner', 'rooms', 'aliases', 'owner_name', 'owner_pronoun', 'access'):
+                self.assertEqual(doc[name], saved[name], name)
+            # The key of another line is not offered or kept, and no key is ever shown.
+            self.assertNotIn('key', doc['provider'])
+            self.assertNotRegex(''.join(asked), 'k-1|qq-1')
+            self.assertEqual((home / 'snowluma.secret').read_text(), 'qq-1\n')
+            self.assertEqual(json.loads((home / 'live.json.bak').read_text()), saved)
+            # The same line again: an empty answer keeps its model, 无 drops the password.
+            code, doc, _ = self.wizard(home, ['', '', '200002', '', ''], ['', '无'])
+            self.assertEqual((code, doc['provider']['model'], doc['aliases']), (0, 'qwen3:8b', {'200002': '厨房'}))
+            self.assertNotIn('access', doc)
+            # Another owner does not get the last one's name.
+            self.assertNotIn('owner_name', self.wizard(home, ['', '100003', '', '', ''], ['', ''])[1])
+
+    def test_a_refused_answer_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder) / 'data-live'
+            self.assertEqual(self.wizard(home, ['100001', '100002', '200001', 'local', ''], ['', ''])[:2], (2, None))
+
+    def test_the_environment_answers_only_when_nothing_is_typed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home, key = Path(folder) / 'data-live', Path(folder) / 'key'
+            key.write_text('k-2\n')
+            env = {'DAFEIYU_MODEL_LANE': 'terra', 'DAFEIYU_MODEL_KEY_FILE': str(key), 'DAFEIYU_BOT_QQ': '100001'}
+            code, doc, _ = self.wizard(home, ['', '100002', '200001', ''], ['', ''], env)
+            self.assertEqual((code, doc['bot'], doc['provider']['lane']), (0, '100001', 'terra'))
+            self.assertEqual((home / 'model.secret').read_text(), 'k-2\n')
+            code, doc, _ = self.wizard(home, ['', '', '', 'subscription'], [''], env)
+            self.assertEqual((code, doc['provider']['base']), (0, setup.GATEWAY))
+
+    def test_a_mistyped_address_does_not_stop_the_others(self):
+        free, failed = _free_port(), []
+        bridges = start_bridges([('ws://napcat:3001', 3001), ('', 3002), ('napcat:3001', free)],
+                                lambda *what: failed.append(what))
+        try:
+            self.assertEqual([b.local_port for b in bridges], [free])
+            self.assertEqual([what[:2] for what in failed], [('ws://napcat:3001', 3001)])
+            self.assertIsInstance(failed[0][2], ValueError)
+        finally:
+            for bridge in bridges:
+                bridge.close()
 
     def test_a_restart_keeps_what_the_workbench_saved(self):
         with tempfile.TemporaryDirectory() as folder:

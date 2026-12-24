@@ -31,21 +31,29 @@ ssh -L 18765:127.0.0.1:18765 -L 18766:127.0.0.1:18766 用户名@服务器地址
 
 ## 接 QQ
 
-QQ 小号要登录在 NapCat 或 SnowLuma 这类 OneBot 11 程序上，并打开**正向 WebSocket**、设好口令，[照这里做](CONFIG.md#接-qq)。监听地址要填 `0.0.0.0`，填 `127.0.0.1` 的话别的容器连不上。她和 OneBot 在两个容器里时，还要做两件事：
+QQ 小号要登录在 NapCat 或 SnowLuma 这类 OneBot 11 程序上，并打开**正向 WebSocket**、设好口令，[照这里做](CONFIG.md#接-qq)。监听地址要填 `0.0.0.0`，填 `127.0.0.1` 的话她连不上。
 
-1. 让两个容器在同一个网络里，把 `napcat` 换成你的 OneBot 容器名：
+然后在 `dafeiyu` 文件夹里新建一个 `.env` 文件，告诉她去哪里连：
 
-   ```sh
-   docker network connect dafeiyu_default napcat
-   ```
+- **OneBot 直接装在这台机器上**，或者它的容器用了 `network_mode: host`：
 
-2. 在 `dafeiyu` 文件夹里新建一个 `.env` 文件，写上容器名和端口，再运行 `docker compose up -d`：
+  ```ini
+  DAFEIYU_ONEBOT_UPSTREAM=host.docker.internal:3001
+  ```
 
-   ```ini
-   DAFEIYU_ONEBOT_UPSTREAM=napcat:3001
-   ```
+- **OneBot 在另一个容器里**，把 `napcat` 换成那个容器的名字：
 
-重新创建过 OneBot 容器的话，第 1 步要再做一次。
+  ```ini
+  DAFEIYU_ONEBOT_UPSTREAM=napcat:3001
+  ```
+
+  再让两个容器在同一个网络里。以后重新创建过 OneBot 容器，这一步要再做一次：
+
+  ```sh
+  docker network connect dafeiyu_default napcat
+  ```
+
+最后运行 `docker compose up -d`。地址只写名字和端口，前面不加 `ws://`。
 
 ## 接模型
 
@@ -58,41 +66,48 @@ QQ 小号要登录在 NapCat 或 SnowLuma 这类 OneBot 11 程序上，并打开
 | `claude` | Anthropic 的 API 密钥 |
 | `local` | 兼容 OpenAI 接口的本机模型 |
 
-用 `local` 时，在 `.env` 里写上模型服务的地址。`host.docker.internal` 指装 Docker 的这台机器，模型服务要允许容器连接：
+用 `local` 时，`setup` 会再问模型名，要和模型服务里的名字一样，比如 `qwen3:8b`。然后在 `.env` 里写上模型服务的地址。`host.docker.internal` 指装 Docker 的这台机器，模型服务要允许容器连接：
 
 ```ini
 DAFEIYU_MODEL_UPSTREAM=host.docker.internal:11434
 ```
 
-想换线路，重新运行 `docker compose run --rm dafeiyu setup`，再运行 `docker compose up -d --force-recreate`。
+想换线路，重新运行 `docker compose run --rm dafeiyu setup`，不想改的问题直接回车，再运行 `docker compose up -d --force-recreate`。
 
 ## 手机访问
 
-以 `192.168.1.50` 为例，换成这台机器在局域网里的地址：
+在 `.env` 里写上这台机器在局域网里的地址，比如：
 
-1. 在 `docker-compose.yml` 里去掉 `"192.168.1.50:18768:18768"` 那一行开头的 `#`。
-2. 在 `.env` 里写上地址和网段：
+```ini
+DAFEIYU_LAN_IP=192.168.1.50
+```
 
-   ```ini
-   DAFEIYU_LAN_ADVERTISE_IP=192.168.1.50/24
-   ```
+运行 `docker compose up -d`，再到工作台的「设置 → 手机」扫码。局域网的掩码不是 `255.255.255.0` 时，再加一行 `DAFEIYU_LAN_ADVERTISE_IP=192.168.1.50/16`，斜杠后面换成你的网段长度。
 
-3. 运行 `docker compose up -d`，再到工作台的「设置 → 手机」扫码。
-
-手机和她之间也是没有加密的 HTTP，只在信得过的 WiFi 里用。端口只开在局域网地址上，不要写成 `0.0.0.0`。Docker 会挡住真实的来源地址，她不一定分得清连接是不是来自同一个 WiFi，但没配对过的手机进不来。
+手机和她之间也是没有加密的 HTTP，只在信得过的 WiFi 里用。`DAFEIYU_LAN_IP` 不要写成 `0.0.0.0`。Docker 会挡住真实的来源地址，她不一定分得清连接是不是来自同一个 WiFi，但没配对过的手机进不来。
 
 ## 升级和退回
 
 先备份，再升级：
 
 ```sh
-docker compose stop
-docker run --rm -v dafeiyu_dafeiyu-data:/data:ro -v "$PWD":/backup --entrypoint tar dafeiyu:local -czf /backup/dafeiyu-backup.tar.gz -C /data .
-git pull
+docker compose stop &&
+docker run --rm -v dafeiyu_dafeiyu-data:/data:ro -v "$PWD":/backup --entrypoint sh dafeiyu:local \
+  -c 'umask 077; tar -czf "/backup/dafeiyu-backup-$(date +%Y%m%d-%H%M).tar.gz" -C /data .' &&
+git pull &&
 docker compose up -d --build
 ```
 
-备份里有聊天记录和密钥，不要发给别人。
+中途报错的话，运行 `docker compose up -d` 让她先用旧版。备份里有聊天记录和密钥，不要发给别人。
+
+要用备份恢复，把 `备份文件` 换成文件名。**现在的聊天记录和设置会被备份替换掉**：
+
+```sh
+docker compose stop &&
+docker run --rm -v dafeiyu_dafeiyu-data:/data -v "$PWD":/backup:ro --entrypoint sh dafeiyu:local \
+  -c 'tar -tzf "/backup/$1" >/dev/null && find /data -mindepth 1 -delete && tar -xzpf "/backup/$1" -C /data' sh 备份文件 &&
+docker compose up -d
+```
 
 要退回旧版，换成那一版的代码再构建一次，比如 `git checkout v1.2.0`，然后 `docker compose up -d --build`。回到最新版用 `git checkout main`。
 
@@ -103,28 +118,42 @@ docker compose up -d --build
 | 情况 | 怎么办 |
 | --- | --- |
 | 工作台打不开 | 运行 `docker compose logs dafeiyu` 看原因 |
-| 提示「来源不被允许」 | 用了别的地址打开工作台。把地址和端口写进 `.env`，比如 `DAFEIYU_ALLOWED_HOSTS=192.168.1.50:18765` |
+| 提示「来源不被允许」 | 用了别的地址打开工作台。把地址栏里的地址写进 `.env`，比如 `DAFEIYU_ALLOWED_HOSTS=192.168.1.50:18765`，地址栏里没有端口就不写端口，再运行 `docker compose up -d` |
 | 她不说话 | 运行 `docker compose exec dafeiyu python3 docker/setup.py status`，再看工作台首页的连接状态 |
 | 忘了口令 | 再运行一次 `show-token` |
 
 ## 不用向导
 
-可以自己准备 `live.json` 和密钥文件，格式见[配置说明](CONFIG.md)。放进 `config` 文件夹，只让自己能读，再去掉 `docker-compose.yml` 里 `./config:/config:ro` 那一行开头的 `#`：
+可以自己准备 `live.json` 和密钥文件，格式见[配置说明](CONFIG.md)。放进 `config` 文件夹，只让自己能读：
 
 ```sh
 chmod 700 config
 chmod 600 config/*
 ```
 
+再新建一个 `docker-compose.override.yml`：
+
+```yaml
+services:
+  dafeiyu:
+    volumes:
+      - ./config:/config:ro
+```
+
 启动时会复制一份进数据卷。文件没有改动时不会再次导入，所以在工作台里改过的群和主人不会被旧文件盖掉。
 
-也可以在 `docker-compose.yml` 的 `environment` 里写 `DAFEIYU_BOT_QQ`、`DAFEIYU_OWNER_QQ`、`DAFEIYU_ROOMS`、`DAFEIYU_MODEL_LANE`，密钥用 `DAFEIYU_MODEL_KEY_FILE` 和 `DAFEIYU_ONEBOT_TOKEN_FILE` 指向 Docker Secret。只有还没设置过时才会用到它们。
+也可以在 `docker-compose.override.yml` 的 `environment` 里写 `DAFEIYU_BOT_QQ`、`DAFEIYU_OWNER_QQ`、`DAFEIYU_ROOMS`、`DAFEIYU_MODEL_LANE`，用 `local` 时加上 `DAFEIYU_MODEL_NAME`。密钥用 `DAFEIYU_MODEL_KEY_FILE` 和 `DAFEIYU_ONEBOT_TOKEN_FILE` 指向 Docker Secret。启动时只有还没设置过才会用到它们，运行 `setup` 时它们是默认的回答。
 
-工作台放在 HTTPS 反向代理后面时，加上 `DAFEIYU_BEHIND_HTTPS=1`。
+工作台放在 HTTPS 反向代理后面时，在 `.env` 里写上域名，并说明外面是 HTTPS：
+
+```ini
+DAFEIYU_ALLOWED_HOSTS=bot.example.com
+DAFEIYU_BEHIND_HTTPS=1
+```
 
 ## 安全
 
-容器不需要特权模式，也不接触 Docker 的控制接口。主程序、图片视频解码和工作台登录分别用不同的账号运行，密钥和聊天记录只有主程序的账号能读。和 Mac 版不同，主程序在容器里能连任意端口，包括局域网里的设备。介意的话，把容器放进单独的网络。
+容器不需要特权模式，也不接触 Docker 的控制接口。图片和视频用单独的账号解码，读不到密钥和聊天记录。工作台的登录页和管理程序用容器里的 root 运行，读得到，所以不要把工作台开到公网。和 Mac 版不同，主程序在容器里能连任意端口，包括局域网里的设备。介意的话，把容器放进单独的网络。
 
 ## 工具工坊和自我更新为什么没有
 

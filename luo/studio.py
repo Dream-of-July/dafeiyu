@@ -1209,8 +1209,8 @@ class Studio:
         room=p.get('room','')
         check(type(room) is str)
         name=forge.port(self)
-        if route in ('forge-qq','forge-qq-confirm','forge-qq-revoke'):
-            pass  # QQ permissions are not part of the workshop.
+        if route in ('forge-qq','forge-qq-confirm','forge-qq-revoke','forge-search'):
+            pass  # QQ permissions and web search are not part of the workshop.
         elif name and (route.startswith('ws-') or route.startswith('forge-')):
             raise Problem(name+' 暂不支持工具工坊和自我更新', 409)
         if getattr(self, 'native_runtime', None) is not None:

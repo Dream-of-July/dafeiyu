@@ -7,6 +7,7 @@ import getpass
 import http.client
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 DATA = Path(os.environ.get('DAFEIYU_DATA') or '/data')
 HOME = DATA / 'data-live'
+GATEWAY = 'http://127.0.0.1:18766/v1'
 
 
 def _private(path, data):
@@ -35,11 +37,45 @@ def _private(path, data):
     os.replace(tmp, path)
 
 
-def _ask(prompt, env_name='', secret=False):
-    value = os.environ.get(env_name, '') if env_name else ''
-    if value:
-        return value
-    return (getpass.getpass(prompt) if secret else input(prompt)).strip()
+def _ask(prompt, known='', hint=''):
+    """An empty answer keeps what is already known."""
+    if known:
+        prompt += f'（{hint}直接回车用 {known}）'
+    elif hint:
+        prompt += f'（{hint}）'
+    return input(prompt + '：').strip() or known
+
+
+def _ask_secret(prompt, known=''):
+    said = getpass.getpass(prompt + ('（直接回车用原来的，不用就填“无”）：' if known else '（没有就直接回车）：')).strip()
+    return '' if said == '无' else said or known
+
+
+def environment(name):
+    """A variable, or the file that <name>_FILE points to."""
+    path = os.environ.get(name + '_FILE')
+    if path:
+        try:
+            return Path(path).read_text().strip()
+        except (OSError, UnicodeDecodeError):
+            pass
+    return os.environ.get(name, '')
+
+
+def _saved():
+    """The current live.json and its two keys, or empty values."""
+    def read(name):
+        try:
+            return (HOME / name).read_text().strip()
+        except (OSError, UnicodeDecodeError):
+            return ''
+    try:
+        doc = json.loads(read('live.json'))
+        if not isinstance(doc.get('provider'), dict):
+            raise ValueError
+    except (ValueError, AttributeError):
+        return {}, '', ''
+    return doc, read('model.secret') if 'key' in doc['provider'] else '', read('snowluma.secret') if 'access' in doc else ''
 
 
 def _env_port(name, default):
@@ -63,14 +99,29 @@ def _probe_healthz():
         return None, None
 
 
-def binding(*, bot, owner, rooms, lane, key='', access='', model='', owner_name='', owner_pronoun=''):
+UPSTREAMS = (('QQ 连接', 'DAFEIYU_ONEBOT_UPSTREAM', _env_port('DAFEIYU_ONEBOT_LOCAL_PORT', 3001)),
+             ('本机模型', 'DAFEIYU_MODEL_UPSTREAM', _env_port('DAFEIYU_MODEL_LOCAL_PORT', 11434)))
+EXAMPLE = '要写成“地址:端口”，比如 napcat:3001，前面不加 ws:// 或 http://。'
+
+
+def usable(upstream, port):
+    from docker.netbridge import parse_upstream
+    try:
+        return bool(parse_upstream(upstream, port))
+    except ValueError:
+        return False
+
+
+def binding(*, bot, owner, rooms, lane, key='', access='', model='', owner_name='', owner_pronoun='', aliases=None):
     """live.json and its key files as {name: bytes}, live.json last. Raises ValueError in plain words."""
     from luo import liveconfig
     if lane == 'subscription':
         key = secrets.token_urlsafe(32)  # local gateway authentication only, as in mac/setup.py
-        provider = dict(lane='local', model=liveconfig.MODELS['terra'], base='http://127.0.0.1:18766/v1')
+        provider = dict(lane='local', model=liveconfig.MODELS['terra'], base=GATEWAY)
     elif lane == 'local':
-        provider = dict(lane=lane, model=model or 'local',
+        if not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,120}', model):
+            raise ValueError('线路 local 需要模型名，只能用字母、数字和 _ . : / -，比如 qwen3:8b。')
+        provider = dict(lane=lane, model=model,
                         base=f"http://127.0.0.1:{_env_port('DAFEIYU_MODEL_LOCAL_PORT', 11434)}/v1")
     elif lane in liveconfig.MODELS:
         provider = dict(lane=lane, model=liveconfig.MODELS[lane])
@@ -92,7 +143,8 @@ def binding(*, bot, owner, rooms, lane, key='', access='', model='', owner_name=
             files[name] = (value + '\n').encode()
     if key.strip() and key.strip() == access.strip():
         raise ValueError('模型密钥和 OneBot 口令不能相同。')
-    doc.update({k: v for k, v in (('owner_name', owner_name), ('owner_pronoun', owner_pronoun)) if v})
+    doc.update({k: v for k, v in (('owner_name', owner_name), ('owner_pronoun', owner_pronoun),
+                                  ('aliases', {r: n for r, n in (aliases or {}).items() if r in doc['rooms']})) if v})
     try:
         liveconfig._validate(doc)
     except (ValueError, TypeError):
@@ -102,17 +154,28 @@ def binding(*, bot, owner, rooms, lane, key='', access='', model='', owner_name=
 
 
 def cmd_setup():
-    answers = dict(
-        bot=_ask('机器人的 QQ 号：', 'DAFEIYU_BOT_QQ'),
-        owner=_ask('你自己的 QQ 号：', 'DAFEIYU_OWNER_QQ'),
-        rooms=_ask('她要去的群号（多个用逗号分开）：', 'DAFEIYU_ROOMS'),
-        lane=_ask('模型线路。用 ChatGPT 订阅填 subscription，用 OpenAI 密钥填 terra，用 Claude 密钥填 claude，用自己的本机模型填 local：',
-                  'DAFEIYU_MODEL_LANE') or 'local')
+    old, old_key, old_access = _saved()
+    provider = old.get('provider', {})
+    lane = 'subscription' if provider.get('base') == GATEWAY else provider.get('lane', '')
+    known = dict(bot=old.get('bot', ''), owner=old.get('owner', ''), rooms=','.join(old.get('rooms', [])))
+    if old:
+        print('已经设置过了。不想改的直接回车，工作台里起的名字会保留。')
+    answers = {name: _ask(prompt, environment(variable) or known[name], hint) for name, prompt, hint, variable in (
+        ('bot', '机器人的 QQ 号', '', 'DAFEIYU_BOT_QQ'),
+        ('owner', '你自己的 QQ 号', '', 'DAFEIYU_OWNER_QQ'),
+        ('rooms', '她要去的群号', '多个用逗号分开。', 'DAFEIYU_ROOMS'))}
+    print('模型线路：用 ChatGPT 订阅填 subscription，用 OpenAI 密钥填 terra，用 Claude 密钥填 claude，用自己的本机模型填 local。')
+    answers['lane'] = _ask('填哪一种', environment('DAFEIYU_MODEL_LANE') or lane)
+    same = answers['lane'] == lane
+    if answers['lane'] == 'local':
+        answers['model'] = _ask('模型名，比如 qwen3:8b', environment('DAFEIYU_MODEL_NAME') or (provider['model'] if same else ''))
     if answers['lane'] != 'subscription':
-        answers['key'] = _ask('模型密钥（local 没有就直接回车）：', 'DAFEIYU_MODEL_KEY', secret=True)
-    answers['access'] = _ask('OneBot 口令（没有就直接回车）：', 'DAFEIYU_ONEBOT_TOKEN', secret=True)
+        answers['key'] = _ask_secret('模型密钥', environment('DAFEIYU_MODEL_KEY') or (old_key if same else ''))
+    answers['access'] = _ask_secret('OneBot 口令', environment('DAFEIYU_ONEBOT_TOKEN') or old_access)
+    if answers['owner'] == old.get('owner'):  # a name belongs to one person
+        answers.update({k: old[k] for k in ('owner_name', 'owner_pronoun') if k in old})
     try:
-        files = binding(model=os.environ.get('DAFEIYU_MODEL_NAME', ''), **answers)
+        files = binding(aliases=old.get('aliases'), **answers)
     except ValueError as error:
         print(f'{error} 没有写入任何内容，请重新运行。')
         return 2
@@ -120,6 +183,8 @@ def cmd_setup():
     if os.geteuid() == 0:
         os.chown(HOME, 10001, 10001)
         os.chmod(HOME, 0o700)
+    if old:
+        _private(HOME / 'live.json.bak', (HOME / 'live.json').read_bytes())
     for name, data in files.items():
         _private(HOME / name, data)
     print('已保存。运行 docker compose up -d --force-recreate 后生效。')
@@ -133,12 +198,16 @@ def cmd_status():
     print('工作台：' + ('已就绪' if code == 200 else '正在启动或出了问题' if isinstance(health, dict)
                      else '没有运行。请运行 docker compose logs dafeiyu 查看原因。'))
     print('版本：' + (Manager(DATA).current_release() or '无'))
-    for name, variable in (('QQ 连接', 'DAFEIYU_ONEBOT_UPSTREAM'), ('本机模型', 'DAFEIYU_MODEL_UPSTREAM')):
-        if os.environ.get(variable):
-            print(f'{name}：转到 {os.environ[variable]}')
+    host = os.environ.get('DAFEIYU_NETWORK_MODE') == 'host'
+    for name, variable, port in UPSTREAMS:
+        value = os.environ.get(variable)
+        if value:
+            print(f'{name}：转到 {value}' + ('' if usable(value, port) else '，但地址填错了。' + EXAMPLE))
+        elif variable == 'DAFEIYU_ONEBOT_UPSTREAM' and not host:
+            print(f'{name}：还没有设置地址，步骤见 docs/DOCKER.md。')
     if os.environ.get('DAFEIYU_LAN_ADVERTISE_IP'):
         print('手机访问：用 ' + os.environ['DAFEIYU_LAN_ADVERTISE_IP'])
-    elif os.environ.get('DAFEIYU_NETWORK_MODE') != 'host':
+    elif not host:
         print('手机访问：还没有设置局域网地址，步骤见 docs/DOCKER.md。')
     return 0
 

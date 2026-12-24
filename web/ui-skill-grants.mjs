@@ -12,11 +12,18 @@ const LOOKUP = [
   ['local', '仅限本地', '查找聊天记录并使用工具。私聊中无法查看群聊内容。'],
   ['off', '关闭', '停用查询、链接、自制工具和 QQ 操作，也无法在聊天中要求学习新能力。'],
 ];
+// The same three where she has no workshop, so no tools of her own.
+const WITHOUT_TOOLS = {
+  adaptive: '联网搜索、打开链接并查找聊天记录。私聊中还可查找双方共同所在群聊的记录。',
+  local: '查找聊天记录。私聊中无法查看群聊内容。',
+  off: '停用查询、链接和 QQ 操作。',
+};
 const RESULT = {confirmed: ['check', '已完成'], unknown: ['info', '结果未知'], denied: ['close', '未完成']};
 
 function lookup(app) {
   const now = app.S.controls.lookup, f = app.S.forge || {}, on = f.autonomy?.search;
-  return group('查询与工具', html`${LOOKUP.map(([v, name, what]) => html`<label class="row option" data-key="lookup-${v}"><input class="radio" type="radio" name="lookup" value="${v}" data-save="controls.lookup"${attr('checked', now === v)}><span class="main">${name}<small>${what}</small></span></label>`)}
+  const without = app.S.unavailable?.includes('工具工坊') && WITHOUT_TOOLS;
+  return group(without ? '查询' : '查询与工具', html`${LOOKUP.map(([v, name, all]) => [v, name, without ? without[v] : all]).map(([v, name, what]) => html`<label class="row option" data-key="lookup-${v}"><input class="radio" type="radio" name="lookup" value="${v}" data-save="controls.lookup"${attr('checked', now === v)}><span class="main">${name}<small>${what}</small></span></label>`)}
     ${typeof on === 'boolean' ? row('联网搜索', html`${said(app, 'forge.search')}<input class="switch" type="checkbox" role="switch" data-change="search" aria-label="联网搜索"${attr('checked', on)}${attr('disabled', now !== 'adaptive')}>`,
       {tag: 'label', key: 'forge.search', cls: now === 'adaptive' ? '' : 'off', sub: now === 'adaptive' ? '仅发送搜索关键词，不包含聊天内容或姓名。也用于打开群友分享的链接。' : '选择“全部允许”后可用。'}) : ''}`,
   {key: 'lookup', aside: said(app, 'controls.lookup'), note: '私聊中可查找双方的聊天记录和共同所在的群聊。群聊中仅查找当前群聊，也可延续同一人在其他地方聊过的话题，但不引用原文。不会查找他人的私聊。更改后，正在生成的回复将取消。'});
@@ -43,7 +50,7 @@ export function grants(app) {
   const own = abilities(app).filter(x => x.kind === 'forge' && x.t.route?.granted && x.t.route.access === 'gated'), used = list(qq.receipts).slice(0, 8);
   const tail = c?.total ? `QQ 操作中，${c.free} 种可直接执行，${c.grant} 种需要批准${c.sealed ? `，${c.sealed} 种不开放` : ''}。` : '';
   return html`${cards.length ? group('待处理', cards, {key: 'todos'}) : ''}
-    ${app.S.unavailable?.includes('工具工坊') ? '' : lookup(app)}
+    ${lookup(app)}
     ${places.length || own.length ? html`<section class="group" data-key="given"><header><h2>已授予的权限</h2></header>
       ${places.map(p => html`<div class="card place-card" data-key="${p.scope}"><div class="place-head">${where(p)}<b class="cut">${p.name}</b></div>
         ${p.rows.map(g => row(g.title || g.action, html`${said(app, 'grant-' + g.id)}${button('撤销', 'revoke', g.id, {busy: app.note('grant-' + g.id).busy})}`, {key: g.id, sub: g.at ? `${when(g.at, app.now, app.zone)}授予`.replace(/(\d)授/, '$1 授') : ''}))}</div>`)}

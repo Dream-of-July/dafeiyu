@@ -557,7 +557,7 @@ class Broker:
 
     def dispatch(self, req, fds, cancelled):
         op = req.pop('op')
-        if op in ('tool', 'test', 'install', 'restart', 'rollback') and not self.workshop:
+        if op in ('tool', 'test', 'install', 'rollback') and not self.workshop:
             raise Refused(OFF)
         if op == 'tool':
             require(set(req) == {'memory_mb'} and len(fds) in (4, 5))

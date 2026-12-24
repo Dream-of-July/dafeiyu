@@ -33,7 +33,7 @@ from docker.broker import Broker, MediaServer
 from docker.console_proxy import Facade, serve as serve_facade
 from docker.manager import Manager
 from docker.netbridge import start_bridges
-from docker.setup import binding
+from docker.setup import EXAMPLE, UPSTREAMS, binding, environment
 
 DATA = Path(os.environ.get('DAFEIYU_DATA') or '/data')
 BASE = Path(os.environ.get('DAFEIYU_BASE') or '/opt/dafeiyu-base')
@@ -53,19 +53,6 @@ def _env_port(name, default):
     except ValueError:
         return default
     return value if 1 <= value <= 65535 else default
-
-
-def _secret_from_env(*names):
-    for name in names:
-        file_value = os.environ.get(name + '_FILE')
-        if file_value:
-            try:
-                return Path(file_value).read_text().strip()
-            except OSError:
-                pass
-        if os.environ.get(name):
-            return os.environ[name]
-    return ''
 
 
 def _atomic_private(path, data, uid=10001, gid=10001):
@@ -174,8 +161,8 @@ def import_config(manager):
         log('尚未配置。请运行 docker compose run --rm dafeiyu setup。')
         return sdk
     try:
-        files = binding(lane=os.environ.get('DAFEIYU_MODEL_LANE') or 'local',
-                        key=_secret_from_env('DAFEIYU_MODEL_KEY'), access=_secret_from_env('DAFEIYU_ONEBOT_TOKEN'),
+        files = binding(lane=os.environ.get('DAFEIYU_MODEL_LANE', ''),
+                        key=environment('DAFEIYU_MODEL_KEY'), access=environment('DAFEIYU_ONEBOT_TOKEN'),
                         model=os.environ.get('DAFEIYU_MODEL_NAME', ''),
                         owner_name=os.environ.get('DAFEIYU_OWNER_NAME', ''),
                         owner_pronoun=os.environ.get('DAFEIYU_OWNER_PRONOUN', ''), **answers)
@@ -189,7 +176,7 @@ def import_config(manager):
 
 
 def console_token():
-    value = _secret_from_env('DAFEIYU_CONSOLE_TOKEN')
+    value = environment('DAFEIYU_CONSOLE_TOKEN')
     if value:
         return value
     path = DATA / '.console.token'
@@ -468,10 +455,11 @@ def main():
         return {'running': any(b.local_port == _env_port('DAFEIYU_ONEBOT_LOCAL_PORT', 3001)
                                for b in bridges), 'valid': True}
 
-    bridges = start_bridges([
-        (os.environ.get('DAFEIYU_ONEBOT_UPSTREAM', ''), _env_port('DAFEIYU_ONEBOT_LOCAL_PORT', 3001)),
-        (os.environ.get('DAFEIYU_MODEL_UPSTREAM', ''), _env_port('DAFEIYU_MODEL_LOCAL_PORT', 11434)),
-    ])
+    def bridge_failed(upstream, port, error):
+        name, variable = next(row[:2] for row in UPSTREAMS if row[2] == port)
+        log(f'{name}没有接上：' + (f'{variable} 填错了。{EXAMPLE}' if isinstance(error, ValueError) else str(error)))
+
+    bridges = start_bridges([(os.environ.get(variable, ''), port) for _, variable, port in UPSTREAMS], bridge_failed)
     broker = Broker(manager, release, single_user=single, use_bwrap=use_bwrap,
                     on_restart=on_restart, qq_status=qq_status, base=BASE)
     broker.start()

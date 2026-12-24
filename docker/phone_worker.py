@@ -61,7 +61,7 @@ class DockerPhones(Phones):
         return super()._look(epoch)
 
     def _absent(self):
-        return '还没有设置局域网地址，步骤见 docs/DOCKER.md' if self.observed else super()._absent()
+        return '还没有设置局域网地址，请先按 Docker 安装说明里的“手机访问”操作' if self.observed else super()._absent()
 
     def _apply(self, observed):
         if not self.on or not observed:

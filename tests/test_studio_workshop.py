@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as Obj
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -141,7 +141,10 @@ class Routes(Base):
         self.assertEqual(broker.granted, [('set_group_kick', True, None), ('set_group_leave', False, None)])
         self.act('forge-qq-revoke', action='set_group_kick', scope='42')
         self.assertEqual(broker.revoked, [('set_group_kick', '42')])
-        for route in ('ws-state', 'ws-grant', 'ws-submit', 'forge-request', 'forge-design', 'forge-grant', 'forge-search'):
+        self.s.forge.set_search = Mock()
+        self.assertEqual(self.act('forge-search', enabled=False), 'state')
+        self.s.forge.set_search.assert_called_once_with(False)
+        for route in ('ws-state', 'ws-grant', 'ws-submit', 'forge-request', 'forge-design', 'forge-grant'):
             self.assertIn(name, self.refused(409, route))
 
     def test_a_job_from_a_phone_is_remembered_as_one(self):

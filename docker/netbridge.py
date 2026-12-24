@@ -107,10 +107,17 @@ def _forward(source, dest):
             pass
 
 
-def start_bridges(specs):
-    """specs: iterable of (upstream, local_port); returns started bridges."""
+def start_bridges(specs, failed=None):
+    """specs: iterable of (upstream, local_port); returns started bridges.
+
+    With ``failed`` a wrong one is reported to it as (upstream, local_port, error) and the others still start."""
     bridges = []
     for upstream, local_port in specs:
         if upstream:
-            bridges.append(Bridge(upstream, local_port).start())
+            try:
+                bridges.append(Bridge(upstream, local_port).start())
+            except (ValueError, OSError) as error:
+                if failed is None:
+                    raise
+                failed(upstream, local_port, error)
     return bridges

@@ -7,7 +7,7 @@ import time
 
 from platforms import native
 from platforms.base import atomic_write
-from . import bridge, emoji_library, liveconfig, onebot, voice
+from . import bridge, emoji_library, liveconfig, onebot, outside, voice
 from . import owner as owner_info
 from .studio import Problem, check, raw
 
@@ -237,6 +237,8 @@ class Chats:
         runtime = getattr(self.app, 'native_runtime', None)
         if runtime is not None:
             return runtime.choose
+        if getattr(self.app, 'edition', None) is not None:  # No self-update to ask, and none on probation.
+            return lambda: outside.call('restart')
         updates = getattr(self.app, 'updates', None)
         restart = getattr(updates, 'restart_now', None)
         check(callable(restart), '暂时无法重新启动，请稍后重试', 409)

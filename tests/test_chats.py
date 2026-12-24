@@ -617,6 +617,14 @@ class Groups(Home):
         self.assertTrue(self.app.live_allowed(OLD))
         self.app.updates.restart.assert_not_called()
 
+    def test_docker_restarts_without_a_self_update(self):
+        self.app.edition, self.app.updates = ('Docker', ['工具工坊', '自我更新']), None
+        self.read()
+        with patch.object(chats.outside, 'call') as call:
+            self.assertEqual(self.post('chat-groups', chosen=[KEPT, NEW]), dict(restarting=True))
+        call.assert_called_once_with('restart')
+        self.assertEqual(json.loads(self.live.read_text())['rooms'], [KEPT, NEW])
+
     def test_an_older_release_still_accepts_the_new_groups(self):
         self.read()
         old = [json.loads(p.read_text()) for p in (self.roster, self.policy)]

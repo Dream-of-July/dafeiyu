@@ -369,12 +369,18 @@ await check('revoking a scope or tool sends its exact route only after confirmat
 });
 
 for (const platform of ['Windows', 'Docker']) await check(platform + ' has no workshop, but permissions are asked for, given and taken back', async () => {
-  const {app, answer, calls, view} = workbench({...inventory, tools: [], qq: {...inventory.qq, requests: [request]}}, null);
+  const {app, answer, calls, view} = workbench({...inventory, tools: [], autonomy: {search: true}, qq: {...inventory.qq, requests: [request]}}, null);
   Object.assign(app.S, {platform, unavailable: ['工具工坊', '自我更新']});
   const page = view();
   has(page, platform + ' 暂不支持工具工坊', '请求权限：更新&lt;示例&gt;', '已授予的权限', '所有群聊和私聊');
   assert.equal(page.match(/data-do="revoke"/g)?.length, 2);
-  lacks(page, 'type="radio"', 'type="checkbox" role="switch"');
+  // Looking things up is not part of the workshop, so it can still be limited or turned off.
+  assert.equal(page.match(/type="radio" name="lookup"/g)?.length, 3);
+  assert.equal(page.match(/role="switch"/g)?.length, 1);
+  has(page, 'data-change="search"');
+  lacks(page, '自制工具', '使用工具', '学习新能力');
+  await skills.actions.search(app, el('', {checked: false}));
+  assert.deepEqual(calls.splice(0), [['forge-search', {room: ROOM, enabled: false}]]);
   await answer(todos(app)[0], true);
   app.answer = true;
   await skills.actions.revoke(app, el(JSON.stringify([grant.action, ROOM])));
