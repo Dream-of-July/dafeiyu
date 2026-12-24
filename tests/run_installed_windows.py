@@ -46,7 +46,8 @@ def verify_installation(installation):
                 code = container.run(release / 'runtime' / 'python.exe',
                                      ['-I', '-S', '-B', '-X', 'utf8', '-c', _VERIFY,
                                       str(release), *package.INSTALLED_TESTS],
-                                     directory=scratch, timeout=12, stdio=(empty, log, log))
+                                     directory=scratch, timeout=30, stdio=(empty, log, log),
+                                     service=True)  # The app's own limits. A tool may use only 2 seconds of CPU.
             log.seek(0)
             return code, log.read(65536).decode('utf-8', 'replace')
 
