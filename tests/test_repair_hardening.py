@@ -220,13 +220,14 @@ class ForgeRecovery(unittest.TestCase):
         c.f=c.c.f
         c.f.work_one()
         self.assertEqual(c.f._used(),3)
-        later=time.time()+301
+        later,today=time.time()+301,forge._day(time.time())
         with patch.object(rc.time,'time',return_value=later):
             c.f.work_one()
             self.assertEqual(c.status()['status'],'fixed',c.status())
             self.assertEqual(c.status()['replacement'],3)
             self.assertEqual(c.status()['checks'],2)
-            self.assertEqual(c.f._used(),4)
+            # Past midnight the daily count starts again.
+            self.assertEqual(c.f._used(),4 if forge._day(later)==today else 1)
         self.assertFalse(c.f.recovery.cases)
         self.assertNotIn(self.fixture.WIRE,str(c.c.pool.bodies))
 
