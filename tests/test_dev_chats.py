@@ -1,6 +1,7 @@
 """Offline development conversations, through the workshop routes."""
 import copy
 import json
+import os
 import stat
 import tempfile
 import threading
@@ -31,6 +32,7 @@ class Priced(tuple):
     model = "test"
 
 
+@unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
 class Chats(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -325,9 +327,53 @@ class Chats(unittest.TestCase):
         cid = self.send("开始")
         self.run_steps(*[step("list_files", sub=str(i)) for i in range(6)], reply())
         self.act("chat-line", id=cid, line=LINE)
-        self.run_steps(ModelError("unavailable"))
+        self.run_steps(ModelError("unavailable"), ModelError("context_too_large"))
         self.assertIsNone(self.chat(cid)["chat"]["line"])
         self.assertIsNone(self.dev.run_once())
+
+    def test_a_paid_day_is_not_called_a_subscription(self):
+        ledger = self.dev.ledger
+        ledger.charge(10, reply=Priced((reply(), 10)))
+        self.assertTrue(ledger.spend()["subscription"])
+        paid = Priced((reply(), 10))
+        paid.subscription = False
+        ledger.charge(10, reply=paid)
+        self.assertFalse(ledger.spend()["subscription"])
+
+    def test_leaving_a_dead_line(self):
+        cid = self.send("开始")
+        self.run_steps(*[step("list_files", sub=str(i)) for i in range(6)], reply())
+        self.act("chat-line", id=cid, line=LINE)
+        self.assertEqual(self.chat(cid)["chat"]["line"], LINE)
+        self.run_steps(ModelError("http_401"), "整理好了")
+        self.assertEqual([kw.get("line") for _, _, kw in self.calls[-2:]], [None, LINE])
+        self.assertEqual(self.dev.chats.get(cid)["line"], LINE)
+        self.assertNotIn("next_line", self.dev.chats.get(cid))
+
+    def test_restart_while_the_model_answers(self):
+        cid = self.send("开始")
+
+        def closing():
+            self.dev._stop.set()
+            return ModelError("transport")
+
+        self.run_steps(closing)
+        self.assertEqual(self.dev.chats.get(cid)["turn"]["model_errors"], 0)
+        self.restart()
+        self.run_steps(reply("接上了"))
+        self.assertEqual(self.chat(cid)["items"][-1]["text"], "接上了")
+
+    def test_grant_written_just_before_a_crash(self):
+        for yes in (True, False):
+            cid = self.send("开始" + str(yes))
+            self.run_steps(step("qq", action="set_x"), step("finish", summary="需要同意", waiting_grant="set_x"))
+            before = (self.home / "dev/chats" / cid / "chat.json").read_bytes()
+            (self.dev.notify_grant if yes else self.dev.deny_grant)("set_x")
+            (self.home / "dev/chats" / cid / "chat.json").write_bytes(before)
+            self.restart()
+            self.assertEqual(self.chat(cid)["chat"]["state"], "working")
+            self.run_steps(reply())
+            self.assertIn("主人已经授权" if yes else "主人拒绝了授权", self.context())
 
     def test_model_backoff_and_wait(self):
         cid = self.dev.chats.send("从手机发的", via="phone")["id"]

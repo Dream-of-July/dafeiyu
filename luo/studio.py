@@ -144,7 +144,8 @@ class TerraModel(Model):
         endpoint,body,reserve=super()._request(system,payload,images)
         fields=json.loads(body)
         fields['max_completion_tokens']=fields.pop('max_tokens')
-        fields['reasoning_effort']='medium'
+        if not re.match(r'gpt-[34]',self.model):  # these refuse the field
+            fields['reasoning_effort']='medium'
         return endpoint,raw(fields),reserve
 
 
@@ -285,7 +286,7 @@ class Pool:
                     start=time.monotonic()
                     self._own_gateway()
                     return model_complete(self._dev_client(line),system,messages,max_output=max_output_tokens,
-                        timeout=timeout,gateway=self._gateway(),line=line,lookup=self._dev_entry,
+                        timeout=timeout,gateway=self._gateway(),line=line,lookup=self._dev_price,
                         route={'terra':'openai','claude':'anthropic'}.get(self.lane,'local'))
             except ModelError as exc:
                 if (line is not None or retry or exc.code!='http_424' or not self._gateway()
@@ -303,6 +304,15 @@ class Pool:
 
     def _dev_entry(self,route,profile,name):
         return self._dev_cache()['entries'].get((route,profile,name))
+
+    def _dev_price(self,route,profile,name):
+        """For the bill after a call. This may read the catalog, so never call it with a lock held."""
+        from . import model_facts
+        cache=self._dev_cache()
+        if not cache['until'] and not model_facts.facts(name)['priced']:
+            # Nobody has opened the page yet, and only the catalog knows this price.
+            self.studio._dev_catalog=self._dev_catalog(cache)
+        return self._dev_entry(route,profile,name)
 
     def _dev_default(self,status):
         c=getattr(self.studio,'controls',controls.DEFAULTS)
@@ -1936,11 +1946,14 @@ class Handler(BaseHTTPRequestHandler):
         if route in ('phone-state','phone-switch','phone-pair','phone-remove'):
             check(getattr(a,'phones',None),'手机访问暂时不可用',409)
             return a.phones.mac(route,p)
-        if route in ('model-options','profile-models','profile-test','lookup-check','chat-choices','authorize','reconnect'):
+        if route in ('model-options','profile-models','profile-test','lookup-check','chat-choices','authorize','reconnect',
+                     'ws-chat-lines'):
             # A slow catalog request must not delay live state or pause actions.
             out=a.action(route,p)
             self._still()  # The phone may have been removed while this took its time.
             return out
+        if route in ('ws-chat-send','ws-chat-line') and isinstance(p,dict) and p.get('line'):
+            a.action('ws-chat-lines',{})  # Read before the lock. The check under it finds the fresh list.
         with a.mutex:
             self._still()
             return a.action(route,p)

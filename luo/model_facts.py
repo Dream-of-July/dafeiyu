@@ -78,7 +78,7 @@ def catalog_entry(row):
 def _lookup(name, entry, prompt=0):
     context, compact, rates, images = None, None, _UNKNOWN, None
     for pattern, size, threshold, prices, tier, vision, _, _ in MODELS:
-        if re.fullmatch(pattern + r'(?:-\d{8})?', name):
+        if re.fullmatch(pattern + r'(?:-\d{4}-?\d{2}-?\d{2})?', name):
             context, compact, images = size, threshold, vision
             rates = tier[1] if tier and prompt > tier[0] else prices
             break

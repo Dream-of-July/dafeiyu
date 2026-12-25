@@ -85,7 +85,7 @@ class DevLedger:
         auto = row["auto"]
         left = min(1 - auto["usd"] / dollars if dollars else 0,
                    1 - auto["unpriced"] / tokens if tokens else 0)
-        return dict(day=day, talk=row["talk"], subscription=bool(row.get("subscription")), cap=data.get("cap_usd", 2.0),
+        return dict(day=day, talk=row["talk"], subscription=bool(row.get("subscription")) and not row.get("paid"), cap=data.get("cap_usd", 2.0),
                     auto=dict(auto, cap_usd=dollars, cap_tokens=tokens, left=max(0, left)))
 
     def spend(self):
@@ -141,5 +141,7 @@ class DevLedger:
                 bucket["unpriced"] += tokens
             if getattr(reply, "subscription", False):
                 row["subscription"] = True
+            elif usd:
+                row["paid"] = True
             self._save(data)
             return self._remaining(self._spend(data, day, row)["auto"])

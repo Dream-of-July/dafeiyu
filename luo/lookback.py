@@ -100,12 +100,12 @@ def from_qq(db, old, room, start, end, page, alive, pages=30):
 
     whole = False
     for ts, mid in _marks(db, old, room, start, end)[:3]:
-        left = pages
+        left, ways = pages, (True, False) if start <= ts < end else (ts >= end,)
         try:
-            whole = all([walk(mid, older) for older in ((True, False) if start <= ts < end else (ts >= end,))])
+            whole = all([walk(mid, older) for older in ways])
         except (OSError, ValueError):
             whole = False
-        if rows or whole or left-pages > 1 or not alive():
+        if rows or whole or left-pages > len(ways) or not alive():
             break
     return [dict(mid=r['message_id'], uid=r['user_id'], ts=r['time'], body=_plain(r['message']))
             for r in sorted(rows.values(), key=lambda r: (r['time'], r['order']))], whole

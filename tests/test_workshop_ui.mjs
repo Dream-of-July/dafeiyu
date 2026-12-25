@@ -333,7 +333,8 @@ await check('a conversation shows every kind of line, stays safe and keeps what 
   const page = chat(app, CHAT);
   contains(page, '<b>重点</b>', '<code>代码</code>', '<pre>&lt;b&gt;x&lt;/b&gt;', '经过，1 步', '已可使用', '已整理较早的对话', '做完这一步就会看到', '正在看代码', 'data-do="talk-stop"', '显示更早的内容');
   noInjection(page);
-  await skills.actions['talk-older'](app);
+  await Promise.all([skills.actions['talk-older'](app), skills.actions['talk-older'](app)]);
+  assert.equal(chat(app, CHAT).split('很早的话').length, 2, 'two presses load it once');
   await skills.actions['talk-again'](app);
   await new Promise(done => setTimeout(done, 20));
   const longer = chat(app, CHAT);
@@ -379,10 +380,14 @@ await check('the model of a new chat follows the last one, and a paid line says 
   const {app, calls} = setup(), line = {route: 'anthropic', model: 'sample-paid'};
   app.lines = [{line: null, label: '和聊天相同', paid: false, to: ''}, {line, label: '付费模型', paid: true, provider: 'Anthropic', to: '内容会发给Anthropic'}];
   app.ws.chats = [{...about, line}];
+  app.reply = () => ({lines: app.lines});
   contains(chat(app), '按量计费，内容会发送到 Anthropic');
   await skills.actions['talk-line'](app, el('', ''));
   omits(chat(app), '内容会发送到');
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls.filter(([r]) => r !== 'ws-chat-lines'), []);
+  app.ui = {};
+  app.lines = app.lines.slice(0, 1);
+  omits(chat(app), 'sample-paid');
   app.reply = () => { throw Error('请选择已配置的模型线路'); };
   app.ui = {};
   chat(app, CHAT);

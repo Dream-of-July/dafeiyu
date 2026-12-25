@@ -120,6 +120,7 @@ jobs:
         if: ${{ !cancelled() && matrix.shard == 0 }}
         run: |
           $excluded = @{
+            'test_dev_gateway.mjs' = 'Starts plan.mjs with POSIX private credential files'
             'test_model_providers.mjs' = 'Starts plan.mjs with POSIX private credential files'
             'test_plan_controls.mjs' = 'Starts plan.mjs with POSIX private credential files'
             'test_profile_gateway.mjs' = 'Starts plan.mjs with POSIX private credential files'

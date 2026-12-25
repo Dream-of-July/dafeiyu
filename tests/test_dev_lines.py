@@ -3,12 +3,13 @@ import http.client
 import json
 import sqlite3
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
-from luo import anthropic, api_profiles, controls, model, studio
+from luo import anthropic, api_profiles, controls, model, model_facts, studio
 
 TURNS = [dict(role='user', content='开始'), dict(role='assistant', content='{}'),
          dict(role='user', content='结果')]
@@ -51,6 +52,52 @@ class Lines(unittest.TestCase):
         threading.Thread(target=server.serve_forever, args=(.01,), daemon=True).start()
         self.base = 'http://127.0.0.1:%d/v1' % server.server_port
         return server
+
+    def test_an_empty_answer_does_not_spoil_the_next_call(self):
+        server = self.server()
+        self.app.session.update(base=self.base)
+        pool = studio.Pool(self.app)
+        turns = [TURNS[0], dict(role='assistant', content=''), TURNS[2]]
+        pool.develop('系统', turns)
+        self.assertEqual([m['content'] for m in server.calls[-1][2]['messages'][1:]], ['开始', '（空）', '结果'])
+
+    def test_dated_names_keep_their_price(self):
+        plain = model_facts.cost('gpt-6.1-terra', 100000, 0, 0, 1000)
+        self.assertTrue(plain)
+        for name in ('gpt-6.1-terra-2026-12-01', 'gpt-6.1-terra-20261201'):
+            self.assertEqual(model_facts.cost(name, 100000, 0, 0, 1000), plain)
+        self.assertIsNone(model_facts.cost('gpt-6.1-terra-other', 100000, 0, 0, 1000))
+        entry = dict(pricing=dict(prompt=2, input_cache_read=1, completion=4))
+        server = self.server()
+        self.app.session.update(base=self.base, model='own')
+        server.reply = 200, dict(CHAT, model='own-2026-12-01')
+        client = studio.Pool(self.app).client
+        asked = client.model
+        reply = model.complete(client, '系统', TURNS, lookup=lambda r, p, n: entry if n == asked else None)
+        self.assertIsNotNone(reply.usd)
+
+    def test_a_price_only_the_catalog_knows_is_read_once(self):
+        found = {('profile', 'p', 'special'): dict(pricing=dict(prompt=2, completion=4))}
+        def read(old):
+            return dict(old, until=time.monotonic()+600, entries=found)
+        with patch.object(self.pool, '_dev_catalog', side_effect=read) as catalog:
+            self.assertIsNone(self.pool._dev_price('openai', None, 'gpt-6.1-terra'))
+            self.pool.dev_line_facts(dict(route='openai', model='gpt-9'))  # asked with the lock held
+            catalog.assert_not_called()
+            for _ in range(2):
+                self.assertEqual(self.pool._dev_price('profile', 'p', 'special'), found['profile', 'p', 'special'])
+            catalog.assert_called_once()
+
+    def test_reading_the_catalog_leaves_the_page_usable(self):
+        held = []
+        app = NS(mutex=threading.Lock())
+        app.action = lambda route, p: held.append((route, app.mutex.locked()))
+        handler = studio.Handler.__new__(studio.Handler)
+        handler.server = NS(studio=app)
+        handler._action('ws-chat-lines', {})
+        handler._action('ws-chat-line', dict(id='x', line=dict(route='openai', model='m')))
+        handler._action('ws-chat-send', dict(text='x', line=None))
+        self.assertEqual(held, [('ws-chat-lines', False), ('ws-chat-lines', False), ('ws-chat-line', True), ('ws-chat-send', True)])
 
     def test_chat_frozen_requests(self):
         env = dict(LUO_BASE_URL='http://127.0.0.1:9123/v1', LUO_MODEL='m', LUO_ALLOW_REMOTE='1',

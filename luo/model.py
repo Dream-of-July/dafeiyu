@@ -516,6 +516,9 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
     from . import anthropic, api_profiles
     multi = isinstance(text, list)
     messages = text if multi else [dict(role='user', content=text)]
+    if multi:  # Anthropic refuses an empty block, and one in the history would refuse every later call.
+        messages = [dict(m, content='（空）') if isinstance(m, dict) and isinstance(m.get('content'), str)
+                    and not m['content'].strip() else m for m in messages]
     if not (isinstance(system, str) and messages and type(max_output) is int
             and 1 <= max_output <= DEV_MAX_OUTPUT and type(timeout) in (int, float)
             and .05 <= timeout <= DEV_MAX_TIMEOUT and all(
@@ -576,9 +579,11 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
         reply = ''
     if not isinstance(reply, str):
         raise ModelError('invalid_output')
-    actual = result.get('model')
+    actual, asked = result.get('model'), name
     if api_profiles.model_id(actual) and not (clone.key and clone.key in actual):
         name = actual
-    entry = lookup(route, profile, name) if lookup else None
+    entry = None
+    if lookup:  # The answer may name a dated copy that the catalog lists without its date.
+        entry = lookup(route, profile, name) or (lookup(route, profile, asked) if asked != name else None)
     return DevReply(reply, tokens, model=name, route=route, prompt=prompt, cached=cached,
                     cache_write=written, output=output, entry=entry)

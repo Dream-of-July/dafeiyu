@@ -16,8 +16,9 @@ const draft = app => app.drafts[id(app)] || '';
 /** One read at a time for the open conversation. What was loaded above the newest part stays. */
 async function read(app, before) {
   const ui = app.ui, cid = id(app);
-  if (!cid || ui.reading && !before) { ui.again = Boolean(cid); return; }
-  if (!before) ui.reading = true;
+  if (!cid || before && ui.older) return;
+  if (!before && ui.reading) { ui.again = true; return; }
+  ui[before ? 'older' : 'reading'] = true;
   try {
     do {
       ui.again = false;
@@ -32,7 +33,7 @@ async function read(app, before) {
         if (known) Object.assign(known, out.chat);
       }
     } while (ui.again && !before);
-  } catch (e) { if (app.ui === ui) { ui.error = e.message; ui.gone = /找不到/.test(e.message); } } finally { if (!before) ui.reading = false; }
+  } catch (e) { if (app.ui === ui) { ui.error = e.message; ui.gone = /找不到/.test(e.message); } } finally { ui[before ? 'older' : 'reading'] = false; }
   if (app.ui !== ui) return;
   app.draw();
   if (!before) pace(app, ui);
@@ -51,7 +52,9 @@ async function lines(app, refresh) {
 function chosen(app) {
   const {ui} = app;
   if (ui.line !== undefined) return ui.line;
-  return id(app) ? ui.chat?.line ?? null : chats(app)[0]?.line ?? null;
+  if (id(app)) return ui.chat?.line ?? null;
+  const last = chats(app)[0]?.line ?? null;
+  return !app.lines || app.lines.some(l => same(l.line, last)) ? last : null;
 }
 function composer(app, off) {
   const cid = id(app), busy = app.note('talk').busy, working = app.ui.chat?.state === 'working' && cid, words = draft(app), about = !cid && app.about;
@@ -76,14 +79,14 @@ const costSide = app => html`${sideBar('今天的花费')}${costs(app)}`;
 
 export function talk(app) {
   const {ui} = app, cid = id(app), chat = ui.chat, w = app.ws, stop = barred(w), part = ui.side === 'cost' && w?.spend ? costSide(app) : ui.side === 'chat' && chat ? details(app, chat) : '';
-  if (!app.lines && w?.available && !ui.asked) { ui.asked = true; lines(app); }
+  if (w?.available && !ui.asked) { ui.asked = true; lines(app); }
   const base = {list: side(app), side: part, deep: true, back: '#skills', title: chat?.title || (cid ? '对话' : '新对话')};
   let body;
   if (!cid) {
     body = html`<div class="hello">${face(88, app.look)}<h2>想让我学会什么？</h2>${stop ? html`<p class="sub">${stop}</p>` : app.about ? '' : html`<div class="ideas">${IDEAS.map(x => html`<button type="button" class="btn" data-do="talk-idea" data-arg="${x}">${x}</button>`)}</div>`}</div>`;
   } else if (ui.gone) return {...base, body: empty('找不到这段对话', '可能已在别处删除。', html`<a class="btn" href="#skills/chat">新对话</a>`)};
   else if (!ui.items) return {...base, body: ui.error ? empty('无法载入', ui.error, button('重试', 'talk-again')) : waiting('正在载入…')};
-  else body = html`${ui.more ? html`<p class="notice">${text('显示更早的内容', 'talk-older')}</p>` : ''}${ui.items.map((x, i) => message(app, x, i === ui.items.length - 1, chat))}`;
+  else body = html`${ui.more ? html`<p class="notice">${text('显示更早的内容', 'talk-older')}</p>` : ''}${ui.items.map((x, i) => message(app, x, i === ui.items.findLastIndex(y => y.who !== 'you' || !y.pending), chat))}`;
   const end = ui.items?.at(-1);
   return {...base, stick: end ? [end.n, end.text.length, end.steps?.length, chat.state].join() : '', tools: chat ? glass('info', '对话详情', 'talk-side', 'chat', ui.side === 'chat') : '',
     body: html`<div class="session"><div class="thread chat-log">${body}</div>${composer(app, !w?.available)}</div>`};
@@ -111,7 +114,12 @@ export const talkActions = {
     if (el.style && !globalThis.CSS?.supports?.('field-sizing', 'content')) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }
     type(app, el.value);
   },
-  'talk-idea': (app, el) => { app.drafts[''] = el.dataset.arg; app.draw(); if (typeof document !== 'undefined') queueMicrotask(() => document.querySelector('.composer textarea')?.focus()); },
+  'talk-idea'(app, el) {
+    app.drafts[''] = el.dataset.arg;
+    const area = globalThis.document?.querySelector('.composer textarea');
+    if (area) { area.value = area.defaultValue = el.dataset.arg; area.focus(); } // drawing keeps what was typed there
+    app.draw();
+  },
   'talk-about-off': app => { app.about = null; app.draw(); },
   async talk(app, form) {
     const cid = id(app), words = draft(app).trim(), {ui} = app;
@@ -133,7 +141,9 @@ export const talkActions = {
     ui.line = line;
     if (!id(app)) return app.draw();
     const ok = await app.run('talk-line', () => app.api('ws-chat-line', {id: id(app), line}), '已更改');
-    if (!ok) { ui.line = undefined; app.draw(); }
+    ui.line = undefined;
+    if (ok && ui.chat) ui.chat.line = line;
+    app.draw();
   },
   'talk-side': (app, el) => { app.ui.side = app.ui.side === el.dataset.arg ? null : el.dataset.arg; app.draw(); },
   'talk-older': app => read(app, app.ui.items[0].n),

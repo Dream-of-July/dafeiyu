@@ -87,6 +87,13 @@ class Tools(unittest.TestCase):
             return read(room,guard,mid,older)
         self.app.transport.history=history
         self.assertEqual(self.tools().history('2026-03-14',scope=1)[0]['共有'],144)
+    def test_a_forgotten_number_inside_the_day_gives_way_too(self):
+        rows=self.old_day(700)
+        with self.db:
+            self.db.execute("INSERT INTO diary_marks VALUES('10','2026-03-14','5450',?)",(rows[450]['time'],))
+        read=self.app.transport.history
+        self.app.transport.history=lambda room,guard,mid,older:[] if mid=='5450' else read(room,guard,mid,older)
+        self.assertEqual(self.tools().history('2026-03-14',scope=1)[0]['共有'],144)
     def test_the_diary_finds_the_day(self):
         self.old_day()
         t=self.tools('101','10')

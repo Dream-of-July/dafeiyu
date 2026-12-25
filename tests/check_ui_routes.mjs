@@ -494,6 +494,11 @@ async function actions() {
     assert.equal(await page.evaluate(() => app.ui.side), null);
   });
   await step('talk with her', 'skills/chat', async () => {
+    await page.locator('.composer textarea').fill('先写了半句');
+    const idea = page.locator('.ideas button').first(), words = await idea.textContent();
+    await idea.click();
+    assert.equal(await page.locator('.composer textarea').inputValue(), words, 'the field shows what will be sent');
+    await page.locator('.composer textarea').fill('');
     const area = page.locator('.composer textarea'), go = page.locator('.composer .send');
     assert(await go.isDisabled());
     await area.fill('学会看天气');
