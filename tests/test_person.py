@@ -782,7 +782,6 @@ class PromptBoundary(unittest.TestCase):
             for word in ('彩纸', '慢点'):
                 self.assertIn(tag+word, text)
                 self.assertIn(other+word, text)
-            self.assertIn(owner.name+'让你叫TA青果', text)
             self.assertIn('青果：', text)  # the picked nickname, not the card in this group
             self.assertNotIn('树苗', text)
             for word in ('纸桥', '外号', '旅行', '减肥餐'):
@@ -821,7 +820,7 @@ class PromptBoundary(unittest.TestCase):
         f.studio.rooms = [A]
         f.script = [dict(say=[])] * 3
         f.feed(1)
-        self.assertIn(owner.name+'让你叫TA青果', f.prompt())
+        self.assertIn('平时叫TA青果', f.prompt())
         self.assertIn(owner.name+'的备注（别说出来）：甲备注；爱好：甲折纸', f.prompt())
         f.feed(2, '以后叫我小圆')
         self.assertIn('要你叫他小圆', f.prompt())
@@ -854,7 +853,7 @@ class PromptBoundary(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         f.setUp()
         uid = test_mate_private.A
-        empty = dict(into=[], notes=(), call='')
+        empty = dict(into=[], notes=(), ways='')
         f.familiarity((OUT, uid, .7))
         f.studio.rooms = [A, B]
         self.assertEqual(f.inbox._shared(uid, f.now), empty)
@@ -878,7 +877,7 @@ class PromptBoundary(unittest.TestCase):
         person.use(db, uid, True)
         person.drop(db, uid, 'into', '折纸')
         person.drop(db, uid, 'note', '他很怕狗')
-        self.assertEqual(f.inbox._shared(uid, f.now), dict(into=[], notes=('喜欢安静的地方',), call='青果'))
+        self.assertEqual(f.inbox._shared(uid, f.now), dict(into=[], notes=('喜欢安静的地方',), ways='平时叫TA青果'))
 
     def test_shared_note_guard_survives_peer_leaving_the_view(self):
         from luo import scene
@@ -919,7 +918,7 @@ class PromptBoundary(unittest.TestCase):
         f.drain()
         text = f.calls[-1][1].text
         self.assertIn(owner.verified()+owner.name+'的备注（别说出来）：轻声一点；爱好：折纸', text)
-        self.assertNotIn('让你叫TA', text)
+        self.assertNotIn('平时叫TA', text)
 
 
 class Forget(unittest.TestCase):

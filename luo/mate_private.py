@@ -200,8 +200,8 @@ def _person(box, uid, name, relationship, now, shared=None):
         relation = '很熟，随便闹' if familiar >= rhythm.CLOSE else '常聊' if familiar >= rhythm.KNOWN else ''
     prefs = box._preferences(uid)
     address = '要你叫他'+prefs['address'][0] if 'address' in prefs else ''
-    if not address and shared and shared['call'] and uid != str(box.studio.july):
-        address = f"{owner_info.name}让你叫TA{shared['call']}"
+    if not address and shared:
+        address = shared['ways']
     style = {'简短':'要你说短点', '不调侃':'别开他玩笑'}.get(prefs.get('style', ('',))[0], '')
     details = '，'.join(filter(None, (relation, address, style)))
     if shared:
@@ -539,9 +539,11 @@ class Turn:
                      if allow and self.uid == str(self.app.july) else '')
             shared = self.box._shared(self.uid, now)
             self.shared_notes = shared['notes']
+            person = _person(self.box, self.uid, self.name, self.relationship, now, shared)
             prompt = mate.user(view, private=True, clock=localtime.now_line(now, self.zone),
                 why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
-                people=[_person(self.box, self.uid, self.name, self.relationship, now, shared),
+                people=[person,
+                        *([names.CHOOSING] if '也可以叫' in person else []),
                         *self.box._name_notes(self.uid, view.text)],
                 diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',

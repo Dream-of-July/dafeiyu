@@ -26,7 +26,7 @@ function nicknames(app, d) {
   const more = app.ui.member.naming ? html`<form class="chip chip-new" data-submit="name-add"><input name="nick" maxlength="10" placeholder="新昵称" aria-label="新昵称" autocomplete="off" autofocus${attr('disabled', n.busy)}><button${attr('disabled', n.busy)}>添加</button></form>`
     : html`<button type="button" class="chip chip-add" data-do="name-new">${icon('plus')}添加</button>`;
   return html`<div class="row"><span class="main"><small>昵称</small><span class="chips">${list.map(x => html`<span class="chip${x === called ? ' on' : ''}"><button type="button" class="name" data-do="name-use" data-value="${x}" aria-pressed="${String(x === called)}" aria-label="平时叫 TA“${x}”">${x}</button><button type="button" data-do="name-drop" data-value="${x}" aria-label="删除“${x}”">${icon('close')}</button></span>`)}${more}</span>
-    ${n.error ? html`<small class="warn" role="alert">${n.error}</small>` : ''}${called ? html`<small>她平时叫 TA“${called}”。${list.length ? '点按昵称可更改。' : ''}</small>` : ''}</span></div>`;
+    ${n.error ? html`<small class="warn" role="alert">${n.error}</small>` : ''}${called ? html`<small>她平时叫 TA“${called}”。${list.length ? '也会看情况用其他昵称。点按可更改。' : ''}</small>` : ''}</span></div>`;
 }
 
 function everywhere(app, d) {

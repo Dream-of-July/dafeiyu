@@ -164,6 +164,17 @@ class Nicknames(Fixture):
         self.assertEqual(names.call(self.db, '20', '2'), '松果')
         self.assertEqual(names.mentioned(self.db, '20', '松宝来了'), {})  # an imported name of the first group
 
+    def test_she_sees_every_name_with_the_usual_one_first(self):
+        self.edit('大福', 'add')
+        self.edit('松宝', 'use')
+        self.assertRegex(names.ways(self.db, '2', room='10', shown='松宝'), '^平时叫TA松宝，也可以叫.*大福')
+        self.edit('大福', 'drop')
+        self.assertNotIn('大福', names.ways(self.db, '2'))
+        with self.db:
+            memory.handle(self.db, '10', '31')
+            self.db.execute("INSERT INTO display_names VALUES('10','31','松姐')")
+        self.assertNotIn('松姐', names.ways(self.db, '2', room='10'))  # somebody else goes by it here
+
     def test_one_is_picked(self):
         self.edit('松宝', 'use')
         self.assertEqual((self.label(), self.known()[0]), ('松宝', '松宝'))

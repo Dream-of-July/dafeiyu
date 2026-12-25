@@ -17,7 +17,7 @@ from platforms import native
 from . import storage, owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
-from . import forwarded, localtime, person, rhythm, timeline, tone, names, voice_text
+from . import cards, forwarded, localtime, person, rhythm, timeline, tone, names, voice_text
 
 _LIMIT = 60
 _MEDIA={'video':'[视频]','short_video':'[视频]','record':'[语音]','voice':'[语音]',
@@ -960,10 +960,11 @@ class Inbox:
                     db.execute('BEGIN')
                     labels = getattr(getattr(self.studio,'directory',None),'labels',dict)()
                     layer = person.shared(db,uid,getattr(self.studio,'rooms',()),labels)
-                    return dict(into=layer['into'],notes=layer['notes'],call=person.call(db,uid))
+                    return dict(into=layer['into'],notes=layer['notes'],ways='' if cards.hidden(db,uid) else names.ways(
+                        db,uid,first=person.call(db,uid),owner=uid==str(self.studio.july)))
             except sqlite3.Error:
                 pass
-        return dict(into=[],notes=(),call='')
+        return dict(into=[],notes=(),ways='')
 
     def _name_notes(self,uid,text):
         # Who somebody is was told by the owner. Only the owner hears it back in private.

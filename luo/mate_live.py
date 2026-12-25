@@ -793,7 +793,7 @@ class MateLive:
                 owner = 'p'+str(row['id'])
         if not any(x.who==owner for x in view.lines):
             owner = ''
-        people = []
+        people,several = [],False
         for code in dict.fromkeys([t.peer,owner,*recent]):
             if not code or code not in view.names or code not in recent and code != owner:
                 continue
@@ -810,8 +810,10 @@ class MateLive:
                     parts.append('很熟，随便闹')
                 elif familiar >= rhythm.KNOWN:
                     parts.append('常聊')
-                if call := person.call(self.db,uid):
-                    parts.append(f'{owner_info.name}让你叫TA{call}')
+            if not cards.hidden(self.db,uid) and (ways := names.ways(self.db,uid,first=person.call(self.db,uid),
+                    room=room,shown=view.names[code],owner=code==owner)):
+                parts.append(ways)
+                several = several or '也可以叫' in ways
             layer = answered if code == t.peer else person.group(self.db,room,uid,rooms,labels,index)
             parts.extend(cards.people(self.db,room,[uid],now,noted=(uid,) if code==t.peer else (),
                                       shared={uid:layer}))
@@ -819,6 +821,8 @@ class MateLive:
                 people.append(view.names[code]+'：'+'；'.join(parts).replace('。；','。'))
             if len(people)==5:
                 break
+        if several:
+            people.append(names.CHOOSING)
         return people+names.also(self.db,room,view.text,view.names)+names.notes(self.db,view.text,room)
 
     def _diary(self,t,now,zone=localtime.DEFAULT):

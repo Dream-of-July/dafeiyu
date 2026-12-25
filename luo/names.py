@@ -286,6 +286,30 @@ def choose(db, uid, name) -> bool:
     return True
 
 
+CHOOSING = '（一个人有几个叫法时，多半用平时那个。想撒娇、打趣、哄人或者说正经事，觉得别的叫法更合适就换着叫。不用每句都带名字。）'
+
+
+def ways(db, uid, *, first='', room=None, shown='', owner=False) -> str:
+    """All the names she can call somebody by, the usual one first, for the line about them in a prompt."""
+    wrong, right = fixes(db).get(uid, (set(), ''))
+    rows = db.execute("SELECT alias,preferred,room FROM aliases WHERE uid=? ORDER BY updated DESC,rowid", (uid,)).fetchall()
+    rows = [(a, p) for a, p, r in rows if room is None or r == room]
+    usual = clean(first or right or next((p for _, p in rows if p and _alias_key(p) not in wrong), ''), owner=owner)
+    rooms = _rooms(db, uid) if room is None else [room]
+    skip, more = {*wrong, _alias_key(usual), _alias_key(shown)}, []
+    for alias in (clean(a, owner=owner) for a, _ in rows):
+        key = _alias_key(alias)
+        if len(key) >= 2 and key not in skip and not _bearers(db, rooms, alias).keys() - {uid}:
+            skip.add(key)
+            more.append(alias)
+    more = '、'.join(more[:6])
+    if usual and more:
+        return f'平时叫TA{usual}，也可以叫{more}'
+    if more:
+        return f'也可以叫TA{more}'
+    return f'平时叫TA{usual}' if usual and usual != shown else ''
+
+
 def carry(db, room, uid):
     """Somebody she knows speaks in another group for the first time. Imported names stay where they came from."""
     db.execute("""INSERT OR IGNORE INTO aliases SELECT ?,uid,alias,max(preferred),source,max(updated) FROM aliases
