@@ -37,6 +37,7 @@ jobs:
         run: |
           docker run --rm --entrypoint bash $CAPS dafeiyu:local -c '
               set -e
+              chmod -R go-rwx web tests
               for t in tests/test_*.py; do
                 n=$(basename "$t" .py)
                 case "$n" in
@@ -45,7 +46,6 @@ jobs:
                 esac
                 PYTHONPATH=.:tests python3 -B -m unittest discover -s tests -p "$n.py" || exit 1
               done
-              chmod -R go-rwx web tests
               for t in tests/test_*.mjs; do node "$t" || exit 1; done
             '
       - name: Set up and start as docs/DOCKER.md says

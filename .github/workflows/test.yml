@@ -55,6 +55,7 @@ jobs:
       - name: Python
         if: ${{ !cancelled() && steps.installed.outcome != 'skipped' }}
         run: |
+          chmod -R go-rwx web tests
           failed=0
           for t in tests/test_*.py; do
             n=$(basename "$t" .py)
@@ -63,7 +64,6 @@ jobs:
           exit $failed
       - name: Workbench and gateway
         run: |
-          chmod -R go-rwx web tests
           failed=0
           for t in tests/test_*.mjs; do node "$t" || { echo "::error::$t"; failed=1; }; done
           exit $failed
