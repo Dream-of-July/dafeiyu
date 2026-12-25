@@ -1103,6 +1103,8 @@ class Studio:
                         if last.get('recalled') or last.get('parts') and not last.get('body'):
                             item['preview']=last['parts'][0]['label']
                             item['latest']=last['ts']
+                            # The label names who it was. Her name belongs only before her own words.
+                            item['side']='system' if last.get('recalled') else last['side']
             current['moderation']=self.moderator.status(selected)
             try:
                 current['cooldowns']=[dict(kind=r['kind'],until=r['until_ts']) for r in memory.rows(db,

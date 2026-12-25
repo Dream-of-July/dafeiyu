@@ -196,15 +196,17 @@ def _numbers(rows):
     return numbers
 
 
-def _texts(rows, image_mids, trigger=''):
+def _texts(rows, image_mids, trigger='', whole=()):
     images, texts = [], {}
     ordered = list(enumerate(reversed(rows)))
     if trigger and (ask := next((row for row in rows if row['mid'] == trigger),None)):
         # Allocate preliminary labels in the same order as the three final media slots.
-        ordered.sort(key=lambda pair: (pair[1]['mid'] != trigger, pair[1]['mid'] != ask['reply_to'],
+        ordered.sort(key=lambda pair: (pair[1]['mid'] not in whole, pair[1]['mid'] != trigger, pair[1]['mid'] != ask['reply_to'],
                                        pair[1]['speaker'] != ask['speaker']))
     for i, row in ordered:
         mid, max_chars = row['mid'], 600 if i < 3 else 160
+        if mid in whole:  # a forwarded chat she opened
+            max_chars = 1600
         labels = {}
 
         def image(match):
@@ -251,7 +253,7 @@ def _render(lines, zone=localtime.DEFAULT):
 
 
 def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
-          limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='', zone=localtime.DEFAULT, trigger='') -> Scene:
+          limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='', zone=localtime.DEFAULT, trigger='', whole=()) -> Scene:
     def withdrawn(mid):
         return timeline is not None and timeline.withdrawn(room, None, mid)
 
@@ -275,7 +277,7 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
                 codes.append(target['speaker'])
         labels = names.table(db, room, codes, owner=owner, bot_name=name)
         labels_with_roles = dict(labels, self='你', all='全体成员')
-        texts, images = _texts(rows, image_mids, trigger)
+        texts, images = _texts(rows, image_mids, trigger, whole)
         visible = texts.keys()
         lines = []
         for row in rows:
@@ -294,4 +296,5 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
         if len(text) <= chars or len(lines) <= 12:
             last_self = next((line for line in reversed(lines) if line.who == 'self'), None)
             return Scene(room, tuple(lines), text, labels, images, last_self)
-        rows = rows[1:]
+        # The oldest goes first, but not a chat she has just opened.
+        rows.pop(next(i for i, row in enumerate(rows) if row['mid'] not in whole))

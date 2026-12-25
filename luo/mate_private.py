@@ -106,7 +106,7 @@ def _links(box, uid, lines):
                 if part.get('kind') == 'reply' and part.get('ref') in refs}
 
 
-def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT):
+def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
     uid = burst[-1].uid
     current = {j.mid: j for j in burst}
     with box._sql:
@@ -118,10 +118,16 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT):
     lines, own, photos = [], [], []
     for seq, mid, ts, text, answer, sent, receipt, status in rows:
         job = current.get(mid)
-        if ts <= cutoff and (not job or job.video or getattr(job,'voice',False)):
+        if ts <= cutoff and (not job or job.video or getattr(job,'voice',False) or getattr(job,'chat','')):
             continue
         if not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
-            body = _clean(voice_text.fill(job.text, job.heard) if getattr(job,'heard','') else job.text if job else text)
+            body = _clean(voice_text.fill(job.text, job.heard, bool(getattr(job,'chat',''))) if getattr(job,'heard','') else job.text if job else text)
+            if not job and mid in opened and pictures.get(mid):
+                for i in pictures[mid]:
+                    photos.append((chr(65+len(photos)), mid, i+1))
+                    body += f'[图{photos[-1][0]}]'
+            elif not job and voice_text.FORWARD.search(body):
+                body = re.sub('（图[1-3]）', '（图片）', body)  # Its pictures were shown in that turn only.
             if job:
                 for i in range(max(len(job.images), len(pictures.get(mid, {})))):
                     if i in pictures.get(mid, {}):
@@ -159,18 +165,21 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT):
             if target and target not in numbers:
                 old = targets.get(target)
                 hint = f'{old.name}：{old.text[:24]}' if old else hints.get(line.mid, '')
+            most = 1600 if line.mid in opened and len(opened) < 2 else 1100 if line.mid in opened else 600 if i >= len(lines)-3 else 160
             rendered.append(replace(line, n=numbers[line.mid], reply=numbers.get(target),
-                                    reply_hint=hint, quote_mid=target or '', text=_middle(line.text, size) if line.new else
-                                    scene._short(line.text, 600 if i>=len(lines)-3 else 160)))
+                                    reply_hint=hint, quote_mid=target or '',
+                                    text=_middle(line.text, size) if line.new else scene._short(line.text, most)))
         text = scene._render(rendered, zone)
         if len(text) <= 3500:
             break
-        old = next((i for i, line in enumerate(lines) if not line.new), None)
+        old = next((i for i, line in enumerate(lines) if not line.new and line.mid not in opened), None)
         if old is not None:
             numbers.pop(lines.pop(old).mid, None)
         else:
             # Share the remaining budget among long new lines, keeping short ones intact.
-            lengths = sorted(len(line.text) for line in rendered)
+            lengths = sorted(len(line.text) for line in rendered if line.new)
+            if not lengths:
+                break
             budget = 3500 - len(text) + sum(lengths)
             for i, length in enumerate(lengths):
                 size = budget // (len(lengths)-i)
@@ -304,6 +313,8 @@ class Turn:
         self.used_films = {}
         self.video_until = 0
         self.listened = set()
+        self.opened = set()  # forwarded chats she chose to read
+        self.earlier = {}  # pictures of those from earlier turns
         self.unsupported = False
         self.session = self.request = None
         self.refreshed = False
@@ -318,7 +329,7 @@ class Turn:
         waited = self.lookup is not None
         return (self.app.controls.get('mate') and self.box._allowed(self.last, ignore_age=waited)
                 and all(entry.sent > self.box._cutoff(self.uid) for entry in self.used_films.values())
-                and all(not (j.video or getattr(j,'voice',False)) or j.ts > self.box._cutoff(self.uid) for j in self.burst)
+                and all(not (j.video or getattr(j,'voice',False) or getattr(j,'chat','')) or j.ts > self.box._cutoff(self.uid) for j in self.burst)
                 and all(not self.box._recalled(self.uid, getattr(j, 'used_quote', ''))
                         for j in self.burst[:-1]))
 
@@ -437,9 +448,14 @@ class Turn:
         # Kept apart from j.text: spoken words are no typed request, quote or permission.
         news = False
         for j in self.burst:
-            item = self.voices.get(self.scope,j.mid) if self.voices and getattr(j,'voice',False) else None
+            item = self.voices.get(self.scope,j.mid) if self.voices and (getattr(j,'voice',False) or getattr(j,'chat','')) else None
             if item and item.text and not getattr(j,'heard',''):
                 j.heard, news = item.text, True
+                j.images.extend((dict(url=uri),'') for uri in item.pictures)
+        for mid in self.opened - self.earlier.keys() - {j.mid for j in self.burst}:
+            item = self.voices.get(self.scope,mid)
+            if item and item.pictures:
+                self.earlier[mid], news = dict(enumerate(item.pictures)), True
         return news
 
     def _parse(self, raw, view, own, sources, allow, question, retry):
@@ -474,12 +490,13 @@ class Turn:
         extra = ''
         failures = 0
         while self.guard():
-            self._images()
             self._hear()
+            self._images()
+            self.pictures.update(self.earlier)
             now = base._now()
-            view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone)
+            view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone, self.opened)
             watched = self.films and video.pending(self.films,self.scope,video.relevant(view,self.last.mid)) or {}
-            hearing = self.voices and video.pending(self.voices,self.scope,voice_text.unheard(view,self.last.mid)) or {}
+            hearing = self.voices and video.pending(self.voices,self.scope,voice_text.unheard(view,self.last.mid)|self.opened) or {}
             if not watched and not hearing and self._hear():
                 continue
             if watched or hearing:
@@ -502,11 +519,12 @@ class Turn:
                     return
                 if self.burst is not burst:
                     continue  # A recalled message may have held slots or hidden an earlier picture.
-                self._hear()
+                if self._hear():
+                    continue  # Its pictures take their slots first.
                 now = base._now()
-                view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone)
+                view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone, self.opened)
             photos = [self.pictures[mid][idx-1] for _,mid,idx in view.images]
-            view,images,used,unseen = video.attach(view,photos,self.films,self.scope,self.last.mid,self.zone)
+            view,images,used,unseen = video.attach(view,photos,self.films,self.scope,self.last.mid,self.zone,self.opened)
             self.used_films.update(used)
             if (all(j.display_only for j in self.burst) and not any(
                     j.mid in used or getattr(j,'heard','') for j in self.burst)):
@@ -524,7 +542,8 @@ class Turn:
                 why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
                 people=[_person(self.box, self.uid, self.name, self.relationship, now, shared),
                         *self.box._name_notes(self.uid, view.text)],
-                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,mixed,voice_text.hint(view,self.last.mid),video._MISSING if unseen else '',
+                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,mixed,voice_text.hint(view,self.last.mid),
+                    voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
             self.attached = tuple(images)
             self.view = view
@@ -551,6 +570,11 @@ class Turn:
                     continue
             if error:
                 reason = error
+            elif mid := voice_text.wanted(raw, view, self.voices, self.scope, self.opened):
+                self.opened.add(mid)
+                self.voices.open(None, self.scope, mid, lambda: self._current())
+                self.trace.append('打开了一段转发')
+                continue
             else:
                 reply, reason = self._parse(raw, view, own, sources, allow, question, extra == _ERRORS['repeat'])
                 if reply:

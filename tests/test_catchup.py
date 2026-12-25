@@ -245,6 +245,23 @@ class Missed(test_mate_live.Worker):
         self.assertFalse(self.stored())
         self.assertTrue(self.gap())
 
+    def test_a_message_that_failed_on_the_way_is_taken_again(self):
+        self.known()
+        rows = [self.row(100, 1800), self.row(101, 1700)]
+        self.again = 0,
+        whole = self.app.engine
+        self.app.engine = lambda room, db: (_ for _ in ()).throw(OSError('disk'))
+        self.open(rows)
+        self.assertFalse(self.stored())
+        self.assertTrue(self.gap())
+        self.app.engine = whole
+        with self.db:  # She stopped in the middle of the second one.
+            self.db.execute("UPDATE live_turns SET status='skipped',reason='interrupted' WHERE mid='101'")
+        self.live._errors.clear()
+        self.open(rows)
+        self.assertEqual(self.stored(), ['100', '101'])
+        self.assertFalse(self.gap() or self.calls or self.sent)
+
     def test_old_words_are_no_part_of_a_new_request(self):
         asked = []
         self.tools(lambda app, db, model, ask, **k: asked.append(ask) or self.found(text='合成结果'))

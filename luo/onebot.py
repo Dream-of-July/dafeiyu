@@ -458,6 +458,11 @@ class OneBot:
                               private_peer='' if room else uid,extension=True)
         return data.get('text') if type(data) is dict else ''
 
+    def forwarded(self,room,uid,res,guard):
+        """The messages inside a forwarded chat that just arrived in this conversation."""
+        data=self._admin_call('get_forward_msg',room,dict(id=res),guard,private_peer='' if room else uid,extension=True)
+        return data.get('messages') if type(data) is dict else None
+
     def history(self,room,guard,mid='',older=True):
         """One page of a group's own messages, oldest first. Without a message it is the newest page."""
         params=dict(group_id=int(room),count=100)
@@ -508,7 +513,7 @@ class OneBot:
         if private_peer:
             from .snow_tools import frame
             if room is not None or private_peer==self.bot:raise ValueError('private')
-            hearing=action=='fetch_ptt_text' and set(params)=={'message_id'}
+            hearing=action=='fetch_ptt_text' and set(params)=={'message_id'} or action=='get_forward_msg' and set(params)=={'id'}
             if approval is None and not card and not hearing:frame(action,None,private_peer,params)
             elif not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts:
                 raise ValueError('private')

@@ -15,7 +15,7 @@ import time
 from types import SimpleNamespace
 
 from . import storage, owner as owner_info
-from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, live, localtime,
+from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
                mate, memory, model, names, person, preview_image, public_feed, qq, qq_faces, qq_policy,
                recall, rhythm, scene, selfupdate, stickers, timeline as transcript, tone, turns, video, voice, voice_text)
 from .engine import Config, initiative_level
@@ -173,6 +173,7 @@ class _Turn:
     trace: list = field(default_factory=list)
     watching: dict = field(default_factory=dict)
     hearing: dict = field(default_factory=dict)
+    opened: set = field(default_factory=set)  # forwarded chats she chose to read
 
     @property
     def look(self):
@@ -541,6 +542,8 @@ class MateLive:
             self.films.submit(transcript.channel(room,None),mid,
                 lambda: not self.live._stopped and self.live._epoch[room] == epoch and self.live._member()
                 and self._connection() == connection and self.app.live_allowed(room))
+        if self.voices and (chat := forwarded.number(raw.get('message'))):
+            self.voices.fold(room,uid,mid,ev.at,chat)
         if self.voices and voice_text.spoken(raw.get('message')):
             epoch, connection = job.epoch, self.connection
             self.voices.submit(room,uid,mid,ev.at,
@@ -707,6 +710,8 @@ class MateLive:
                     timeline=getattr(self.app,'timeline',None))
         if catchup := getattr(self.app,'catchup',None):
             args.update(catchup.view(room,now))
+        if t.opened:  # The same view again, now with the chat she wanted to read.
+            args.update(whole=t.opened,seen_seq=min(args['seen_seq'],t.batch.baseline))
         view = scene.build(self.db,room,now,**args)
         scope = transcript.channel(room,None)
         if not t.watching and not t.hearing:
@@ -735,8 +740,8 @@ class MateLive:
         # A second look, a lookup or somebody else's question in between must not hide what they just showed her.
         shown_since = (self._line(room,t.mid).get('ts') or now)-300
         for line in sorted(reversed(view.lines),key=lambda line: (
-                line.mid != t.mid, line.mid != quoted, line.who != t.peer)):
-            if line.who == 'self' or not (line.new or line.mid in (t.mid,quoted) or line.who == t.peer
+                line.mid not in t.opened, line.mid != t.mid, line.mid != quoted, line.who != t.peer)):
+            if line.who == 'self' or not (line.new or line.mid in (t.mid,quoted,*t.opened) or line.who == t.peer
                                           and t.look.reason in ('addressed','missed') and line.ts >= shown_since):
                 continue
             key = room,line.mid
@@ -756,7 +761,7 @@ class MateLive:
         if pictures:
             view = scene.build(self.db,room,now,**args,image_mids=pictures,trigger=t.mid)
         photos = [pictures[mid][i-1] if i<=len(pictures[mid]) else None for _,mid,i in view.images]
-        view,images,_,unseen = video.attach(view,photos,self.films,scope,t.mid,cfg.timezone)
+        view,images,_,unseen = video.attach(view,photos,self.films,scope,t.mid,cfg.timezone,t.opened)
         shown = {(mid,i) for _,mid,i in view.images}
         if any(line.who == t.peer and (line.mid,i) not in shown
                for line in view.lines for i in range(1,len(pictures.get(line.mid,()))+1)):
@@ -877,7 +882,7 @@ class MateLive:
         elif reason=='missed':
             why = f'你刚醒，这会儿才看到{who}之前叫过你（#{n}）。'
         elif reason=='talk':
-            if self._marked(t.room,t.peer) or line and _CRISIS.search(turns.norm(line.text)):
+            if self._marked(t.room,t.peer) or line and _CRISIS.search(turns.norm(voice_text.own(line.text))):
                 why = f'{who}又说话了（#{n}）。' if t.look.dialogue else f'{who}说了这句话（#{n}）。'
             elif not t.look.dialogue:
                 why = f'你刚插了{who}一句，{who}又说话了（#{n}），多半是在跟别人说。'
@@ -966,6 +971,20 @@ class MateLive:
                     return None,'repeat'
         return reply,''
 
+    def _open(self,t,scope,mid):
+        """She wants to read a forwarded chat. The turn comes back when its words are here."""
+        room = t.room
+        with self.live._cv:
+            epoch, connection = self.live._epoch[room], self.connection
+        t.opened.add(mid)
+        t.watching, t.hearing = {}, self.voices.open(room,scope,mid,
+            lambda: not self.live._stopped and self.live._epoch[room] == epoch and self.live._member()
+            and self._connection() == connection and self.app.live_allowed(room))
+        t.batch.video_until = time.monotonic()+voice_text.WAIT
+        t.trace.append('打开了一段转发')
+        with self.live._cv:
+            self.waiting.append(t)
+
     def _look(self,t,e):
         now,room,cfg = live._now(),t.room,e.cfg
         result = self._scene(t,cfg,now)
@@ -996,6 +1015,9 @@ class MateLive:
             extra.append(mixed)
         if spoken := voice_text.hint(view,t.mid):
             extra.append(spoken)
+        scope = transcript.channel(room,None)
+        if chats := voice_text.chats(view,self.voices,scope,t.opened):
+            extra.append(chats)
         if choices:
             extra.append('只判断这条消息。可选 moderation（'+'、'.join(choices)+'）、category（abuse、spam、harassment）、signal、evidence（原文连续片段）。')
         facts = (t.found.text or '没查成：'+t.found.error) if t.found else ''
@@ -1006,7 +1028,7 @@ class MateLive:
                              poke=self._poke(t),moods=bool(moods))
         sent = images
         if t.look.optional:
-            asked = {t.mid,next((x.quote_mid for x in view.lines if x.mid==t.mid),'')}
+            asked = {*t.opened,t.mid,next((x.quote_mid for x in view.lines if x.mid==t.mid),'')}
             passing = {ord(tag)-65 for tag,mid,_ in view.images if mid not in asked}
             sent = [preview_image.glimpse(uri) if i in passing else uri for i,uri in enumerate(images)]
         for attempt in range(2):
@@ -1028,6 +1050,8 @@ class MateLive:
                 t.elapsed += round((time.monotonic()-start)*1000)
             if not self._guard(t):
                 return self._finish(t,t.cancel or 'blocked')
+            if mid := voice_text.wanted(raw,view,self.voices,scope,t.opened):
+                return self._open(t,scope,mid)
             reply,err = self._parse(raw,view,own,moods,allow,t,images,missing,uncertain)
             if reply or t.look.optional and not t.found and err!='note':
                 break
@@ -1045,7 +1069,7 @@ class MateLive:
         if reply.need and not t.found:
             target = None
         t.crisis = t.crisis or self._marked(room,t.peer) or any(
-            x.new and x.who!='self' and _CRISIS.search(turns.norm(x.text)) for x in view.lines)
+            x.new and x.who!='self' and _CRISIS.search(turns.norm(voice_text.own(x.text))) for x in view.lines)
         unprompted = t.look.reason in ('glance','lull') or t.look.reason=='talk' and not t.look.dialogue
         if (unprompted and not t.found and not t.passed_gate and reply.say and not reply.need
                 and not t.crisis and not self._called_in_view(t,view,target,cfg)):
@@ -1090,7 +1114,7 @@ class MateLive:
         self._plan(t,e)
 
     def _called_in_view(self,t,view,target,cfg):
-        if target and ('你' in target.at or cfg.name in target.text or attention.mentioned(target.text)):
+        if target and ('你' in target.at or cfg.name in (said := voice_text.own(target.text)) or attention.mentioned(said)):
             return True
         new = {x.seq for x in view.lines if x.new and x.who!='self'}
         with self.live._cv:

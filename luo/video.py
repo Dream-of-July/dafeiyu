@@ -165,7 +165,7 @@ def waiting(store, scope, watched):
     return any(store.get(scope,mid) is item and not item.done.is_set() for mid,item in watched.items())
 
 
-def attach(view, photos, store, scope, trigger, zone):
+def attach(view, photos, store, scope, trigger, zone, first=()):
     """Allocate three slots, relabel the transcript and return the entries used for revocation."""
     if store:
         store.trim()
@@ -175,7 +175,7 @@ def attach(view, photos, store, scope, trigger, zone):
         if line.reply_hint and line.quote_mid:
             by_mid.setdefault(line.quote_mid,line.reply_hint)
     asker = next((line.who for line in view.lines if line.mid == trigger),None)
-    priority = [trigger, *(line.quote_mid for line in view.lines if line.mid == trigger and line.quote_mid),
+    priority = [*first, trigger, *(line.quote_mid for line in view.lines if line.mid == trigger and line.quote_mid),
                 *(line.mid for line in reversed(view.lines) if line.who == asker and line.new),
                 *(mid for mid in reversed(by_mid) if mid in focus), *reversed(by_mid)]
     images, labels, used, pictures = [], {}, {}, []

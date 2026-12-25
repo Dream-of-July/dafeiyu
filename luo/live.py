@@ -29,6 +29,7 @@ _IDLE_CHECK = 60
 _SHARE_GAP = 12 * 3600
 _PREVIEW_WINDOW = 600
 _REFRESH_BUDGET = 6.0
+BROKEN = "coalesce(reason,'') IN ('worker_error','interrupted')"  # taken in, but never finished
 _MODEL_IMAGES = 4  # Both vision providers include sticker candidates in this limit.
 _SILENT = frozenset((
     'seen', 'other_target', 'unclear_target', 'other_name', 'stop', 'paused', 'closed',
@@ -700,6 +701,8 @@ class Live:
                         memory.cleanup(db, silent, job.received)
             if memory.first(db, 'SELECT 1 FROM lines WHERE room=? AND mid=?', room, mid):
                 return
+            if job.history:  # Its line was never stored, so an attempt that broke off does not count.
+                db.execute(f'DELETE FROM live_turns WHERE room=? AND mid=? AND {BROKEN}', (room, mid))
             if not db.execute("""INSERT OR IGNORE INTO live_turns(room,mid,ts,status)
                                  VALUES(?,?,?,'thinking')""", (room, mid, job.received)).rowcount:
                 return
@@ -723,7 +726,8 @@ class Live:
             if job.history:
                 result = engine.hear(job.event, min(job.event.get('time', job.received), job.received), backfill=True)
                 self._record(db, job, 'history' if result.get('reason') == 'history' else 'skipped',
-                             result.get('reason', 'invalid'))
+                             # Left out on purpose: withdrawn or cleared. Not an attempt that broke off.
+                             'seen' if result.get('reason') == 'interrupted' else result.get('reason', 'invalid'))
                 return
             client = getattr(engine.model, 'delegate', engine.model)
             job.model = str(getattr(client, 'model', ''))[:100]

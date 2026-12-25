@@ -17,7 +17,7 @@ from platforms import native
 from . import storage, owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
-from . import localtime, person, rhythm, timeline, tone, names, voice_text
+from . import forwarded, localtime, person, rhythm, timeline, tone, names, voice_text
 
 _LIMIT = 60
 _MEDIA={'video':'[视频]','short_video':'[视频]','record':'[语音]','voice':'[语音]',
@@ -418,6 +418,7 @@ class Inbox:
             spoken=''.join(x['data']['text'] for x in parts if x['type']=='text' and type(x['data'].get('text')) is str).strip() if has_media or other else text
             # A message made only of a segment type we cannot parse still reaches her as its label.
             display_only=not images and not spoken and not other and not (member and not text)
+            display_only=display_only and not (member and forwarded.number(body))
             boundary=_boundary(spoken)
             with self._lock:
                 if (self._admission!=admission or self._epoch.get(uid,0)!=epoch
@@ -437,7 +438,7 @@ class Inbox:
             job = SimpleNamespace(uid=uid,mid=mid,ts=ts,text=text,images=images,quoted=quoted,
                 packet=packet if getattr(self.studio,'timeline',None) and not packet.get('_notice') else None,display_only=display_only,
                 video=member and any(k in ('video','short_video') for k in kinds),
-                voice=member and voice_text.spoken(body),
+                voice=member and voice_text.spoken(body),chat=member and forwarded.number(body) or '',
                 notice='poke' if packet.get('_notice')=='poke' else '',
                 pace_plain=uid==str(self.studio.july) and all(k=='text' for k in kinds),
                 generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
@@ -695,6 +696,8 @@ class Inbox:
                         if voices and not j.stop:
                             voices.submit(None,j.uid,j.mid,j.ts,
                                 lambda: self.studio.controls.get('mate') and self._allowed(j,ignore_age=True))
+                        if getattr(j,'chat','') and not j.stop and getattr(log,'voices',None):
+                            log.voices.fold(None,j.uid,j.mid,j.ts,j.chat)
             except Exception:pass
             finally:j.packet=None
         if j.stop:
@@ -709,13 +712,13 @@ class Inbox:
               if not self._recalled(j.uid,mid) and not self._recalled(j.uid,receipt)]
         return rows
 
-    def heard(self,uid,mid,text):
-        """QQ's transcript of a voice message goes into the message it belongs to."""
+    def heard(self,uid,mid,text,chat=False):
+        """QQ's transcript of a voice message or the contents of a forwarded chat go into the message it belongs to."""
         with self._sql,self.db:
             row=self.db.execute('SELECT text,ts FROM inbox WHERE uid=? AND mid=?',(uid,mid)).fetchone()
             if (row is None or row[1]<=self._cutoff(uid) or self._recalled(uid,mid)
                     or not voice_text.UNHEARD.search(row[0])):return False
-            self.db.execute('UPDATE inbox SET text=? WHERE uid=? AND mid=?',(voice_text.fill(row[0],text),uid,mid))
+            self.db.execute('UPDATE inbox SET text=? WHERE uid=? AND mid=?',(voice_text.fill(row[0],text,chat),uid,mid))
             return True
 
     def _pictures(self,j,rows,trace,*,loaded=None,capacity=3,remember=True):

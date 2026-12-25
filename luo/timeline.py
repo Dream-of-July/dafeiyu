@@ -296,8 +296,9 @@ class Timeline:
                 parts.append(dict(kind=kind,label=LABEL[kind],url=''))
             if parts:
                 line['parts']=parts
-                line[text]=re.sub(r'\[(?:视频|语音|文件|引用消息，未展开|引用|分享|卡片|戳一戳)(?:未解析| · [^\]]*)?\]','',line.get(text,'')).strip()
+                line[text]=re.sub(r'\[(?:视频|语音|文件|引用消息，未展开|引用|分享|卡片|戳一戳|转发未展开|合并转发)(?:未解析| · [^\]]*)?\]','',line.get(text,'')).strip()
                 line[text]=re.sub(r'\[语音，转成文字：([^\]]*)\]',r'转成文字：\1',line[text])
+                line[text]=re.sub(r'\[转发的聊天记录：([^\]]*)\]',r'\1',line[text])
                 for p in parts:
                     if p.get('link'):line[text]=line[text].replace(p['link'],'').strip()
         for h,z in meta.items():

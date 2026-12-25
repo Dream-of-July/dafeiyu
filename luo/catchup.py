@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 
-from . import bridge, storage
+from . import bridge, live, storage
 
 _LOG = logging.getLogger(__name__)
 HOURS = 12
@@ -98,7 +98,7 @@ class Catchup:
         with closing(storage.connect(self.app.path, timeout=5)) as db:
             return [row for row in rows if not db.execute(
                 """SELECT 1 FROM lines WHERE room=? AND mid=? UNION ALL
-                   SELECT 1 FROM live_turns WHERE room=? AND mid=?""", (room, row['message_id'])*2).fetchone()]
+                   SELECT 1 FROM live_turns WHERE room=? AND mid=? AND NOT """ + live.BROKEN, (room, row['message_id'])*2).fetchone()]
 
     def _room(self, room, since, valid):
         """True when nothing is left to read."""
@@ -109,17 +109,17 @@ class Catchup:
         found = self._new(room, found[-KEEP:])
         if not valid():
             return False
-        live = self.app.live
-        dropped = live._dropped
-        taken = [row for row in found if live.submit(row, history=True)]
-        whole &= live._dropped == dropped
+        worker = self.app.live
+        dropped = worker._dropped
+        taken = [row for row in found if worker.submit(row, history=True)]
+        whole &= worker._dropped == dropped
         if taken:
             with self.lock:
                 self.back[room] = taken[0]['time'], time.monotonic()+FRESH
             left, until = {(room, row['message_id']) for row in taken}, time.monotonic()+STORE
             while valid() and time.monotonic() < until:
-                with live._cv:
-                    if left.isdisjoint(live._pending):
+                with worker._cv:
+                    if left.isdisjoint(worker._pending):
                         break
                 time.sleep(.05)
             missing = len(self._new(room, taken))

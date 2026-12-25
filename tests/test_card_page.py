@@ -1,11 +1,12 @@
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import test_manual_controls3 as fixture
-from luo import card_page, cards, directory, memory, studio
+from luo import card_page, cards, directory, memory, studio, timeline
 
 ROOM, UID, NOW = "r-a", "fixture-a", 1766400000
 
@@ -84,6 +85,25 @@ class CardRoutesTest(fixture.ManualControls):
         self.assertTrue(self.card("hide")["card"]["hidden"])
         self.assertIn("error", self.post("card", dict(speaker="p999", op="hide"), 409))
         self.assertIn("error", self.post("card", dict(speaker="self", op="hide"), 409))
+
+    def test_the_list_does_not_put_her_name_before_what_others_did(self):
+        app, now = self.app, int(time.time())
+        with closing(sqlite3.connect(app.path)) as db, db:
+            db.execute("INSERT INTO lines VALUES(NULL,?,'1','self','合成回复',?,'sample','self','sent')", (fixture.ROOM, now-60))
+        log = app.timeline = timeline.Timeline(app)
+        self.addCleanup(log.clips.clear)
+
+        def row():
+            return next(r for r in app.state(fixture.ROOM)["rooms"] if r["room"] == fixture.ROOM)
+        self.assertEqual((row()["side"], row()["preview"]), ("self", "合成回复"))
+        scope = timeline.channel(fixture.ROOM, None)
+        log.put(scope, "like", [dict(kind="other", actor=timeline.key(scope, UID), detail="回应了消息")], now-30, True)
+        self.assertEqual(row()["side"], "system")
+        self.assertTrue(row()["preview"].endswith("回应了消息"))
+        log.put(scope, "like2", [dict(kind="recall", actor=timeline.key(scope, UID), ref=timeline.key(scope, "1"))], now, True)
+        log.rows[timeline.key(scope, "1")] = dict(scope=scope, ts=now, parts=[], deleted=True)
+        log.rows.pop(timeline.key(scope, "like"))
+        self.assertEqual(row()["side"], "system")
 
     def test_state_carries_notes_and_the_diary_can_be_cleared(self):
         with closing(sqlite3.connect(self.app.path)) as db, db:
