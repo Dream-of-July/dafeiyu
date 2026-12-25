@@ -14,6 +14,7 @@ import {sticker} from './ui-stick.mjs';
 import {sheets} from './ui-sheet.mjs';
 import {nav, tabs} from './ui-nav.mjs';
 import {readChanges, todos} from './ui-todos.mjs';
+import {waitingFiles} from './ui-talk-files.mjs';
 
 const $ = selector => document.querySelector(selector);
 const wide = () => innerWidth >= 800;
@@ -25,7 +26,7 @@ const moduleOf = r => r.page === 'her' || r.page === 'settings' ? r.part || 'ind
 export async function start() {
   const preview = Boolean(window.localView);
   // Words that are not saved yet: an open sheet, a message for her, a field someone is typing in.
-  const held = () => Boolean(Object.values(app.drafts).some(x => x.trim()) || page?.unsaved?.(app) || document.querySelector('dialog[open]') || [...document.querySelectorAll('#app input')].some(unsaved));
+  const held = () => Boolean(Object.values(app.drafts).some(x => x.trim()) || waitingFiles(app) || page?.unsaved?.(app) || document.querySelector('dialog[open]') || [...document.querySelectorAll('#app input')].some(unsaved));
   const phone = preview ? window.localView.viewer === 'phone' : $('meta[name=viewer]').content === 'phone';
   const api = preview ? (await import('/ui-preview.mjs')).createApi(window.localView) : transport($('meta[name=token]').content, {held, phone});
   const app = createApp({api, phone}), pages = new Map(), sheet = sheets(app, $('#sheet'), $('#ask'));
@@ -132,12 +133,20 @@ export async function start() {
     const el = e.target;
     if (e.isComposing || e.keyCode === 229) return; // Safari sends the Enter that picks a word after the composition has ended.
     // With a keyboard Enter sends; on a phone it starts a new line, as everywhere else there.
-    if (e.key === 'Enter' && !e.shiftKey && el.matches?.('textarea[data-enter]') && matchMedia('(hover: hover)').matches) { e.preventDefault(); if (el.value.trim()) el.form.requestSubmit(); return; }
+    if (e.key === 'Enter' && !e.shiftKey && el.matches?.('textarea[data-enter]') && matchMedia('(hover: hover)').matches) { e.preventDefault(); if (!el.form.querySelector('.send')?.disabled) el.form.requestSubmit(); return; }
     if (e.key === 'Escape' && el.matches?.(TYPED)) { el.value = el.defaultValue; el.blur(); e.preventDefault(); }
     else if (e.key === 'Enter' && el.matches?.(TYPED) && el.tagName === 'INPUT') el.blur();
     else if (e.key === 'Escape' && app.ui.side && !$('dialog[open]')) shared['side-close']();
     else if (['Enter', ' '].includes(e.key) && el.matches?.('[role=button]')) { e.preventDefault(); el.click(); }
   });
+
+  // A file dropped beside the field would replace this page in the browser.
+  const carried = e => [...e.dataTransfer?.types || []].includes('Files');
+  document.addEventListener('dragover', e => { if (carried(e)) { e.preventDefault(); document.documentElement.classList.add('dropping'); } });
+  document.addEventListener('dragleave', e => { if (!e.relatedTarget) document.documentElement.classList.remove('dropping'); });
+  document.addEventListener('drop', e => { document.documentElement.classList.remove('dropping'); if (carried(e)) { e.preventDefault(); page?.files?.(app, [...e.dataTransfer.files]); } });
+  // Office puts a picture beside copied words. The words are what was meant.
+  document.addEventListener('paste', e => { const picked = [...e.clipboardData?.files || []]; if (picked.length && page?.files && !e.clipboardData.getData('text/plain')) { e.preventDefault(); page.files(app, picked); } });
 
   async function travel() {
     const route = settle(resolve(location.hash.slice(1) || 'home'), wide(), app.room);

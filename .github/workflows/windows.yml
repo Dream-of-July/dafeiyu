@@ -84,7 +84,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           $excluded = @{
+            test_dev_files = 'Files belong to workshop conversations, which need POSIX folders'
             test_fence = 'Exercises the macOS Seatbelt profile and SCM_RIGHTS broker'
+            test_file_read = 'Exercises the macOS supervisor and Seatbelt profile that read files'
             test_install_fallback = 'Uses POSIX fcntl and the macOS process supervisor'
             test_links_config = 'Tests macOS links.json, process identity and Unix sockets'
             test_manager_start = 'Starts the macOS manager under sandbox-exec'

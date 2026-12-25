@@ -307,7 +307,7 @@ class Lines(unittest.TestCase):
         self.assertAlmostEqual(facts.cost('gpt-6.1-terra', 272001, 1, 0, 2), (272000*2+.10+2*7.5)/1e6)
         self.assertIsNone(facts.cost('gpt-6-unknown', 15, 0, 0, 2))
         self.assertEqual(self.pool.dev_line_facts(dict(route='subscription', model='gpt-6.3-astra')),
-                         dict(context=1050000, compact_at=240000, priced=True, subscription=True, model='gpt-6.3-astra'))
+                         dict(context=1050000, compact_at=240000, priced=True, subscription=True, model='gpt-6.3-astra', images=True))
         self.assertEqual(facts.facts('unknown')['compact_at'], 102400)
         self.assertEqual(facts.facts('gemini-test',dict(inputTokenLimit=65000))['context'], 65000)
         self.assertTrue(facts.facts('vendor/model',dict(architecture=dict(input_modalities=['text','image'])))['images'])

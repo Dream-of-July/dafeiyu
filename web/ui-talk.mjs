@@ -7,6 +7,7 @@ import {barred, list, titleOf} from './ui-skill-logic.mjs';
 import {chats, id, message, side} from './ui-talk-log.mjs';
 import {menu, same} from './ui-talk-models.mjs';
 import {costs, money} from './ui-skill-budget.mjs';
+import {add, adder, clear, files, follow, ids, notice, reading, refused, remove, tell, tray} from './ui-talk-files.mjs';
 
 const MOST = 20000;
 const IDEAS = ['下雨的时候，提醒群里的人带伞', '帮大家记住谁答应过请客', '每天早上发一份动画更新表'];
@@ -57,13 +58,16 @@ function chosen(app) {
   return !app.lines || app.lines.some(l => same(l.line, last)) ? last : null;
 }
 function composer(app, off) {
-  const cid = id(app), busy = app.note('talk').busy, working = app.ui.chat?.state === 'working' && cid, words = draft(app), about = !cid && app.about;
+  const cid = id(app), busy = app.note('talk').busy, working = app.ui.chat?.state === 'working' && cid, words = draft(app), about = !cid && app.about, can = app.ws?.files?.available, some = files(app, cid);
+  const line = list(app.lines).find(l => same(l.line, chosen(app))), blind = (app.ui.chat?.blind || line?.images === false) && [...some, ...list(app.ui.items).flatMap(x => list(x.files))].some(f => f.kind === 'image');
   return html`<form class="composer" data-submit="talk" data-key="composer-${cid || 'new'}">
     ${about ? html`<p class="about-chip"><span class="cut">关于“${about.title}”</span>${glass('close', '移除', 'talk-about-off')}</p>` : ''}
-    <div class="composer-box"><textarea class="area" data-input="talk-draft" data-enter rows="1" maxlength="${MOST}" aria-label="给她的消息" placeholder="${cid ? '接着说' : '说说你想让她会什么'}"${attr('disabled', off)}>${words}</textarea>
+    ${tray(app, cid)}${notice(app, cid, line?.provider)}
+    <div class="composer-box">${can ? adder(off) : ''}<textarea class="area" data-input="talk-draft" data-enter rows="1" maxlength="${MOST}" aria-label="给她的消息" placeholder="${cid ? '接着说' : '说说你想让她会什么'}"${attr('disabled', off)}>${words}</textarea>
       ${working ? html`<button type="button" class="round stop" data-do="talk-stop" aria-label="停止" title="停止"${attr('disabled', app.note('talk-stop').busy)}><i></i></button>` : ''}
-      <button class="round send" aria-label="发送" title="发送"${attr('disabled', off || busy || !words.trim())}>${busy ? html`<i class="spin"></i>` : icon('up')}</button></div>
-    ${said(app, 'talk')}${said(app, 'talk-stop')}${said(app, 'talk-line')}
+      <button class="round send" aria-label="发送" title="发送"${attr('disabled', off || busy || reading(app, cid) || refused(app, cid) || !words.trim() && !some.length)}>${busy ? html`<i class="spin"></i>` : icon('up')}</button></div>
+    ${blind ? html`<p class="sub file-note">这个模型看不了图片，只能读文字。可以在下方换一个模型。</p>` : ''}
+    ${said(app, 'talk')}${said(app, 'talk-file')}${said(app, 'talk-stop')}${said(app, 'talk-line')}
     <div class="composer-foot">${menu(list(app.lines), chosen(app))}<span class="gap"></span>${app.ws?.spend ? text(money(app.ws.spend), 'talk-side', 'cost') : ''}</div></form>`;
 }
 
@@ -92,7 +96,9 @@ export function talk(app) {
     body: html`<div class="session"><div class="thread chat-log">${body}</div>${composer(app, !w?.available)}</div>`};
 }
 
-export const enterTalk = app => { if (app.route.part === 'chat') read(app); };
+export const enterTalk = app => { follow(app); if (app.route.part === 'chat') read(app); };
+/** Files dropped on the page or pasted into it. */
+export const takeFiles = (app, picked) => { if (app.route.part === 'chat' && !app.ui.gone && app.ws?.available && app.ws.files?.available) add(app, id(app), picked); };
 /** Between polls nothing is read again unless the list says that something moved. */
 export function tickTalk(app) {
   const {ui} = app, now = chats(app).find(c => c.id === id(app));
@@ -114,6 +120,8 @@ export const talkActions = {
     if (el.style && !globalThis.CSS?.supports?.('field-sizing', 'content')) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }
     type(app, el.value);
   },
+  'talk-files'(app, el) { const picked = [...el.files]; el.value = ''; if (picked.length) return add(app, id(app), picked); },
+  'talk-file-off': (app, el) => remove(app, id(app), el.dataset.arg),
   'talk-idea'(app, el) {
     app.drafts[''] = el.dataset.arg;
     const area = globalThis.document?.querySelector('.composer textarea');
@@ -122,11 +130,12 @@ export const talkActions = {
   },
   'talk-about-off': app => { app.about = null; app.draw(); },
   async talk(app, form) {
-    const cid = id(app), words = draft(app).trim(), {ui} = app;
-    if (!words) return;
+    const cid = id(app), words = draft(app).trim(), {ui} = app, going = ids(app, cid);
+    if (!words && !going.length || reading(app, cid) || refused(app, cid)) return;
     if (words.length > MOST) { app.notes.set('talk', {error: '不能超过 20,000 个字。'}); return app.draw(); }
-    const out = await app.run('talk', () => app.api('ws-chat-send', cid ? {id: cid, text: words} : {text: words, line: chosen(app), ...(app.about ? {about: app.about} : {})}));
+    const out = await app.run('talk', () => app.api('ws-chat-send', {...(cid ? {id: cid, text: words} : {text: words, line: chosen(app), ...(app.about ? {about: app.about} : {})}), ...(going.length ? {files: going} : {})}));
     if (!out) return;
+    if (going.length) { clear(app, cid, going); tell(); }
     // Words typed while it was on its way belong to the next message.
     if ((app.drafts[cid] || '').trim() === words) { delete app.drafts[cid]; const area = form?.querySelector('textarea'); if (area) area.value = ''; }
     if (!cid) app.about = null;

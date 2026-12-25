@@ -7,7 +7,7 @@ import {jobActions} from './ui-skill-jobs.mjs';
 import {known, knownActions} from './ui-skill-known.mjs';
 import {given, grantActions, grants, lookup} from './ui-skill-grants.mjs';
 import {past, pastActions} from './ui-skill-history.mjs';
-import {enterTalk, talk, talkActions, tickTalk} from './ui-talk.mjs';
+import {enterTalk, takeFiles, talk, talkActions, tickTalk} from './ui-talk.mjs';
 import {side} from './ui-talk-log.mjs';
 
 const more = app => !app.ws && !app.wsError ? waiting() : html`${master(app)}${given(app)}${lookup(app)}${app.ws?.spend ? costs(app, '今天的花费') : ''}${past(app)}`;
@@ -18,6 +18,7 @@ export default {
   title: '能力',
   enter(app) { app.workshop(); enterTalk(app); },
   tick: app => tickTalk(app),
+  files: takeFiles,
   view(app) {
     if (barred(app)) return {title: '能力', body: html`<div class="page skills"><p class="quiet">${app.S.platform} 暂不支持工具工坊。</p>${grants(app)}</div>`};
     const here = app.route.part;

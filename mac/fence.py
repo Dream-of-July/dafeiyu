@@ -277,3 +277,31 @@ def _group_footprint(pgid: int) -> int:
         return total
     except Exception:
         return 0
+
+
+def file_profile(source, scratch, converter, marks=()):
+    """Private snapshot, one scratch directory, no network or general executable grant."""
+    tools = ('/usr/bin/osascript', '/usr/bin/textutil')
+    libraries = ('/System/Library', '/usr/lib', '/usr/share/icu', '/private/var/db/dyld',
+                 '/private/var/db/timezone', Path(sys.base_prefix).resolve() / 'lib')
+    # Homebrew extension modules link against versioned dylibs outside the framework.
+    # JXA needs the root itself and metadata on system directories to load its components.
+    code = (source, converter, converter.with_name('preview_image.py'))
+    return f'''(version 1)
+(deny default)
+(allow process-fork)
+(allow process-exec* {_paths(tools, "literal")})
+(allow signal (target same-sandbox))
+(allow process-info* (target self))
+(allow sysctl-read (sysctl-name-prefix "hw.")(sysctl-name-prefix "machdep.cpu.")
+    (sysctl-name {' '.join(map(quote, _SYSCTL))}))
+(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))
+(allow mach-lookup {_paths(('com.apple.' + n for n in _MACH[:4]), 'global-name')}{_paths(marks, 'global-name')})
+(allow file-read* (literal "/"){_paths(libraries)}{_paths(code + tools + _DEV, 'literal')}
+    (regex #"^/(opt/homebrew|usr/local)/Cellar/[^/]+/[^/]+/lib/[^/]+[.]dylib$"))
+(allow file-read-metadata (subpath "/System")(literal "/usr")(literal "/usr/bin")(literal "/dev")
+    {_paths(sorted({p for f in code + (scratch,) for p in f.parents}), 'literal')})
+(allow file-read* file-write* (subpath {quote(scratch)}))
+(deny file-write* (literal {quote(scratch)}))
+(deny file-read* file-write* (regex #"[.][sS][eE][cC][rR][eE][tT](/|$)"))
+''' + _GRAPHICS + _DECODER

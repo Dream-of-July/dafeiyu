@@ -27,7 +27,7 @@ from platforms import native
 from platforms.base import atomic_write
 from . import __version__, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
-from . import outside
+from . import outside, dev_files
 from . import forge, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
@@ -359,7 +359,8 @@ class Pool:
             route,profile,name=line['route'],line.get('profile'),line['model']
         data=model_facts.facts(name,self._dev_entry(route,profile,name))
         return dict(context=data['context'],compact_at=data['compact_at'],priced=data['priced'],
-                    subscription=route=='subscription',model=name)
+                    subscription=route=='subscription',model=name,images=data['images'],
+                    **({'provider':(route,profile)} if line is None else {}))
 
     def _dev_catalog(self,old):
         import hashlib
@@ -938,7 +939,8 @@ class Studio:
         ws,dev=self.workshop,self.dev
         broker=self._broker()
         out=dict(available=bool(ws and dev),now=int(time.time()),qq=broker.snapshot() if broker else None,
-                 limits=self._ws_limits(),overlay_default='')
+                 limits=self._ws_limits(),overlay_default='',
+                 files=dict(available=bool(ws and dev and dev_files.reader()),items=[]))
         if not out['available']:
             out['reason']=('还没有完成 QQ 接入，工坊会在接入后启动。' if not getattr(self,'plan',None)
                            else '学习功能启动失败，请检查数据目录和 git。')
@@ -961,10 +963,11 @@ class Studio:
                                   error=str(item.get('error') or '')[:2000],args=args[:1200]))
         try:files=ws.list_files()[:600]
         except Exception:files=[]
+        out['files']['items']=files
         out.update(chats=snap.get('chats',[]),spend=snap.get('spend'),
                    jobs=jobs,budget=snap.get('budget'),settings=snap.get('settings'),worker=snap.get('worker'),
                    repairs=snap.get('repairs',[]),needs_human=snap.get('needs_human',[]),
-                   tools=tools,hooks=self._ws_hooks(ws),incidents=incidents,files=files,
+                   tools=tools,hooks=self._ws_hooks(ws),incidents=incidents,
                    overlay=ws.overlay(),overlay_cap=6000,updates=self._ws_updates())
         return out
 
@@ -1020,15 +1023,25 @@ class Studio:
             try:limits.save(self.home,p['patch'])
             except ValueError as err:raise Problem('上限超出范围：'+str(err)[:120]) from None
             return dict(self._ws_state(set(opened)),message='已保存，下一轮对话起生效')
+        if route=='ws-upload':
+            check(dev_files.reader(),'还不能传文件',409)
         check(ws and dev,'学习功能未启动',409)
         viewer='phone' if p.get('viewer') is PHONE_VIEWER else 'mac'
         try:
+            if route=='ws-upload':
+                handler=p.get('upload')
+                check(isinstance(handler,Handler),'需要文件名')
+                return handler._upload(dev.chats.uploads)
+            if route=='ws-upload-state':
+                return dev.chats.uploads.states(p.get('ids'))
+            if route=='ws-upload-drop':
+                return dev.chats.uploads.drop(p.get('id'))
             if route=='ws-chat':
                 return dev.chats.page(p.get('id'),p.get('before'))
             if route=='ws-chat-open':
                 return dict(id=dev.chats.lookup(p.get('about')))
             if route=='ws-chat-send':
-                return dev.chats.send(p.get('text'),id=p.get('id'),about=p.get('about'),
+                return dev.chats.send(p.get('text',''),files=p.get('files',[]),id=p.get('id'),about=p.get('about'),
                                       line=p.get('line',...),via=viewer)
             if route=='ws-chat-lines':
                 check(type(p.get('refresh',False)) is bool)
@@ -1940,6 +1953,13 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     workshop_tools=0
                 return self.send(dict(a.health(),workshop_tools=workshop_tools))
+            thumb=re.fullmatch(r'/api/ws-upload-thumb/(?:([a-f0-9]{24})/)?([a-f0-9]{24})',self.path)
+            if thumb:
+                check(a.dev and not forge.port(a),'找不到小图',404)
+                self._still()
+                data,kind=a.dev.chats.uploads.thumb(thumb[2],thumb[1])
+                self._still()
+                return self.send(data,kind)
             if re.fullmatch('/clip/[a-f0-9]{64}',self.path):
                 from .qq_clips import byte_range
                 store=getattr(a,'timeline',None)
@@ -1990,7 +2010,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(body,kind)
         check(self.path.startswith('/api/'),'不支持此操作',404)
         self._origin(web=True)
+        if self.path=='/api/ws-upload':
+            return self.send(self._action('ws-upload',{'upload':self} if 'X-File-Name' in self.headers else {}))
         return self.send(self._action(self.path[5:],self._json()))
+
+    def _upload(self,uploads):
+        check('Transfer-Encoding' not in self.headers and len(self.headers.get_all('Content-Length',[]))==1
+              and re.fullmatch('[0-9]+',self.headers['Content-Length']),'需要明确的长度')
+        check(len(self.headers.get_all('X-File-Name',[]))==1 and self.headers['X-File-Name'],'需要文件名')
+        if self.viewer=='phone':
+            self.rfile.raw.upload()
+        return uploads.receive(self.rfile,int(self.headers['Content-Length']),self.headers['X-File-Name'],
+                               self.viewer,self._still)
 
     def _json(self,limit=None,**options):
         limit=limit or (131072 if self.path=='/api/ws-chat-send' else 32768)  # 20000 characters in a chat
@@ -2011,7 +2042,7 @@ class Handler(BaseHTTPRequestHandler):
             check(getattr(a,'phones',None),'手机访问暂时不可用',409)
             return a.phones.mac(route,p)
         if route in ('model-options','profile-models','profile-test','lookup-check','chat-choices','authorize','reconnect',
-                     'ws-chat-lines'):
+                     'ws-chat-lines','ws-upload','ws-upload-state','ws-upload-drop'):
             # A slow catalog request must not delay live state or pause actions.
             out=a.action(route,p)
             self._still()  # The phone may have been removed while this took its time.

@@ -261,6 +261,116 @@ def _run_tests(fence, snapshot, work, cancelled, marks, node):
     return True, total, 0, output
 
 
+FILE_SECONDS = 120
+FILE_LIMIT = 256 << 20
+_FILE_LOCK = threading.Lock()
+_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+@contextmanager
+def _dev_entry(home, path, directory):
+    # The data directory itself is replaceable. Start at its trusted parent.
+    require(type(path) is str and len(path) <= 4096)
+    parts = Path(path).relative_to(home / 'dev').parts
+    require(0 < len(parts) <= 24 and all(p != '..' and not p.casefold().endswith('.secret') for p in parts))
+    fd = os.open(home, _READ | os.O_DIRECTORY)
+    try:
+        for name in ('dev', *parts[:-1]):
+            child = os.open(name, _READ | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if directory:
+            child = os.open(parts[-1], _READ | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            yield fd
+        else:
+            with _regular(fd, parts[-1], None) as stream:
+                yield stream
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _regular(directory, name, limit):
+    fd = os.open(name, _READ, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == os.getuid() and (limit is None or info.st_size <= limit))
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
+def _watch_file(child, fence, mark, deadline, cancelled):
+    try:
+        while child.poll() is None:
+            require(not cancelled())
+            if time.monotonic() >= deadline:
+                return 'timeout'
+            if fence._group_footprint(child.pid) > 1 << 30:
+                return 'too_large'
+            time.sleep(.05)
+        return 'failed' if child.returncode else None
+    finally:
+        kill_group(child)
+        require(fence.sweep(mark))
+
+
+def _publish(folder, out, action, index, cancelled):
+    """Read only named results after all writers died. Link exclusively, manifest last."""
+    files = []
+    directory = os.open(out, _READ | os.O_DIRECTORY)
+    try:
+        if action == 'render':
+            files.append(f'{index:04d}-1.jpg')
+            result = dict(ok=True, images=files)
+        else:
+            with _regular(directory, 'manifest.json', 4 << 20) as stream:
+                manifest = json.load(stream)
+            require(type(manifest.get('ok')) is bool)
+            if manifest['ok']:
+                parts = manifest['parts']
+                require(isinstance(parts, list) and len(parts) <= 9999)
+                for i, part in enumerate(parts, 1):
+                    if part['text'] is not None:
+                        require(part['text'] == f'{i:04d}.txt')
+                        files.append(part['text'])
+                    for j, name in enumerate(part['images'], 1):
+                        require(name == f'{i:04d}-{j}.jpg')
+                        files.append(name)
+                        require(len(files) <= 20000)
+            files.append('manifest.json')
+            result = dict(ok=True)
+        remaining = FILE_LIMIT
+        for name in files:
+            require(not cancelled())
+            limit = min(remaining, (4 if name == 'manifest.json' else 16) << 20)
+            with _regular(directory, name, limit) as stream:
+                remaining -= os.fstat(stream.fileno()).st_size
+                if name.endswith('.jpg'):
+                    require(stream.read(3) == b'\xff\xd8\xff')
+        for name in files:
+            require(not cancelled())
+            os.link(name, name, src_dir_fd=directory, dst_dir_fd=folder, follow_symlinks=False)
+        return result
+    finally:
+        os.close(directory)
+
+
+def _file_error(folder, code, tmp):
+    messages = {'timeout': '读这个文件花了太久，请拆成几份再传。',
+                'too_large': '文件太大了，请拆成几份再传。',
+                'failed': '没能读出这个文件，请再传一次。'}
+    result = dict(ok=False, code=code, message=messages[code])
+    path = tmp / 'error.json'
+    path.write_text(json.dumps(result), encoding='utf8')
+    os.link(path, 'manifest.json', dst_dir_fd=folder, follow_symlinks=False)
+    return result
+
+
 class Broker:
     def __init__(self, manager, release, port, ports, mark=None):
         self.mark = mark or manager.fence.new_mark()
@@ -356,6 +466,9 @@ class Broker:
             require(set(req) == {'memory_mb'} and len(fds) in (4, 5))
             return self.tool(fds, req['memory_mb'], cancelled)
         require(not fds)
+        if op == 'file':
+            require(set(req) == {'source', 'folder', 'action', 'name', 'index'})
+            return self.file(**req, cancelled=cancelled)
         if op == 'test':
             require(set(req) == {'folder'})
             return self.test(req['folder'], cancelled)
@@ -381,6 +494,68 @@ class Broker:
                 self.m.write(self.m.RESTART, dict(at=time.time()))
                 return {}
         raise Refused(GENERIC)
+
+    def file(self, source, folder, action, name, index, cancelled):
+        require(action in ('convert', 'member', 'render') and type(name) is str and len(name) <= 1024
+                and not name.casefold().endswith('.secret')
+                and type(index) is int and 0 <= index <= 9999 and (action != 'render' or index > 0))
+        while not _FILE_LOCK.acquire(timeout=.05):
+            require(not cancelled())
+        try:
+            require(not cancelled())
+            deadline = time.monotonic() + FILE_SECONDS
+            home = self.m.HOME
+            with _dev_entry(home, folder, True) as target, _dev_entry(home, source, False) as original:
+                if action == 'render':
+                    image = f'{index:04d}-1.jpg'
+                    try:
+                        with _regular(target, image, 16 << 20) as stream:
+                            require(stream.read(3) == b'\xff\xd8\xff')
+                        return dict(ok=True, images=[image])
+                    except FileNotFoundError:
+                        pass
+                else:
+                    with os.scandir(target) as entries:
+                        require(next(entries, None) is None)
+                with workdir(home.parent) as tmp:
+                    src, out = tmp / 'input', tmp / 'out'
+                    out.mkdir(mode=0o700)
+                    def failed(reason):
+                        if action == 'render':
+                            return dict(ok=False, images=[])
+                        return _file_error(target, reason, tmp)
+
+                    if os.fstat(original.fileno()).st_size > FILE_LIMIT:
+                        return failed('too_large')
+                    with src.open('xb') as dest:
+                        while chunk := original.read(65536):
+                            require(not cancelled())
+                            if time.monotonic() >= deadline:
+                                return failed('timeout')
+                            if dest.tell() + len(chunk) > FILE_LIMIT:
+                                return failed('too_large')
+                            dest.write(chunk)
+                    fence = self.m.fence
+                    mark = fence.new_mark()
+                    converter = self.release / 'luo/file_formats.py'
+                    policy = fence.file_profile(src, out, converter, (mark, self.mark))
+                    # No release code executes until the trusted bootstrap enters Seatbelt.
+                    args = [os.path.realpath(sys.executable), '-I', '-S', '-B',
+                            str(Path(__file__).with_name('file_worker.py')), str(converter),
+                            str(src), str(out), action, str(index), Path(name).suffix.lower()[:20]]
+                    env = dict(PATH='/usr/bin', HOME=str(out), TMPDIR=str(out), LANG='en_US.UTF-8')
+                    (tmp / 'policy').write_bytes(policy.encode())
+                    with (tmp / 'policy').open('rb') as profile:
+                        child = subprocess.Popen(args, cwd=out, env=env, start_new_session=True,
+                                                 stdin=profile, stdout=subprocess.DEVNULL,
+                                                 stderr=subprocess.DEVNULL, umask=0o077)
+                        error = _watch_file(child, fence, mark, deadline, cancelled)
+                    require(not cancelled())
+                    if error:
+                        return failed(error)
+                    return _publish(target, out, action, index, cancelled)
+        finally:
+            _FILE_LOCK.release()
 
     def tool(self, fds, memory, cancelled):
         require(type(memory) is int and 0 <= memory <= 65536)

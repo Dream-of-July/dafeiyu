@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 
+from . import dev_files
 from .dev_ledger import atomic_write, read_json
 from .workshop import WorkshopError
 
@@ -57,6 +58,9 @@ class Chats:
         self.root.mkdir(mode=0o700, exist_ok=True)
         if self.root.is_symlink():
             raise OSError("invalid chat directory")
+        self.uploads = dev_files.Uploads(agent)
+        self.vision_path = agent.dir / "text-only.json"
+        self.blind_lines = set(read_json(self.vision_path, []))
         self.all = {}
         self.live = {}
         for folder in self.root.iterdir():
@@ -67,7 +71,10 @@ class Chats:
                 self.all[folder.name] = chat
         self.serial = max((m["order"] for m in self.all.values()), default=0)
         for chat in self.all.values():
+            if "sending" in chat:
+                self._finish_send(chat, recovering=True)
             self.recover(chat)
+        self.uploads.clean(startup=True)
 
     def recover(self, m):
         # The append may have reached disk just before the metadata replacement.
@@ -80,6 +87,10 @@ class Chats:
                 continue
             m["n"] = row["n"]
             if row["type"] == "you":
+                if row.get("files"):
+                    m["external_read"] = True
+                    if "turn" in m:
+                        m["turn"]["external_read"] = True
                 m["pending"].append(row["n"])
                 if m["state"] not in ("working", "waiting_grant"):
                     self._begin(m)
@@ -88,7 +99,7 @@ class Chats:
                 m["pending"] = [n for n in m["pending"] if n not in row["messages"]]
             elif row["type"] == "step":
                 m["turn"]["step"] = row["step"]["n"]
-                if row["step"]["tool"] in ("web_search", "web_fetch"):
+                if row["step"]["tool"] in ("web_search", "web_fetch", *dev_files.TOOLS):
                     m["turn"]["external_read"] = m["external_read"] = True
             elif row["type"] == "her":
                 state = "waiting_grant" if row.get("grant") else "waiting" if row.get("ask") else "ready"
@@ -154,17 +165,42 @@ class Chats:
             self.live[cid].append(row)
         return row["n"]
 
-    def info(self, m):
+    @staticmethod
+    def vision_key(line, facts):
+        provider = ((line["route"], line.get("profile")) if line else facts.get("provider"))
+        return hashlib.sha256(encode([provider, facts["model"]])).hexdigest()
+
+    def mark_blind(self, line):
+        key = self.vision_key(line, self.facts(line))
+        self.blind_lines.add(key)
+        try:
+            atomic_write(self.vision_path, encode(sorted(self.blind_lines)))
+        except OSError:
+            pass  # Still remember the refusal for this session.
+
+    def blind(self, line):
+        facts = self.facts(line)
+        return facts.get("images") is False or self.vision_key(line, facts) in self.blind_lines
+
+    def info(self, m, vision=None):
         item = {k: copy.deepcopy(m[k]) for k in
                 ("id", "title", "state", "activity", "updated_at", "unread", "line", "model", "about")}
         if item["state"] == "waiting_grant":
             item["state"] = "waiting"
         item["line"] = copy.deepcopy(m.get("next_line", m["line"]))
+        if vision is None:
+            vision = {}
+        key = encode(item["line"])
+        if key not in vision:
+            vision[key] = self.blind(item["line"])
+        if vision[key]:
+            item["blind"] = True
         return item
 
     def recent(self):
         latest = sorted(self.all.values(), key=lambda m: (m["updated_at"], m["order"]), reverse=True)
-        return [self.info(m) for m in latest[:100]]
+        vision = {}
+        return [self.info(m, vision) for m in latest[:100]]
 
     def page(self, cid, before=None):
         with self.agent._lock:
@@ -178,6 +214,7 @@ class Chats:
 
             def item(row, who):
                 return dict(n=row["n"], at=row["at"], who=who, text=row.get("text", ""),
+                            **({"files": row["files"]} if row.get("files") else {}),
                             via=row.get("via", ""), steps=[], published=[], ask=row.get("ask", False),
                             grant=row.get("grant", ""), pending=row["n"] in m["pending"])
 
@@ -229,47 +266,108 @@ class Chats:
                            origin={}, grants_seen=[], grant_action="", published=[], model_errors=0,
                            external_read=m["external_read"]))
 
-    def send(self, text, *, id=None, about=None, via="mac", line=...):
+    def send(self, text, *, id=None, about=None, via="mac", line=..., files=()):
         if id is not None and not isinstance(id, str):
             raise ChatError("找不到这段对话")
-        if not isinstance(text, str) or not text.strip() or len(text) > 20000 or "\x00" in text:
+        if not isinstance(text, str) or (not text.strip() and not files) or len(text) > 20000 or "\x00" in text:
             raise ChatError("请写一句话，最多两万字")
         text = text.encode("utf-8", "replace").decode()
         if line is not ...:
             self.validate_line(line)
         if about is not None:
             about = check_about(about)
-        with self.agent._lock:
+        with self.agent._lock, self.uploads.lock:
+            uploads = self.uploads.ready(files) if files != () else []
             if not id and about:
                 id = self.lookup(about)
             if id:
                 m = self.get(id)
+                if "sending" in m:
+                    raise ChatError("上一次文件发送还未完成，请重启后继续")
                 if line is not ...:
                     self._line(m, line)
             else:
                 cid = secrets.token_hex(12)
                 (self.root / cid).mkdir(mode=0o700)
                 selected = None if line is ... else line
-                m = dict(id=cid, title=text.strip()[:20], about=about, line=selected, state="ready",
+                m = dict(id=cid, title=(text.strip() or uploads[0]["name"])[:20], about=about, line=selected, state="ready",
                          model=self.facts(selected)["model"], unread=False, n=0, pending=[], summary="",
                          through=0, external_read=False, seen={}, links={}, approvals={}, prompt=0)
                 if about:
                     m["links"][about_key(about)] = self.serial + 1
                 self.all[cid] = m
-            n = self.append(m, "you", text=text, via=via)
-            m["pending"].append(n)
-            if m["state"] == "working" or m.get("resume"):
-                m.update(state="working", not_before=0, resume=False)
-                m["turn"]["model_errors"] = 0
-            elif m["state"] != "waiting_grant":
-                self._begin(m)
-            self.save(m)
-            self.agent._wake.set()
-            return dict(id=m["id"], n=n)
+            fields = dict(text=text, via=via)
+            if uploads:
+                fields["files"] = [{k: f[k] for k in ("id", "name", "kind", "size", "summary")} for f in uploads]
+                if any(f["via"] == "phone" for f in uploads):
+                    fields["via"] = "phone"
+                # Durable intent before the first rename. Replay before pruning uploads.
+                m["sending"] = fields
+                expected = m["n"] + 1
+                self.uploads.claimed.update(files)
+                try:
+                    self.save(m)
+                    return self._finish_send(m)
+                except OSError:
+                    if "sending" in m and not any(r["n"] == expected and r["type"] == "you"
+                                                   for r in self.records(m)):
+                        # A failed rename must not strand one file in each region. Keep
+                        # the intent and reservations until rollback is itself durable.
+                        folder = self.root / m["id"]
+                        for fid in files:
+                            moved = folder / "files" / fid
+                            if not (self.uploads.root / fid).exists() and moved.is_dir():
+                                moved.replace(self.uploads.root / fid)
+                        if not m["n"]:
+                            shutil.rmtree(folder)
+                            del self.all[m["id"]]
+                        else:
+                            self.save({k: v for k, v in m.items() if k != "sending"}, touch=False)
+                            del m["sending"]
+                        self.uploads.claimed.difference_update(files)
+                    raise
+            return self._sent(m, self.append(m, "you", **fields))
+
+    def _finish_send(self, m, recovering=False):
+        fields = m["sending"]
+        dest = self.root / m["id"] / "files"
+        dest.mkdir(mode=0o700, exist_ok=True)
+        if dest.is_symlink():
+            raise OSError("invalid attachment directory")
+        for item in fields["files"]:
+            fid = item["id"]
+            if not dev_files.valid(fid) or (dest / fid).is_symlink():
+                raise OSError("invalid attachment")
+            if not (dest / fid).is_dir():
+                (self.uploads.root / fid).rename(dest / fid)
+        n = m["n"] + 1
+        if recovering and any(r["n"] == n and r["type"] == "you" for r in self.records(m)):
+            m.update(n=n, log_bytes=(dest.parent / "log.jsonl").stat().st_size)
+        else:
+            self.append(m, "you", **fields)
+        del m["sending"]
+        self.uploads.claimed.difference_update(item["id"] for item in fields["files"])
+        m["external_read"] = True
+        if "turn" in m:
+            m["turn"]["external_read"] = True
+        return self._sent(m, n)
+
+    def _sent(self, m, n):
+        m["pending"].append(n)
+        if m["state"] == "working" or m.get("resume"):
+            m.update(state="working", not_before=0, resume=False)
+            m["turn"]["model_errors"] = 0
+        elif m["state"] != "waiting_grant":
+            self._begin(m)
+        self.save(m)
+        self.agent._wake.set()
+        return dict(id=m["id"], n=n)
 
     def change(self, cid, op, value=None):
         with self.agent._lock:
             m = self.get(cid)
+            if "sending" in m:
+                raise ChatError("上一次文件发送还未完成，请重启后继续")
             if op == "delete":
                 if m["state"] == "working" or cid in self.live:
                     raise ChatError("请先停止这段对话")
@@ -436,7 +534,10 @@ class Chats:
         with self.agent._lock:
             for row in reversed(self.records(m)):
                 if row["type"] == "you":
-                    words.append(row["text"][-limit:])
+                    text = row["text"]
+                    for item in row.get("files", []):
+                        text += f'\n附件：{item["name"]}（{item["kind"]}）'
+                    words.append(text[-limit:])
                     limit -= len(words[-1])
                     if limit <= 0:
                         break
@@ -445,6 +546,7 @@ class Chats:
     def entries(self, m):
         rows = self.live[m["id"]]
         words = {r["n"]: r["text"] for r in rows if r["type"] == "you"}
+        files = {r["n"]: r["files"] for r in rows if r.get("files") and r["type"] == "you"}
         keep = set()
         if words:
             first = next(iter(words))
@@ -471,7 +573,13 @@ class Chats:
             n, kind = row["n"], row["type"]
             if kind == "seen":
                 for index in row["messages"]:
-                    if index in words and (index in keep or index > m.get("owner_through", 0)):
+                    retain = index in keep or index > m.get("owner_through", 0)
+                    if index in files:
+                        listing, pictures = dev_files.describe(self.root / m["id"] / "files", files[index],
+                                                               inline=n > m["through"])
+                        add("user", "owner", (words[index] if retain else "") + listing, n, owner=index)
+                        entries[-1]["pictures"] = pictures
+                    elif index in words and retain:
                         add("user", "owner", words[index], n, owner=index)
             elif kind == "permission":
                 add("user", kind, row["text"], n)
@@ -479,8 +587,13 @@ class Chats:
                 if kind == "step":
                     step = row["step"]
                     add("assistant", "call", row["raw"], n)
-                    add("user", "result", f"第 {step['n']} 步 {step['tool']} 的结果：\n{step['result']}",
-                        n, step["tool"] + " 的结果（已压缩）：" + step["result"][:200])
+                    external = step["tool"] in ("web_search", "web_fetch", *dev_files.TOOLS)
+                    result = dev_files.external(step["result"]) if external else step["result"]
+                    brief = dev_files.external(step["result"][:200]) if external else step["result"][:200]
+                    add("user", "result", f"第 {step['n']} 步 {step['tool']} 的结果：\n{result}",
+                        n, step["tool"] + " 的结果（已压缩）：" + brief)
+                    if row.get("pictures"):
+                        entries[-1]["pictures"] = row["pictures"]
                 elif kind == "installed":
                     add("user", kind, "补丁已上线：" + str(row["published"]), n)
                 elif kind in ("context", "note") and not row.get("summary"):
@@ -626,7 +739,10 @@ class Chats:
             published = self.touched(m, call, result if isinstance(result, dict) else {})
             step = dict(n=job["step"], at=self.agent._now(), tool=tool, thought=call["thought"],
                         args=args, result=shown, ok=ok)
-            self.append(m, "step", step=step, raw=run.raw, published=published)
+            pictures = getattr(run, "pictures", [])
+            self.append(m, "step", step=step, raw=run.raw, published=published,
+                        **({"pictures": pictures} if pictures else {}))
+            run.pictures = []
             signature = hashlib.sha256(json.dumps([tool, args], sort_keys=True).encode()).hexdigest()
             same = job.get("last") == signature
             progress = bool(published or run.changed or (tool == "run_tests" and ok and not job.get("green")))

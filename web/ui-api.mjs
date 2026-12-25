@@ -21,7 +21,7 @@ export function words(message, status) {
 /** held(): is there something on screen that a reload would lose? */
 export function transport(token, {held = () => false, phone = false} = {}) {
   let behind = false; // She restarted while someone was writing. The page reloads once that is saved.
-  return async function api(route, body = {}, {timeout} = {}) {
+  async function api(route, body = {}, {timeout} = {}) {
     if (phone && kept(route, body)) throw new ApiError(MAC, 403);
     if (behind && !held()) reopen();
     const signal = AbortSignal.timeout(timeout || SLOW[route] || 10000);
@@ -43,7 +43,33 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     }
     if (!res.ok || !out) throw new ApiError(words(out?.error, res.status), res.status);
     return out;
+  }
+  /** One file as it is. Only XMLHttpRequest tells how much has arrived. */
+  api.upload = async (file, name, {signal, progress = () => {}} = {}) => {
+    const once = () => new Promise((done, fail) => {
+      const req = new XMLHttpRequest();
+      req.open('POST', '/api/ws-upload');
+      req.setRequestHeader('X-ALuo', token);
+      req.setRequestHeader('Content-Type', 'application/octet-stream');
+      req.setRequestHeader('X-File-Name', encodeURIComponent(name));
+      req.upload.onprogress = e => { if (e.lengthComputable) progress(e.loaded / e.total); };
+      req.onload = () => { let out = null; try { out = JSON.parse(req.responseText); } catch { /* said below */ } done({status: req.status, out}); };
+      req.onerror = () => fail(new ApiError('上传中断。请移除后重新添加。'));
+      req.onabort = () => fail(new ApiError('已取消上传。'));
+      signal?.addEventListener('abort', () => req.abort(), {once: true});
+      if (signal?.aborted) return fail(new ApiError('已取消上传。'));
+      req.send(file);
+    });
+    let {status, out} = await once();
+    if (status === 403 && out?.error === '请重新打开工作台') {
+      const next = await renew();
+      if (next && next !== token) { token = next; behind = true; ({status, out} = await once()); }
+    }
+    if (phone && status === 401) location.replace('/pair');
+    if (status !== 200 || !out) throw new ApiError(words(out?.error, status), status);
+    return out;
   };
+  return api;
 }
 
 /** The token changes when the service restarts. The page she serves now carries the new one. */

@@ -78,7 +78,28 @@ try{
   await call(dev(anth,[turns[0],turns[2]]));
   assert.equal(seen.at(-1).body.messages.length,1);
   assert.equal(seen.at(-1).raw.match(/cache_control/g).length,3);
+  const image='data:image/jpeg;base64,/9j/AA==';
+  const picture={type:'image_url',image_url:{url:image}};
+  const mixed={role:'user',content:[{type:'text',text:'photo'},picture]};
+  for(const line of [sub,open,anth]){
+    assert.equal((await call(dev(line,[...turns,mixed])))[0],200);
+    const body=seen.at(-1).body;
+    if(line===sub)assert.deepEqual(body.input.at(-1).content,[{type:'input_text',text:'photo'},{type:'input_image',image_url:image}]);
+    if(line===open)assert.deepEqual(body.messages.at(-1),mixed);
+    if(line===anth){
+      assert.deepEqual(body.messages.at(-1).content.at(-1).source,{type:'base64',media_type:'image/jpeg',data:'/9j/AA=='});
+      assert.equal(seen.at(-1).raw.match(/cache_control/g).length,3);
+    }
+  }
+  error=()=>Response.json({error:{message:'This model does not support image input'}},{status:400});
+  assert.deepEqual(await call(dev(sub,[mixed])),[400,{error:{code:'images_unsupported'}}]);
+  error=()=>Response.json({error:{message:'Unsupported image format'}},{status:400});
+  assert.deepEqual(await call(dev(open,[mixed])),[400,{}]);
+  error=null;
   const count=seen.length;
+  for(const message of [{...mixed,role:'assistant'},{...mixed,content:Array(9).fill(picture)},
+    {...mixed,content:[{type:'image_url',image_url:{url:'https://example.org/x.jpg'}}]}])
+    assert.equal((await call(dev(open,[message,turns[0]])))[0],400);
   for(const line of [{...sub,route:'unknown'},{...open,model:'../x'},{...open,base:'invalid'},{...anth,model:'gpt-6'},
     {route:'profile',profile:'a'.repeat(32),model:'test'}])assert.notEqual((await call(dev(line)))[0],200);
   assert.equal((await call(dev(open),{origin:'http://localhost'}))[0],403);

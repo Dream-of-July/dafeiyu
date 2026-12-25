@@ -56,7 +56,7 @@ export function createApi(data) {
     ...phoneRoutes(data),
     ...chatRoutes(data, reply),
   };
-  return async (route, body = {}) => {
+  return Object.assign(async (route, body = {}) => {
     (window.sent ||= []).push([route, structuredClone(body)]);
     await wait(route === 'state' ? 20 : 120);
     if (window.failNext) { const text = window.failNext; window.failNext = ''; throw Error(text); }
@@ -65,7 +65,7 @@ export function createApi(data) {
     const out = structuredClone(make(body));
     if (route === 'state') await wait(0);
     return out;
-  };
+  }, {upload: own.upload});
 }
 
 /** 认识的人. One person per QQ number: in several groups, in private only, with a shared nickname, switched off, held back, and the owner. */
@@ -317,6 +317,9 @@ function talkRoutes(data, w) {
   };
   w.chats = [chat(1, '下雨提醒带伞', 'working', .3, {activity: '正在继续', about}), chat(2, '记住谁答应请客', 'waiting', 290, {unread: true}), chat(3, '认动画截图', 'ready', 2999)];
   w.spend = {day: '2026-12-19', cap: 2, talk: {usd: .42, tokens: 210000, unpriced: 0}, auto: {usd: .8, tokens: 400000, unpriced: 0, cap_usd: 2, cap_tokens: 2000000, left: .6}, subscription: false};
+  w.files = {available: true};
+  const held = new Map(), kind = name => ({pdf: 'pdf', docx: 'word', xlsx: 'sheet', csv: 'sheet', pptx: 'slides', png: 'image', jpg: 'image', heic: 'image', zip: 'archive', mp4: 'video'})[name.split('.').pop().toLowerCase()] || 'text';
+  logs[cid(3)].unshift(you(0, 3001, '这张图是哪部动画？', {files: [{id: 'a', name: '截图.png', kind: 'image', size: 240000, summary: '1 张图片'}]}));
   const find = p => w.chats.find(c => c.id === p.id) || fail('找不到这段对话');
   return {
     'ws-chat': p => { const c = find(p); c.unread = false; return {chat: {...c}, items: structuredClone(logs[c.id]), more: false}; },
@@ -324,12 +327,21 @@ function talkRoutes(data, w) {
     'ws-chat-open': p => ({id: w.chats.find(c => c.about?.name === p.about.name)?.id || ''}),
     'ws-chat-send': p => {
       let c = p.id && find(p);
-      if (!c) { c = chat(w.chats.length + 10, p.text.slice(0, 20), 'ready', 0, {line: p.line ?? null, about: p.about || null}); logs[c.id] = []; w.chats.unshift(c); }
+      if (!c) { c = chat(w.chats.length + 10, (p.text || held.get(p.files?.[0])?.name || '').slice(0, 20), 'ready', 0, {line: p.line ?? null, about: p.about || null}); logs[c.id] = []; w.chats.unshift(c); }
       const rows = logs[c.id], n = (rows.at(-1)?.n || 0) + 1;
-      rows.push(you(n, 0, p.text, {pending: c.state === 'working'}));
+      rows.push(you(n, 0, p.text, {pending: c.state === 'working', files: (p.files || []).map(x => held.get(x))}));
       if (c.state !== 'working') { Object.assign(c, {state: 'working', activity: '正在看你的话', updated_at: now}); rows.push(her(n + 1, 0, '')); setTimeout(() => { Object.assign(rows.at(-1), {text: '好，记下了。'}); Object.assign(c, {state: 'ready', activity: ''}); }, 1200); }
       return {id: c.id, n};
     },
+    /** Nothing is read here: a file becomes ready a moment later, and one called 加密 cannot be opened. */
+    upload: async (file, name, {progress = () => {}, signal} = {}) => {
+      for (let i = 1; i <= 8; i++) { await new Promise(r => setTimeout(r, 90)); if (signal?.aborted) fail('已取消上传。'); progress(i / 8); }
+      const id = 'up' + (held.size + 1), what = kind(name);
+      held.set(id, {id, name, size: file.size, state: 'converting', kind: what, summary: '', notes: []});
+      setTimeout(() => Object.assign(held.get(id), name.includes('加密') ? {state: 'failed', message: '这个文件有密码，去掉密码再传。'} : {state: 'ready', summary: {pdf: '共 86 页', sheet: '3 张表', image: '1 张图片'}[what] || '', notes: what === 'pdf' ? ['有 3 页是扫描的，她会直接看页面'] : []}), 900);
+      return {id, name, size: file.size, state: 'converting'};
+    },
+    'ws-upload-state': p => ({items: p.ids.map(x => held.get(x)).filter(Boolean)}), 'ws-upload-drop': p => { held.delete(p.id); return {ok: true}; },
     'ws-chat-stop': p => { const c = find(p); Object.assign(c, {state: 'stopped', activity: ''}); logs[c.id].push({...you(99, 0, '已停止'), who: 'note'}); return {ok: true}; },
     'ws-chat-rename': p => { find(p).title = p.title; return {ok: true}; }, 'ws-chat-line': p => { find(p).line = p.line; return {ok: true}; },
     'ws-chat-delete': p => { w.chats = w.chats.filter(c => c !== find(p)); return {ok: true}; },

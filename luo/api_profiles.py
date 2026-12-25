@@ -321,6 +321,10 @@ def _paid_request(request, route, *, long=False, multi=False):
         from . import anthropic
         system, messages = request['messages'][0]['content'], request['messages'][1:]
         if style == 'responses':
+            messages = [dict(m, content=[dict(type='input_text', text=p['text']) if p['type'] == 'text'
+                                         else dict(type='input_image', image_url=p['image_url']['url'])
+                                         for p in m['content']]) if isinstance(m['content'], list) else m
+                        for m in messages]
             return dict(model=name, instructions=system, input=messages, store=False, stream=False,
                         max_output_tokens=cap, text=dict(format=dict(type='json_object')))
         body = dict(model=name, system=anthropic.reusable(system), messages=anthropic.development(messages),

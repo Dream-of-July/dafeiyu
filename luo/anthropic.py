@@ -25,10 +25,17 @@ def development(messages):
     for message in messages:
         if not turns or turns[-1]['role'] != message['role']:
             turns.append(dict(role=message['role'], content=[]))
-        block = dict(type='text', text=message['content'])
-        turns[-1]['content'].append(block)
+        content = message['content']
+        parts = [dict(type='text', text=content)] if isinstance(content, str) else content
+        for part in parts:
+            if part['type'] == 'text':
+                block = dict(part)
+            else:
+                meta, data = part['image_url']['url'].split(',', 1)
+                block = dict(type='image', source=dict(type='base64', media_type=meta[5:].split(';')[0], data=data))
+            turns[-1]['content'].append(block)
         if message['role'] == 'user':
-            users.append(block)
+            users.append(turns[-1]['content'][-1])
     for block in users[-2:]:
         block['cache_control'] = dict(type='ephemeral')
     return turns

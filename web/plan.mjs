@@ -166,13 +166,35 @@ function develop(body){
   requireOK(body.model===model&&body.max_tokens===devOutput&&body.stream===false&&body.response_format?.type==='json_object'&&
     d&&Number.isInteger(d.max_output_tokens)&&d.max_output_tokens>=1&&d.max_output_tokens<=devOutput);
   requireOK(Array.isArray(body.messages)&&body.messages.length>=2&&body.messages.at(-1).role==='user');
-  let size=0;
-  for(const [i,m] of body.messages.entries()){
-    requireOK(m&&Object.keys(m).length===2&&typeof m.content==='string'&&(i===0?m.role==='system':['assistant','user'].includes(m.role)));
-    size+=Buffer.byteLength(m.content)
-  }
+  let size=0,images=0,bytes=0;
+  const turns=body.messages.map((m,i)=>{
+    requireOK(m&&Object.keys(m).length===2&&(i===0?m.role==='system':['assistant','user'].includes(m.role)));
+    if(typeof m.content==='string'){
+      size+=Buffer.byteLength(m.content);
+      return m
+    }
+    requireOK(m.role==='user'&&Array.isArray(m.content)&&m.content.length);
+    const content=m.content.map(part=>{
+      requireOK(part&&Object.keys(part).length===2);
+      if(part.type==='text'&&typeof part.text==='string'){
+        size+=Buffer.byteLength(part.text);
+        return {type:'input_text',text:part.text}
+      }
+      const uri=part.image_url?.url;
+      requireOK(part.type==='image_url'&&Object.keys(part.image_url).length===1&&typeof uri==='string'&&++images<=8);
+      const [,kind,data]=/^data:image\/(jpeg|png|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(uri)||[];
+      requireOK(data&&data.length%4===0);
+      const raw=Buffer.from(data,'base64');
+      bytes+=raw.length;
+      requireOK(bytes<=12*1024**2&&raw.subarray(0,12).toString('hex').startsWith(
+        {jpeg:'ffd8ff',png:'89504e470d0a1a0a',gif:'474946',webp:'52494646'}[kind])&&
+        (kind!=='webp'||raw.toString('ascii',8,12)==='WEBP'));
+      return {type:'input_image',image_url:uri}
+    });
+    return {role:m.role,content}
+  });
   requireOK(size<=4*1024**2);
-  return {model,instructions:body.messages[0].content,input:body.messages.slice(1),store:false,stream:true}
+  return {model,instructions:turns[0].content,input:turns.slice(1),store:false,stream:true}
 }
 function pinned(c,line){
   if(line===null)return c;
@@ -190,9 +212,16 @@ function claudeDevelopment(plan,model,cap,official){
   const messages=[],users=[];
   for(const {role,content} of plan.input){
     if(messages.at(-1)?.role!==role)messages.push({role,content:[]});
-    const block={type:'text',text:content};
-    messages.at(-1).content.push(block);
-    if(role==='user')users.push(block)
+    const parts=typeof content==='string'?[{type:'input_text',text:content}]:content;
+    for(const part of parts){
+      if(part.type==='input_text')messages.at(-1).content.push({type:'text',text:part.text});
+      else{
+        const [meta,data]=part.image_url.split(',');
+        const media_type=meta.slice(5,-7);
+        messages.at(-1).content.push({type:'image',source:{type:'base64',media_type,data}})
+      }
+    }
+    if(role==='user')users.push(messages.at(-1).content.at(-1))
   }
   for(const block of users.slice(-2))block.cache_control={type:'ephemeral'};
   const system=plan.instructions?[{type:'text',text:plan.instructions,cache_control:{type:'ephemeral'}}]:'';
@@ -200,6 +229,7 @@ function claudeDevelopment(plan,model,cap,official){
   if(official&&!noEffort.test(model))body.output_config={effort:'medium'};
   return body
 }
+const noImages=[400,{error:{code:'images_unsupported'}}];
 const tooLarge=[400,{error:{code:'context_too_large'}}];
 const unavailable=[503,{error:{code:'not_configured'}},true];
 function devUsage(u={}){
@@ -217,6 +247,7 @@ async function parseClaude(stream,dev=false){
   for await(const part of stream){size+=part.length;requireOK(size<=524288);chunks.push(Buffer.from(part))}
   const obj=JSON.parse(Buffer.concat(chunks).toString());
   if(dev&&(obj.stop_reason==='model_context_window_exceeded'||profiles.contextError(obj.error)))throw Error('context_too_large');
+  if(dev&&profiles.imagesUnsupported(obj.error))throw Error('images_unsupported');
   requireOK(obj.type==='message'&&obj.role==='assistant'&&Array.isArray(obj.content));
   const u=obj.usage||{},inputs=[u.input_tokens,u.cache_read_input_tokens??0,u.cache_creation_input_tokens??0];
   const usage={};
@@ -439,6 +470,7 @@ async function parseStream(stream,diag={},dev=false){
     if(['error','response.failed','response.incomplete'].includes(e.type)||e.error){
       const issue=e.response?.error||e.error||e;
       if(dev&&profiles.contextError(issue))throw Error('context_too_large');
+      if(dev&&profiles.imagesUnsupported(issue))throw Error('images_unsupported');
       diag.reason='provider_error';
       diag.stage=e.type==='response.incomplete'||[e.status,e.response?.status].includes('incomplete')?'incomplete':e.type==='response.failed'?'failed':'error';
       const category=String(issue.code||issue.type||'');
@@ -487,7 +519,9 @@ async function parseStream(stream,diag={},dev=false){
 const notSent=[503,null,true]; // refused here, before any provider was asked
 async function dispatch(body,signal){
   const multi=Object.hasOwn(body,'development'),dev=body.max_tokens===devOutput;
-  const planBody=multi?develop(body):convert(body);
+  let planBody;
+  if(multi){try{planBody=develop(body)}catch{return [400,null]}}
+  else planBody=convert(body);
   const cap=multi?body.development.max_output_tokens:body.max_tokens;
   const line=multi?body.development.line:null;
   let c;
@@ -541,6 +575,7 @@ async function dispatch(body,signal){
           }
           const issue=JSON.parse(buf)?.error;
           if(multi&&profiles.contextError(issue))return tooLarge;
+          if(multi&&profiles.imagesUnsupported(issue))return noImages;
           const code=issue?.code;
           if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
         }catch{}
@@ -557,6 +592,7 @@ async function dispatch(body,signal){
       else{
         const raw=await result.json();
         if(multi&&profiles.contextError(raw?.error))return tooLarge;
+        if(multi&&profiles.imagesUnsupported(raw?.error))return noImages;
         response=custom?profiles.chatReply(raw):raw;
         if(multi){
           response.model=raw.model;
@@ -565,6 +601,7 @@ async function dispatch(body,signal){
       }
     }catch(err){
       if(multi&&err.message==='context_too_large')return tooLarge;
+      if(multi&&err.message==='images_unsupported')return noImages;
       if(p&&allowBackup(diag)&&backoff())return [424,null];
       if(diag.reason==='provider_error')return [503,null];
       throw err
@@ -645,7 +682,7 @@ function handler(){
       return respond(200,{service:'DafeiyuModel',subscription,model,busy:busy.chat>0,devBusy:busy.dev>0,status,authorized:Boolean(plan),last,issue,...selection(c,subscription)})
     }
     const large=req.headers['x-development']==='1';
-    const limitBytes=large?26*1024**2:12582912;
+    const limitBytes=large?42*1024**2:12582912;
     if(req.method!=='POST'||req.url!=='/v1/chat/completions'||req.headers['content-type']!=='application/json'||!(Number(req.headers['content-length'])<=limitBytes))return respond(400);
     const controller=new AbortController();
     res.once('close',()=>controller.abort());

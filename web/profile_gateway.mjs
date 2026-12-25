@@ -118,6 +118,10 @@ export function contextError(issue){
   return ['context_length_exceeded','context_too_large','prompt_too_long','context_window_exceeded','input_too_long'].includes(issue?.code||issue?.type)||
     typeof issue?.message==='string'&&/prompt is too long|context (?:length|window) (?:has been )?exceeded|maximum context length is [0-9,]+ tokens|input (?:token count|length)(?: \([0-9,]+\))? exceeds (?:the )?(?:maximum|limit)|exceeds? (?:the |your )?(?:model.s )?(?:maximum )?context window/i.test(issue.message)
 }
+export function imagesUnsupported(issue){
+  return ['images_unsupported','image_input_not_supported','unsupported_image_input'].includes(issue?.code)||
+    typeof issue?.message==='string'&&/(?:does not support|doesn't support|cannot accept|does not accept|unsupported) (?:input )?(?:images?\b(?! (?:format|type|size|resolution|dimension|encoding|media))|image_url|input_image|vision)|(?:images?|image[_ ]url|input_image|vision)(?: inputs?| content| messages?)? (?:(?:is|are) )?(?:not supported|unsupported|only supported)|text.only model|model (?:only supports|accepts only) text/i.test(issue.message)
+}
 export function contextDetail(detail){
   try{return contextError(JSON.parse(detail)?.error)}catch{return false}
 }
@@ -144,7 +148,12 @@ export async function generate(p,key,body,signal,development=false){
   const slot=development?p.id+'/'+body.model:p.id;
   if(noFormat.has(slot))return send(p,path,key,stripFormat(body),signal);
   const first=await send(p,path,key,body,signal);
-  if(development&&contextDetail(first.detail))return first;
+  if(development&&first.detail){
+    try{
+      const issue=JSON.parse(first.detail)?.error;
+      if(contextError(issue)||imagesUnsupported(issue))return first
+    }catch{}
+  }
   if(!first.ok&&first.status===400&&formatComplaint.test(first.detail||'')){
     noFormat.add(slot);
     return send(p,path,key,stripFormat(body),signal)

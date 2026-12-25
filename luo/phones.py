@@ -335,7 +335,7 @@ ALLOWED = frozenset("""
     ws-patch ws-repair ws-restart ws-retry ws-enable ws-revert ws-revoke ws-rollback ws-state
     ws-submit ws-update-approve
     ws-chat ws-chat-send ws-chat-open ws-chat-stop ws-chat-delete ws-chat-rename ws-chat-line
-    ws-chat-lines ws-spend-cap ws-spend-more
+    ws-chat-lines ws-spend-cap ws-spend-more ws-upload ws-upload-state ws-upload-drop
     phone-state phone-leave
 """.split())
 
@@ -404,6 +404,11 @@ class _Reader(io.RawIOBase):
     """Recompute remaining time for *every* recv, including inside readline()."""
     def __init__(self, conn, deadline):
         self.conn, self.deadline = conn, deadline
+        self.idle = _READ_TIMEOUT
+
+    def upload(self):
+        self.deadline += 600 - _REQUEST_TIMEOUT
+        self.idle = 30
 
     def readable(self):
         return True
@@ -412,7 +417,7 @@ class _Reader(io.RawIOBase):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError()
-        self.conn.settimeout(min(_READ_TIMEOUT, remaining))
+        self.conn.settimeout(min(self.idle, remaining))
         return self.conn.recv_into(buf)
 
 

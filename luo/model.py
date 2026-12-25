@@ -159,9 +159,9 @@ def _with_note(text, images):
     return text + b'\n\n' + note.encode() if note else text
 
 
-def _check_image(uri):
+def _check_image(uri, limit=4 * 1024**2):
     line, sep, data = uri.partition(',')
-    if not sep or len(data) > 5_592_408 or line not in (
+    if not sep or len(data) > 4 * ((limit+2)//3) or line not in (
         'data:image/png;base64', 'data:image/jpeg;base64',
         'data:image/webp;base64', 'data:image/gif;base64',
     ):
@@ -172,7 +172,7 @@ def _check_image(uri):
         raise ModelError('invalid_image') from None
     signature = {'png': b'\x89PNG\r\n\x1a\n', 'jpeg': b'\xff\xd8\xff', 'gif': b'GIF', 'webp': b'RIFF'}
     kind = line.removeprefix('data:image/').removesuffix(';base64')
-    if (len(raw) > 4 * 1024**2 or not raw.startswith(signature[kind])
+    if (len(raw) > limit or not raw.startswith(signature[kind])
             or (kind == 'webp' and raw[8:12] != b'WEBP')):
         raise ModelError('invalid_image')
     return len(raw)
@@ -213,6 +213,45 @@ def context_error(result):
         (issue.get('code') or issue.get('type')) in ('context_length_exceeded', 'context_too_large', 'prompt_too_long',
                               'context_window_exceeded', 'input_too_long') or
         isinstance(issue.get('message'), str) and _CONTEXT.search(issue['message']))
+
+
+def images_unsupported(result):
+    issue = result.get("error") if isinstance(result, dict) else None
+    if not isinstance(issue, dict):
+        return False
+    return (issue.get("code") in ("images_unsupported", "image_input_not_supported", "unsupported_image_input") or
+            bool(re.search(r"(?:does not support|doesn't support|cannot accept|does not accept|unsupported) "
+                           r"(?:input )?(?:images?\b(?! (?:format|type|size|resolution|dimension|encoding|media))|image_url|input_image|vision)|"
+                           r"(?:images?|image[_ ]url|input_image|vision)(?: inputs?| content| messages?)? "
+                           r"(?:(?:is|are) )?(?:not supported|unsupported|only supported)|text.only model|model (?:only supports|accepts only) text",
+                           str(issue.get("message", "")), re.I)))
+
+
+def _dev_content(messages):
+    from .dev_files import IMAGE_BYTES
+    count = size = text = 0
+    for message in messages:
+        content = message['content']
+        if isinstance(content, str):
+            text += len(content.encode())
+            continue
+        if message['role'] != 'user' or not isinstance(content, list) or not content:
+            raise ModelError('bad_input')
+        for part in content:
+            if type(part) != dict:
+                raise ModelError('bad_input')
+            if part.get('type') == 'text' and set(part) == {'type','text'} and isinstance(part['text'], str):
+                text += len(part['text'].encode())
+            elif (part.get('type') == 'image_url' and set(part) == {'type','image_url'}
+                  and type(part['image_url']) == dict and set(part['image_url']) == {'url'}
+                  and isinstance(part['image_url']['url'], str)):
+                count += 1
+                size += _check_image(part['image_url']['url'], IMAGE_BYTES)
+                if count > 8 or size > IMAGE_BYTES:
+                    raise ModelError('images_too_large')
+            else:
+                raise ModelError('bad_input')
+    return text, count
 
 
 def _dev_usage(result, style):
@@ -287,6 +326,8 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
                                 issue = {}
                             if context_error(issue):
                                 raise ModelError('context_too_large')
+                            if images_unsupported(issue):
+                                raise ModelError('images_unsupported')
                             if own and issue == {'error': {'code': 'not_configured'}}:
                                 raise ModelError('not_configured', unsent=True)
                         rejected = unsupported and unsupported(error)
@@ -312,6 +353,8 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
             value = json.loads(body.decode('utf-8'))
             if not isinstance(value, dict) and not (catalog and isinstance(value, list)):
                 raise ModelError('bad_response')
+            if development and images_unsupported(value):
+                raise ModelError('images_unsupported')
             return value
     except TimeoutError:
         raise ModelError('timeout') from None
@@ -523,10 +566,11 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
             and 1 <= max_output <= DEV_MAX_OUTPUT and type(timeout) in (int, float)
             and .05 <= timeout <= DEV_MAX_TIMEOUT and all(
                 type(m) is dict and set(m) == {'role', 'content'} and m['role'] in ('user', 'assistant')
-                and isinstance(m['content'], str) for m in messages) and messages[-1]['role'] == 'user'):
+                and (multi or isinstance(m['content'], str)) for m in messages) and messages[-1]['role'] == 'user'):
         raise ModelError('bad_input')
     try:
-        if len(system.encode()) + sum(len(m['content'].encode()) for m in messages) > DEV_INPUT_BYTES:
+        text_bytes, images = _dev_content(messages)
+        if len(system.encode()) + text_bytes > DEV_INPUT_BYTES:
             raise ModelError('input_too_large')
     except UnicodeError:
         raise ModelError('bad_input') from None
@@ -585,5 +629,46 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
     entry = None
     if lookup:  # The answer may name a dated copy that the catalog lists without its date.
         entry = lookup(route, profile, name) or (lookup(route, profile, asked) if asked != name else None)
+    if images and not prompt and tokens == output:
+        provider = 'anthropic' if route == 'anthropic' or name.startswith('claude') else route
+        prompt = development_estimate(system, messages, provider)
+        output = output or max(1, len(reply)//3)
+        tokens = prompt + output
     return DevReply(reply, tokens, model=name, route=route, prompt=prompt, cached=cached,
                     cache_write=written, output=output, entry=entry)
+
+
+def development_estimate(system, messages, provider):
+    """Only for missing receipts. Estimate decoded pixels, never charge for base64 characters."""
+    from math import ceil
+    from .qq import _jpeg_size
+    chars, pictures = len(system), 0
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, str):
+            chars += len(content)
+            continue
+        for block in content:
+            if block["type"] == "text":
+                chars += len(block["text"])
+                continue
+            uri = block["image_url"]["url"]
+            head = base64.b64decode(uri.split(",", 1)[1][:131072])
+            width = height = 0
+            if head.startswith(b"\xff\xd8"):
+                try:
+                    width, height = _jpeg_size(head)
+                except ValueError:
+                    pass
+            elif head.startswith(b"\x89PNG"):
+                width, height = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+            elif head.startswith(b"GIF"):
+                width, height = int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
+            if not width or not height:
+                width = height = 1024
+            if provider == "anthropic":
+                pictures += min(1600, ceil(width * height / 750))
+            else:
+                scale = min(1, 2048 / max(width, height), 768 / min(width, height))
+                pictures += 85 + 170 * ceil(width*scale/512) * ceil(height*scale/512)
+    return chars // 3 + pictures

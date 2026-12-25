@@ -274,6 +274,17 @@ try{
     assert.equal(body.max_tokens??body.max_output_tokens,123);
     if(p.style==='messages')assert.equal(JSON.stringify(body).match(/cache_control/g).length,3);
     else assert.deepEqual((body.input||body.messages).slice(-3),turns);
+    const image={type:'image_url',image_url:{url:'data:image/jpeg;base64,/9j/AA=='}};
+    const mixed=structuredClone(step(p));
+    mixed.messages.at(-1).content=[{type:'text',text:'three'},image];
+    assert.equal((await rpc('/v1/chat/completions',mixed))[0],200);
+    const req=local.at(-1).body;
+    const last=(req.input||req.messages).at(-1).content.at(-1);
+    if(p.style==='messages'){
+      assert.deepEqual(last.source,{type:'base64',media_type:'image/jpeg',data:'/9j/AA=='});
+      assert.equal(JSON.stringify(req).match(/cache_control/g).length,3);
+    }else if(p.style==='responses')assert.deepEqual(last,{type:'input_image',image_url:image.image_url.url});
+    else assert.deepEqual(last,image);
   }
   await health('api',chat.model);
   const beforeInvalid=count();

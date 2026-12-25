@@ -422,6 +422,66 @@ await check('deleting a chat asks first, and a tool leads to the chat it was mad
   assert.deepEqual(gone, ['skills', 'skills/chat/' + CHAT, 'skills/chat']);
 });
 
+await check('files wait beside the message, show how far they are and go with it once they can be read', async () => {
+  const {app, calls} = setup(), gone = [], pick = (...names) => ({files: names.map(name => ({name, size: 2048, type: ''})), value: 'x'});
+  app.go = hash => gone.push(hash);
+  omits(chat(app), 'type="file"'); // a service that cannot read files offers no way to add one
+  app.ws.files = {available: true};
+  contains(chat(app), 'type="file"');
+  const finish = [], answers = {};
+  app.api.upload = (file, name, {progress}) => new Promise((done, fail) => { progress(.5); finish.push({name, done, fail}); });
+  const reply = app.reply;
+  app.reply = (route, body) => route === 'ws-upload-state' ? {items: body.ids.map(id => answers[id]).filter(Boolean)} : route === 'ws-upload-drop' ? {ok: true} : route === 'ws-chat-send' ? {id: CHAT, n: 1} : reply(route, body);
+  const input = pick('表 ' + injection, '加密.pdf');
+  const adding = skills.actions['talk-files'](app, input);
+  assert.equal(input.value, '', 'the same file can be picked again');
+  contains(chat(app), '正在上传 50%', '文件会先在电脑上转成文字和图片');
+  noInjection(chat(app));
+  assert.equal(finish.length, 1, 'one at a time');
+  calls.length = 0;
+  await skills.actions.talk(app, null);
+  assert.deepEqual(calls, [], 'nothing is sent while a file is on its way');
+  finish[0].done({id: 'u1', state: 'converting'});
+  await new Promise(done => setTimeout(done, 5));
+  finish[1].done({id: 'u2', state: 'converting'});
+  await adding;
+  contains(chat(app), '正在读取');
+  answers.u1 = {id: 'u1', name: '别的名字', state: 'ready', kind: 'sheet', summary: '3 张表 ' + injection, notes: ['注 ' + injection]};
+  answers.u2 = {id: 'u2', state: 'failed', message: '这个 PDF 有密码，去掉密码再传。'};
+  await new Promise(done => setTimeout(done, 800));
+  contains(chat(app), '3 张表', '这个 PDF 有密码', '移除没有读成的文件后');
+  noInjection(chat(app));
+  await skills.actions.talk(app, null);
+  assert.equal(calls.filter(([r]) => r === 'ws-chat-send').length, 0, 'a file that was not read is never left out in silence');
+  const bad = app.files[''].find(f => f.id === 'u2');
+  skills.actions['talk-file-off'](app, el(bad.key));
+  assert.deepEqual(calls.at(-1), ['ws-upload-drop', {id: 'u2'}]);
+  await skills.actions.talk(app, null);
+  assert.deepEqual(calls.find(([r]) => r === 'ws-chat-send'), ['ws-chat-send', {text: '', line: null, files: ['u1']}]);
+  assert.deepEqual(gone, ['skills/chat/' + CHAT]);
+  omits(chat(app), 'file-chip');
+});
+
+await check('too large, too many and empty files are refused here, and what was sent keeps its files', async () => {
+  const {app} = setup();
+  app.ws.files = {available: true};
+  app.api.upload = () => new Promise(() => {});
+  chat(app);
+  const MB = 1024 * 1024, file = (size, type = '') => ({name: 'a', size, type});
+  skills.actions['talk-files'](app, {files: [file(33 * MB), file(40 * MB, 'video/mp4'), file(49 * MB, 'video/mp4'), file(0), ...Array(8).fill(file(9))]});
+  assert.deepEqual(app.files[''].map(f => f.state === 'failed'), [true, false, true, true, ...Array(6).fill(false)]);
+  contains(chat(app), '最大 32 MB', '最大 48 MB', '空文件', '最多添加 10 个');
+  app.ws.chats = [{...about, blind: true}];
+  app.reply = route => route === 'ws-chat' ? {chat: {...about, blind: true}, items: [said(1, 'you', '', {files: [{id: 'x', name: '图 ' + injection, kind: 'image', size: 9, summary: ''}]})], more: false} : app.ws;
+  chat(app, CHAT);
+  skills.enter(app);
+  await new Promise(done => setTimeout(done, 20));
+  const page = chat(app, CHAT);
+  contains(page, 'files sent', `/api/ws-upload-thumb/${CHAT}/x`, '这个模型看不了图片');
+  omits(page, 'class="bubble"');
+  noInjection(page);
+});
+
 await check('the list of models keeps the newest of each family, both lines of one model and the one in use', async () => {
   const {newest} = await import('../web/ui-talk-models.mjs'), at = (route, model, profile) => ({line: {route, model, ...profile && {profile}}, label: model});
   const all = [{line: null, label: '和聊天相同'}, at('subscription', 'gpt-6.1-terra'), ...['gpt-6.1-terra', 'gpt-5.6-terra', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-5.5', 'gpt-5.5-2026-04-23', 'gpt-4o', 'gpt-4.1-mini'].map(m => at('openai', m)),

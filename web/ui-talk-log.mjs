@@ -5,6 +5,7 @@ import {button, fold, tech, waiting} from './ui-kit.mjs';
 import {todoList, todos} from './ui-todos.mjs';
 import {list} from './ui-skill-logic.mjs';
 import {abilities} from './ui-skill-list.mjs';
+import {sent} from './ui-talk-files.mjs';
 
 /** The open conversation, or '' before the first message. */
 export const id = app => app.route.rest || '';
@@ -43,7 +44,7 @@ function shipped(app, p, key) {
 }
 export function message(app, x, last, chat) {
   if (x.who === 'note') return html`<p class="notice" data-key="${x.n}">${x.text}</p>`;
-  if (x.who === 'you') return html`<div class="run mine" data-key="${x.n}"><div class="run-main"><div class="msg"><span class="bubble">${x.text}</span>${x.pending && chat.state === 'working' ? html`<small class="sub">做完这一步就会看到</small>` : x.pending && chat.state === 'waiting' ? html`<small class="sub">处理完权限请求后就会看到</small>` : ''}</div></div></div>`;
+  if (x.who === 'you') return html`<div class="run mine" data-key="${x.n}"><div class="run-main"><div class="msg">${sent(x.files, id(app))}${x.text ? html`<span class="bubble">${x.text}</span>` : ''}${x.pending && chat.state === 'working' ? html`<small class="sub">做完这一步就会看到</small>` : x.pending && chat.state === 'waiting' ? html`<small class="sub">处理完权限请求后就会看到</small>` : ''}</div></div></div>`;
   const live = last && chat.state === 'working' && !x.text, key = live ? 'live' : x.n, wait = last && x.grant && chat.state === 'waiting';
   const doing = live ? list(x.steps).filter(s => s.thought).at(-1)?.thought || chat.activity || '正在想' : '';
   const cards = wait ? todoList(app).filter((_, i) => todos(app)[i].detail?.[0]?.[1] === x.grant) : [];
