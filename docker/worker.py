@@ -156,6 +156,10 @@ def main():
         else:
             native.set_network_provider(None)
             docker_phones = DockerPhones(home, phone_port)
+        if srv.studio.transport:
+            import threading
+            from luo.directory import refresh_groups
+            threading.Thread(target=refresh_groups, args=(srv.studio,), daemon=True).start()
         srv.studio.phones = docker_phones
         try:
             docker_phones.start(srv.studio)

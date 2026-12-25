@@ -1,6 +1,8 @@
 """Local-only display data. No remote URLs or identity fields enter a model turn."""
 import base64
 import hashlib
+import http.client
+import json
 import hmac
 import os
 import secrets
@@ -14,7 +16,7 @@ import time
 from collections import OrderedDict
 
 from . import card_page, qq, member_details, group_memory, topic_trace
-from .emoji_library import _load, _dir
+from .emoji_library import _load, _dir, _write
 
 def init(db):
     db.execute("""CREATE TABLE IF NOT EXISTS display_media(
@@ -52,6 +54,73 @@ def _closeness_score(value):
     # Rounded down, so the number never reaches a level before the label does.
     return int(value*100+1e-9) if value is not None else None
 
+def _group_photo(room):
+    if not re.fullmatch(r'[1-9][0-9]{0,19}', room):
+        raise ValueError('group')
+    conn = http.client.HTTPSConnection('p.qlogo.cn', timeout=5)
+    try:
+        conn.request('GET', f'/gh/{room}/{room}/100')
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise ValueError('avatar unavailable')
+            data = response.read(262145)
+            if len(data) > 262144:
+                raise ValueError('avatar size')
+            qq._image_uri({'file_id':'local'}, room, lambda *_:data)
+            return data
+    finally:
+        conn.close()
+
+
+def sync_groups(app):
+    """Refresh display data only for groups verified by this QQ connection."""
+    directory = app.directory
+    current = app.chats._current
+    with app.chats.reading:
+        rows = app.transport.directory('groups', current)
+    selected = {r['id']:clean(r['name']) for r in rows if r['id'] in directory.rooms}
+    if not current() or not selected:
+        return False
+    native.private_mkdir(directory.base)
+    _dir(directory.base)
+    names = dict(directory.group_names)
+    names.update({room:dict(name=name) for room,name in selected.items() if name})
+    if names != directory.group_names:
+        _write(directory.base/'group-names.json', json.dumps(dict(bot=directory.bot, rooms=names)).encode())
+        with app.mutex:
+            directory.group_names = names
+            directory._labels = None
+    folder = directory.base/'avatars'
+    native.private_mkdir(folder)
+    _dir(folder)
+    complete = selected.keys() == directory.rooms and all(selected.values())
+    for room in selected:
+        if not current() or not app.transport.connected:
+            return False
+        path = folder/hashlib.sha256(('g:'+room).encode()).hexdigest()
+        try:
+            if path.is_file() and 0 <= time.time()-path.stat().st_mtime < 21600:
+                continue
+            photo = _group_photo(room)
+            if current():
+                _write(path, photo)
+        except (OSError, ValueError, http.client.HTTPException):
+            complete = False
+    return complete
+
+
+def refresh_groups(app):
+    delay = 2
+    while not app.halt.wait(delay):
+        if not app.transport.connected:
+            delay = 5
+            continue
+        try:
+            delay = 1800 if sync_groups(app) else 300
+        except (OSError, ValueError, http.client.HTTPException):
+            delay = 60
+
+
 class Directory:
     def __init__(self,home,bot,rooms,owner):
         self.base=home/'directory'
@@ -63,6 +132,7 @@ class Directory:
         self._labels=None
         self._spoken=None
         self.roster=self._rooms('roster.json')
+        self.group_names=self._rooms('group-names.json')
         self.archive=self._rooms('history-images.json')
         self.recovered=self._rooms('recovered.json')
         for room,messages in self._rooms('recovered-extra.json').items():
@@ -95,7 +165,7 @@ class Directory:
             labels={}
             for room in self.rooms:
                 roster=self.roster.get(room,{})
-                people={'':[clean(roster.get('name')),clean(self.aliases.get(room))]}
+                people={'':[clean(roster.get('name')),clean(self.aliases.get(room)),clean(self.group_names.get(room,{}).get('name'))]}
                 for uid,info in roster.get('members',{}).items():
                     people[uid]=[clean(info.get('name')),clean(info.get('nickname'))]
                 labels[room]={uid:list(dict.fromkeys(filter(None,values))) for uid,values in people.items()}
@@ -125,7 +195,7 @@ class Directory:
         return self.link(room,'avatars',key) if (self.base/'avatars'/key).is_file() else ''
 
     def group(self,room,fallback):
-        return dict(alias=clean(self.roster.get(room,{}).get('name')) or clean(fallback) or '群名未同步',
+        return dict(alias=clean(self.roster.get(room,{}).get('name')) or clean(fallback) or clean(self.group_names.get(room,{}).get('name')) or '群名未同步',
                     avatar=self.avatar(room,'g:'+room))
 
     def _speakers(self,db,room):
