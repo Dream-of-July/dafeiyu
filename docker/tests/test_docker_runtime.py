@@ -835,7 +835,10 @@ class TestWorkshopStaging(unittest.TestCase):
 class TestDockerPackaging(unittest.TestCase):
     def test_bash_healthcheck_matches_facade_readiness(self):
         root = Path(__file__).resolve().parents[2]
-        dockerfile = (root / 'Dockerfile').read_text(encoding='utf8')
+        dockerfile_path = root / 'Dockerfile'
+        if not dockerfile_path.is_file():
+            self.skipTest('Dockerfile is excluded from the container image')
+        dockerfile = dockerfile_path.read_text(encoding='utf8')
         match = re.search(r'HEALTHCHECK[^\n]*\\\n\s*CMD\s+(\[[^\n]+\])', dockerfile)
         self.assertIsNotNone(match, 'Dockerfile HEALTHCHECK must use JSON exec-form bash probe')
         cmd = json.loads(match.group(1))
@@ -858,7 +861,10 @@ class TestDockerPackaging(unittest.TestCase):
 
     def test_compose_and_workflow_invariants(self):
         root = Path(__file__).resolve().parents[2]
-        compose = (root / 'docker-compose.yml').read_text(encoding='utf8')
+        compose_path = root / 'docker-compose.yml'
+        if not compose_path.is_file():
+            self.skipTest('docker-compose.yml is excluded from the container image')
+        compose = compose_path.read_text(encoding='utf8')
         self.assertIn('stop_grace_period: 20s', compose)
         self.assertIn('max-size: "10m"', compose)
         self.assertIn('DAFEIYU_PORT:', compose)
