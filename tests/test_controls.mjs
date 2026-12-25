@@ -13,6 +13,7 @@ import groups from '../web/ui-groups.mjs';
 import usage from '../web/ui-usage.mjs';
 import chats from '../web/ui-chats.mjs';
 import {advanced, advancedActions} from '../web/ui-advanced.mjs';
+import {prepare} from '../web/ui-private-why.mjs';
 import {grants} from '../web/ui-skill-grants.mjs';
 
 const {responses, ...fixture} = JSON.parse(readFileSync(new URL('./fixtures/ui_state.json', import.meta.url)));
@@ -351,6 +352,31 @@ await check('retry asks before sending the failed turn to a paid provider', asyn
   await act(app, 'retry', {checked: true});
   await turn();
   assert.deepEqual(calls, [controlsWrite({retry: true})]);
+});
+
+await check('a recording is only sent out after the owner agrees, and the page names the service', async () => {
+  const hearing = [{id: P1, name: '<示例甲>', host: 'alpha.example.test'}], {app, calls, asked} = setup({hearing: ''}, {hearing});
+  has(shown(model, app), '语音转文字', '使用 &lt;示例甲&gt;');
+  app.answer = false;
+  await act(app, 'hearing', element(P1));
+  assert.deepEqual(calls, []);
+  has(asked[0].text, 'alpha.example.test', '计费');
+  app.answer = true;
+  await act(app, 'hearing', element(P1));
+  await turn();
+  assert.deepEqual(calls, [controlsWrite({hearing: P1})]);
+  await act(app, 'hearing', element(''));
+  await turn();
+  assert.equal(asked.length, 2, 'turning it off needs no question');
+  has(shown(model, setup({hearing: ''}, {hearing: []}).app), '添加 OpenAI 或 DeepSeek 的密钥');
+  has(shown(model, setup({hearing: P2}, {hearing}).app), '所选服务已不可用');
+});
+
+await check('a private message that met the daily limit says so', async () => {
+  const [line, other] = prepare([{side: 'human', ts: 1, status: 'failed', text: 'a', basis: ['模型失败：budget']}, {side: 'human', ts: 900, status: 'failed', text: 'b', basis: ['模型失败：timeout']}], {name: '示例'});
+  has(line.quiet, '今日用量已达上限');
+  has(line.more, '用量');
+  has(other.quiet, '回复失败');
 });
 
 await check('the subscription retry interval saves at once and offers only the listed times', async () => {

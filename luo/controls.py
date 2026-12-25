@@ -44,7 +44,7 @@ def openai_api(home,c):
 BASE='gpt-6.1-terra'
 DEFAULTS=dict(route='auto',retry=True,cooldown=600,stickers='lively',lookup='adaptive',casual=True,tone=True,oldvoice=True,
               threads=True,writer=True,mate=True,bili_card=True,background=True,recipes=True,collect=True,review=True,
-              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,
+              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',
               channelModel=BASE,apiModel=BASE,apiProfiles=[],apiProfile='',**PROVIDERS)
 MODELS={'channelModel':'subscription','apiModel':'api'}
 
@@ -64,6 +64,7 @@ def validate(d):
     if 'mate' not in d:d=dict(d,mate=True)
     if d['mate'] is not True:raise ValueError()
     if 'shield' not in d:d=dict(d,shield=DEFAULTS['shield'])
+    if 'hearing' not in d:d=dict(d,hearing=DEFAULTS['hearing'])
     if 'bili_card' not in d:d=dict(d,bili_card=DEFAULTS['bili_card'])
     if 'writer' not in d:d=dict(d,writer=DEFAULTS['writer'])
     if 'oldvoice' not in d:d=dict(d,oldvoice=DEFAULTS['oldvoice'])
@@ -78,6 +79,7 @@ def validate(d):
         if type(d[k]) is not type(v):raise ValueError()
     if (d['route'] not in ('auto','api','subscription') or d['stickers'] not in ('off','lively','normal','quiet')
             or d['lookup'] not in ('off','local','adaptive')
+            or not re.fullmatch('(?:openai|setup|[a-f0-9]{32})?',d['hearing'])
             or d['cooldown'] not in (60,300,600,1800,3600)):raise ValueError()
     if (d['apiProvider'] not in ('openai','anthropic') or d['apiStyle'] not in ('chat','responses')
         or not claude_id(d['claudeModel']) or not CHAT.fullmatch(d['channelModel'])
@@ -106,7 +108,7 @@ def edit_profile(app,p):
     return dict(saved=True,version=version(app.controls),id=ident)
 
 # Older builds refuse unknown keys in controls.json, so a rollback must not meet these there.
-SIDE=dict(shield='shield.json')
+SIDE=dict(shield='shield.json',hearing='hearing.json')
 # There is one way of chatting. The key stays for the code that reads it; mate.json is left for older builds.
 APART={'mate',*SIDE}
 
@@ -114,11 +116,12 @@ def _side(home,k):
     path=home/SIDE[k]
     if not os.path.lexists(path):return DEFAULTS[k]
     on=emoji_library._load(path)['on']
-    return on if type(on) is bool else DEFAULTS[k]
+    return on if type(on) is type(DEFAULTS[k]) else DEFAULTS[k]
 
 def _store(home,d):
     path=home/'controls.json'
-    changed=[k for k in SIDE if d[k]!=_side(home,k)]
+    before={k:_side(home,k) for k in SIDE}
+    changed=[k for k in SIDE if d[k]!=before[k]]
     previous=None
     if changed and os.path.lexists(path):
         with os.fdopen(native.open_file(path),'rb') as fp:
@@ -130,7 +133,7 @@ def _store(home,d):
             emoji_library._write(home/SIDE[k],json.dumps(dict(on=d[k])).encode())
         except (OSError,ValueError):
             for done in changed[:i]:
-                emoji_library._write(home/SIDE[done],json.dumps(dict(on=not d[done])).encode())
+                emoji_library._write(home/SIDE[done],json.dumps(dict(on=before[done])).encode())
             if previous is None:
                 path.unlink()
             else:

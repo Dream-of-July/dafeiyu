@@ -28,7 +28,7 @@ from platforms.base import atomic_write
 from . import __version__, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import outside, dev_files
-from . import forge, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
+from . import forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
 from . import api_profiles, card_page, card_worker, cards, mate_live, person, self_voice, writer
@@ -1413,7 +1413,7 @@ class Studio:
         # The installer compares /health with the prefix of its releases, so only the page gets the public number.
         return dict(self.health(),version=__version__,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
                     forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
-                    providers=controls.configured(self.home,self.controls),apiProfiles=controls.public_profiles(self.home,self.controls),
+                    providers=controls.configured(self.home,self.controls),hearing=hearing.choices(self),apiProfiles=controls.public_profiles(self.home,self.controls),
                     controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
                     session=dict(lane=self.session['lane'],model=self.session.get('model','')),
                     mediaPaused=self.manual['mediaPaused'],onlineOverride=dict(until=until),

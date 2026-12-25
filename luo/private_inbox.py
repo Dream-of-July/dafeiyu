@@ -695,7 +695,8 @@ class Inbox:
                                 lambda: self.studio.controls.get('mate') and self._allowed(j,ignore_age=True))
                         if voices and not j.stop:
                             voices.submit(None,j.uid,j.mid,j.ts,
-                                lambda: self.studio.controls.get('mate') and self._allowed(j,ignore_age=True))
+                                lambda: self.studio.controls.get('mate') and self._allowed(j,ignore_age=True),
+                                sound=voice_text.recording(j.packet.get('message')))
                         if getattr(j,'chat','') and not j.stop and getattr(log,'voices',None):
                             log.voices.fold(None,j.uid,j.mid,j.ts,j.chat)
             except Exception:pass

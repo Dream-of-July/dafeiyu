@@ -5,6 +5,7 @@ import {flip, lead, pick, safe} from './ui-settings-kit.mjs';
 import {COOLDOWNS, SIGNIN, catalog, choices, consequence, fits, paid, present, trouble} from './ui-model-facts.mjs';
 import {change, officialActions} from './ui-connection.mjs';
 import {profileActions, profiles} from './ui-profiles.mjs';
+import {hearing, hearingActions} from './ui-hearing.mjs';
 
 const WAYS = [['auto', '优先使用 ChatGPT 订阅', '订阅不可用时切换到付费接口，并按用量计费。'], ['subscription', '仅使用 ChatGPT 订阅', '不产生额外费用。订阅不可用时停止回复。'], ['api', '仅使用付费接口', '始终按用量计费，不使用订阅。']];
 
@@ -84,16 +85,17 @@ export default {
   view(app) {
     const S = app.S;
     if (!S.modelLink && ['local', 'terra', 'claude', 'custom'].includes(S.session?.lane)) {
-      return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: SETUP[S.platform] || '要更换线路，请先停止工作台，再运行 Setup.command。'}))}</div>`};
+      return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: SETUP[S.platform] || '要更换线路，请先停止工作台，再运行 Setup.command。'}))}${hearing(app)}</div>`};
     }
     if (!S.controls) return {body: html`<div class="page model">${empty('无法载入模型设置', '请重新启动后再试。', html`<a class="btn" href="#settings/system">打开“维护”</a>`)}</div>`};
-    if (S.modelLink?.subscriptionOnly) return {body: html`<div class="page model">${plan(app)}${details(app)}</div>`};
+    if (S.modelLink?.subscriptionOnly) return {body: html`<div class="page model">${plan(app)}${hearing(app)}${details(app)}</div>`};
     const now = present(app);
     return {body: html`<div class="page model">
       ${lead(now.tone, now.head, now.line, fix(app, now), lines(S, now))}
       ${way(app)}
       ${plan(app)}
       ${group('付费接口', profiles(app), {note: S.controls.route === 'subscription' ? '当前仅使用订阅，此处的选择暂不生效。' : '聊天内容将发送给选中的服务。密钥仅存储在这台电脑上，保存后不再显示。'})}
+      ${hearing(app)}
       ${directory(app)}
       ${details(app)}
     </div>`};
@@ -132,7 +134,7 @@ export default {
       if (url.origin !== 'https://auth.openai.com' || url.pathname !== '/api/accounts/authorize') throw Error('授权地址无效');
       location.assign(url.href);
     }, '正在打开登录页'),
-    ...officialActions, ...profileActions,
+    ...officialActions, ...profileActions, ...hearingActions,
     // A new key may open more models.
     'official-save': async (app, form) => { if (await officialActions['official-save'](app, form)) load(app); },
   },

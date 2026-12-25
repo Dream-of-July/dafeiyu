@@ -451,12 +451,21 @@ class OneBot:
         plan=frame(action,room,uid,params,mid=mid)
         return self._admin_call(plan['action'],room,plan['params'],guard,private_peer=uid if room is None else '',extension=True)
 
-    def voice_text(self,room,uid,mid,guard):
+    def voice_text(self,room,uid,mid,guard,wait=None):
         """QQ's own transcript of one voice message that just arrived in this conversation."""
         if uid==self.bot or _mid(mid)!=mid or not mid.lstrip('-').isdigit():raise ValueError('scope')
         data=self._admin_call('fetch_ptt_text',room,dict(message_id=int(mid)),guard,
-                              private_peer='' if room else uid,extension=True)
+                              private_peer='' if room else uid,extension=True,patience=wait)
         return data.get('text') if type(data) is dict else ''
+
+    def voice_sound(self,room,uid,file,guard,wait=None):
+        """The recording of one voice message that just arrived in this conversation, as Ogg Opus."""
+        if uid==self.bot or type(file) is not str or not 1<=len(file)<=512:raise ValueError('scope')
+        data=self._admin_call('get_record',room,dict(file=file,out_format='ogg'),guard,
+                              private_peer='' if room else uid,extension=True,patience=wait)
+        sound=base64.b64decode(data.get('base64') or '',validate=True) if type(data) is dict else b''
+        if not sound.startswith(b'OggS'):raise ValueError('sound')
+        return sound
 
     def forwarded(self,room,uid,res,guard):
         """The messages inside a forwarded chat that just arrived in this conversation."""
@@ -495,7 +504,7 @@ class OneBot:
         return self._admin_call(ticket.action,t.room,params,ticket.valid,extension=True,
                                 private_peer=t.uid if t.room is None else '',approval=ticket)
 
-    def _admin_call(self,action,room,params,guard,*,private_peer='',extension=False,approval=None):
+    def _admin_call(self,action,room,params,guard,*,private_peer='',extension=False,approval=None,patience=None):
         wire=self._current
         if not wire or not self.connected or not callable(guard):raise ValueError('inactive')
         if approval is not None:
@@ -513,7 +522,7 @@ class OneBot:
         if private_peer:
             from .snow_tools import frame
             if room is not None or private_peer==self.bot:raise ValueError('private')
-            hearing=action=='fetch_ptt_text' and set(params)=={'message_id'} or action=='get_forward_msg' and set(params)=={'id'}
+            hearing=(action,*sorted(params)) in (('fetch_ptt_text','message_id'),('get_forward_msg','id'),('get_record','file','out_format'))
             if approval is None and not card and not hearing:frame(action,None,private_peer,params)
             elif not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts:
                 raise ValueError('private')
@@ -550,7 +559,7 @@ class OneBot:
             # Another conversation is waiting for its answer. Its slot is freed just after ready is set.
             if other.ready.wait(min(.25,left)):time.sleep(.005)
         try:
-            if not req.ready.wait(wait):raise TimeoutError('unconfirmed')
+            if not req.ready.wait(patience or wait):raise TimeoutError('unconfirmed')
             result=req.result
             if isinstance(result,Rejected):raise result
             if not result or self._current is not wire:raise OSError('unconfirmed')

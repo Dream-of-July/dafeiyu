@@ -7,13 +7,14 @@ const STATES = {
   unknown: ['已回复，送达状态未知', '已回复，但无法确认是否送达', 'warn'],
   silent: ['已阅读，未回复', '已阅读，未回复'], joined: ['已合并回复', '已与后续消息一并回复'],
   skipped: ['已中断，未回复', '回复前已中断'], limit: ['今日已达上限，未回复', '今日回复已达上限', 'warn'],
-  failed: ['回复失败', '回复失败', 'bad'], stopped: ['对方要求停止回复', '对方要求停止回复'],
+  failed: ['回复失败', '回复失败', 'bad'], budget: ['今日用量已达上限，未回复', '今日用量已达上限', 'warn'], stopped: ['对方要求停止回复', '对方要求停止回复'],
   unsupported: ['无法读取，未回复', '无法读取此消息', 'warn'], resumed: ['对方允许恢复回复', '对方允许恢复回复'],
   queued: ['排队中', '正在排队'], history: ['', '导入的历史消息'],
 };
 const MORE = {
   sent: '回复内容显示在下方。', unknown: '为避免重复，未再次发送。', joined: '对方连续发送了多条消息，已一并回复。', skipped: '可能是由于重新启动、暂停或关闭了私聊。此消息不会补回。',
   limit: '可在私聊设置中更改每人每天的上限。', stopped: '对方发送“可以继续回复我了”后恢复回复。', resumed: '从下一条消息开始正常回复。',
+  budget: '群聊和私聊均已暂停回复。可在“用量”中提高上限，或等待每日重置。',
   unsupported: '可能是文件、语音或未能下载的图片。', thinking: '通常需要几秒到 30 秒。', sending: '已提交给 QQ。', history: '没有详细记录。',
 };
 const PLAIN = {
@@ -65,7 +66,8 @@ export function prepare(items, contact) {
       ...(x.side === 'human' ? {speaker: 'them', name: contact.name, avatar: contact.avatar} : {})};
   });
   return lines.map((x, i) => {
-    const [quiet, head, tone] = x.side === 'human' ? STATES[joined(lines, i) ? 'joined' : x.status] || [] : [];
-    return {...x, quiet, head, tone, more: MORE[joined(lines, i) ? 'joined' : x.status] || ''};
+    const state = joined(lines, i) ? 'joined' : x.status === 'failed' && x.basis?.includes('模型失败：budget') ? 'budget' : x.status;
+    const [quiet, head, tone] = x.side === 'human' ? STATES[state] || [] : [];
+    return {...x, quiet, head, tone, more: MORE[state] || ''};
   });
 }

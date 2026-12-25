@@ -528,7 +528,7 @@ class Turn:
             view,images,used,unseen = video.attach(view,photos,self.films,self.scope,self.last.mid,self.zone,self.opened)
             self.used_films.update(used)
             if (all(j.display_only for j in self.burst) and not any(
-                    j.mid in used or getattr(j,'heard','') for j in self.burst)):
+                    j.mid in used or getattr(j,'heard','') or getattr(j,'voice',False) for j in self.burst)):
                 self.unsupported = True
                 return
             diary, silent = _diary(self.box, self.burst[0], now)

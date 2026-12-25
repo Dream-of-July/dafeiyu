@@ -1,4 +1,5 @@
 """Voice messages joined by QQ's own transcript. A gated stand-in answers for QQ."""
+import base64
 import json
 import threading
 import time
@@ -20,13 +21,14 @@ class Ears:
         self.log = app.timeline = timeline.Timeline(app)
         case.addCleanup(self.log.clips.clear)
         case.addCleanup(self.finish)
-        self.calls, self.text = [], '我今晚 想吃[火锅]'
+        self.calls, self.text, self.sounds = [], '我今晚 想吃[火锅]', []
         self.release = threading.Event()
         if not hasattr(app, 'transport'):
             app.transport = NS()
         app.transport.voice_text = self.hear
+        app.transport.voice_sound = lambda room, uid, file, guard, wait=None: self.sounds.append((room, uid, file)) or b'OggS'
 
-    def hear(self, room, uid, mid, guard):
+    def hear(self, room, uid, mid, guard, wait=None):
         self.calls.append((room, uid, mid))
         self.release.wait(3)
         answer = self.text.pop(0) if isinstance(self.text, list) else self.text
@@ -108,6 +110,51 @@ class Groups(unittest.TestCase):
             self.ears.finish()
             self.assertEqual(len(self.ears.calls), 4)
             self.assertIn('[语音]', self.body(event['message_id']))
+
+    def test_words_that_were_not_sent_are_asked_for_again(self):
+        self.ears.release.set()
+        with patch.object(voice_text, 'RETRY', (0,)):
+            self.ears.text = [onebot.Rejected('rejected'), TimeoutError('unconfirmed'), OSError('unconfirmed'), '晚上好']
+            event = self.ingest([VOICE])
+            self.ears.finish()
+        self.assertIn('转成文字：晚上好', self.body(event['message_id']))
+        self.assertEqual(len(self.ears.calls), 4)
+        self.ears.calls.clear()
+        with patch.object(voice_text, 'LIMIT', 0):
+            self.ears.text = TimeoutError('unconfirmed')
+            event = self.ingest([VOICE])
+            self.ears.finish()
+        self.assertEqual(len(self.ears.calls), 1)
+        self.assertIn('[语音]', self.body(event['message_id']))
+
+    def test_the_chosen_service_hears_what_qq_does_not(self):
+        app, line = self.g.app, ('DeepSeek', dict(url='https://api.deepseek.com/v1/tools/asr', model=''), 'k'*20)
+        voice = dict(type='record', data=dict(file='abc.amr'))
+        self.ears.release.set()
+        heard = []
+        with patch.object(voice_text, 'HELP', 0), patch.object(voice_text.hearing, 'ready', lambda _: line), \
+                patch.object(voice_text.hearing, 'transcribe', lambda *a: heard.append(a) or '晚上好'):
+            self.ears.text = TimeoutError('unconfirmed')
+            event = self.ingest([voice])
+            self.ears.finish()
+            self.assertIn('转成文字：晚上好', self.body(event['message_id']))
+            self.assertEqual(self.ears.sounds, [(self.room, str(event['user_id']), 'abc.amr')])
+            self.assertEqual(heard, [(app, line, b'OggS')])
+            self.ears.text = '我在'
+            event = self.ingest([voice])
+            self.ears.finish()
+            self.assertIn('转成文字：我在', self.body(event['message_id']))
+            self.assertEqual(len(heard), 1, 'QQ knew it, so nothing is sent out')
+
+    def test_qq_is_asked_on_when_the_service_fails(self):
+        self.ears.release.set()
+        with patch.object(voice_text, 'HELP', 0), patch.object(voice_text.hearing, 'ready', lambda _: ('x', {}, 'k')), \
+                patch.object(voice_text.hearing, 'transcribe', side_effect=ValueError) as out:
+            self.ears.text = [TimeoutError('unconfirmed'), TimeoutError('unconfirmed'), '晚上好']
+            event = self.ingest([dict(type='record', data=dict(file='abc.amr'))])
+            self.ears.finish()
+        self.assertEqual(out.call_count, 1)
+        self.assertIn('转成文字：晚上好', self.body(event['message_id']))
 
     def test_a_recalled_voice_is_not_tried_again(self):
         self.ears.release.set()
@@ -243,11 +290,12 @@ class Private(unittest.TestCase):
             self.assertNotIn('小工具', ask.text)
             self.assertIn('小工具', ask.recent[-1]['said'])
 
-    def test_unheard_voice_only_stays_unanswered(self):
+    def test_unheard_voice_only_is_answered_without_guessing(self):
         p = self.p
         self.ears.text = ''
+        p.script = [dict(say=['没听清'])]
         p.feed(1, [VOICE])
-        self.assertFalse(p.calls)
+        self.assertIn(voice_text.MISSING, p.calls[-1][1].text)
 
     def test_unheard_voice_with_text_is_not_guessed(self):
         p = self.p
@@ -284,6 +332,21 @@ class Wire(unittest.TestCase):
                 bot.voice_text('42', '102', '1', lambda: False)
         self.assertEqual(len(sent), 2)
         self.assertGreater(onebot._admin_wait('fetch_ptt_text', True), voice_text.WAIT)
+
+
+    def test_the_recording_of_the_same_conversation(self):
+        bot = object.__new__(onebot.OneBot)
+        bot.bot = '100'
+        answer = dict(base64=base64.b64encode(b'OggS123').decode())
+        with patch.object(onebot.OneBot, '_admin_call', return_value=answer) as call:
+            self.assertEqual(bot.voice_sound('42', '101', 'a.amr', bool), b'OggS123')
+            self.assertEqual(call.call_args.args[:3], ('get_record', '42', dict(file='a.amr', out_format='ogg')))
+            for uid, file in (('100', 'a.amr'), ('101', ''), ('101', None), ('101', 'x'*513)):
+                with self.assertRaises(ValueError):
+                    bot.voice_sound(None, uid, file, bool)
+            answer['base64'] = base64.b64encode(b'<html>').decode()
+            with self.assertRaises(ValueError):
+                bot.voice_sound(None, '101', 'a.amr', bool)
 
 
 class Text(unittest.TestCase):

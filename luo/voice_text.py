@@ -12,10 +12,15 @@ import threading
 import time
 import unicodedata
 
-from . import forwarded, memory, storage
+from . import forwarded, hearing, memory, storage
 
 _LOG = logging.getLogger(__name__)
 RETRY = 1, 2, 4, 8, 15  # QQ refuses a voice for a moment after it arrives, then takes the same request.
+# It may take a request and never send the words. Asked again, it hands them out at once if it has them.
+# A new request replaces the old one in SnowLuma, and words that arrive meanwhile answer the new one.
+ASK = 5
+LIMIT = 40
+HELP = 8  # Then the speech service the owner chose gets the recording, if there is one.
 WAIT = 22  # SnowLuma waits 20 seconds for QQ's own recognition.
 KINDS = frozenset(('record', 'audio', 'voice'))
 PLAIN = '[语音]'
@@ -24,7 +29,7 @@ HEARD = re.compile(r'\[(?:语音，转成文字|转发的聊天记录)：([^\]]*
 FORWARD = re.compile(r'\[转发的聊天记录：[^\]]*(?:\]|$)')
 FOLDED = re.compile(r'\[(?:转发(?:未展开)?|合并转发)\]')
 MISSING = '有条语音没转成文字，别猜里面说了什么。'
-NOTE = '语音里的字是 QQ 自动转的，可能有错字，读着不通就按音近的猜，还是不懂就问。'
+NOTE = '语音里的字是自动转的，可能有错字，读着不通就按音近的猜，还是不懂就问。'
 CLOSED = '有段合并转发打不开，别猜里面写了什么。'
 OFFER = ('{} 是合并转发，里面可能很长，也可能有好几个人在说，你还没看全。跟你没关系、不好奇就不用看，也别猜里面写了什么。'
          '想看，或者有人让你看，就在 JSON 里加一项 "open"，填它的编号，say 空着，打开后你还能再说话。图只给你看前几张，视频看不了。')
@@ -34,6 +39,15 @@ OTHERS = '转发的聊天记录里是别人在别处说的话，可能好几个�
 def spoken(message):
     """Only a real top-level voice segment. A forwarded one has another message id."""
     return type(message) is list and any(type(p) is dict and p.get('type') in KINDS for p in message)
+
+
+def recording(message):
+    """The name QQ gave the recording of the voice."""
+    for part in message if type(message) is list else ():
+        if type(part) is dict and part.get('type') in KINDS and type(part.get('data')) is dict:
+            name = part['data'].get('file')
+            return name if type(name) is str else ''
+    return ''
 
 
 def clean(text, size=600):
@@ -69,6 +83,7 @@ class _Entry:
     text: str = ''
     chat: str = ''  # the number of a forwarded chat, empty for a voice
     pictures: tuple = ()
+    sound: str = ''  # the name of the recording
 
 
 class Transcripts:
@@ -123,7 +138,7 @@ class Transcripts:
         entry = self.get(scope, mid)
         return {mid: entry} if entry else {}
 
-    def submit(self, room, uid, mid, sent, allowed, chat=''):
+    def submit(self, room, uid, mid, sent, allowed, chat='', sound=''):
         from .timeline import channel
         uid = str(uid)
         owner = channel(room, None if room else uid), mid
@@ -134,7 +149,7 @@ class Transcripts:
             self.queue = deque(job for job in self.queue if not job[1].done.is_set())
             if owner in self.items or len(self.queue) >= 8:
                 return
-            entry = self.items[owner] = _Entry(time.monotonic(), sent, chat=chat)
+            entry = self.items[owner] = _Entry(time.monotonic(), sent, chat=chat, sound=sound)
             self.queue.append((owner, entry, room, uid, allowed))
             if self.workers < 2:
                 self.workers += 1
@@ -155,7 +170,6 @@ class Transcripts:
             self._hear(*job)
 
     def _hear(self, owner, entry, room, uid, allowed):
-        from . import onebot
         log = self.timeline
 
         def current():
@@ -164,24 +178,10 @@ class Transcripts:
             if not current():
                 return
             pictures = ()
-            for pause in (*(RETRY[:2] if entry.chat else RETRY), None):
-                try:
-                    wire = log.app.transport
-                    if entry.chat:
-                        def look(data, until):
-                            if getattr(log.app, 'manual', {}).get('mediaPaused') or not current():
-                                return ''
-                            return forwarded.picture(data, room, until)
-                        text, pictures = forwarded.read(
-                            log.app, lambda n: wire.forwarded(room, uid, n, current), entry.chat, room, look)
-                        text = clean(text, forwarded.SIZE)
-                    else:
-                        text = clean(wire.voice_text(room, uid, owner[1], current))
-                    break
-                except onebot.Rejected:
-                    # QQ often refuses a short voice that has only just arrived.
-                    if pause is None or entry.done.wait(pause) or not current():
-                        raise
+            if entry.chat:
+                text, pictures = self._read(entry, room, uid, current)
+            else:
+                text = self._listen(entry, room, uid, owner[1], current)
             if text and current() and self._save(room, uid, owner[1], entry.sent, text, bool(entry.chat), pictures):
                 with self.lock:
                     self.folded.pop(owner, None)  # Its words are in the transcript now.
@@ -191,6 +191,68 @@ class Transcripts:
             _LOG.warning('转发没打开：%s' if entry.chat else '语音没转成文字：%s', type(exc).__name__)
         finally:
             entry.done.set()
+
+    def _listen(self, entry, room, uid, mid, current):
+        from . import onebot
+        app = self.timeline.app
+        refused, asked, until = iter(RETRY), 0, entry.stamp+LIMIT
+        helper = hearing.ready(app) if entry.sound else None
+        while True:
+            left = entry.stamp+HELP-time.monotonic() if helper else ASK
+            asked += 1
+            problem = None
+            try:
+                text = clean(app.transport.voice_text(room, uid, mid, current, min(ASK, max(1, left))))
+                _LOG.warning('语音问了 %d 次，用了 %.0f 秒，%s', asked, time.monotonic()-entry.stamp, '有字' if text else '没有字')
+                return text
+            except onebot.Rejected as exc:
+                # QQ often refuses a short voice that has only just arrived.
+                pause = next(refused, None)
+                if pause is None:
+                    problem = exc
+            except OSError as exc:
+                pause = .2  # It took the request and has not sent the words yet.
+                if time.monotonic() >= until:
+                    problem = exc
+            if helper and (problem or time.monotonic()+pause >= entry.stamp+HELP):
+                text = self._send_out(helper, entry, room, uid, current)
+                if text is not None:
+                    return text
+                helper = None
+            if problem:
+                raise problem
+            if entry.done.wait(pause) or not current():
+                return ''
+
+    def _send_out(self, helper, entry, room, uid, current):
+        app = self.timeline.app
+        try:
+            sound = app.transport.voice_sound(room, uid, entry.sound, current, 8)
+            # The owner may have switched it off, or the sender taken it back, while the recording was fetched.
+            if not current() or hearing.ready(app) != helper:
+                return ''
+            text = clean(hearing.transcribe(app, helper, sound))
+            _LOG.warning('语音交给了识别服务，用了 %.0f 秒，%s', time.monotonic()-entry.stamp, '有字' if text else '没有字')
+            return text
+        except Exception as exc:
+            _LOG.warning('识别服务没转成：%s', getattr(exc, 'code', '') or type(exc).__name__)
+
+    def _read(self, entry, room, uid, current):
+        from . import onebot
+        app = self.timeline.app
+
+        def look(data, until):
+            if getattr(app, 'manual', {}).get('mediaPaused') or not current():
+                return ''
+            return forwarded.picture(data, room, until)
+        for pause in (*RETRY[:2], None):
+            try:
+                text, pictures = forwarded.read(
+                    app, lambda n: app.transport.forwarded(room, uid, n, current), entry.chat, room, look)
+                return clean(text, forwarded.SIZE), pictures
+            except onebot.Rejected:
+                if pause is None or entry.done.wait(pause) or not current():
+                    raise
 
     def _save(self, room, uid, mid, sent, text, chat, pictures):
         app = self.timeline.app

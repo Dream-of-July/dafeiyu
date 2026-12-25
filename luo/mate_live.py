@@ -550,7 +550,8 @@ class MateLive:
             epoch, connection = job.epoch, self.connection
             self.voices.submit(room,uid,mid,ev.at,
                 lambda: not self.live._stopped and self.live._epoch[room] == epoch and self.live._member()
-                and self._connection() == connection and self.app.live_allowed(room))
+                and self._connection() == connection and self.app.live_allowed(room),
+                sound=voice_text.recording(raw.get('message')))
         if engine.review:
             self.app.review.add(engine.review,lambda:not self.live._blocked(job))
         with self.live._cv:
