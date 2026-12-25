@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from luo import phones, studio
 from luo.devagent import DevAgent, DevLedger
@@ -87,6 +87,75 @@ class Chats(unittest.TestCase):
 
     def context(self, i=-1):
         return "\n".join(m["content"] for m in self.calls[i][1])
+
+    def test_replay_resumes_original_turn_and_authority(self):
+        (self.home / "luo").mkdir()
+        for via in ("phone", "mac"):
+            with self.subTest(via=via):
+                self.dev.configure({"dev_model_failures": 1})
+                cid = self.dev.chats.send("任务", via=via)["id"]
+                self.run_steps(ModelError("timeout"))
+                turn = self.dev.chats.get(cid)["turn"]["id"]
+                with patch.object(self.dev.chats, "save", side_effect=SystemExit), self.assertRaises(SystemExit):
+                    self.send("继续", id=cid)
+                self.restart()
+                self.assertEqual(self.dev.chats.get(cid)["turn"]["id"], turn)
+                updates = self.dev.updates = Mock()
+                updates.status.return_value = {}
+                updates.request.return_value = {"state": "waiting_owner"}
+                updates.approve.return_value = {"state": "tests_failed"}
+                self.run_steps(step("propose_patch", files={"luo/new.py": "pass"}, reason="改"), reply())
+                self.assertEqual(self.dev.from_phone(cid), via == "phone")
+                self.assertEqual(updates.request.call_args.kwargs.get("ask", False), via == "phone")
+                self.assertEqual(updates.approve.called, via == "mac")
+
+    def test_stop_before_delayed_tool(self):
+        cid = self.send("开始")
+        def delayed():
+            self.act("chat-stop", id=cid)
+            return step("write_file", path="notes/late", text="late")
+        with patch.object(self.dev, "_execute", wraps=self.dev._execute) as execute:
+            self.run_steps(delayed)
+        self.assertEqual(self.chat(cid)["chat"]["state"], "stopped")
+        self.assertFalse((self.s.workshop.workspace / "notes/late").exists())
+        execute.assert_not_called()
+
+    def test_first_append_failure_leaves_no_chat(self):
+        for error in (OSError, SystemExit):
+            with patch.object(self.dev.chats, "append", side_effect=error), self.assertRaises(error):
+                self.send("未写成")
+            if error is SystemExit:
+                self.restart()
+            self.act("state")
+            self.assertFalse(self.dev.chats.all)
+            self.assertFalse(list(self.dev.chats.root.iterdir()))
+        cid = self.send("成功")
+        self.restart()
+        self.assertEqual(list(self.dev.chats.all), [cid])
+
+    def test_first_log_survives_missing_final_metadata(self):
+        for error in (OSError, SystemExit):
+            with patch.object(self.dev.chats, "save", side_effect=error), self.assertRaises(error):
+                self.dev.chats.send("首条", via="phone", line=LINE)
+            cid, = self.dev.chats.all
+            self.act("state")
+            self.restart()
+            self.restart()
+            self.assertEqual(self.dev.chats.get(cid)["pending"], [1])
+            self.assertEqual(self.chat(cid)["chat"]["line"], LINE)
+            self.run_steps(reply())
+            self.assertTrue(self.dev.from_phone(cid))
+            self.act("chat-delete", id=cid)
+
+    def test_first_log_survives_disk_still_full_at_restart(self):
+        with patch("luo.dev_chats.atomic_write", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.send("写入了日志")
+            self.restart()
+            self.act("state")
+        cid, = self.dev.chats.all
+        self.assertEqual(self.chat(cid)["items"][0]["text"], "写入了日志")
+        self.run_steps(reply())
 
     def test_restart_and_torn_tail(self):
         cid = self.send("第一句")

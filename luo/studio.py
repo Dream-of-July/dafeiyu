@@ -556,7 +556,7 @@ class Studio:
         owner_info.configure(display.get('owner_name', owner_info.DEFAULT_NAME),
                              display.get('owner_pronoun', owner_info.DEFAULT_PRONOUN))
         self.catalog,self.catalogUntil={},0
-        self.controls=controls.load(self.home)
+        self.controls=controls.load(self.home,p.get('provider',{}))
         self.moderator=None
         self._load_manual()
         self.config=self.home/'preferences.json'
@@ -995,8 +995,8 @@ class Studio:
             self.updates.deploy(patch_id)
         self._ws_redo(patch_id)
 
-    def _ws_approve_and_deploy(self,patch_id):
-        record=self.updates.approve(patch_id,True)
+    def _ws_approve_and_deploy(self,patch_id,**preview):
+        record=self.updates.approve(patch_id,True,**preview)
         if (record or {}).get('state')=='ready' and not record.get('check_error'):
             self.updates.deploy(patch_id)
         self._ws_redo(patch_id)
@@ -1026,6 +1026,12 @@ class Studio:
             try:limits.save(self.home,p['patch'])
             except ValueError as err:raise Problem('上限超出范围：'+str(err)[:120]) from None
             return dict(self._ws_state(set(opened)),message='已保存，下一轮对话起生效')
+        if route=='ws-hear':
+            check(type(p.get('sound')) is bytes,'需要录音')
+            with self.mutex:line=hearing.picked(self)
+            check(line,'请先选择语音识别服务。',409)
+            from .voice_text import clean
+            return dict(text=clean(hearing.transcribe(self,line,p['sound'],60,'wav'),4000))
         if route=='ws-upload':
             check(dev_files.reader(),'还不能传文件',409)
         check(ws and dev,'学习功能未启动',409)
@@ -1163,7 +1169,11 @@ class Studio:
                     check(type(allow) is bool)
                     check(state=='waiting_owner','此更新已处理',409)
                     if allow:
-                        self._ws_background(patch_id,'testing',lambda:self._ws_approve_and_deploy(patch_id))
+                        digest=p.get('digest')
+                        check(any(x['id']==patch_id and x.get('digest')==digest for x in u.pending()),
+                              '请求内容已更改，请重新查看。',409)
+                        preview=dict(digest=digest) if digest is not None else {}
+                        self._ws_background(patch_id,'testing',lambda:self._ws_approve_and_deploy(patch_id,**preview))
                         message='已同意，正在跑全量测试；通过后自动安装，空闲时重启'
                     else:
                         u.approve(patch_id,False)
@@ -2021,7 +2031,19 @@ class Handler(BaseHTTPRequestHandler):
         self._origin(web=True)
         if self.path=='/api/ws-upload':
             return self.send(self._action('ws-upload',{'upload':self} if 'X-File-Name' in self.headers else {}))
+        if self.path=='/api/ws-hear':
+            return self.send(self._action('ws-hear',{'sound':self._sound()}))
         return self.send(self._action(self.path[5:],self._json()))
+
+    def _sound(self):
+        """What the owner just said into the workbench: up to two minutes, used once and not kept."""
+        check('Transfer-Encoding' not in self.headers and len(self.headers.get_all('Content-Length',[]))==1
+              and re.fullmatch('[0-9]{1,8}',self.headers['Content-Length']),'需要明确的长度')
+        size=int(self.headers['Content-Length'])
+        check(44<size<=4_000_000,'录音过长',413)
+        body=self.rfile.read(size)
+        check(len(body)==size and body[:4]==b'RIFF' and body[8:12]==b'WAVE','需要录音')
+        return body
 
     def _upload(self,uploads):
         check('Transfer-Encoding' not in self.headers and len(self.headers.get_all('Content-Length',[]))==1
@@ -2051,7 +2073,7 @@ class Handler(BaseHTTPRequestHandler):
             check(getattr(a,'phones',None),'手机访问暂时不可用',409)
             return a.phones.mac(route,p)
         if route in ('model-options','profile-models','profile-test','lookup-check','chat-choices','authorize','reconnect',
-                     'ws-chat-lines','ws-upload','ws-upload-state','ws-upload-drop'):
+                     'ws-chat-lines','ws-upload','ws-upload-state','ws-upload-drop','ws-hear'):
             # A slow catalog request must not delay live state or pause actions.
             out=a.action(route,p)
             self._still()  # The phone may have been removed while this took its time.

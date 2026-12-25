@@ -499,8 +499,23 @@ class SelfUpdate:
 
     # ---- the workflow ----------------------------------------------------
 
+    def cancel(self, patch_id):
+        # deploy checks the same record under this lock. Never wait for a model
+        # or a test run holding work, and never undo an installation.
+        with self.lock:
+            record = self._record(patch_id)
+            if record.get('state') not in (None, 'waiting_owner', 'ready'):
+                return
+            if record.get('state') == 'ready' and (self._marker() or {}).get('patch_id') == patch_id:
+                return
+            self._set(patch_id, state='cancelled', staging_dir=None, check_retry=0, check_error='')
+            self._drop_staging(record)
+
     def request(self, patch_id, ask=False):
         with self.work:
+            record = self._record(patch_id)
+            if record.get('state') == 'cancelled':
+                return record
             record = self._request(patch_id, ask)
             if self.check is not None and record['state'] == 'ready':
                 return self.check_ready(patch_id)
@@ -528,17 +543,21 @@ class SelfUpdate:
                 return old
         approved = old.get('approved') == verdict['digest']      # approval covers one exact patch
         if verdict['needs_owner'] and not approved:
-            if self.check is not None:
-                self._drop_staging(old)
-            return self._set(patch_id, state='waiting_owner', approved=None, **base)
+            with self.lock:
+                current = self._record(patch_id)
+                if current.get('state') == 'cancelled':
+                    return current
+                if self.check is not None:
+                    self._drop_staging(old)
+                return self._set(patch_id, state='waiting_owner', approved=None, **base)
         self._drop_staging(old)
         built = self.prepare(patch_id)
         with self.lock:
             now = self._record(patch_id)
-            if now.get('state') == 'rejected' != old.get('state'):   # she said no while the tests ran
+            if now.get('state') == 'cancelled' or now.get('state') == 'rejected' != old.get('state'):
                 self._drop_staging(built)
                 return now
-            if self.check is not None and built['ok'] and built['digest'] != verdict['digest']:
+            if built['ok'] and built['digest'] != verdict['digest']:
                 self._drop_staging(built)
                 return self._set(patch_id, state='tests_failed', **dict(base, reason='补丁在测试期间变了，需要重新测试'))
             if not built['ok']:
@@ -559,12 +578,12 @@ class SelfUpdate:
                 patch, digest = load_patch(self.home, patch_id)
             except (ValueError, OSError):
                 continue
-            waiting.append(dict(id=patch_id, reason=str(patch.get('reason') or ''),
+            waiting.append(dict(id=patch_id, digest=digest, reason=str(patch.get('reason') or ''),
                                 job=patch.get('job'), files=record.get('files', []),
                                 changed=digest != record.get('digest'), diff=self._diff(patch)))
         return waiting
 
-    def approve(self, patch_id, allow, by='workbench'):
+    def approve(self, patch_id, allow, by='workbench', *, digest=None):
         """The owner's answer. Approval is bound to the patch content she was shown.
         by='owner_request' means she started the job herself, which counts as her yes."""
         with self.lock:
@@ -574,11 +593,17 @@ class SelfUpdate:
             if not allow:
                 return self._set(patch_id, state='rejected', approved=None, reason=f'{owner_info.name}没有同意')
         with self.work:
-            record = self._record(patch_id)
-            if record.get('state') != 'waiting_owner':
-                return record
-            self._set(patch_id, approved=self.evaluate(patch_id)['digest'], approved_by=str(by)[:40])
-            return self.request(patch_id)
+            with self.lock:
+                record = self._record(patch_id)
+                if record.get('state') != 'waiting_owner':
+                    return record
+                current = self.evaluate(patch_id)['digest']
+                if digest is None and by == 'workbench':
+                    digest = record.get('digest')
+                if digest is not None and (not current or current != digest):
+                    raise ValueError('请求内容已更改，请重新查看。')
+                self._set(patch_id, approved=current, approved_by=str(by)[:40])
+            return self.request(patch_id, ask=digest is not None)
 
     def _busy(self):
         if outside.enabled():

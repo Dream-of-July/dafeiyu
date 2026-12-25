@@ -67,6 +67,13 @@ class Chats:
             if folder.is_symlink() or not re.fullmatch("[a-f0-9]{24}", folder.name):
                 continue
             chat = read_json(folder / "chat.json", {})
+            if not chat and not (folder / "chat.json").exists():
+                # The first text message may be durable before the first chat.json.
+                rows = self.records({"id": folder.name})
+                if rows and rows[0]["n"] == 1 and rows[0]["type"] == "you":
+                    first = rows[0]
+                    chat = self._new(folder.name, first["text"], first.get("about"),
+                                     first.get("line"), first["at"], first.get("order", 0))
             if chat.get("id") == folder.name:
                 self.all[folder.name] = chat
         self.serial = max((m["order"] for m in self.all.values()), default=0)
@@ -82,6 +89,7 @@ class Chats:
         if path.is_symlink() or not path.is_file() or path.stat().st_size == m.get("log_bytes"):
             return
         rows = self.records(m)
+        first_send = m["n"] == 0
         for row in rows:
             if row["n"] <= m["n"]:
                 continue
@@ -91,9 +99,7 @@ class Chats:
                     m["external_read"] = True
                     if "turn" in m:
                         m["turn"]["external_read"] = True
-                m["pending"].append(row["n"])
-                if m["state"] not in ("working", "waiting_grant"):
-                    self._begin(m)
+                self._queue(m, row["n"])
             elif row["type"] == "seen":
                 self._consume_origin(m, row["messages"], rows)
                 m["pending"] = [n for n in m["pending"] if n not in row["messages"]]
@@ -103,19 +109,27 @@ class Chats:
                     m["turn"]["external_read"] = m["external_read"] = True
             elif row["type"] == "her":
                 state = "waiting_grant" if row.get("grant") else "waiting" if row.get("ask") else "ready"
-                m.update(state=state, activity="", unread=True)
+                m.update(state=state, activity="", unread=True, resume=row.get("resume", False))
                 m["turn"]["grant_action"] = row.get("grant", "")
                 if m["pending"] and state != "waiting_grant":
-                    self._begin(m)
+                    if m["resume"]:
+                        m.update(state="working", not_before=0)
+                    else:
+                        self._begin(m)
             elif row["type"] == "permission" and row.get("action"):
                 m["turn"].setdefault("grant_answers", {})[row["action"]] = row["answer"]
                 if m["state"] == "waiting_grant" and m["turn"]["grant_action"] == row["action"]:
                     m.update(state="working", activity="正在继续", not_before=0)
                     m["turn"]["grant_action"] = ""
             elif row["type"] == "note" and row["text"] == "已停止":
-                m.update(state="stopped", activity="", stop=False)
+                m.update(state="stopped", activity="", stop=False, resume=False)
         m["log_bytes"] = path.stat().st_size
-        self.save(m, touch=False)
+        try:
+            self.save(m, touch=False)
+        except OSError:
+            if not first_send:
+                raise
+            # The first log record alone can rebuild this entry again.
 
     def get(self, cid):
         if not isinstance(cid, str) or cid not in self.all:
@@ -266,6 +280,12 @@ class Chats:
                            origin={}, grants_seen=[], grant_action="", published=[], model_errors=0,
                            external_read=m["external_read"]))
 
+    def _new(self, cid, title, about, line, at, order):
+        return dict(id=cid, title=title.strip()[:20], about=about, line=line, state="ready",
+                    model=self.facts(line)["model"], unread=False, n=0, pending=[], summary="",
+                    through=0, external_read=False, seen={}, links={about_key(about): order} if about else {},
+                    approvals={}, prompt=0, updated_at=at, order=order)
+
     def send(self, text, *, id=None, about=None, via="mac", line=..., files=()):
         if id is not None and not isinstance(id, str):
             raise ChatError("找不到这段对话")
@@ -290,12 +310,8 @@ class Chats:
                 cid = secrets.token_hex(12)
                 (self.root / cid).mkdir(mode=0o700)
                 selected = None if line is ... else line
-                m = dict(id=cid, title=(text.strip() or uploads[0]["name"])[:20], about=about, line=selected, state="ready",
-                         model=self.facts(selected)["model"], unread=False, n=0, pending=[], summary="",
-                         through=0, external_read=False, seen={}, links={}, approvals={}, prompt=0)
-                if about:
-                    m["links"][about_key(about)] = self.serial + 1
-                self.all[cid] = m
+                m = self._new(cid, text.strip() or uploads[0]["name"], about, selected,
+                              self.agent._now(), self.serial + 1)
             fields = dict(text=text, via=via)
             if uploads:
                 fields["files"] = [{k: f[k] for k in ("id", "name", "kind", "size", "summary")} for f in uploads]
@@ -307,6 +323,7 @@ class Chats:
                 self.uploads.claimed.update(files)
                 try:
                     self.save(m)
+                    self.all[m["id"]] = m
                     return self._finish_send(m)
                 except OSError:
                     if "sending" in m and not any(r["n"] == expected and r["type"] == "you"
@@ -320,13 +337,27 @@ class Chats:
                                 moved.replace(self.uploads.root / fid)
                         if not m["n"]:
                             shutil.rmtree(folder)
-                            del self.all[m["id"]]
+                            self.all.pop(m["id"], None)
                         else:
                             self.save({k: v for k, v in m.items() if k != "sending"}, touch=False)
                             del m["sending"]
                         self.uploads.claimed.difference_update(files)
                     raise
-            return self._sent(m, self.append(m, "you", **fields))
+            if id:
+                return self._sent(m, self.append(m, "you", **fields))
+            try:
+                n = self.append(m, "you", about=about, line=selected, order=m["order"], **fields)
+            except BaseException:
+                # A failed flush can still leave a complete line on disk.
+                if self.records(m):
+                    m["n"] = 1
+                    self._queue(m, 1)
+                    self.all[cid] = m
+                else:
+                    shutil.rmtree(self.root / cid)
+                raise
+            self.all[cid] = m
+            return self._sent(m, n)
 
     def _finish_send(self, m, recovering=False):
         fields = m["sending"]
@@ -352,13 +383,16 @@ class Chats:
             m["turn"]["external_read"] = True
         return self._sent(m, n)
 
-    def _sent(self, m, n):
+    def _queue(self, m, n):
         m["pending"].append(n)
         if m["state"] == "working" or m.get("resume"):
             m.update(state="working", not_before=0, resume=False)
             m["turn"]["model_errors"] = 0
         elif m["state"] != "waiting_grant":
             self._begin(m)
+
+    def _sent(self, m, n):
+        self._queue(m, n)
         self.save(m)
         self.agent._wake.set()
         return dict(id=m["id"], n=n)
@@ -375,6 +409,7 @@ class Chats:
                 del self.all[cid]
                 return
             if op == "stop":
+                self.agent.cancel_turn_patches(m)
                 if cid in self.live and m["state"] == "working":
                     m["stop"] = True
                 elif m["state"] in ("working", "waiting", "waiting_grant"):
@@ -699,7 +734,7 @@ class Chats:
 
     def end(self, m, text, *, ask=False, grant="", generated=False, resume=False):
         job = m["turn"]
-        self.append(m, "her", text=text, ask=ask, grant=grant, generated=generated)
+        self.append(m, "her", text=text, ask=ask, grant=grant, generated=generated, resume=resume)
         m.update(activity="", state="waiting" if ask else "ready", unread=True, resume=resume)
         if ask:
             m["question"] = text

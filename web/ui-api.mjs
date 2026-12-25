@@ -45,10 +45,10 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     return out;
   }
   /** One file as it is. Only XMLHttpRequest tells how much has arrived. */
-  api.upload = async (file, name, {signal, progress = () => {}} = {}) => {
+  api.upload = async (file, name, {signal, progress = () => {}, to = 'ws-upload'} = {}) => {
     const once = () => new Promise((done, fail) => {
       const req = new XMLHttpRequest();
-      req.open('POST', '/api/ws-upload');
+      req.open('POST', '/api/' + to);
       req.setRequestHeader('X-ALuo', token);
       req.setRequestHeader('Content-Type', 'application/octet-stream');
       req.setRequestHeader('X-File-Name', encodeURIComponent(name));

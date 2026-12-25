@@ -859,8 +859,10 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
             raise Unavailable()
 
     try:
+        from . import voice_text
         for line in lines:
-            cleaned = " ".join(_IMAGE.sub("", line["body"] or "").split())
+            body = voice_text.own(line["body"] or "").replace("[转发的聊天记录]", " ")
+            cleaned = " ".join(_IMAGE.sub("", body).split())
             line["instruction"] = bool(_INSTRUCTIONS.search(unicodedata.normalize("NFKC", cleaned)))
             line["text"] = cleaned[:120]
         payload = _payload(db, room, lines, now, owner, zone)

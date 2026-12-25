@@ -337,7 +337,8 @@ function talkRoutes(data, w) {
       return {id: c.id, n};
     },
     /** Nothing is read here: a file becomes ready a moment later, and one called 加密 cannot be opened. */
-    upload: async (file, name, {progress = () => {}, signal} = {}) => {
+    upload: async (file, name, {progress = () => {}, signal, to} = {}) => {
+      if (to === 'ws-hear') return new Promise(done => setTimeout(() => done({text: '下雨的时候，提醒大家带伞。'}), 900));
       for (let i = 1; i <= 8; i++) { await new Promise(r => setTimeout(r, 90)); if (signal?.aborted) fail('已取消上传。'); progress(i / 8); }
       const id = 'up' + (held.size + 1), what = kind(name);
       held.set(id, {id, name, size: file.size, state: 'converting', kind: what, summary: '', notes: []});

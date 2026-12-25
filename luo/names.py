@@ -433,6 +433,9 @@ def correct(db, rooms, wrong, right, about='', *, skip=(), repair=True, more=Fal
     if more:
         return add(db, uid, right, source='owner' if repair else 'chat', use=False)[0], ''
     _fix_table(db)
+    if not repair and db.execute("SELECT 1 FROM name_fixes WHERE uid=? AND key=? AND call=''",
+                                 (uid, _alias_key(right))).fetchone():
+        return 'blocked', ''
     # A note may mean somebody else who is shown under the same name in that room.
     others = set().union(*(rooms for who, rooms in everyone.items() if who != uid))
     changed = sum(_repair_notes(db, room, wrong.strip(), right) for room in sorted(shown - others)) if repair else 0

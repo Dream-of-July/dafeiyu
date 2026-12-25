@@ -1,4 +1,4 @@
-"""A second pair of ears: a paid speech service for the voices QQ does not turn into text.
+"""A paid speech service, for the voices QQ does not turn into text and for what the owner says to the workbench.
 
 Off until the owner picks a saved connection. The same direct request works on every platform."""
 import re
@@ -25,20 +25,41 @@ def _route(base, name, *, saved=True):
     return dict(url=url, model=name)
 
 
+def _setup(session):
+    if session.get('lane') in ('terra', 'custom', 'local'):
+        base = 'https://api.openai.com/v1' if session['lane'] == 'terra' else session.get('base') or ''
+        return _route(base, session.get('model', ''), saved=False)
+
+
+def _profile(row):
+    if row['format'] == 'openai':
+        return _route(row['base'], row['model'])
+
+
+def address(settings, session=None):
+    """The actual transcription endpoint, independent of credentials and display names."""
+    chosen = settings['hearing']
+    if chosen == 'openai':
+        route = _route('https://api.openai.com/v1', '')
+    elif chosen == 'setup':
+        route = _setup(session or {})
+    else:
+        route = next((_profile(row) for row in settings['apiProfiles'] if row['id'] == chosen), None)
+    return route['url'] if route else ''
+
+
 def routes(app):
     """What can be chosen here, as {id: (name shown, route, key)}."""
     found, settings, session = {}, app.controls, getattr(app, 'session', {})
     if key := controls._credential(app.home, settings, 'openai'):
         found['openai'] = 'OpenAI', _route('https://api.openai.com/v1', ''), key
     for row in settings['apiProfiles']:
-        route = _route(row['base'], row['model']) if row['format'] == 'openai' else None
+        route = _profile(row)
         if route and (key := api_profiles.profile_key(app.home, row)):
             found[row['id']] = row['name'], route, key
     # Without the local model service there is one connection, given when it was set up.
-    base = 'https://api.openai.com/v1' if session.get('lane') == 'terra' else session.get('base') or ''
-    if session.get('key') and session.get('lane') in ('terra', 'custom', 'local'):
-        if route := _route(base, session.get('model', ''), saved=False):
-            found['setup'] = 'DeepSeek' if 'deepseek' in route['url'] else 'OpenAI', route, session['key']
+    if session.get('key') and (route := _setup(session)):
+        found['setup'] = 'DeepSeek' if 'deepseek' in route['url'] else 'OpenAI', route, session['key']
     return found
 
 
@@ -47,22 +68,24 @@ def choices(app):
             for ident, (name, route, _) in routes(app).items()]
 
 
-def ready(app):
+def picked(app):
     chosen = getattr(app, 'controls', {}).get('hearing', '')
-    if not chosen or getattr(app, 'manual', {}).get('mediaPaused'):
-        return None
-    return routes(app).get(chosen)
+    return routes(app).get(chosen) if chosen else None
 
 
-def transcribe(app, line, sound, seconds=SECONDS):
+def ready(app):
+    return None if getattr(app, 'manual', {}).get('mediaPaused') else picked(app)
+
+
+def transcribe(app, line, sound, seconds=SECONDS, kind='ogg'):
     _, route, key = line
     url = urlsplit(route['url'])
     mark = 'luo' + secrets.token_hex(16)
     parts = []
     if route['model']:
         parts.append(f'--{mark}\r\nContent-Disposition: form-data; name="model"\r\n\r\n{route["model"]}\r\n'.encode())
-    parts += [f'--{mark}\r\nContent-Disposition: form-data; name="file"; filename="voice.ogg"\r\n'
-              'Content-Type: audio/ogg\r\n\r\n'.encode(), sound, f'\r\n--{mark}--\r\n'.encode()]
+    parts += [f'--{mark}\r\nContent-Disposition: form-data; name="file"; filename="voice.{kind}"\r\n'
+              f'Content-Type: audio/{kind}\r\n\r\n'.encode(), sound, f'\r\n--{mark}--\r\n'.encode()]
     runtime = getattr(app, 'native_runtime', None)
     if runtime is not None:
         import http.client

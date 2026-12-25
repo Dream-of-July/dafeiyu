@@ -209,6 +209,31 @@ class Missed(test_mate_live.Worker):
         self.assertEqual(self.gap(), [(ROOM, self.now-3600-catchup.MARGIN)])
         self.assertEqual(self.app.catchup.holding(), {ROOM})
 
+    def test_inconsistent_pages_keep_first_messages_and_retry_the_gap(self):
+        self.known()
+        rows = [self.row(100, 1500), self.row(101, 1490), self.row(102, 20)]
+        original = QQ.history
+        def partial(qq, room, guard, mid='', older=True):
+            if mid and older:
+                return rows[-1:]
+            return original(qq, room, guard, mid, older)
+        with patch.object(QQ, 'history', partial):
+            self.open(rows)
+        self.assertEqual(self.stored(), ['100', '101', '102'])
+        self.assertTrue(self.gap())
+        self.now += 60
+        self.open([self.row(99, 1700)] + rows)
+        self.assertEqual(self.stored(), ['99', '100', '101', '102'])
+        self.assertFalse(self.gap())
+
+    def test_conflicting_time_does_not_discard_the_cached_message(self):
+        self.known()
+        rows = [self.row(100, 1500), self.row(101, 20)]
+        with patch.object(QQ, 'newest', return_value=rows):
+            self.open([self.row(100, 7200), rows[1]])
+        self.assertEqual(self.stored(), ['100', '101'])
+        self.assertTrue(self.gap())
+
     def test_a_hole_in_what_qq_remembers_is_filled(self):
         self.known()
         rows = [self.row(1000+i, 3700-i*20) for i in range(160)] + [self.row(2000, 0)]

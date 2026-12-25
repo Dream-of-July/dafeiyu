@@ -21,6 +21,35 @@ class ProfileTests(unittest.TestCase):
         return c.edit_profile(self.a,dict(version=c.version(self.a.controls),op='remove',id=k))
     def save(self,**change):
         c.save(self.a,dict(c.visible(self.a.controls),**change),c.version(self.a.controls),manual=True)
+    def test_hearing_follows_only_the_confirmed_address(self):
+        from luo import hearing
+        ident=self.op(model='whisper-1')
+        self.save(hearing=ident)
+        side=self.a.home/'hearing.json'
+        url=hearing.ready(self.a)[1]['url']
+        self.assertEqual(json.loads(side.read_bytes()),dict(on=ident,url=url))
+        self.op(id=ident,model='whisper-1',name='改名',key='replacement',base='https://alpha.example.test/openai/v1')
+        self.assertEqual(hearing.ready(self.a)[1]['url'],url)
+        self.op(id=ident,model='whisper-1',base='https://alpha.example.test/other')
+        self.assertEqual(self.a.controls['hearing'],'')
+        self.a.controls=c.load(self.a.home)
+        self.assertIsNone(hearing.ready(self.a))
+        self.save(hearing=ident)
+        self.assertIn('/other/',hearing.ready(self.a)[1]['url'])
+
+    def test_hearing_migrates_once_and_checks_on_reload(self):
+        ident=self.op(model='whisper-1')
+        self.save(hearing=ident)
+        side=self.a.home/'hearing.json'
+        side.write_text(json.dumps(dict(on=ident)))
+        self.assertEqual(c.load(self.a.home)['hearing'],ident)
+        self.assertEqual(json.loads(side.read_bytes())['url'],'https://alpha.example.test/openai/v1/audio/transcriptions')
+        settings=self.a.home/'controls.json'
+        data=json.loads(settings.read_bytes())
+        data['apiProfiles'][0]['base']='https://other.example.test/v1'
+        settings.write_text(json.dumps(data))
+        self.assertEqual(c.load(self.a.home)['hearing'],'')
+
     def test_can_edit_without_switching(self):
         k=self.op()
         self.assertEqual(self.a.controls['apiProfile'],'')

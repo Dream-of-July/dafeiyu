@@ -35,6 +35,27 @@ class LinksConfig(unittest.TestCase):
         self.file.write_text(doc if isinstance(doc, str) else json.dumps(doc))
         self.file.chmod(0o600)
 
+    @unittest.skipUnless(links.NODE and os.name == 'posix', 'requires Node and SIGTERM')
+    def test_gateway_finishes_renewal_on_exit(self):
+        import subprocess
+        fixture = Path(__file__).parent / 'fixtures' / 'renew.mjs'
+        for delay in ('idle', '7500'):
+            with self.subTest(delay=delay), subprocess.Popen(
+                    [links.NODE, fixture, self.home, delay], stdout=subprocess.PIPE, text=True) as child:
+                self.assertEqual(child.stdout.readline().strip(), 'idle' if delay == 'idle' else 'accepted')
+                started = time.monotonic()
+                links.stop(child)
+                self.assertEqual(child.returncode, 0)
+                if delay == 'idle':
+                    self.assertLess(time.monotonic()-started, 2)
+                else:
+                    saved = json.loads((self.home / 'subscription.json').read_bytes())
+                    self.assertEqual(saved['refresh_token'], 'fixture-2')
+
+    def test_supervisor_allows_gateway_renewal(self):
+        self.assertGreater(manager.END_GRACE, 31)
+        self.assertGreater(manager.STOP_GRACE, manager.END_GRACE)
+
     def test_absent_is_direct_only(self):
         links.configure(self.root)
         self.assertIsNone(links.REPO)

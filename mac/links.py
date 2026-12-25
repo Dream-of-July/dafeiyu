@@ -19,6 +19,7 @@ _PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
 ENV = dict(HOME=str(Path.home()), PATH=_PATH)
 NOIO = dict(env=ENV,stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 NODE_MISSING = '找不到 Node.js，ChatGPT 订阅不可用。可安装 Node.js 或在设置向导选择本机 API。'
+GATEWAY_GRACE = 35  # plan.mjs allows 31 seconds for a renewal, then saves the new login.
 
 
 def find_node(explicit=None):
@@ -264,6 +265,6 @@ def tunnel(cancelled=None):
 def stop(proc):
     if proc and proc.poll() is None:
         proc.terminate()
-        try:proc.wait(timeout=6)  # the model gateway may be keeping a renewed sign-in
+        try:proc.wait(timeout=6 if proc.args[0]=='/usr/bin/ssh' else GATEWAY_GRACE)
         except subprocess.TimeoutExpired:
             proc.kill();proc.wait(timeout=1)

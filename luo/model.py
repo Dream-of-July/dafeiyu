@@ -256,7 +256,11 @@ def _dev_content(messages):
 
 def _dev_usage(result, style):
     usage = result.get('usage')
-    usage = usage if isinstance(usage, dict) else {}
+    fields = ('prompt_tokens', 'completion_tokens') if style == 'chat' else ('input_tokens', 'output_tokens')
+    if not isinstance(usage, dict) or not any(type(usage.get(k)) is int and 0 <= usage[k] <= 10**10
+                                              for k in (*fields, 'total_tokens', 'cache_read_input_tokens',
+                                                        'cache_creation_input_tokens')):
+        return None
     def count(value):
         return value if type(value) is int and 0 <= value <= 10**10 else 0
     details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details') or {}
@@ -264,8 +268,8 @@ def _dev_usage(result, style):
         details = {}
     cached = count(details.get('cached_tokens', usage.get('cache_read_input_tokens', usage.get('prompt_cache_hit_tokens'))))
     written = count(usage.get('cache_creation_input_tokens', details.get('cache_write_tokens')))
-    prompt = count(usage.get('prompt_tokens' if style == 'chat' else 'input_tokens'))
-    output = count(usage.get('completion_tokens' if style == 'chat' else 'output_tokens'))
+    prompt = count(usage.get(fields[0]))
+    output = count(usage.get(fields[1]))
     if style == 'messages':
         prompt += cached + written
     return max(count(usage.get('total_tokens')), prompt + output), prompt, cached, written, output
@@ -580,6 +584,22 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
     prepared = clone._request('', {}, [])
     fields = json.loads(prepared[-2])
     name, profile = clone.model, None
+    meter = None
+
+    def receipt(reply, actual, counts, *, failed=False):
+        tokens, prompt, cached, written, output = counts or (0, 0, 0, 0, 0)
+        used = actual if api_profiles.model_id(actual) and not (clone.key and clone.key in actual) else name
+        entry = None
+        if lookup:  # The catalog may list the requested name without its date.
+            entry = lookup(route, profile, used) or (lookup(route, profile, name) if name != used else None)
+        if not failed and images and not prompt and tokens == output:
+            provider = 'anthropic' if route == 'anthropic' or used.startswith('claude') else route
+            prompt = development_estimate(system, messages, provider)
+            output = output or max(1, len(reply)//3)
+            tokens = prompt + output
+        return DevReply(reply, tokens, model=used, route=route, prompt=prompt, cached=cached,
+                        cache_write=written, output=output, entry=entry)
+
     try:
         if len(prepared) == 3:
             fields['messages'] = [dict(role='system', content=system), *messages]
@@ -592,15 +612,15 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
                 name = selected['model']
                 clone.multi_turn = multi
             result = clone._send(prepared[0], _encode(fields), timeout, DEV_RESPONSE_BYTES)
-            if context_error(result):
-                raise ModelError('context_too_large')
             if gateway:
                 route = result.get('route', (line or {}).get('route', 'local'))
                 if route not in ('subscription', 'openai', 'anthropic', 'profile', 'local'):
                     raise ModelError('bad_response')
                 profile = result.get('profile')
                 name = (line or {}).get('model', name)
-            tokens, prompt, cached, written, output = _dev_usage(result, 'chat')
+            meter = result.get('model'), _dev_usage(result, 'chat')
+            if context_error(result):
+                raise ModelError('context_too_large')
             choice = result['choices'][0]
             if choice.get('finish_reason') not in ('stop', 'length', None):
                 raise ModelError('incomplete')
@@ -609,33 +629,25 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
             fields.update(system=anthropic.reusable(system),
                           messages=anthropic.development(messages) if multi else messages)
             result = anthropic._post(clone.key, _encode(fields), timeout, connect=clone._connect, development=True)
+            route = 'anthropic'
+            meter = result.get('model'), _dev_usage(result, 'messages')
             if context_error(result):
                 raise ModelError('context_too_large')
-            route = 'anthropic'
-            tokens, prompt, cached, written, output = _dev_usage(result, 'messages')
             if result.get('type') != 'message' or result.get('stop_reason') not in ('end_turn', 'max_tokens'):
                 raise ModelError('incomplete')
             reply = ''.join(block['text'] for block in result['content']
                             if isinstance(block, dict) and block.get('type') == 'text')
-    except (KeyError, TypeError, IndexError, AttributeError):
-        raise ModelError('invalid_output') from None
-    if reply is None:
-        reply = ''
-    if not isinstance(reply, str):
-        raise ModelError('invalid_output')
-    actual, asked = result.get('model'), name
-    if api_profiles.model_id(actual) and not (clone.key and clone.key in actual):
-        name = actual
-    entry = None
-    if lookup:  # The answer may name a dated copy that the catalog lists without its date.
-        entry = lookup(route, profile, name) or (lookup(route, profile, asked) if asked != name else None)
-    if images and not prompt and tokens == output:
-        provider = 'anthropic' if route == 'anthropic' or name.startswith('claude') else route
-        prompt = development_estimate(system, messages, provider)
-        output = output or max(1, len(reply)//3)
-        tokens = prompt + output
-    return DevReply(reply, tokens, model=name, route=route, prompt=prompt, cached=cached,
-                    cache_write=written, output=output, entry=entry)
+        if reply is None:
+            reply = ''
+        if not isinstance(reply, str):
+            raise ModelError('invalid_output')
+    except (ModelError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        error = exc if isinstance(exc, ModelError) else ModelError('invalid_output')
+        meter = meter or getattr(clone, 'dev_meter', None)
+        if meter and meter[1] is not None:
+            error.receipt = receipt('', *meter, failed=True)
+        raise error from None
+    return receipt(reply, *meter)
 
 
 def development_estimate(system, messages, provider):

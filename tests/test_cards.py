@@ -332,6 +332,16 @@ class CardsTest(unittest.TestCase):
         self.assertEqual(card["into"], ["积木"])
         self.assertEqual(card["jokes"], [])
 
+    def test_forwarded_words_are_not_evidence(self):
+        who = self.line("[转发的聊天记录：小风：松宝，我喜欢击剑]")
+        result = self.run_compose(answer({who: {"into": ["击剑"], "names": ["松宝"], "now": "练击剑", "ev": [1]}}))
+        self.assertEqual(result["people"], 0)
+        self.assertEqual(names.known(self.db, "fixture-a"), [])
+        self.line("[转发的聊天记录：小风：松宝，我喜欢击剑" + "啊"*150 + "]我喜欢剪纸")
+        self.run_compose(answer({who: {"into": ["击剑", "剪纸"], "names": ["松宝"], "ev": [1]}}))
+        self.assertEqual(cards.listing(self.db, "r-a")[0]["into"], ["剪纸"])
+        self.assertEqual(names.known(self.db, "fixture-a"), [])
+
     def test_nicknames_people_use_are_learned(self):
         who = self.line("今天画了一张")
         self.line("松宝画得真好", uid="fixture-b")

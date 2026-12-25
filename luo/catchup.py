@@ -132,34 +132,43 @@ class Catchup:
 
     def _read(self, room, start, since, valid):
         """What was said in between, oldest first, and whether that is all of it."""
-        rows, pages = {}, [PAGES]
+        rows, pages, whole = {}, PAGES, True
 
         def page(mid='', older=True):
-            if not valid() or not pages[0]:
+            nonlocal pages, whole
+            if not valid() or not pages:
                 raise OSError('unfinished')
-            pages[0] -= 1
+            pages -= 1
             got = [row for row in map(self._event, self.app.transport.history(room, valid, mid, older)) if row]
-            rows.update((row['message_id'], row) for row in got)
+            for row in got:
+                first = rows.setdefault(row['message_id'], row)
+                if first['time'] != row['time']:
+                    whole = False
             return got
 
         newest = page()
         if not newest:
             return [], False
         newest = newest[-1]
-        # QQ itself may have been closed too. Then the newest message it knows is an old one, and the rest comes after it.
-        while newest['time'] < since:
-            later = page(newest['message_id'], older=False)
-            if not later or later[-1]['message_id'] == newest['message_id']:
-                break
-            newest = later[-1]
-        # The first page is only what QQ happened to see, perhaps with a hole in it. Going back asks for everything.
-        rows, whole, edge = {newest['message_id']: newest}, True, newest
         try:
-            while edge['time'] > start and sum(row['time'] < since for row in rows.values()) <= KEEP+50:
+            # QQ itself may have been closed too. The rest then comes after its newest message.
+            while newest['time'] < since:
+                later = page(newest['message_id'], older=False)
+                if not later or later[-1]['message_id'] == newest['message_id']:
+                    break
+                newest = later[-1]
+            # Keep the cached messages, but only count the backward scan towards the limit.
+            edge, scanned, floor = newest, {newest['message_id']}, start
+            while edge['time'] > start and sum(rows[mid]['time'] < since for mid in scanned) <= KEEP+50:
                 earlier = page(edge['message_id'])
+                scanned.update(row['message_id'] for row in earlier)
                 if not earlier or earlier[0]['message_id'] == edge['message_id']:
                     break
                 edge = earlier[0]
+            else:
+                floor = max(start, edge['time'])  # Earlier rows can be outside the paging limit.
+            if any(rows[mid]['time'] >= floor for mid in rows.keys() - scanned):
+                whole = False
         except Exception as exc:
             _LOG.warning('错过的群消息只补到一部分：%s', type(exc).__name__)
             whole = False

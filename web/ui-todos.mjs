@@ -55,11 +55,11 @@ function updates(app) {
   // One that passed its tests is checked and installed without a question.
   return (u.pending || []).filter(x => x.state !== 'ready' && !x.busy && !u.patches?.find(p => p.id === x.id)?.busy).map(x => {
     const full = u.patches?.find(p => p.id === x.id);
-    return {key: 'patch-' + stamp([x.id, x.state, x.files, x.diff]), id: x.id, at: x.at || full?.at || full?.created_at, title: '请求更新自身代码', where: '', about: 'patch:' + x.id,
+    return {key: 'patch-' + stamp([x.id, x.state, x.files, x.diff, x.digest]), id: x.id, at: x.at || full?.at || full?.created_at, title: '请求更新自身代码', where: '', about: 'patch:' + x.id,
       text: x.reason || full?.reason || '未说明原因', yes: '批准并测试', mac: app.phone, no: '拒绝', ready: true,
       warn: '通过测试和检查后将自动安装，并在空闲时重新启动。',
       detail: (x.files || []).map(f => [f.path, `+${f.added} −${f.removed}${f.protected ? '，受保护的文件' : ''}`]), diff: x.diff ? {diff: x.diff} : app.ui['diff-' + x.id],
-      run: allow => ['ws-update-approve', {patch_id: x.id, allow}]};
+      run: allow => ['ws-update-approve', {patch_id: x.id, allow, ...(allow && x.digest && {digest: x.digest})}]};
   });
 }
 function repairs(app) {

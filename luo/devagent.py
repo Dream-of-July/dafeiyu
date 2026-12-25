@@ -1216,8 +1216,13 @@ class DevAgent:
             if chat:
                 with self._lock:
                     chat["activity"] = _short(call["thought"], 100) or "正在做"
-                before = self._file_content(call)
-            result = self._execute(run, call["tool"], call["args"])
+                before = None if chat.get("stop") else self._file_content(call)
+            if chat and self._stopped(job):
+                if not chat.get("stop"):
+                    return  # Service shutdown. Leave the turn resumable.
+                result = {"ok": False, "error": "已停止"}
+            else:
+                result = self._execute(run, call["tool"], call["args"])
             if run.deferred:
                 if chat:
                     self.chats.trouble(chat, "model:" + run.deferred)
@@ -1240,7 +1245,7 @@ class DevAgent:
                         ok = ok and result.get("exit") == 0 and not result.get("timed_out")
                     elif call["tool"] == "qq":
                         ok = ok and result.get("status") in ("ok", "needs_grant")
-                run.changed = before != self._file_content(call)
+                run.changed = not chat.get("stop") and before != self._file_content(call)
                 if self.chats.record(chat, run, call, result, shown, ok):
                     if chat["state"] != "stopped":
                         self.chats.organize(chat, run)
@@ -1313,8 +1318,11 @@ class DevAgent:
                              timeout=float(self.settings["dev_model_timeout"]),
                              **({"line": line} if line is not None else {}))
         except Exception as error:
-            if getattr(error, 'code', '') in ('invalid_output', 'incomplete', 'output_limit', 'timeout',
-                                              'bad_response', 'response_too_large'):
+            receipt = getattr(error, "receipt", None)
+            if receipt is not None:
+                self.ledger.charge(receipt[1], talk=talk, reply=receipt)
+            elif getattr(error, 'code', '') in ('invalid_output', 'incomplete', 'output_limit', 'timeout',
+                                                'bad_response', 'response_too_large'):
                 self.ledger.charge(estimate, talk=talk)
             raise
         text, tokens = reply
@@ -2179,10 +2187,26 @@ class DevAgent:
         context = dict(turn=run.job["id"], line=run.writer_line)
         atomic_write(folder / "review.json", _json(context).encode("utf-8"))
         atomic_write(folder / "meta.json", _json(meta).encode("utf-8"))
+        if "chat_id" in run.job:
+            with self._lock:
+                # Stop may have arrived before the proposal was visible on disk.
+                if chat.get("stop"):
+                    if self.updates:
+                        self.updates.cancel(patch_id)
+                    raise dev_check.Deferred("interrupted")
         result = {"ok": True, "id": patch_id, "files": [item["path"] for item in listed],
                   "needs_owner": meta["needs_owner"], "diff": clip(text, 4000),
                   "note": "补丁已存下，等更新流程测试和安装；现在线上还是旧代码。"}
         return self._run_update(patch_id, result, job_id, run)
+
+    def cancel_turn_patches(self, chat):
+        if not self.updates or not chat["approvals"]:
+            return
+        for patch in self.patches():
+            if patch.get("job_id") in chat["approvals"]:
+                context = read_json(self.dir / "patches" / patch["id"] / "review.json", {})
+                if context.get("turn") == chat["turn"]["id"]:
+                    self.updates.cancel(patch["id"])
 
     def check_patch(self, patch_id, record):
         """Rebuild evidence from validated files, never from the author's reason or diff."""
@@ -2255,6 +2279,8 @@ class DevAgent:
                 deployed = updates.deploy(patch_id)
             except Exception as exc:
                 return dict(result, ok=False, note=f"测试通过但安装失败：{exc}")
+            if deployed.get("state") == "cancelled":
+                return dict(result, ok=False, state="cancelled")
             if deployed.get("state") == "ready" and not deployed.get("busy"):
                 return dict(result, ok=False, note=deployed.get("reason") or "还没通过检查，线上没变。")
             if deployed.get("busy"):

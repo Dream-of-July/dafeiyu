@@ -95,14 +95,18 @@ def visible(d):
 public_profiles=api_profiles.public
 
 def edit_profile(app,p):
-    if type(p) is not dict or p.get('version')!=version(app.controls) or load(app.home)!=app.controls:
+    session=getattr(app,'session',None)
+    if type(p) is not dict or p.get('version')!=version(app.controls) or load(app.home,session)!=app.controls:
         raise api_profiles.Error('设置已被更新，请刷新后再改。')
     def commit(d):
+        from . import hearing
+        if d['hearing'] and hearing.address(d,session)!=hearing.address(app.controls,session):
+            d['hearing']=''
         validate(d)
         binary=json.dumps(d,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
         if len(binary)>128000:raise api_profiles.Error('配置过长，请缩短名称或地址。')
-        _store(app.home,d)
-        if load(app.home)!=d:raise OSError()
+        _store(app.home,d,session)
+        if load(app.home,session)!=d:raise OSError()
         app.controls=d
     ident=api_profiles.mutate(app.home,app.controls,p,commit)
     return dict(saved=True,version=version(app.controls),id=ident)
@@ -114,14 +118,14 @@ APART={'mate',*SIDE}
 
 def _side(home,k):
     path=home/SIDE[k]
-    if not os.path.lexists(path):return DEFAULTS[k]
-    on=emoji_library._load(path)['on']
-    return on if type(on) is type(DEFAULTS[k]) else DEFAULTS[k]
+    if not os.path.lexists(path):return dict(on=DEFAULTS[k])
+    saved=emoji_library._load(path)
+    return saved if type(saved['on']) is type(DEFAULTS[k]) else dict(on=DEFAULTS[k])
 
-def _store(home,d):
+def _store(home,d,session=None):
     path=home/'controls.json'
     before={k:_side(home,k) for k in SIDE}
-    changed=[k for k in SIDE if d[k]!=before[k]]
+    changed=[k for k in SIDE if d[k]!=before[k]['on']]
     previous=None
     if changed and os.path.lexists(path):
         with os.fdopen(native.open_file(path),'rb') as fp:
@@ -130,10 +134,14 @@ def _store(home,d):
     emoji_library._write(path,json.dumps(kept,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode())
     for i,k in enumerate(changed):
         try:
-            emoji_library._write(home/SIDE[k],json.dumps(dict(on=d[k])).encode())
+            saved=dict(on=d[k])
+            if k=='hearing' and d[k]:
+                from . import hearing
+                saved['url']=hearing.address(d,session)
+            emoji_library._write(home/SIDE[k],json.dumps(saved).encode())
         except (OSError,ValueError):
             for done in changed[:i]:
-                emoji_library._write(home/SIDE[done],json.dumps(dict(on=before[done])).encode())
+                emoji_library._write(home/SIDE[done],json.dumps(before[done]).encode())
             if previous is None:
                 path.unlink()
             else:
@@ -142,10 +150,20 @@ def _store(home,d):
             return False
     return True
 
-def load(home):
+def load(home,session=None):
     path=home/'controls.json'
     data=validate(emoji_library._load(path)) if os.path.lexists(path) else dict(DEFAULTS)
-    data.update({k:_side(home,k) for k in SIDE})
+    sides={k:_side(home,k) for k in SIDE}
+    data.update({k:v['on'] for k,v in sides.items()})
+    saved=sides['hearing']
+    if data['hearing'] and (data['hearing']!='setup' or session is not None):
+        from . import hearing
+        url=hearing.address(data,session)
+        if 'url' not in saved:
+            emoji_library._write(home/SIDE['hearing'],json.dumps(dict(on=saved['on'],url=url)).encode())
+        elif saved['url']!=url:
+            data['hearing']=''
+            emoji_library._write(home/SIDE['hearing'],b'{"on":""}')
     return data
 
 # These fields are read by the gateway, including the paid fallback policy.
@@ -161,7 +179,8 @@ def save(app,d,rev,credentials=None,manual=False):
         if k in d and d[k]!=app.controls[k]:raise ValueError()
     data=validate({**app.controls,**d})
     flags_only=not client_change(app.controls,d,credentials)
-    if rev!=version(app.controls) or load(app.home)!=app.controls:raise ValueError()
+    session=getattr(app,'session',None)
+    if rev!=version(app.controls) or load(app.home,session)!=app.controls:raise ValueError()
     for k,lane in MODELS.items():
         if manual:continue
         if data[k] not in (app.controls[k],BASE):
@@ -184,8 +203,8 @@ def save(app,d,rev,credentials=None,manual=False):
         path=credential_path(app.home,provider,slot)
         emoji_library._write(path,secret.encode('ascii'))
         data[provider+'Slot']=slot
-    _store(app.home,data)
-    if load(app.home)!=data:raise ValueError()
+    _store(app.home,data,session)
+    if load(app.home,session)!=data:raise ValueError()
     app.controls=data
 
 def options(app):

@@ -46,8 +46,8 @@ PORT = 18765
 START_TIMEOUT = 40
 WARM_TIMEOUT = 120
 RESTART_TIMEOUT = 15
-END_GRACE = 6
-STOP_GRACE = 7  # Let end() finish its six-second wait before escalating.
+END_GRACE = links.GATEWAY_GRACE + 6  # Studio closes the gateway before it exits.
+STOP_GRACE = END_GRACE + 1
 ROOT = Path.home() / 'Library' / 'Application Support' / 'ALuo'
 RELEASES = ROOT / 'releases'
 HOME = ROOT / ('data-live' if VERSION == '1.0' else 'data')
@@ -902,12 +902,12 @@ def stop():
     request = ROOT / ('stop-' + info['nonce'])
     require(not request.is_symlink(), '停止请求路径异常。')
     request.touch(exist_ok=True)
-    until = time.monotonic() + 10
+    until = time.monotonic() + STOP_GRACE
     while running() and time.monotonic() < until:
         time.sleep(0.1)
     if running():
         clear_leftovers()
-        until = time.monotonic() + END_GRACE
+        until = time.monotonic() + 6
         while running() and time.monotonic() < until:
             time.sleep(0.1)
     require(not running(), '服务仍在处理停止请求，稍后重试。', 'lock_held')

@@ -53,6 +53,49 @@ class Lines(unittest.TestCase):
         self.base = 'http://127.0.0.1:%d/v1' % server.server_port
         return server
 
+    def test_failed_development_receipt_charged_once(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from luo.devagent import DevAgent, DevLedger
+        home = Path(self.enterContext(TemporaryDirectory()))
+        dev = DevAgent(NS(home=home), generate=self.pool.develop, services={}, harness_root=home,
+                       ledger=DevLedger(home / 'ledger.json'))
+        response = dict(model='gpt-6.1-terra', route='openai',
+                        usage=dict(prompt_tokens=1200, completion_tokens=800, total_tokens=2000))
+        with patch.object(model, '_post', return_value=dict(response, choices=CHAT['choices'])):
+            dev._develop('s', TURNS)
+        with patch.object(model, '_post', return_value=dict(response, choices=[dict(finish_reason='content_filter')])):
+            with self.assertRaisesRegex(model.ModelError, 'incomplete'):
+                dev._develop('s', TURNS)
+        self.assertEqual(dev.ledger.usage()['calls'], 2)
+        auto = dev.ledger.spend()['auto']
+        self.assertEqual((auto['tokens'], auto['usd'], auto['unpriced']), (4000, .0104, 0))
+        with patch.object(model, '_post', return_value=dict(response, route='subscription', choices=[])):
+            with self.assertRaisesRegex(model.ModelError, 'invalid_output') as raised:
+                dev._develop('s', TURNS, talk=True)
+        self.assertTrue(raised.exception.receipt.subscription)
+        self.assertEqual(dev.ledger.spend()['talk']['tokens'], 2000)
+        with patch.object(model, '_post', return_value=dict(response, usage=dict(total_tokens=0), choices=[])):
+            with self.assertRaisesRegex(model.ModelError, 'invalid_output'):
+                dev._develop('s', TURNS)
+        self.assertEqual(dev.ledger.spend()['auto']['tokens'], 4000)
+        with patch.object(model, '_post', return_value=dict(choices=[])):
+            with self.assertRaisesRegex(model.ModelError, 'invalid_output'):
+                dev._develop('s', TURNS)
+        self.assertEqual(dev.ledger.usage()['calls'], 5)
+        self.assertEqual(dev.ledger.spend()['auto']['unpriced'], model.development_estimate('s', TURNS, ''))
+
+    def test_direct_failed_development_receipt(self):
+        self.app.home, self.app.without_node = object(), True
+        self.app.controls.update(apiProvider='openai', route='api')
+        pool = studio.Pool(self.app)
+        with patch.object(controls, '_credential', return_value='fixture-key'), \
+                patch.object(model, '_post', return_value=dict(MESSAGES, stop_reason='refusal')):
+            with self.assertRaisesRegex(model.ModelError, 'incomplete') as raised:
+                pool.develop('s', TURNS, line=dict(route='anthropic', model='claude-opus-5-5'))
+        receipt = raised.exception.receipt
+        self.assertEqual((receipt.route, receipt[1], receipt.cached, receipt.cache_write), ('anthropic', 25, 6, 4))
+
     def test_an_empty_answer_does_not_spoil_the_next_call(self):
         server = self.server()
         self.app.session.update(base=self.base)

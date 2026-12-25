@@ -710,6 +710,13 @@ await check('new abilities: exact version, scope and one group at a time', async
   assert.equal(todos(deciding({forge: pending([{...protocol, route: {...protocol.route, targets: []}}])}).app)[0].ready, false);
 });
 
+await check('approval carries the digest of the displayed patch', async () => {
+  const patch = {id: 'p1', digest: 'a'.repeat(64), diff: '+hello'};
+  const {app, calls, press} = deciding({}, {updates: {available: true, pending: [patch]}});
+  await press(todos(app)[0].key, true);
+  assert.equal(calls[0][1].digest, patch.digest);
+});
+
 await check('updates to herself and repairs she gave up on', async () => {
   const patchOf = more => ({id: 'patch-1', reason: '调整<日期>', at: NOW - 60, files: [{path: 'web/app.js', added: 1, removed: 2, protected: true}], ...more});
   const ws = {updates: {available: true, pending: [patchOf()], patches: [{id: 'patch-1', state: 'waiting_owner'}, {id: 'patch-2', state: 'ready', reason: '已修复'}, {id: 'patch-3', state: 'ready', busy: true}]},

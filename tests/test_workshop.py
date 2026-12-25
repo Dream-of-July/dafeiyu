@@ -727,6 +727,7 @@ print("curl", subprocess.run(["/usr/bin/curl", "-sm3", "http://127.0.0.1:%d/"]).
         self.assertEqual(len(self.shop.incidents()), 4)
 
 
+@unittest.skipIf(os.name == 'nt', 'the workshop is not offered on Windows')
 class WorkshopDataTest(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))

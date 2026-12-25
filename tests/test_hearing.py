@@ -71,6 +71,26 @@ class Hearing(unittest.TestCase):
             with patch.object(model, '_post', return_value=reply), self.assertRaises(model.ModelError):
                 hearing.transcribe(self.app, line, b'OggS')
 
+    def test_setup_selection_is_bound_to_the_actual_service(self):
+        self.app.session = dict(lane='terra', key=KEY)
+        controls.save(self.app, dict(hearing='setup'), controls.version(self.app.controls))
+        self.assertEqual(controls.load(self.home, self.app.session)['hearing'], 'setup')
+        self.app.session = dict(lane='custom', key=KEY, base='https://api.deepseek.com/v1')
+        self.app.controls = controls.load(self.home, self.app.session)
+        self.assertEqual(self.app.controls['hearing'], '')
+        self.assertIsNone(hearing.ready(self.app))
+
+    def test_what_the_owner_says_is_heard_while_pictures_and_voices_are_paused(self):
+        self.app.session = dict(lane='terra', key=KEY, model='gpt-6.1-terra')
+        self.assertIsNone(hearing.picked(self.app), 'nothing leaves until a service is chosen')
+        self.app.controls['hearing'] = 'setup'
+        self.app.manual = dict(mediaPaused=True)
+        line = hearing.picked(self.app)
+        self.assertIsNone(hearing.ready(self.app))
+        with patch.object(model, '_post', return_value=dict(text='你好')) as post:
+            hearing.transcribe(self.app, line, b'RIFF', 60, 'wav')
+        self.assertIn(b'filename="voice.wav"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n', post.call_args.args[2])
+
     def test_the_choice_is_kept_apart_for_older_versions(self):
         data = dict(controls.DEFAULTS, hearing='1'*32)
         self.assertTrue(controls._store(self.home, data))

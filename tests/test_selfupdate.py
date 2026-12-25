@@ -467,6 +467,24 @@ class Workflow(Base):
         self.assertEqual(out, dict(mode='probation', to='1.0-old'))
         self.assertIn('小满手动回滚', (self.home / 'selfupdate-unhealthy.json').read_text())
 
+    def test_approval_requires_the_previewed_content(self):
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n'})
+        updater = self.updater(check=lambda *a: {'pass': True, 'problems': []})
+        before = updater.request('p1', ask=True)
+        shown, = updater.pending()
+        self.assertEqual(shown.get('digest'), before['digest'])
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 3\n'})
+        with self.assertRaisesRegex(ValueError, '重新查看'):
+            updater.approve('p1', True, digest=shown['digest'])
+        self.assertEqual(updater.status('p1')['state'], 'waiting_owner')
+        self.assertFalse(updater.status('p1').get('approved') or self.runs)
+        fresh, = updater.pending()
+        self.assertNotEqual(fresh['digest'], shown['digest'])
+        after = updater.approve('p1', True, digest=fresh['digest'])
+        self.addCleanup(updater._drop_staging, after)
+        self.assertEqual(after['approved'], fresh['digest'])
+        self.assertEqual(after['state'], 'ready')
+
     def test_approval_does_not_cover_a_changed_patch(self):
         self.patch('p1', {'luo/qq_policy.py': 'TIERS = 1\n'})
         updater = self.updater()

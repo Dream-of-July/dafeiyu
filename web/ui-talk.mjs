@@ -1,4 +1,4 @@
-// 对话: talking with her about what she should be able to do. What was said and the list are drawn by ui-talk-log.mjs.
+// 对话: talking with her about what she should be able to do.
 import {html, attr} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
 import {button, empty, glass, group, row, said, sideBar, text, waiting} from './ui-kit.mjs';
@@ -7,6 +7,7 @@ import {barred, list, titleOf} from './ui-skill-logic.mjs';
 import {chats, id, message, side} from './ui-talk-log.mjs';
 import {menu, same} from './ui-talk-models.mjs';
 import {costs, money} from './ui-skill-budget.mjs';
+import {heard, mic, voiceActions} from './ui-talk-voice.mjs';
 import {add, adder, clear, files, follow, ids, notice, reading, refused, remove, tell, tray} from './ui-talk-files.mjs';
 
 const MOST = 20000;
@@ -63,10 +64,10 @@ function composer(app, off) {
   return html`<form class="composer" data-submit="talk" data-key="composer-${cid || 'new'}">
     ${about ? html`<p class="about-chip"><span class="cut">关于“${about.title}”</span>${glass('close', '移除', 'talk-about-off')}</p>` : ''}
     ${tray(app, cid)}${notice(app, cid, line?.provider)}
-    <div class="composer-box">${can ? adder(off) : ''}<textarea class="area" data-input="talk-draft" data-enter rows="1" maxlength="${MOST}" aria-label="给她的消息" placeholder="${cid ? '接着说' : '说说你想让她会什么'}"${attr('disabled', off)}>${words}</textarea>
+    <div class="composer-box">${can ? adder(off) : ''}<textarea class="area" data-input="talk-draft" data-enter rows="1" maxlength="${MOST}" aria-label="给她的消息" placeholder="${cid ? '接着说' : '说说你想让她会什么'}"${attr('disabled', off)}>${words}</textarea>${mic(app, off)}
       ${working ? html`<button type="button" class="round stop" data-do="talk-stop" aria-label="停止" title="停止"${attr('disabled', app.note('talk-stop').busy)}><i></i></button>` : ''}
       <button class="round send" aria-label="发送" title="发送"${attr('disabled', off || busy || reading(app, cid) || refused(app, cid) || !words.trim() && !some.length)}>${busy ? html`<i class="spin"></i>` : icon('up')}</button></div>
-    ${blind ? html`<p class="sub file-note">这个模型看不了图片，只能读文字。可以在下方换一个模型。</p>` : ''}
+    ${heard(app)}${blind ? html`<p class="sub file-note">这个模型看不了图片，只能读文字。可以在下方换一个模型。</p>` : ''}
     ${said(app, 'talk')}${said(app, 'talk-file')}${said(app, 'talk-stop')}${said(app, 'talk-line')}
     <div class="composer-foot">${menu(list(app.lines), chosen(app))}<span class="gap"></span>${app.ws?.spend ? text(money(app.ws.spend), 'talk-side', 'cost') : ''}</div></form>`;
 }
@@ -114,9 +115,9 @@ export async function talkAbout(app, about) {
 }
 
 const type = (app, words) => { const had = Boolean(draft(app).trim()); app.drafts[id(app)] = words; if (had !== Boolean(words.trim())) app.draw(); };
-export const talkActions = {
+export const talkActions = {...voiceActions,
   'talk-draft'(app, el) {
-    // Older Safari does not let a field grow with its text by itself.
+    // Older Safari does not grow a field with its text.
     if (el.style && !globalThis.CSS?.supports?.('field-sizing', 'content')) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }
     type(app, el.value);
   },

@@ -518,15 +518,20 @@ class PaidModel(client.Model):
         options = {'connect': self.connect} if self.connect is not None else {}
         result = _ask(route, key, request, timeout, limit, **options)
         try:
+            if long:
+                # complete() uses a per-call clone. Keep only the sanitized
+                # meter if response validation fails before normalization.
+                actual = result.get('model')
+                name = actual if model_id(actual) and key not in actual else route['model']
+                self.dev_meter = name, client._dev_usage(result, style)
             if long and client.context_error(result):
                 raise client.ModelError('context_too_large')
             reply = _paid_reply(result, style, partial=long)
             if long:
-                total, prompt, cached, written, output = client._dev_usage(result, style)
+                reply['model'], counts = self.dev_meter
+                total, prompt, cached, written, output = counts or (0, 0, 0, 0, 0)
                 reply['usage'] = dict(total_tokens=total, prompt_tokens=prompt, completion_tokens=output,
                                       cache_read_input_tokens=cached, cache_creation_input_tokens=written)
-                actual = result.get('model')
-                reply['model'] = actual if model_id(actual) and key not in actual else route['model']
             choice = reply['choices'][0]
             text = choice['message']['content']
             if not isinstance(text, str) or key in text:

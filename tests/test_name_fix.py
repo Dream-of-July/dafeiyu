@@ -42,6 +42,15 @@ class Fixture(unittest.TestCase):
 
 
 class Corrections(Fixture):
+    def test_only_owner_can_correct_to_a_removed_name(self):
+        with self.db:
+            self.assertTrue(names.remove(self.db, '2', '松宝'))
+            self.assertEqual(names.correct(self.db, ['10'], '阿桃', '松宝', repair=False)[0], 'blocked')
+            self.assertEqual(self.label(), '阿桃')
+            self.assertEqual(names.add(self.db, '2', '松宝', source='chat')[0], 'blocked')
+            self.assertEqual(self.correct('阿桃', '松宝')[0], 'ok')
+            self.assertEqual(self.label(), '松宝')
+
     def test_wrong_preferred_name_goes_everywhere_and_card_need_not_match(self):
         self.assertEqual(self.label(), '阿桃')
         self.assertIn('阿桃', names.mentioned(self.db, '10', '阿桃来了'))

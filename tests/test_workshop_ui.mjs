@@ -435,6 +435,49 @@ await check('an older small tool leads to a chat that asks for the same thing as
   assert.deepEqual([gone, calls.length], [['skills/chat'], 0]); // nothing is sent until the owner does
 });
 
+await check('what she hears becomes words in the message field, and nothing is sent by itself', async () => {
+  const {wav} = await import('../web/ui-talk-voice.mjs'), loud = new Float32Array(48000).fill(.5), put = (name, value) => { const old = Object.getOwnPropertyDescriptor(globalThis, name); Object.defineProperty(globalThis, name, {value, configurable: true, writable: true}); return () => old ? Object.defineProperty(globalThis, name, old) : delete globalThis[name]; };
+  const file = wav([loud, loud], 48000), head = new DataView(file.bytes);
+  assert.deepEqual([file.seconds, head.getUint32(24, true), head.getUint32(40, true), file.bytes.byteLength], [2, 16000, 64000, 64044]);
+  assert.equal(head.getInt16(44, true), 16384);
+  const {app, calls} = setup();
+  omits(chat(app), 'data-do="voice"'); // neither a microphone nor a keyboard that listens
+  app.phone = true;
+  contains(chat(app), 'aria-label="语音输入"');
+  skills.actions.voice(app);
+  contains(chat(app), '点键盘上的麦克风');
+  skills.actions['talk-draft'](app, el('', '好'));
+  omits(chat(app), '点键盘上的麦克风');
+  app.phone = false; app.drafts = {}; app.voice = null;
+  let port, stopped = 0, refuse = null; const sent = [];
+  class Context { sampleRate = 48000; destination = {}; audioWorklet = {addModule: async () => {}}; async resume() {} async close() {} createMediaStreamSource() { return {connect: x => x}; } }
+  class Node { constructor() { this.port = port = {}; } connect(x) { return x; } }
+  const undo = [put('isSecureContext', true), put('AudioContext', Context), put('AudioWorkletNode', Node), put('navigator', {mediaDevices: {getUserMedia: async () => { if (refuse) throw refuse; return {getTracks: () => [{stop() { stopped++; }}]}; }}})];
+  try {
+    await skills.actions.voice(app);
+    contains(chat(app), '请先选择语音识别服务', '#settings/model');
+    app.S.hearing = [{id: 'h1', name: 'P ' + injection, host: 'x'}]; app.S.controls = {...app.S.controls, hearing: 'h1'};
+    app.api.upload = async (blob, name, {to}) => { sent.push([blob.size, to]); if (sent.length === 1) throw Error('x'); return {text: '帮我记账'}; };
+    const listen = async () => { await skills.actions.voice(app); contains(chat(app), '正在听', 'aria-label="说完了"'); noInjection(chat(app)); };
+    await listen(); port.onmessage({data: new Float32Array(48000)});
+    await skills.actions.voice(app);
+    contains(chat(app), '没有听到声音'); assert.deepEqual([sent.length, stopped], [0, 1]);
+    app.drafts[''] = '先说一句，';
+    await listen(); port.onmessage({data: loud});
+    await skills.actions.voice(app);
+    contains(chat(app), '录音没有发出去', '重试');
+    calls.length = 0;
+    await skills.actions['voice-again'](app);
+    assert.deepEqual([sent[1], app.drafts[''], app.voice, stopped], [[32044, 'ws-hear'], '先说一句，帮我记账', null, 2]);
+    assert.deepEqual(calls, []);
+    await listen(); skills.actions['voice-off'](app);
+    assert.deepEqual([app.voice, stopped, sent.length], [null, 3, 2]);
+    refuse = Object.assign(Error('no'), {name: 'NotAllowedError'});
+    await skills.actions.voice(app);
+    contains(chat(app), '没有麦克风权限');
+  } finally { undo.forEach(f => f()); if (app.voice) clearInterval(app.voice.timer); }
+});
+
 await check('files wait beside the message, show how far they are and go with it once they can be read', async () => {
   const {app, calls} = setup(), gone = [], pick = (...names) => ({files: names.map(name => ({name, size: 2048, type: ''})), value: 'x'});
   app.go = hash => gone.push(hash);

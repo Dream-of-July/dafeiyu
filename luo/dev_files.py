@@ -140,12 +140,20 @@ class Uploads:
             event.set()
         shutil.rmtree(folder)
 
+    def _metadata(self, fid):
+        folder = self.root / fid
+        meta = {} if folder.is_symlink() else read_json(folder / "upload.json", {})
+        # Even the failure status may not fit on disk. A workerless upload
+        # cannot make progress until it is re-added or recovered on startup.
+        if meta.get("state") == "converting" and fid not in self.converting and not self.agent._stop.is_set():
+            meta.update(state="failed", message="文件转换失败")
+        return meta
+
     def _get(self, fid):
         from .studio import check
         check(valid(fid), "文件编号无效")
         check(fid not in self.claimed, "文件正在发送", 409)
-        folder = self.root / fid
-        meta = {} if folder.is_symlink() else read_json(folder / "upload.json", {})
+        meta = self._metadata(fid)
         check(meta.get("id") == fid, "文件已发送或已移除", 409)
         return meta
 
@@ -160,8 +168,7 @@ class Uploads:
         check(isinstance(ids, list) and len(ids) <= 20 and all(map(valid, ids)))
         with self.lock:
             # One that has expired or was sent from another page must not hide how far the others are.
-            found = [read_json(self.root / fid / "upload.json", {}) for fid in ids
-                     if fid not in self.claimed and not (self.root / fid).is_symlink()]
+            found = [self._metadata(fid) for fid in ids if fid not in self.claimed]
             return {"items": [{key: meta[key] for key in
                      ("id", "name", "size", "via", "state", "kind", "summary", "notes", "message", "thumb")}
                      for meta in found if meta]}
@@ -257,13 +264,21 @@ class Uploads:
             meta.update(state="failed", message="文件转换失败")
         finally:
             with self.lock:
-                self.converting.pop(folder.name, None)
-                if event.is_set():
-                    shutil.rmtree(folder, ignore_errors=True)
-                elif not cancelled():
-                    if meta["state"] == "ready":
-                        save(folder / "manifest.json", result)
-                    save(folder / "upload.json", meta)
+                try:
+                    if event.is_set():
+                        shutil.rmtree(folder, ignore_errors=True)
+                    elif not cancelled():
+                        if meta["state"] == "ready":
+                            save(folder / "manifest.json", result)
+                        save(folder / "upload.json", meta)
+                except OSError:
+                    meta.update(state="failed", message="文件转换失败", thumb=False)
+                    try:
+                        save(folder / "upload.json", meta)
+                    except OSError:
+                        pass  # _metadata also covers a persistently full disk.
+                finally:
+                    self.converting.pop(folder.name, None)
 
     def thumb(self, fid, chat=None):
         from .studio import Problem

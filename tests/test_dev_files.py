@@ -243,6 +243,30 @@ class Files(unittest.TestCase):
         with self.assertRaisesRegex(studio.Problem, "损坏了"):
             self.act("chat-send", files=[fid])
 
+    def test_conversion_final_write_failure_can_retry(self):
+        for failed in ("manifest.json", "upload.json", "both"):
+            with self.subTest(failed=failed):
+                with patch.object(self.store, "_start") as start:
+                    fid = self.store.receive(io.BytesIO(b"file"), 4, "a.pdf", "mac", lambda: None)["id"]
+                folder, meta = start.call_args.args
+                event = self.store.converting[fid] = threading.Event()
+                save = dev_files.save
+                def full(path, value):
+                    if failed == "both" or (path.name == failed and value.get("state") != "failed"):
+                        raise OSError("disk full")
+                    save(path, value)
+                with patch.object(dev_files, "save", full):
+                    self.store._convert(folder, meta, event)
+                    item, = self.store.states([fid])["items"]
+                    self.assertEqual(item["state"], "failed")
+                self.assertNotIn(fid, self.store.converting)
+                if failed != "both":
+                    self.assertEqual(json.loads((folder / "upload.json").read_text())["state"], "failed")
+                with self.assertRaisesRegex(studio.Problem, "失败"):
+                    self.act("chat-send", files=[fid])
+                self.act("upload-drop", id=fid)
+                self.assertTrue(self.put())
+
     def test_crash_after_log_before_metadata(self):
         fid = self.put()
         original = self.dev.chats.append
@@ -461,6 +485,38 @@ class Files(unittest.TestCase):
         self.act("chat-send", id=cid, files=[self.put(JPEG)])
         self.run_steps(chats.reply())
         self.assertNotIn("data:image", str(self.calls[-1][1]))
+
+    def test_what_the_owner_says_becomes_words_on_this_computer_only(self):
+        fixture = phones.Workbench()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        auth = fixture.login()
+        fixture.app.action, fixture.app.mutex = self.s.action, self.s.mutex
+        path, sound = "/api/ws-hear", b"RIFF" + b"\0"*4 + b"WAVE" + b"\0"*64
+        fixture.request(path, 403, sound, kind="audio/wav", **auth)
+        local = dict(local=True, csrf=fixture.app.csrf, kind="audio/wav")
+        fixture.request(path, 403, sound, local=True, kind="audio/wav")
+        fixture.request(path, 400, b"x"*80, **local)
+        with patch("luo.hearing.picked", return_value=None):
+            fixture.request(path, 409, sound, **local)
+        # A slow service must not hold up the rest of the workbench.
+        free = []
+
+        def look():
+            with self.s.mutex:
+                free.append(True)
+
+        def hear(*_):
+            other = threading.Thread(target=look, daemon=True)
+            other.start()
+            other.join(1)
+            return " 你好\n"
+
+        with patch("luo.hearing.picked", return_value="line"), \
+                patch("luo.hearing.transcribe", side_effect=hear) as sent:
+            _, reply = fixture.request(path, 200, sound, **local)
+        self.assertEqual((reply["text"], free), ("你好", [True]))
+        self.assertEqual(sent.call_args.args[1:], ("line", sound, 60, "wav"))
 
     def test_unauthenticated_and_paired_upload_thumbnail(self):
         fixture = phones.Workbench()

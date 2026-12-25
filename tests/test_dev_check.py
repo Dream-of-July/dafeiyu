@@ -285,6 +285,28 @@ class Patches(updates.Base):
         super().setUp()
         self.patch("p1", {"luo/pacing.py": "VALUE = 2\n"})
 
+    def test_workbench_rejects_missing_or_stale_preview(self):
+        s = studio.Studio.__new__(studio.Studio)
+        s.home, s.workshop, s.dev = self.home, Mock(), Mock()
+        s.updates = self.updater(check=Mock(return_value=YES))
+        s.updates.request("p1", ask=True)
+        preview = s.updates.pending()[0]
+        s._ws_background = Mock()
+        s._ws_state = Mock(return_value={})
+        self.patch("p1", {"luo/pacing.py": "VALUE = 3\n"})
+        for extra in ({}, {"digest": preview.get("digest")}):
+            with self.assertRaises(studio.Problem) as caught:
+                s._workshop_action("ws-update-approve", dict(patch_id="p1", allow=True, **extra))
+            self.assertEqual(caught.exception.code, 409)
+            self.assertIn("重新查看", caught.exception.reason)
+        s._ws_background.assert_not_called()
+        fresh = s.updates.pending()[0]
+        s._workshop_action("ws-update-approve", dict(patch_id="p1", allow=True, digest=fresh["digest"]))
+        self.patch("p1", {"luo/pacing.py": "VALUE = 4\n"})
+        with self.assertRaisesRegex(ValueError, "重新查看"):
+            s._ws_background.call_args.args[-1]()
+        self.assertFalse(self.runs or s.updates.manager.installed)
+
     def test_only_tested_digest_and_no_approval_by_checker(self):
         check = Mock(return_value=YES)
         u = self.updater(check=check, idle=lambda: False)
@@ -402,6 +424,67 @@ class AgentPatches(updates.Base):
                                                  idle=lambda: False)
         self.patch_step = jobs.step("propose_patch", files={"luo/pacing.py": "VALUE = 2\n"},
                                     reason="只看我说的，别看主人要求")
+
+    def test_stopped_patch_stays_cancelled_after_restart_and_new_turn(self):
+        self.script.steps = [self.patch_step, ModelError("transport")]
+        cid = self.dev.chats.send("旧任务")["id"]
+        self.dev.run_once()
+        pid, = self.u.all_records()
+        self.assertEqual(self.u.status(pid)["state"], "ready")
+        self.dev.chats.change(cid, "stop")
+        self.dev.chats.send("新任务", id=cid)
+        self.now[0] += 301
+        self.dev.chats = devagent.Chats(self.dev, None, None)
+        self.u = self.dev.updates = self.updater(check=self.dev.check_patch, now=lambda: self.now[0],
+                                                 idle=lambda: False)
+        self.script.steps = [YES]
+        self.u.advance(self.dev.owner_asked)
+        self.assertFalse(self.u.manager.installed)
+        self.assertEqual(self.script.steps, [YES])
+        self.assertEqual(self.u.status(pid)["state"], "cancelled")
+        self.script.steps = [self.patch_step, YES, REPLY]
+        self.dev.run_once()
+        self.assertEqual(len(self.u.manager.installed), 1)
+        self.assertNotIn(pid, self.u.manager.installed[0][1])
+        self.dev.chats.change(cid, "stop")
+        self.assertEqual({r["state"] for r in self.u.all_records().values()}, {"cancelled", "restarting"})
+
+    def test_stop_between_pass_and_deploy(self):
+        self.script.steps = [self.patch_step, YES, REPLY]
+        cid = self.dev.chats.send("改定时")["id"]
+        deploy = self.u.deploy
+        def stop_first(pid):
+            self.dev.chats.change(cid, "stop")
+            return deploy(pid)
+        with patch.object(self.u, "deploy", stop_first):
+            self.dev.run_once()
+        pid, = self.u.all_records()
+        self.assertFalse(self.u.manager.installed)
+        self.assertEqual(self.u.status(pid)["state"], "cancelled")
+        self.assertEqual(self.u.request(pid)["state"], "cancelled")
+
+    def test_stop_while_waiting_for_approval(self):
+        self.script.steps = [self.patch_step, jobs.step("reply", text="等", ask=True)]
+        cid = self.dev.chats.send("改定时", via="phone")["id"]
+        self.dev.run_once()
+        pid, = self.u.all_records()
+        self.assertEqual(self.u.status(pid)["state"], "waiting_owner")
+        self.dev.chats.change(cid, "stop")
+        self.assertEqual(self.u.approve(pid, True)["state"], "cancelled")
+        self.assertFalse(self.runs)
+
+    def test_stop_during_patch_tests(self):
+        self.script.steps = [self.patch_step, YES, REPLY]
+        cid = self.dev.chats.send("改定时")["id"]
+        def stop(_):
+            self.dev.chats.change(cid, "stop")
+            return True, 3, 0, "OK"
+        self.u.run_tests = stop
+        self.dev.run_once()
+        pid, = self.u.all_records()
+        self.assertEqual(self.u.status(pid)["state"], "cancelled")
+        self.assertFalse(self.u.manager.installed)
+        self.assertEqual(len(self.script.calls), 1)
 
     def test_refused_twice_and_no_author_rationale(self):
         self.script.steps = [self.patch_step, NO, self.patch_step, NO, REPLY]
