@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
                mate, memory, model, names, person, preview_image, public_feed, qq, qq_faces, qq_policy,
-               recall, rhythm, scene, selfupdate, stickers, timeline as transcript, tone, turns, video, voice, voice_text)
+               recall, rhythm, scene, self_voice, selfupdate, stickers, timeline as transcript, tone, turns, video, voice, voice_text)
 from .engine import Config, initiative_level
 
 _CRISIS = re.compile(r'想去?死(?![你您他她它我])|不想再?活|活不下去|自杀|轻生|割腕|跳楼|吞药|吃药')
@@ -98,7 +98,9 @@ def share(engine, room, event, now):
                        why='群里这会儿没人说话，上面是你刚刷到的一条。想丢进群里就随口说一句你的反应，'
                            '别复述标题，别播报，别说你只看了简介，链接会自动带上，别自己写链接。没意思就空着。')
     rules = mate.overlay(getattr(engine,'studio',None))
-    system = mate.system(cfg.name,voice.visible_persona(cfg.persona),cfg.tastes,rules=rules,poke=False,moods=False)
+    persona = voice.visible_persona(cfg.persona)
+    system = mate.system(cfg.name,persona,cfg.tastes,rules=rules,poke=False,moods=False,
+                         grown=self_voice.current(getattr(engine,'studio',None),persona))
     extra = ''
     for attempt in range(2):
         prompt = mate.user(view,extra=extra,**inputs)
@@ -805,7 +807,7 @@ class MateLive:
             else:
                 familiar = rhythm.closeness(self.db,uid,now) or 0
                 if familiar >= rhythm.CLOSE:
-                    parts.append('很熟，随便损')
+                    parts.append('很熟，随便闹')
                 elif familiar >= rhythm.KNOWN:
                     parts.append('常聊')
                 if call := person.call(self.db,uid):
@@ -1024,8 +1026,9 @@ class MateLive:
         inputs = dict(clock=localtime.now_line(now, cfg.timezone),
                       why=self._why(t,cfg,view,now),people=self._people(t,e,view,now),
                       card=cards.room(self.db,room,now),diary=self._diary(t,now,cfg.timezone),facts=facts,stickers=moods)
-        system = mate.system(cfg.name,voice.visible_persona(cfg.persona),cfg.tastes,rules=t.rules,
-                             poke=self._poke(t),moods=bool(moods))
+        persona = voice.visible_persona(cfg.persona)
+        system = mate.system(cfg.name,persona,cfg.tastes,rules=t.rules,
+                             poke=self._poke(t),moods=bool(moods),grown=self_voice.current(self.app,persona))
         sent = images
         if t.look.optional:
             asked = {*t.opened,t.mid,next((x.quote_mid for x in view.lines if x.mid==t.mid),'')}

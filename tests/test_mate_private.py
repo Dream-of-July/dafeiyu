@@ -187,7 +187,7 @@ class PrivateTurns(unittest.TestCase):
         self.script = [dict(say=[])]*3
         self.feed(1, '以后叫我测试员')
         self.feed(2, '以后说短点')
-        self.assertIn('很熟，随便损，要你叫他测试员，要你说短点', self.prompt())
+        self.assertIn('很熟，随便闹，要你叫他测试员，要你说短点', self.prompt())
         self.assertNotIn('小满', self.prompt())
         self.assertNotIn('身份专属关系', self.prompt())
         self.assertNotIn('小满专属', self.calls[0][0])
@@ -197,11 +197,11 @@ class PrivateTurns(unittest.TestCase):
 
     def test_people_prompt_reads_highest_closeness_each_turn(self):
         self.script = [dict(say=[])]*3
-        for mid, value, expected in [(1,.129,''), (2,.429,'常聊'), (3,.759,'很熟，随便损')]:
+        for mid, value, expected in [(1,.129,''), (2,.429,'常聊'), (3,.759,'很熟，随便闹')]:
             with self.subTest(level=expected):
                 self.familiarity(('10',A,.104), ('20',A,value))
                 self.feed(mid)
-                for label in ('很熟，随便损','常聊'):
+                for label in ('很熟，随便闹','常聊'):
                     self.assertEqual(f'样例：{label}' in self.prompt(), label == expected)
                 for field in (A, str(value), 'score', '不太对付，少惹'):
                     self.assertNotIn(field, self.prompt())

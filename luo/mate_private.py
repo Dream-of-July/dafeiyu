@@ -10,7 +10,7 @@ import threading
 from types import SimpleNamespace
 
 from . import storage, owner as owner_info
-from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, selfupdate, timeline, turns, video, voice, voice_text
+from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
 from .quote import request_quote
 
@@ -197,7 +197,7 @@ def _person(box, uid, name, relationship, now, shared=None):
         relation = owner_info.verified() + relationship
     else:
         familiar = box._closeness(uid, now) or 0
-        relation = '很熟，随便损' if familiar >= rhythm.CLOSE else '常聊' if familiar >= rhythm.KNOWN else ''
+        relation = '很熟，随便闹' if familiar >= rhythm.CLOSE else '常聊' if familiar >= rhythm.KNOWN else ''
     prefs = box._preferences(uid)
     address = '要你叫他'+prefs['address'][0] if 'address' in prefs else ''
     if not address and shared and shared['call'] and uid != str(box.studio.july):
@@ -554,7 +554,8 @@ class Turn:
             error = ''
             try:
                 system = mate.system('大肥鱼', self.persona, self.tastes, private=True, rules=self.rules,
-                                     poke=extensions.mate_poke(self.app, '', self.last.text))
+                                     poke=extensions.mate_poke(self.app, '', self.last.text),
+                                     grown=self_voice.current(self.app, self.persona))
                 raw = self.pool.generate(system, model.TextPayload(prompt, task='私聊'), images, now)
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'

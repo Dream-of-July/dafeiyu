@@ -10,7 +10,7 @@ import re
 import time
 from contextlib import closing
 
-from . import cards, localtime
+from . import cards, localtime, self_voice, voice
 from .model import ModelError
 
 TASK = "整理印象"
@@ -55,7 +55,7 @@ class Worker:
         self.paused = {}
         self.turn = 0
 
-    def _ask(self, now):
+    def _ask(self, now, task=TASK):
         def ask(system, payload):
             outcome, tokens, submitted = "ok", 0, False
             try:
@@ -78,7 +78,7 @@ class Worker:
                     spent = tokens or ((len(system) + len(payload)) // 2 if outcome in BAD_ANSWER else 0)
                     self.app.meter.execute(
                         "INSERT INTO ops VALUES(?,?,?,?,?,?,?)",
-                        (int(now), self.app.session["lane"], TASK, outcome, spent, 0, spent))
+                        (int(now), self.app.session["lane"], task, outcome, spent, 0, spent))
                     self.app.meter.commit()
                     if spent and self.app.dev:
                         self.app.dev.ledger.charge(spent)
@@ -112,7 +112,29 @@ class Worker:
                                        withdrawn=lambda mid: timeline.withdrawn(room, None, mid))
             self.paused[room] = now + PAUSES.get(result["status"], 60)
             return result
-        return None
+        return self._voice(now)
+
+    def _voice(self, now):
+        """Once a day, let her renew the examples she talks by."""
+        app = self.app
+        persona = voice.visible_persona(app.settings.get("persona") or voice.CHARACTER)
+        zone = app.settings.get("timezone", localtime.DEFAULT)
+        if self.paused.get(self_voice.TASK, 0) > now or not self_voice.due(app, persona, now, zone):
+            return None
+        self.paused[self_voice.TASK] = now + 6 * 3600  # whatever happens, no second try before that
+
+        def enabled():
+            return (app.controls["mate"] and app.controls["background"] and app.settings["auto"]
+                    and persona == voice.visible_persona(app.settings.get("persona") or voice.CHARACTER)
+                    and not app.halt.is_set() and not app.stop.is_set())
+
+        try:
+            with closing(self.connect(app.path)) as db:
+                status = self_voice.renew(app, db, persona, self._ask(now, self_voice.TASK), now, enabled=enabled,
+                                          withdrawn=lambda room, mid: app.timeline.withdrawn(room, None, mid))
+        except (cards.Unavailable, ModelError):
+            status = "unavailable"
+        return None if status == "few" else dict(status=status, task=self_voice.TASK)
 
     def run(self):
         while not self.app.halt.wait(30):

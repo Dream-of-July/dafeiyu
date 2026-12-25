@@ -122,14 +122,14 @@ class Worker(TestCase):
                 ('10','12341',self.now,.755), ('10','12342',self.now,.425),
                 ('10','12343',self.now,.125), ('20','12343',self.now,.955),
             ])
-        for index, (uid, expected) in enumerate([('12341','很熟，随便损'), ('12342','常聊'), ('12343','很熟，随便损')], 1):
+        for index, (uid, expected) in enumerate([('12341','很熟，随便闹'), ('12342','常聊'), ('12343','很熟，随便闹')], 1):
             with self.subTest(level=expected):
                 self.now += 60
                 self.script.append(dict(say=[]))
                 self.add(uid=uid)
                 self.drain()
                 prompt = self.calls[-1][1].text
-                for label in ('很熟，随便损','常聊'):
+                for label in ('很熟，随便闹','常聊'):
                     self.assertEqual(f'群友{index}：{label}' in prompt, label == expected)
                 for field in (uid, '.755', '.425', '.125', '.955', '不太对付，少惹'):
                     self.assertNotIn(field, prompt)

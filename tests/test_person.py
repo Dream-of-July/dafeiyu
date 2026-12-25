@@ -15,6 +15,7 @@ from unittest.mock import Mock, call, patch
 import test_manual_controls3 as fixture
 import test_mate_live
 import test_mate_private
+from test_timezone import MANNER
 from luo import (biography, card_page, cards, carry_closeness, curiosity, directory, emoji_library,
                  memory, names, owner, person, private_inbox, relationships, research, rhythm, studio, timeline)
 
@@ -858,7 +859,7 @@ class PromptBoundary(unittest.TestCase):
         person.use(db, uid, False)
         self.assertEqual(f.inbox._shared(uid, f.now), empty)
         f.feed(2)
-        self.assertIn('很熟，随便损', f.prompt())
+        self.assertIn('很熟，随便闹', f.prompt())
         for marker in ('他很怕狗', '喜欢安静的地方', '折纸', '青果'):
             self.assertNotIn(marker, f.prompt())
         person.use(db, uid, True)
@@ -898,7 +899,7 @@ class PromptBoundary(unittest.TestCase):
         f.add(uid=UID)
         f.drain()
         text = f.calls[-1][1].text
-        self.assertIn('很熟，随便损', text)
+        self.assertIn('很熟，随便闹', text)
         for word in ('折纸', '轻声一点', '青果'):
             self.assertNotIn(word, text)
         f.add()
@@ -1573,7 +1574,7 @@ try:
         w.add(uid=uid)
         w.drain()
     assert len(w.calls) == 2
-    assert '很熟，随便损' in w.calls[0][1].text and '减肥餐' in w.calls[0][1].text
+    assert '很熟，随便' in w.calls[0][1].text and '减肥餐' in w.calls[0][1].text
     assert '账号核实过' in w.calls[1][1].text
     sys.stdout.buffer.write(json.dumps([(s, p.text) for s,p,_ in w.calls], ensure_ascii=False).encode())
 finally:
@@ -1585,7 +1586,12 @@ finally:
                                   '要对谁做什么写进 need。只有「刚查到的」说办成了，你才能说办成了。\n', ensure_ascii=False)[1:-1].encode()
             expected = render(tmp)
             self.assertEqual(expected.count(before), 2)
-            self.assertEqual(render(ROOT), expected.replace(before, before + addition))
+            expected = expected.replace(before, before + addition).decode()
+            # Her manner was softened on purpose. Every changed sentence is listed; the rest must match byte for byte.
+            self.assertIn('很熟，随便损', expected)
+            for old, new in [('很熟，随便损', '很熟，随便闹'), *MANNER]:
+                expected = expected.replace(*(json.dumps(part, ensure_ascii=False)[1:-1] for part in (old, new)))
+            self.assertEqual(render(ROOT).decode(), expected)
 
     def test_step_two_release_round_trip(self):
         with TemporaryDirectory() as tmp:

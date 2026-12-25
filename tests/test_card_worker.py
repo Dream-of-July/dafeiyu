@@ -31,7 +31,7 @@ class CardWorkerTest(unittest.TestCase):
                       "prompt INTEGER,completion INTEGER,charged INTEGER)")
         self.charged, self.calls, self.reply, self.recalled = [], [], '```json\n{"people":{},"room":{"vibe":"合成"}}\n```', set()
         self.app = NS(
-            controls=dict(mate=True, background=True), settings=dict(auto=True), rooms=ROOMS, path=self.path,
+            controls=dict(mate=True, background=True), settings=dict(auto=True), rooms=ROOMS, path=self.path, home=Path(folder.name),
             halt=threading.Event(), stop=threading.Event(), transport=NS(connected=True), july="owner-fixture",
             live=NS(last_received=time.monotonic() - 999), _ws_idle=lambda: True, live_allowed=lambda room: True,
             timeline=NS(withdrawn=lambda room, uid, mid: mid in self.recalled),

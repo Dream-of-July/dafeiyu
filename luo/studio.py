@@ -29,7 +29,7 @@ from . import outside
 from . import forge, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
-from . import api_profiles, card_page, card_worker, cards, mate_live, person, writer
+from . import api_profiles, card_page, card_worker, cards, mate_live, person, self_voice, writer
 from .harness import Harness
 from .model import DEV_MAX_OUTPUT, CallGate, Model, ModelError, complete as model_complete, development_prompt
 
@@ -1142,6 +1142,7 @@ class Studio:
                     schedulePhase=rhythm.effective_phase(self.settings['schedule'],now,self.settings['timezone'],until),
                     usage=usage,recent=recent,feeling=feeling,operations=ops,feed=self.feed_state,alarm=self.alarm,
                     stickers=len(self.album._items) if self.album else 0,restart=self._restart_info(),
+                    selfVoice=self_voice.view(self,voice.visible_persona(self.settings['persona'])),
                     phones=self.phones.summary() if getattr(self,'phones',None) else dict(on=False,state='off',count=0))
 
     def _usage_history(self,count):
@@ -1154,7 +1155,7 @@ class Studio:
                 FROM ops WHERE ts>=? AND ts<? GROUP BY idx,task""",(start,start,end)):
             row=days[day]
             category=('chat' if task in ('群聊','群聊写稿','私聊') else
-                      'notes' if task==card_worker.TASK else 'other')
+                      'notes' if task in (card_worker.TASK,self_voice.TASK) else 'other')
             row['calls']+=calls
             row['tokens']+=charged
             row[category]+=charged
@@ -1532,6 +1533,9 @@ class Studio:
                     check(not self.manual['bioStopped'] and bio in ('idle','skipped','working'),'没有可停止的回放',409)
                     self._save_manual(bioStopped=True)
                     if bio!='working':self.bio_state={'state':'stopped'}
+        elif route=='self-voice':
+            changed=self_voice.change(self,voice.visible_persona(self.settings['persona']),p.get('op'),string(p.get('text',''),200))
+            check(changed,'示例已更新，请重新查看',409)
         elif route=='media-pause':
             paused=p.get('paused')
             check(type(paused) is bool)

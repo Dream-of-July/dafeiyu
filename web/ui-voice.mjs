@@ -1,6 +1,6 @@
 // How much she talks: joining in, sharing, poking.
-import {html, attr, clock} from './ui-dom.mjs';
-import {button, group, link, row, said, segments, stepper, toggle} from './ui-kit.mjs';
+import {html, attr, clock, when} from './ui-dom.mjs';
+import {button, fold, group, link, row, said, segments, stepper, text, toggle} from './ui-kit.mjs';
 
 const JOIN = [[0, '从不'], [4, '较少'], [12, '适中'], [28, '较多']];
 const JOIN_NOTE = {0: '仅在提到她或回复她时发言。适用于所有群聊。', 4: '约每 15 至 25 分钟阅读一次群聊，仅在非常感兴趣时发言。', 12: '约每 5 至 10 分钟阅读一次群聊，在合适时发言。', 28: '每隔几分钟阅读一次群聊，更积极地参与。'};
@@ -17,6 +17,20 @@ function sharing(app) {
     ${link('her/interests', '内容来源')}`);
 }
 
+/** What she picked from her own chats. The page names no source, only the situation and her words. */
+function learned(app) {
+  const own = app.S.selfVoice, busy = app.note('self-voice').busy;
+  if (!own) return '';
+  const act = (label, op, arg = '') => text(label, 'self-voice', `${op}|${arg}`, {disabled: busy});
+  const empty = !own.note && !own.add.length;
+  return group('说话方式', html`
+    ${empty ? row(own.at ? '目前沿用原有的说话示例' : '尚未开始整理') : ''}
+    ${own.note ? row(own.note, act('移除', 'note'), {sub: '最近的心得', key: 'note'}) : ''}
+    ${own.add.length ? fold(`从聊天中选出的 ${own.add.length} 个示例`, html`${own.add.map(line => row(line.split(' → ').slice(1).join(' → '), act('移除', 'remove', line), {sub: line.split(' → ')[0], key: line}))}`, {key: 'own-lines'}) : ''}
+    ${own.undo || !empty || own.dropped ? row(own.at ? `上次整理：${when(own.at, app.now, app.zone)}` : '', html`${said(app, 'self-voice')}${own.undo ? act('撤销上次整理', 'undo') : ''}${act('恢复默认', 'reset')}`, {key: 'own-acts'}) : ''}`,
+  {key: 'self-voice', note: '每天自动回顾一次聊天，选出符合她性格的发言作为示例，并替换不合适的示例。更改性格后会重新整理。'});
+}
+
 export default {
   title: '发言',
   view(app) {
@@ -26,11 +40,17 @@ export default {
         ${link('chat', '为单个群聊设置', '', {sub: '在群聊信息中，将参与方式设为“点名回复”或“暂停”。'})}`)}
       ${sharing(app)}
       ${S.forge?.extension ? group('戳一戳', choosePoke(app)) : ''}
+      ${learned(app)}
     </div>`};
   },
   actions: {
     join: (app, el) => app.save('settings.join', Number(el.value)),
     'share-now': app => app.run('share-now', async () => { await app.api('cooldown-clear', {room: app.room}); await app.refresh(); }, '已提交'),
+    async 'self-voice'(app, el) {
+      const [op, ...rest] = el.dataset.arg.split('|');
+      if (op === 'reset' && !await app.confirm({title: '要恢复默认的说话方式吗？', text: '她选出的示例和心得将被清除，且无法撤销。下次整理时会重新开始。', yes: '恢复默认', bad: true})) return;
+      return app.run('self-voice', async () => { await app.api('self-voice', {op, text: rest.join('|')}); await app.refresh(); }, '已更新');
+    },
     poke: (app, el) => app.run('poke', async () => { app.S = await app.api('forge-poke-mode', {room: app.room, mode: el.value}); }, '已保存'),
   },
 };

@@ -45,12 +45,19 @@ def overlay(app):
     return shop.overlay().strip() if shop else ''
 
 
-def system(name, persona, tastes, *, private=False, rules='', poke=True, moods=True) -> str:
+def system(name, persona, tastes, *, private=False, rules='', poke=True, moods=True, grown=None) -> str:
     template = mate_text.PRIVATE if private else mate_text.GROUP
     if not poke or not moods:
         template = '\n'.join(line for line in template.split('\n')
                              if (poke or not line.startswith('"poke"')) and
                                 (moods or not line.startswith('"mood"')))
+    if grown:
+        note, examples = grown
+        head, tail = template.split(mate_text.EXAMPLES, 1)
+        # format() below reads braces, and these lines came out of a chat.
+        lines, note = ('\n'.join(examples)+'\n\n' if examples else ''), f'【你最近的心得】\n{note}\n\n' if note else ''
+        note, lines = (text.replace('{', '{{').replace('}', '}}') for text in (note, lines))
+        template = head + note + mate_text.EXAMPLES + lines + tail.split('\n\n', 1)[1]
     if rules:
         persona += f'\n\n{owner_info.name}定的规矩，照做：\n' + rules + '\n'
     rendered = '；'.join(f"{item['topic']}：{item['stance']}"[:80] for item in tastes)
