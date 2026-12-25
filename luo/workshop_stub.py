@@ -27,6 +27,7 @@ import os
 import sys
 import threading
 import traceback
+import unicodedata
 
 
 class HostError(Exception):
@@ -43,6 +44,29 @@ class Refused(HostError):
     def __init__(self, reason: str = ""):
         super().__init__(reason)
         self.reason = reason
+
+
+def valid_data_filename(name):
+    return (isinstance(name, str) and bool(name.strip()) and not name.startswith(".")
+            and not any(c in name for c in '/\\:*?"<>|')
+            and not any(unicodedata.category(c).startswith("C") for c in name)
+            and len(name.encode("utf-8")) <= 255)
+
+
+def data_file_path(workspace, name, rel):
+    if not valid_data_filename(name):
+        raise Refused("资料文件名不合法")
+    if rel is None:
+        raise Refused(f"找不到资料文件：{name}")
+    path = os.path.join(workspace, rel)
+    current = workspace
+    for part in rel.split("/"):
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise Refused(f"资料文件不能是符号链接：{name}")
+    if not os.path.isfile(path):
+        raise Refused(f"找不到资料文件：{name}")
+    return path
 
 
 class Channel:
@@ -95,9 +119,17 @@ class Host:
     Unavailable = Unavailable
     Refused = Refused
 
-    def __init__(self, channel: Channel, context: dict):
+    def __init__(self, channel: Channel, context: dict, files=None):
         self._channel = channel
         self.context = context
+        self._files = dict(files or {})
+        self._workspace = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def file(self, name: str) -> str:
+        """Return the absolute data path for reading in this run."""
+        if not valid_data_filename(name):
+            raise Refused("资料文件名不合法")
+        return data_file_path(self._workspace, name, self._files.get(name))
 
     def qq(self, action: str, **params):
         return self._channel.request("qq", {"action": action, "params": params})
@@ -152,7 +184,7 @@ def _short_traceback() -> str:
 
 def _run_callable(job: dict, channel: Channel) -> dict:
     """Modes ``tool`` and ``hook``: load a module and call ``run(first, host)``."""
-    host = Host(channel, job.get("context") or {})
+    host = Host(channel, job.get("context") or {}, job.get("data_files"))
     module = _load_module(job["path"], job.get("module") or "workshop_entry")
     run = getattr(module, "run", None)
     if not callable(run):

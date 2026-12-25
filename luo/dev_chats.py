@@ -99,7 +99,7 @@ class Chats:
                 m["pending"] = [n for n in m["pending"] if n not in row["messages"]]
             elif row["type"] == "step":
                 m["turn"]["step"] = row["step"]["n"]
-                if row["step"]["tool"] in ("web_search", "web_fetch", *dev_files.TOOLS):
+                if row.get("external") or row["step"]["tool"] in ("web_search", "web_fetch", "keep_file", *dev_files.TOOLS):
                     m["turn"]["external_read"] = m["external_read"] = True
             elif row["type"] == "her":
                 state = "waiting_grant" if row.get("grant") else "waiting" if row.get("ask") else "ready"
@@ -466,8 +466,15 @@ class Chats:
             info = next((r for r in ws.hook_history(name) if r.get("active")), {})
         else:
             info = next((r for r in ws.list_tools() if r["name"] == name), {})
-        return dict(version=info.get("version", 0), digest=digest, title=info.get("title") or name,
-                    description=info.get("description", ""))
+        result = dict(version=info.get("version", 0), digest=digest, title=info.get("title") or name,
+                      description=info.get("description", ""))
+        try:
+            data = ws.data_hashes(kind, name)
+            if data:
+                result["data"] = data
+        except WorkshopError:
+            result["data_error"] = True
+        return result
 
     def check_versions(self, m):
         about = m["about"]
@@ -490,9 +497,17 @@ class Chats:
         name = str(args.get("name") or "")
         if tool in ("write_file", "edit_file", "read_file"):
             match = re.fullmatch(r"(tools|hooks)/([a-z][a-z0-9_]{1,39})\.py", str(args.get("path")))
-            if not match:
+            if match:
+                kind, name = match[1][:-1], match[2]
+            else:
+                match = re.fullmatch(r"data/(hook_)?([a-z][a-z0-9_]{1,39})/[^/]+", str(args.get("path")))
+                if not match or not result.get("ok"):
+                    return
+                kind, name = "hook" if match[1] else "tool", match[2]
+        elif tool in ("keep_file", "drop_file"):
+            kind = args.get("kind", "tool")
+            if not result.get("ok") or kind not in ("tool", "hook") or not re.fullmatch("[a-z][a-z0-9_]{1,39}", name):
                 return
-            kind, name = match[1][:-1], match[2]
         elif tool in ("publish_tool", "publish_hook", "revert_tool", "call_tool"):
             kind = "hook" if tool == "publish_hook" else "tool"
             if not re.fullmatch("[a-z][a-z0-9_]{1,39}", name):
@@ -587,7 +602,7 @@ class Chats:
                 if kind == "step":
                     step = row["step"]
                     add("assistant", "call", row["raw"], n)
-                    external = step["tool"] in ("web_search", "web_fetch", *dev_files.TOOLS)
+                    external = row.get("external") or step["tool"] in ("web_search", "web_fetch", "keep_file", *dev_files.TOOLS)
                     result = dev_files.external(step["result"]) if external else step["result"]
                     brief = dev_files.external(step["result"][:200]) if external else step["result"][:200]
                     add("user", "result", f"第 {step['n']} 步 {step['tool']} 的结果：\n{result}",
@@ -741,7 +756,8 @@ class Chats:
                         args=args, result=shown, ok=ok)
             pictures = getattr(run, "pictures", [])
             self.append(m, "step", step=step, raw=run.raw, published=published,
-                        **({"pictures": pictures} if pictures else {}))
+                        **({"pictures": pictures} if pictures else {}),
+                        **({"external": True} if getattr(run, "external_result", False) else {}))
             run.pictures = []
             signature = hashlib.sha256(json.dumps([tool, args], sort_keys=True).encode()).hexdigest()
             same = job.get("last") == signature

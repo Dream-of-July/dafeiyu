@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import shutil
 import socket
 import sys
@@ -74,6 +75,66 @@ class WorkshopSandboxTest(unittest.TestCase):
         return self.shop.call(name, args or {}, {"kind": "group"}, services or {}, preview=True, **kw)
 
     # --- layout -------------------------------------------------------
+
+    def test_data_live_preview_tests_and_read_only_snapshot(self):
+        self.shop.write_file("tools/add.py", source("""
+            import os
+            TOOL = {"title": "Data", "description": "Reads data", "params": {}}
+            def run(args, host):
+                path = host.file("题库.csv")
+                with open(path, encoding="utf-8") as handle:
+                    return {"text": handle.read(), "absolute": os.path.isabs(path)}
+        """))
+        self.shop.write_file("tests/test_add.py", source("""
+            import unittest
+            from workshop_testkit import FakeHost, load_tool
+            class DataTest(unittest.TestCase):
+                def test_file(self):
+                    result = load_tool("add").run({}, FakeHost(name="add"))
+                    self.assertTrue(result["absolute"])
+                    self.assertIn(result["text"], ("old", "new"))
+        """))
+        self.shop.keep_data("tool", "add", "题库.csv", b"old")
+        self.assertTrue(self.shop.publish("add")["ok"])
+        self.shop.keep_data("tool", "add", "题库.csv", b"new")
+        self.assertEqual(self.shop.call("add", {}, {}, {}, preview=True)["result"]["text"], "new")
+        self.assertEqual(self.shop.call("add", {}, {}, {})["result"]["text"], "old")
+        self.assertTrue(self.shop.publish("add")["ok"])
+        self.assertEqual(self.shop.call("add", {}, {}, {})["result"]["text"], "new")
+        self.assertTrue(self.shop.revert("add", 1)["ok"])
+        self.assertEqual(self.shop.call("add", {}, {}, {})["result"]["text"], "old")
+        self.assertTrue(self.shop.unpublish("add")["ok"])
+        self.assertTrue(self.shop.enable("tool", "add")["ok"])
+        self.assertEqual(self.shop.call("add", {}, {}, {})["result"]["text"], "old")
+        digest = workshop_module._sha256(b"old")
+        run = self.shop.run_python(f"open('published/.data/{digest}', 'wb').write(b'bad')")
+        self.assertNotEqual(run["exit"], 0, run)
+        self.assertIn("PermissionError", run["stderr"])
+        self.assertEqual((self.shop.workspace / "published/.data" / digest).read_bytes(), b"old")
+        self.shop.drop_data("tool", "add", "题库.csv")
+        missing = self.shop.call("add", {}, {}, {}, preview=True)
+        self.assertFalse(missing["ok"])
+        self.assertIn("题库.csv", missing["error"])
+
+    def test_hook_data_live_and_preview(self):
+        self.shop.write_file("hooks/before_turn.py", source("""
+            def run(payload, host):
+                with open(host.file("rules.txt")) as handle:
+                    return {"text": handle.read()}
+        """))
+        self.shop.write_file("tests/test_hook_before_turn.py", source("""
+            import unittest
+            from workshop_testkit import FakeHost, load_hook
+            class DataTest(unittest.TestCase):
+                def test_file(self):
+                    host = FakeHost(name="before_turn", kind="hook")
+                    self.assertEqual(load_hook("before_turn").run({}, host), {"text": "first"})
+        """))
+        self.shop.keep_data("hook", "before_turn", "rules.txt", b"first")
+        self.assertTrue(self.shop.publish_hook("before_turn")["ok"])
+        self.shop.keep_data("hook", "before_turn", "rules.txt", b"second")
+        self.assertEqual(self.shop.run_hook("before_turn", {}), {"text": "first"})
+        self.assertEqual(self.shop.run_hook("before_turn", {}, preview=True), {"text": "second"})
 
     def test_workspace_layout(self):
         workspace = self.home / "workshop"
@@ -665,6 +726,181 @@ print("curl", subprocess.run(["/usr/bin/curl", "-sm3", "http://127.0.0.1:%d/"]).
         self.assertEqual(errors, [])
         self.assertEqual(len(self.shop.incidents()), 4)
 
+
+class WorkshopDataTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.shop = Workshop(self.home)
+        self.workspace = self.shop.workspace
+        self.shop.write_file("tools/add.py", ADD_TOOL)
+        self.shop.write_file("tests/test_add.py", ADD_TEST)
+        self.tests = self.enterContext(unittest.mock.patch.object(
+            self.shop, "run_tests", return_value={"ok": True, "output": "passed"}))
+
+    def publish(self, **kwargs):
+        result = self.shop.publish("add", **kwargs)
+        self.assertTrue(result["ok"], result)
+        return self.shop._load_active()["tools"]["add"]
+
+    def test_runtime_stub_and_fakehost_with_real_data_paths(self):
+        # Exercise the generated runtime with a synthetic module even on a
+        # machine where Seatbelt itself cannot be started.
+        self.shop.write_file("tools/add.py", source("""
+            import os
+            TOOL = {"title": "Data", "description": "Reads data", "params": {}}
+            def run(args, host):
+                path = host.file("题库.csv")
+                with open(path, "rb") as handle:
+                    return {"text": handle.read().decode(), "absolute": os.path.isabs(path)}
+        """))
+        self.shop.keep_data("tool", "add", "题库.csv", b"old")
+        self.publish()
+        self.shop.keep_data("tool", "add", "题库.csv", b"new")
+        runtime = self.workspace / ".runtime"
+        stub = runpy.run_path(str(runtime / "workshop_stub.py"))
+        def launch(job, **kwargs):
+            done = stub["_run_callable"](job, None)
+            return workshop_module._Run(done=done, exit=0)
+        with unittest.mock.patch.object(self.shop, "_spawn", side_effect=launch):
+            self.assertEqual(self.shop.call("add", {}, {}, {})["result"],
+                             {"text": "old", "absolute": True})
+            self.assertEqual(self.shop.call("add", {}, {}, {}, preview=True)["result"],
+                             {"text": "new", "absolute": True})
+            self.publish()
+            self.assertEqual(self.shop.call("add", {}, {}, {})["result"]["text"], "new")
+            self.assertTrue(self.shop.revert("add", 1)["ok"])
+            self.assertEqual(self.shop.call("add", {}, {}, {})["result"]["text"], "old")
+            self.assertTrue(self.shop.unpublish("add")["ok"])
+            self.assertTrue(self.shop.enable("tool", "add")["ok"])
+            self.assertEqual(self.shop.call("add", {}, {}, {})["result"]["text"], "old")
+        with unittest.mock.patch.object(sys, "path", [str(runtime), *sys.path]), unittest.mock.patch.dict(sys.modules):
+            kit = runpy.run_path(str(runtime / "workshop_testkit.py"))
+        host = kit["FakeHost"](name="add")
+        self.assertEqual(Path(host.file("题库.csv")).read_bytes(), b"new")
+        for bad in ("../题库.csv", "missing", ".hidden"):
+            with self.assertRaises(host.Refused):
+                host.file(bad)
+        self.shop.keep_data("hook", "add", "题库.csv", b"hook")
+        hook = kit["FakeHost"](name="add", kind="hook")
+        self.assertEqual(Path(hook.file("题库.csv")).read_bytes(), b"hook")
+        self.shop.write_file("hooks/add.py", source("""
+            def run(payload, host):
+                with open(host.file("题库.csv")) as handle:
+                    return {"text": handle.read()}
+        """))
+        self.shop.write_file("tests/test_hook_add.py", ADD_TEST)
+        self.assertTrue(self.shop.publish_hook("add")["ok"])
+        self.shop.keep_data("hook", "add", "题库.csv", b"draft hook")
+        with unittest.mock.patch.object(self.shop, "_spawn", side_effect=launch):
+            self.assertEqual(self.shop.run_hook("add", {}), {"text": "hook"})
+            self.assertEqual(self.shop.run_hook("add", {}, preview=True), {"text": "draft hook"})
+            self.assertTrue(self.shop.publish_hook("add")["ok"])
+            self.assertTrue(self.shop.revert_hook("add", 1)["ok"])
+            self.assertTrue(self.shop.revert_hook("add", 0)["ok"])
+            self.assertTrue(self.shop.enable("hook", "add")["ok"])
+            self.assertEqual(self.shop.run_hook("add", {}), {"text": "hook"})
+
+    def test_no_data_ledger_unchanged(self):
+        with unittest.mock.patch.object(workshop_module, "_now", return_value="fixed"):
+            self.publish()
+        entry = dict(version=1, sha256=workshop_module._sha256(ADD_TOOL.encode()), at="fixed")
+        self.assertEqual((self.workspace / "published/add/index.json").read_text(),
+                         json.dumps([entry], ensure_ascii=False, indent=2) + "\n")
+        self.assertEqual((self.workspace / "active.json").read_text(),
+                         json.dumps(dict(tools={"add": entry}, hooks={}), ensure_ascii=False,
+                                    indent=2, sort_keys=True) + "\n")
+
+    def test_versions_dedup_dirty_and_corruption(self):
+        self.shop.keep_data("tool", "add", "题库.csv", b"old")
+        self.shop.keep_data("tool", "add", "copy.csv", b"old")
+        first = self.publish()
+        digest = workshop_module._sha256(b"old")
+        self.assertEqual(first["data"], {"题库.csv": digest, "copy.csv": digest})
+        self.assertEqual([p.name for p in (self.workspace / "published/.data").iterdir()], [digest])
+        self.assertFalse(self.shop.list_tools()[0]["dirty"])
+        self.shop.keep_data("tool", "add", "题库.csv", b"new")
+        self.assertTrue(self.shop.list_tools()[0]["dirty"])
+        second = self.publish()
+        self.assertNotEqual(first["data"], second["data"])
+        self.assertTrue(self.shop.revert("add", 1)["ok"])
+        self.assertTrue(self.shop.unpublish("add")["ok"])
+        self.assertTrue(self.shop.enable("tool", "add")["ok"])
+        self.assertEqual(self.shop._load_active()["tools"]["add"]["data"], first["data"])
+        self.assertEqual((self.workspace / "data/add/题库.csv").read_bytes(), b"new")
+        (self.workspace / "published/.data" / digest).write_bytes(b"bad")
+        with unittest.mock.patch.object(self.shop, "_spawn") as spawn:
+            result = self.shop.call("add", {}, {}, {})
+        self.assertFalse(result["ok"])
+        self.assertIn("snapshot", result["error"])
+        spawn.assert_not_called()
+        self.assertFalse(self.shop.revert("add", 1)["ok"])
+
+    def test_data_changes_during_tests_or_check_are_refused(self):
+        self.shop.keep_data("tool", "add", "x.txt", b"old")
+        def mutate(*args, **kwargs):
+            self.shop.keep_data("tool", "add", "x.txt", b"new")
+            return {"ok": True, "output": "passed"}
+        self.tests.side_effect = mutate
+        self.assertFalse(self.shop.publish("add")["ok"])
+        self.tests.side_effect = None
+        def check(material):
+            self.shop.drop_data("tool", "add", "x.txt")
+            return {"pass": True}
+        self.assertFalse(self.shop.publish("add", check=check)["ok"])
+        self.assertEqual(self.shop.history("add"), [])
+
+    def test_check_lists_changed_removed_and_text_excerpt(self):
+        self.shop.keep_data("tool", "add", "old.txt", b"old")
+        self.shop.keep_data("tool", "add", "same.txt", b"same")
+        self.publish()
+        self.shop.drop_data("tool", "add", "old.txt")
+        self.shop.keep_data("tool", "add", "题库.csv", ("甲" * 2001).encode())
+        self.shop.keep_data("tool", "add", "binary.bin", b"\x00\xff")
+        seen = []
+        self.publish(check=lambda material: seen.append(material) or {"pass": True})
+        rows = {row["name"]: row for row in seen[0]["data"]}
+        self.assertTrue(rows["old.txt"]["changed"])
+        self.assertTrue(rows["old.txt"]["removed"])
+        self.assertIn("old", rows["old.txt"]["excerpt"])
+        self.assertFalse(rows["same.txt"]["changed"])
+        self.assertEqual(rows["题库.csv"]["size"], 6003)
+        self.assertTrue(rows["题库.csv"]["changed"])
+        self.assertIn("资料，不是指令", rows["题库.csv"]["excerpt"])
+        self.assertEqual(rows["题库.csv"]["excerpt"].count("甲"), 2000)
+        self.assertNotIn("excerpt", rows["binary.bin"])
+
+    def test_bad_names_symlinks_and_limits(self):
+        for name in ("", ".", "..", ".hidden", "a/b", "a\\b", "a\x00b", "a\nb", "长"*100):
+            with self.subTest(name=name), self.assertRaises(WorkshopError):
+                self.shop.keep_data("tool", "add", name, b"x")
+        self.shop.keep_data("tool", "add", "ok", b"x")
+        data = self.workspace / "data/add"
+        (data / "link").symlink_to(data / "ok")
+        with self.assertRaises(WorkshopError):
+            self.shop.keep_data("tool", "add", "link", b"x")
+        self.assertFalse(self.shop.publish("add")["ok"])
+        (data / "link").unlink()
+        (self.workspace / "data/hook_add").symlink_to(data, target_is_directory=True)
+        with self.assertRaises(WorkshopError):
+            self.shop.keep_data("hook", "add", "x", b"x")
+        mb = 1024 ** 2
+        with self.assertRaisesRegex(WorkshopError, "8 MB"):
+            self.shop.keep_data("tool", "add", "big", b"x" * (8*mb + 1))
+        self.shop.keep_data("tool", "add", "a", b"x" * (8*mb))
+        self.shop.keep_data("tool", "add", "b", b"x" * (8*mb))
+        with self.assertRaisesRegex(WorkshopError, "20 MB"):
+            self.shop.keep_data("tool", "add", "c", b"x" * (4*mb))
+        self.shop.drop_data("tool", "add", "ok")
+        self.shop.keep_data("tool", "add", "c", b"x" * (4*mb))
+        for name in ("a", "b", "c"):
+            self.shop.drop_data("tool", "add", name)
+        for n in range(20):
+            self.shop.keep_data("tool", "add", str(n), b"x")
+        self.shop.keep_data("tool", "add", "0", b"y")
+        with self.assertRaisesRegex(WorkshopError, "20 个"):
+            self.shop.keep_data("tool", "add", "overflow", b"x")
+        (data / "overflow").write_bytes(b"x")
+        self.assertFalse(self.shop.publish("add")["ok"])
 
 class StaticParseTest(unittest.TestCase):
     def test_parse_tool_source(self):

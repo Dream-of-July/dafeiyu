@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import threading
 import unicodedata
 from urllib.parse import unquote
@@ -291,6 +292,32 @@ def manifest_at(root, fid):
     if not result.get("ok") or (folder / "converted").is_symlink() or (folder / "source").is_symlink():
         raise ValueError("找不到这段对话里的文件")
     return folder, result
+
+
+def original(root, fid, limit):
+    """Return the original bytes of a ready attachment in this chat only."""
+    if root.parent.is_symlink():
+        raise ValueError("找不到这段对话里的文件")
+    folder, _ = manifest_at(root, fid)
+    meta = read_json(folder / "upload.json", {})
+    if meta.get("id") != fid or meta.get("state") != "ready" or not isinstance(meta.get("name"), str):
+        raise ValueError("只能保留本段对话中已成功转换的附件")
+    try:
+        fd = os.open(folder / "source", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("附件原件不可用")
+            if info.st_size > limit:
+                raise ValueError("单个资料文件最多 8 MB")
+            raw = handle.read(limit + 1)
+    except OSError:
+        raise ValueError("附件原件不可用") from None
+    if len(raw) > limit:
+        raise ValueError("单个资料文件最多 8 MB")
+    if len(raw) != meta.get("size"):
+        raise ValueError("附件原件不可用")
+    return meta["name"], raw
 
 
 def part_text(dest, part):

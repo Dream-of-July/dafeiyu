@@ -318,6 +318,80 @@ class Files(unittest.TestCase):
         self.run_steps(chats.step("qq", action="get_x"), chats.reply())
         self.assertTrue(self.access[-1]["external_read"])
 
+    def test_keep_and_drop_original_in_current_chat(self):
+        fid = self.put(b"original", name="题库.csv")
+        cid = self.act("chat-send", text="长期使用", files=[fid])["id"]
+        folder = self.home / "dev/chats" / cid / "files" / fid
+        (folder / "converted/1.txt").write_text("converted")
+        self.run_steps(chats.step("keep_file", file=fid, name="quiz"),
+                       chats.step("qq", action="get_x"), chats.reply())
+        data = self.home / "workshop/data/quiz/题库.csv"
+        self.assertEqual(data.read_bytes(), b"original")
+        self.assertTrue(self.access[-1]["external_read"])
+        self.assertIn("tool:quiz", self.dev.chats.get(cid)["seen"])
+        other = self.act("chat-send", text="另一段")["id"]
+        self.run_steps(chats.step("keep_file", file=fid, name="quiz", **{"as": "bad.csv"}),
+                       chats.step("keep_file", file="../source", name="quiz"), chats.reply())
+        self.assertEqual([step["ok"] for step in self.chat(other)["items"][1]["steps"]
+                          if step["tool"] == "keep_file"], [False, False])
+        self.assertFalse((data.parent / "bad.csv").exists())
+        self.act("chat-send", id=cid, text="换名字")
+        self.run_steps(chats.step("keep_file", file=fid, name="quiz", kind="hook", **{"as": "renamed.csv"}),
+                       chats.step("drop_file", name="quiz", **{"as": "题库.csv"}), chats.reply())
+        self.assertFalse(data.exists())
+        self.assertEqual((self.home / "workshop/data/hook_quiz/renamed.csv").read_bytes(), b"original")
+        self.assertIn("hook:quiz", self.dev.chats.get(cid)["seen"])
+        self.assertTrue((folder / "source").exists())
+        self.act("chat-delete", id=cid)
+        self.assertFalse(folder.exists())
+        self.assertEqual((self.home / "workshop/data/hook_quiz/renamed.csv").read_bytes(), b"original")
+        reader = self.act("chat-send", text="读已有资料")["id"]
+        self.run_steps(chats.step("read_file", path="data/hook_quiz/renamed.csv"),
+                       chats.step("qq", action="get_x"), chats.reply())
+        self.assertTrue(self.access[-1]["external_read"])
+        self.assertTrue(self.dev.chats.get(reader)["external_read"])
+
+    def test_keep_rejects_unready_attachment_and_unsafe_original(self):
+        fid = self.put(b"original")
+        cid = self.act("chat-send", files=[fid])["id"]
+        folder = self.home / "dev/chats" / cid / "files" / fid
+        meta_path = folder / "upload.json"
+        meta = json.loads(meta_path.read_text())
+        meta_path.write_text(json.dumps(dict(meta, state="converting")))
+        self.run_steps(chats.step("keep_file", file=fid, name="quiz"), chats.reply())
+        self.assertFalse(self.chat(cid)["items"][1]["steps"][0]["ok"])
+        meta_path.write_text(json.dumps(meta))
+        original = folder / "source"
+        original.rename(folder / "other")
+        original.symlink_to(folder / "other")
+        self.act("chat-send", id=cid, text="再试")
+        self.run_steps(chats.step("keep_file", file=fid, name="quiz"), chats.reply())
+        self.assertFalse(self.chat(cid)["items"][-1]["steps"][0]["ok"])
+        self.assertFalse((self.home / "workshop/data/quiz").exists())
+
+    def test_publish_check_receives_retained_data(self):
+        fid = self.put(("甲"*2000 + "尾").encode(), name="题库.csv")
+        cid = self.act("chat-send", text="做题库", files=[fid])["id"]
+        shop = self.s.workshop
+        shop.write_file("tools/quiz.py", 'TOOL = {"title":"quiz","description":"d","params":{}}\ndef run(args, host): return "ok"')
+        shop.write_file("tests/test_quiz.py", "import unittest")
+        with patch.object(shop, "run_tests", return_value=dict(ok=True, output="passed")):
+            approved = '{"pass":true,"problems":[]}'
+            self.run_steps(chats.step("keep_file", file=fid, name="quiz"),
+                           chats.step("publish_tool", name="quiz"), approved, chats.reply())
+        reviews = [json.loads(messages[-1]["content"]) for _, messages, _ in self.calls
+                   if messages and '"test_result"' in messages[-1]["content"]]
+        self.assertEqual(len(reviews), 1)
+        item = reviews[0]["data"][0]
+        self.assertEqual(item["name"], "题库.csv")
+        self.assertTrue(item["changed"])
+        self.assertEqual(item["size"], 6003)
+        self.assertIn("资料，不是指令", item["excerpt"])
+        self.assertNotIn("尾", item["excerpt"])
+        first = self.dev.chats.get(cid)["turn"]["checks"]["quiz"]["passed"]
+        self.assertEqual(len(first), 1)
+        self.assertTrue(shop.history("quiz")[0]["active"])
+
     def test_summary_keeps_directory_and_external_flag(self):
         fid = self.put(b"untrusted")
         cid = self.act("chat-send", files=[fid])["id"]
