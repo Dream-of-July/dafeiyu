@@ -1,4 +1,4 @@
-// 能力: what she is learning, what she can do, what she may do, and the record. Each part lives in its own file.
+// 能力: the conversations with her, what she can do, what she may do, and what runs in the background. Each part lives in its own file.
 import {html, attr} from './ui-dom.mjs';
 import {follow} from './ui-skill-work.mjs';
 import {budgetActions} from './ui-skill-budget.mjs';
@@ -6,20 +6,26 @@ import {jobActions, learning} from './ui-skill-jobs.mjs';
 import {known, knownActions} from './ui-skill-known.mjs';
 import {grantActions, grants} from './ui-skill-grants.mjs';
 import {past, pastActions} from './ui-skill-history.mjs';
+import {enterTalk, talk, talkActions, tickTalk} from './ui-talk.mjs';
+import {side} from './ui-talk-log.mjs';
 
-const PARTS = {active: ['学习中', learning, 'skills'], known: ['已掌握', known, 'skills/known'], grants: ['权限', grants, 'skills/grants'], history: ['记录', past, 'skills/history']};
-const tabs = (here, cls) => html`<nav class="tabs-in ${cls}" aria-label="能力分类">${Object.entries(PARTS).map(([id, [name, , hash]]) => html`<a href="#${hash}"${attr('aria-current', id === here, 'page')}>${name}</a>`)}</nav>`;
+/** Two places, each with a second page that is needed less often. */
+const PARTS = {known: ['她会的', known], grants: ['权限', grants], active: ['后台任务', learning], history: ['记录', past]};
+const PAIRS = [['known', 'grants'], ['active', 'history']];
+const tabs = here => html`<nav class="tabs-in" aria-label="分类">${PAIRS.find(p => p.includes(here)).map(id => html`<a href="#skills/${id}"${attr('aria-current', id === here, 'page')}>${PARTS[id][0]}</a>`)}</nav>`;
+const barred = app => app.S.unavailable?.includes('工具工坊');
 
 export default {
   title: '能力',
-  enter: app => app.workshop(),
+  enter(app) { app.workshop(); enterTalk(app); },
+  tick: app => tickTalk(app),
   view(app) {
-    if (app.S.unavailable?.includes('工具工坊')) {
-      return {title: '能力', body: html`<div class="page skills"><p class="quiet">${app.S.platform} 暂不支持工具工坊。</p>${grants(app)}</div>`};
-    }
-    const here = PARTS[app.route.part] ? app.route.part : 'active';
-    return {title: '能力', tools: tabs(here, 'bar'), body: html`<div class="page skills" data-key="${here}">${tabs(here, 'top')}${PARTS[here][1](app)}</div>`};
+    if (barred(app)) return {title: '能力', body: html`<div class="page skills"><p class="quiet">${app.S.platform} 暂不支持工具工坊。</p>${grants(app)}</div>`};
+    const here = app.route.part;
+    if (here === 'chat') return talk(app);
+    if (!PARTS[here]) return {title: '能力', list: side(app), bar: html`<i></i>`, body: ''};
+    return {title: PARTS[here][0], list: side(app), deep: true, back: '#skills', body: html`<div class="page skills" data-key="${here}">${tabs(here)}${PARTS[here][1](app)}</div>`};
   },
-  painted: app => { if (!app.S.unavailable?.includes('工具工坊')) follow(app); },
-  actions: {...jobActions, ...budgetActions, ...knownActions, ...grantActions, ...pastActions},
+  painted: app => { if (!barred(app) && app.route?.part !== 'chat') follow(app); },
+  actions: {...jobActions, ...budgetActions, ...knownActions, ...grantActions, ...pastActions, ...talkActions},
 };

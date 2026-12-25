@@ -496,6 +496,14 @@ class Workbench(unittest.TestCase):
         for path in ('/app.js', '/style.css', '/ui-private.mjs'):
             self.request(path, 200, **auth)
 
+    def test_chat_and_retry_always_mark_a_phone(self):
+        auth = self.login()
+        self.app.mutex = threading.RLock()
+        for route, data in (('ws-chat-send', {'text': '测试'}), ('ws-retry', {'id': 'abc'})):
+            for viewer in ('mac', 'phone', None):
+                self.request('/api/'+route, 200, dict(data, viewer=viewer), **auth)
+                self.assertIs(self.app.action.call_args.args[1]['viewer'], phones.PHONE_VIEWER)
+
     def test_two_devices_removal_and_leave(self):
         first = self.login('Safari iPhone')
         self.now += 2

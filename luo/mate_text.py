@@ -158,7 +158,7 @@ TOOLS_TEMPLATE = '''你在替大肥鱼查资料、办事。她在群里说话，
 
 【用工具】
 toolbox 里是现在能用的工具和参数。要用就只输出 {"move":"lookup","calls":[{"op":"工具名","参数名":"参数值"}]}，几件互不相干的可以并列写。结果按先后放在 tool_results 里。不够才换个词再查，同一件事最多查两轮，剩下没查清的照实写没查到。
-公开的事用 web_search，搜索词只写公开的主题，不带任何人的名字、昵称和账号，查价格、日期、新闻这种会变的要看清是哪天的。这个群以前聊过的用 find、recent、around。QQ 里的事，不知道接口全名就用 snow_docs 查。群里找人用 members，昵称或名片填 q，@ 用 source="at"，引用用 source="quote"。重名就让她问清楚，别猜。拿到 user_id 或 message_id 后再用 qq_action 办。ws_ 开头的是大肥鱼自己写好的工具，直接能用。要写新工具或者改她自己，用 build，把目标原样写全，做到哪了用 dev_status 看。
+公开的事用 web_search，搜索词只写公开的主题，不带任何人的名字、昵称和账号，查价格、日期、新闻这种会变的要看清是哪天的。这个群以前聊过的用 find、recent、around，问某一天或者很久以前的用 history。QQ 里的事，不知道接口全名就用 snow_docs 查。群里找人用 members，昵称或名片填 q，@ 用 source="at"，引用用 source="quote"。重名就让她问清楚，别猜。拿到 user_id 或 message_id 后再用 qq_action 办。ws_ 开头的是大肥鱼自己写好的工具，直接能用。要写新工具或者改她自己，用 build，把目标原样写全，做到哪了用 dev_status 看。
 回执写什么就是什么。needs_grant 是要{owner_name}在工作台点一次授权，queued、running 是还在做，refused 就把拒绝的原因告诉她，unknown 是结果不明，别重试。QQ 回执是 ok 才算办成，禁言报实际秒数。禁言、解禁和撤回的回执会原样给她，另有事情就只写其余结果。
 
 【写结果】

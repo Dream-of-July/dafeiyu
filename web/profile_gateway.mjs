@@ -114,14 +114,39 @@ function stripFormat(b){
   return o
 }
 const formatComplaint=/response_format|json_object|json_schema|json[ _-]?mode|text\.format|json.{0,40}(?:support|available|enabled)|(?:support|available).{0,40}json/i;
-export async function generate(p,key,body,signal){
+export function contextError(issue){
+  return ['context_length_exceeded','context_too_large','prompt_too_long','context_window_exceeded','input_too_long'].includes(issue?.code||issue?.type)||
+    typeof issue?.message==='string'&&/prompt is too long|context (?:length|window) (?:has been )?exceeded|maximum context length is [0-9,]+ tokens|input (?:token count|length)(?: \([0-9,]+\))? exceeds (?:the )?(?:maximum|limit)|exceeds? (?:the |your )?(?:model.s )?(?:maximum )?context window/i.test(issue.message)
+}
+export function contextDetail(detail){
+  try{return contextError(JSON.parse(detail)?.error)}catch{return false}
+}
+export function modelFacts(row){
+  const facts={};
+  for(const key of ['max_input_tokens','context_window','context_length','inputTokenLimit','max_context_window','context','auto_compact_token_limit','compact_at']){
+    const n=row?.[key];
+    if(Number.isSafeInteger(n)&&n>0&&n<=1e9)facts[key]=n
+  }
+  const modalities=row?.architecture?.input_modalities??row?.input_modalities;
+  if(Array.isArray(modalities))facts.images=modalities.includes('image');
+  if(typeof row?.capabilities?.image_input?.supported==='boolean')facts.images=row.capabilities.image_input.supported;
+  for(const key of ['prompt','completion','input_cache_read','input_cache_write']){
+    const value=row?.pricing?.[key];
+    if((typeof value==='number'||typeof value==='string'&&value.trim())&&Number.isFinite(+value)&&+value>=0&&+value<=1000)
+      (facts.pricing??={})[key]=+value
+  }
+  return facts
+}
+export async function generate(p,key,body,signal,development=false){
   const path={chat:'/chat/completions',responses:'/responses',messages:'/messages'}[p.style];
   check(path);
   if(!hasFormat(body))return send(p,path,key,body,signal);
-  if(noFormat.has(p.id))return send(p,path,key,stripFormat(body),signal);
+  const slot=development?p.id+'/'+body.model:p.id;
+  if(noFormat.has(slot))return send(p,path,key,stripFormat(body),signal);
   const first=await send(p,path,key,body,signal);
+  if(development&&contextDetail(first.detail))return first;
   if(!first.ok&&first.status===400&&formatComplaint.test(first.detail||'')){
-    noFormat.add(p.id);
+    noFormat.add(slot);
     return send(p,path,key,stripFormat(body),signal)
   }
   return first
@@ -136,13 +161,27 @@ export async function catalog(c,ident,receipt,read){
   const raw=response.json();
   const list=Array.isArray(raw)?raw:raw?.data??raw?.models;
   check(Array.isArray(list));
-  const names=new Set();
+  const names=new Set(),facts=Object.create(null);
   for(const row of list){
     const name=typeof row==='string'?row:row?.id??row?.name;
-    if(customModel(name)&&!name.includes(key)&&!key.includes(name))names.add(name);
+    if(customModel(name)&&!name.includes(key)&&!key.includes(name)){
+      names.add(name);
+      const entry=modelFacts(row);
+      if(Object.keys(entry).length)facts[name]=entry
+    }
     if(names.size>=250)break
   }
-  return {models:[...names]}
+  const result={models:[...names]};
+  if(Object.keys(facts).length){
+    result.facts=Object.create(null);
+    let left=65536-Buffer.byteLength(JSON.stringify(result));
+    for(const [id,entry] of Object.entries(facts)){
+      left-=Buffer.byteLength(JSON.stringify({[id]:entry}));
+      if(left<0)break;
+      result.facts[id]=entry
+    }
+  }
+  return result
 }
 export function chatReply(raw){
   const choice=raw?.choices?.[0],usage={};

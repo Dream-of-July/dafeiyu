@@ -40,11 +40,11 @@ export function known(app) {
   const using = hit.filter(x => x.on), resting = hit.filter(x => !x.on), why = stopped(app), qq = (app.ws?.qq || app.S.forge?.qq)?.catalog;
   if (!app.ws && !app.wsError) return waiting();
   return html`${all.length > 5 || q ? search('搜索工具', 'find', app.ui.q || '') : ''}
-    ${why ? html`<p class="halt">${icon('warn')}<span>${why}</span><a href="${why.includes('自动学习') ? '#her/memory' : why.includes('制作和使用工具') ? '#skills' : app.S.paused && why.startsWith('发言已暂停') ? '#home' : '#skills/grants'}">前往查看</a></p>` : ''}
+    ${why ? html`<p class="halt">${icon('warn')}<span>${why}</span><a href="${why.includes('自动学习') ? '#her/memory' : why.includes('制作和使用工具') ? '#skills/active' : app.S.paused && why.startsWith('发言已暂停') ? '#home' : '#skills/grants'}">前往查看</a></p>` : ''}
     ${app.wsError ? html`<p class="halt">${icon('warn')}<span>部分内容无法载入：${app.wsError}</span>${text('重试', 'ws-again')}</p>` : ''}
     ${using.length ? shelf('自制工具', using.map(x => line(app, x)), 'using') : ''}
     ${resting.length ? shelf('未启用', resting.map(x => line(app, x)), 'resting') : ''}
-    ${hit.length ? '' : q ? empty('没有结果', `没有与“${app.ui.q.trim()}”匹配的工具。`) : empty('暂无自制工具', '提交需要的能力，完成的工具将显示在这里。', html`<a class="btn" href="#skills">添加能力</a>`)}
+    ${hit.length ? '' : q ? empty('没有结果', `没有与“${app.ui.q.trim()}”匹配的工具。`) : empty('暂无自制工具', '告诉她你想要什么，做好的工具会显示在这里。', html`<a class="btn" href="#skills/chat">跟她聊</a>`)}
     ${!q && qq && (qq.free || qq.grant) ? group('', link('skills/grants', 'QQ 操作', `${qq.free + qq.grant} 种`, {sub: `${qq.free} 种可直接执行，${qq.grant} 种需要批准`}), {key: 'qq'}) : ''}`;
 }
 
@@ -71,7 +71,7 @@ function built(app, x) {
 }
 export const openAbility = (app, id) => app.open(() => {
   const x = find(app, id);
-  return x ? html`<h2>${x.title}</h2><p class="lead">${x.about || '暂无说明。'}</p>${x.kind === 'forge' ? '' : said(app, x.id)}${x.kind === 'forge' ? built(app, x) : made(app, x)}<div class="foot"><button type="button" class="btn" data-do="sheet-no">关闭</button></div>`
+  return x ? html`<h2>${x.title}</h2><p class="lead">${x.about || '暂无说明。'}</p>${x.kind === 'forge' ? '' : said(app, x.id)}${x.kind === 'forge' ? built(app, x) : made(app, x)}<div class="foot">${x.kind === 'tool' ? html`${said(app, 'talk-open')}${button('跟她聊', 'talk-about', x.name)}` : ''}<button type="button" class="btn" data-do="sheet-no">关闭</button></div>`
     : html`<h2>找不到此工具</h2><p class="lead">可能已被替换或停用。</p><div class="foot"><button type="button" class="btn" data-do="sheet-no">关闭</button></div>`;
 }, {size: 'wide'});
 

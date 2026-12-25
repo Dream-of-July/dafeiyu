@@ -36,7 +36,7 @@ class CardWorkerTest(unittest.TestCase):
             live=NS(last_received=time.monotonic() - 999), _ws_idle=lambda: True, live_allowed=lambda room: True,
             timeline=NS(withdrawn=lambda room, uid, mid: mid in self.recalled),
             meter=meter, meter_gate=threading.Lock(), session=dict(lane="local"),
-            dev=NS(ledger=NS(remaining=lambda: 10, charge=self.charged.append)))
+            dev=NS(ledger=NS(remaining=lambda: 10, charge=lambda spent, reply=None: self.charged.append(spent))))
         self.worker = card_worker.Worker(self.app, lambda app: NS(develop=self.develop), self.connect)
 
     @staticmethod

@@ -101,7 +101,7 @@ export default {
     room: (app, el) => { app.room = el.value; app.ui.day = ''; app.run('diary', () => app.refresh()); },
     'diary-clear': async app => {
       const {room} = app.S.current, alias = app.S.rooms.find(r => r.room === room)?.alias;
-      if (await app.confirm({title: `要清空“${alias}”的日记吗？`, text: '聊天记录和对群友的印象不受影响。此操作无法撤销。', yes: '清空日记', bad: true}))
+      if (await app.confirm({title: `要清空“${alias}”的日记吗？`, text: '以前每一天的日记都会删除，聊天记录和对群友的印象不受影响。此操作无法撤销。', yes: '清空日记', bad: true}))
         app.run('diary', async () => { app.S = await app.api('diary-clear', {room}); }, '已清空');
     },
     person: (app, el) => { app.ui.side = 'person'; openMember(app, {id: el.dataset.arg}); },

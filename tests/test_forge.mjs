@@ -338,7 +338,7 @@ await check('QQ scopes remain separately revocable and outcomes keep their meani
   has(known, '&lt;说明&gt;');
   has(permissions, '所有群聊和私聊', '示例&lt;群&gt;', '全员&lt;禁言&gt;', '已完成', '结果未知', '未完成');
   lacks(known + permissions, 'data-approval', 'synthetic-');
-  has(workbench(inventory, {available: false}).view('known'), '已掌握', '权限');
+  has(workbench(inventory, {available: false}).view('known'), '她会的', '权限');
 });
 
 await check('QQ receipts show notes in words and keep protocol wording out', () => {

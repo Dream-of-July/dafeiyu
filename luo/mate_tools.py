@@ -40,9 +40,9 @@ class Found:
 
 
 _SECONDS = 90
-_MEMBER = frozenset('groups find recent around topics member members public web_search read_page '
+_MEMBER = frozenset('groups find recent history around topics member members public web_search read_page '
                     'snow_docs qq_action dev_status reply_delay direct image_match'.split())
-_LOCAL = frozenset('groups find recent around topics member image_match'.split())
+_LOCAL = frozenset('groups find recent history around topics member image_match'.split())
 # The account's request queue, filesets and posts, and the public feed/comment objects
 # required by the corresponding writes. No friends' timeline or private inbox.
 _WRITE_INPUTS = frozenset({'get_doubt_friends_add_request', 'list_filesets', 'get_qzone_msg_list',

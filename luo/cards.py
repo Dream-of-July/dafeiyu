@@ -121,6 +121,10 @@ def init(db):
             did TEXT NOT NULL DEFAULT '[]', views TEXT NOT NULL DEFAULT '[]',
             promises TEXT NOT NULL DEFAULT '[]', mood TEXT NOT NULL DEFAULT '',
             updated REAL NOT NULL DEFAULT 0, PRIMARY KEY(room,day))""",
+        # One message of each day. Once the words are gone here, QQ is asked for them from there.
+        # A table of its own, because an older version writes the diary with exactly its columns.
+        """CREATE TABLE IF NOT EXISTS diary_marks(room TEXT NOT NULL, day TEXT NOT NULL,
+            mid TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(room,day))""",
         """CREATE TABLE IF NOT EXISTS card_tombstones(
             room TEXT NOT NULL, uid TEXT NOT NULL, field TEXT NOT NULL,
             digest TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(room,uid,field,digest))""",
@@ -331,6 +335,23 @@ def diary(db, room, now, zone=localtime.DEFAULT):
     return _pack(sections, 160)
 
 
+def pages(db, room, *, q="", first=None, last=None, most=8):
+    """Diary pages by word or by date, the closest match and then the newest first."""
+    words = [word for word in re.split(r"[\s,，、]+", q.casefold()) if word]
+    found = []
+    for row in memory.rows(db, "SELECT * FROM self_diary WHERE room=? AND day>=? AND day<? ORDER BY day DESC", room,
+                           first.isoformat() if first else "", last.isoformat() if last else "9999"):
+        entry = _decode(row, _DIARY_LISTS)
+        lines = [line for field in _DIARY_LISTS for line in entry[field]]
+        hits = {word for word in words if any(word in line.casefold() for line in lines)}
+        if hits or not words and lines:
+            if words:
+                lines = [line for line in lines if any(word in line.casefold() for word in words)]
+            found.append((-len(hits), {"day": entry["day"], "lines": lines}))
+    found.sort(key=lambda item: item[0])
+    return [page for _, page in found[:most]]
+
+
 def _upsert_person(db, room, uid, patch):
     if not patch:
         return
@@ -417,6 +438,21 @@ def seed(db, room, uid, card, source="seed"):
     return bool(patch)
 
 
+def seed_day(db, room, day, lines, mark="", mark_ts=0):
+    """Import one old diary page. A page she wrote herself stays as it is."""
+    _id(room)
+    if date.fromisoformat(day).isoformat() != day or type(mark_ts) is not int:
+        raise ValueError("invalid diary day")
+    clean = _texts(lines, 100, 40)  # An old day has its own headlines, and more of them than she writes in one.
+    if not clean:
+        return False
+    new = db.execute("INSERT OR IGNORE INTO self_diary(room,day,did,updated) VALUES(?,?,?,?)",
+                     (room, day, _dump(clean), time.time())).rowcount
+    if new and mark:
+        db.execute("INSERT OR IGNORE INTO diary_marks VALUES(?,?,?,?)", (room, day, _id(mark), mark_ts))
+    return bool(new)
+
+
 def edit(db, room, uid, card, *, now=None):
     """Apply an owner patch and protect its specified fields from automatic writes."""
     _id(room)
@@ -477,6 +513,7 @@ def forget(db, room, uid, field, index):
 def clear_diary(db, room):
     with _write(db):
         db.execute("DELETE FROM self_diary WHERE room=?", (_id(room),))
+        db.execute("DELETE FROM diary_marks WHERE room=?", (room,))
 
 
 def _cursor(db, room):
@@ -719,7 +756,6 @@ def _write_room(db, room, patch, cited, now, cursor):
 def _write_diary(db, room, patch, cited, now, zone=localtime.DEFAULT):
     today = _date(now, zone)
     oldest = (today - timedelta(days=13)).isoformat()
-    db.execute("DELETE FROM self_diary WHERE room=? AND day<?", (room, oldest))
     if not patch or not cited:
         return
     stamp = max(line["ts"] for line in cited)
@@ -736,10 +772,13 @@ def _write_diary(db, room, patch, cited, now, zone=localtime.DEFAULT):
     for field, (limit, _) in _DIARY_LISTS.items():
         previous = json.loads(prior.get(field, "[]"))
         lists.append(_dump(list(dict.fromkeys([*patch.get(field, []), *previous]))[:limit]))
+    mark = max((line for line in cited if line.get("mid")), key=lambda line: line["ts"], default=None)
     db.execute("""INSERT INTO self_diary VALUES(?,?,?,?,?,?,?) ON CONFLICT(room,day) DO UPDATE SET
                   did=excluded.did,views=excluded.views,promises=excluded.promises,
                   mood=excluded.mood,updated=excluded.updated""",
                (room, day, *lists, patch.get("mood", prior.get("mood", "")), now))
+    if mark:
+        db.execute("INSERT OR REPLACE INTO diary_marks VALUES(?,?,?,?)", (room, day, mark["mid"], mark["ts"]))
 
 
 def _finish_run(db, room, now):

@@ -57,13 +57,14 @@ class Worker:
 
     def _ask(self, now, task=TASK):
         def ask(system, payload):
-            outcome, tokens, submitted = "ok", 0, False
+            outcome, tokens, submitted, reply = "ok", 0, False, None
             try:
                 pool = self.pool(self.app)
                 submitted = True
-                text, tokens = pool.develop(
+                reply = pool.develop(
                     system, [{"role": "user", "content": payload}],
                     max_output_tokens=MAX_OUTPUT, timeout=TIMEOUT)
+                text, tokens = reply
                 return _object(text)
             except ModelError as error:
                 outcome = error.code
@@ -81,7 +82,7 @@ class Worker:
                         (int(now), self.app.session["lane"], task, outcome, spent, 0, spent))
                     self.app.meter.commit()
                     if spent and self.app.dev:
-                        self.app.dev.ledger.charge(spent)
+                        self.app.dev.ledger.charge(spent, reply=reply)
         return ask
 
     def step(self, now=None):

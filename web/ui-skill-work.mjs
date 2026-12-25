@@ -100,7 +100,7 @@ function body(app, x) {
   if (x.job) return jobBody(app, x);
   if (x.tool && x.kind === 'tool') return toolBody(app, x);
   if (x.mend) return html`${x.full ? html`<p class="prose">${x.full}</p>` : ''}${x.mend.replayed ? html`<p class="sub">已重新验证原问题，运行正常。</p>` : ''}${tech([['状态', x.mend.status], ['原版本', x.mend.version], ['修复版本', x.mend.replacement], ['说明', x.mend.note], ['验证', x.mend.checks]])}`;
-  return x.patches ? x.patches.map(p => patchPart(app, x, p)) : tech(x.detail || []);
+  return x.patches ? x.patches.map(p => patchPart(app, x, p)) : html`${tech(x.detail || [])}${x.act && x.tool?.tool ? html`${said(app, 'talk-open')}${button('跟她聊', 'talk-about', x.tool.tool)}` : ''}`;
 }
 /** Buttons that only show once the row is open. */
 const rest = (app, x) => html`${x.stop && (x.wait || x.tone === 'ask') ? button('停止', 'stop', x.key) : ''}${(!x.open || x.ready) && x.retry ? button(x.job.state === 'failed' ? '重试' : '重新执行', 'retry', x.key) : ''}${!x.open && list(x.patches).some(p => redo(app, p)) ? button('测试并安装', 'redo', x.key) : ''}`;

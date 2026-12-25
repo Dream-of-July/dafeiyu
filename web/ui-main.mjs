@@ -2,16 +2,17 @@
 import {watchKeyboard} from './ui-keyboard.mjs';
 import {html, attr, hourOf, patch, typed as unsaved} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {lost, picture} from './ui-kit.mjs';
+import {lost} from './ui-kit.mjs';
 import {createApp} from './ui-store.mjs';
 import {transport} from './ui-api.mjs';
-import {HER, ICONS, SETTINGS, resolve, settle, title} from './ui-router.mjs';
+import {resolve, settle, title} from './ui-router.mjs';
 import {status} from './ui-status.mjs';
-import {face, light, look, portrait, sea} from './ui-sea.mjs';
+import {light, look, portrait, sea} from './ui-sea.mjs';
 import {glass} from './ui-glass.mjs';
 import {broken} from './ui-bubbles.mjs';
 import {sticker} from './ui-stick.mjs';
 import {sheets} from './ui-sheet.mjs';
+import {nav, tabs} from './ui-nav.mjs';
 import {readChanges, todos} from './ui-todos.mjs';
 
 const $ = selector => document.querySelector(selector);
@@ -21,33 +22,10 @@ const TYPED = ':is(input:not([type=checkbox], [type=radio]), textarea):is([data-
 /** Which file draws a route: ui-<name>.mjs */
 const moduleOf = r => r.page === 'her' || r.page === 'settings' ? r.part || 'index' : r.page === 'chat' && !r.part ? 'index' : r.page;
 
-export function nav(app) {
-  const S = app.S, now = status(S), here = app.route, count = todos(app).length;
-  const entry = (hash, label, pic, mark = '') => html`<a class="nav" href="#${hash}"${attr('aria-current', here.hash === hash || here.hash.startsWith(hash + '/') && hash !== 'chat', 'page')}>${pic}<span class="cut">${label}</span>${mark ? html`<em>${mark}</em>` : ''}</a>`;
-  const rooms = [...S.rooms].sort((a, b) => a.room < b.room ? -1 : 1);
-  return html`<a class="her" href="#home">${face(44, app.look)}<span class="cut"><b>大肥鱼</b><small class="cut ${now.tone}">${now.short}</small></span></a>
-    <i class="nav-pill"></i>
-    ${entry('home', '首页', icon('home'), count || '')}
-    <span class="nav-head">聊天</span>
-    ${rooms.map(r => entry('chat/' + r.room, r.alias, picture(r.avatar, r.alias, 20), r.mode === 'mute' ? icon('pause') : r.mode === 'direct' ? icon('at') : ''))}
-    ${entry('private', '私聊', icon('person'))}
-    <span class="nav-head">她</span>
-    ${HER.map(([id, name]) => entry('her/' + id, name, icon(ICONS[id])))}
-    ${entry('skills', '能力', icon('tool'))}
-    <span class="nav-head">设置</span>
-    ${SETTINGS.map(([id, name]) => entry('settings/' + id, name, icon(ICONS[id])))}`;
-}
-
-function tabs(app) {
-  const count = todos(app).length;
-  return [['home', '首页', 'home'], ['chat', '聊天', 'chat'], ['her', '她', 'face'], ['skills', '能力', 'tool'], ['settings', '设置', 'gear']].map(([id, label, pic]) =>
-    html`<a href="#${id}"${attr('aria-current', app.route.page === id || id === 'chat' && app.route.page === 'private', 'page')}>${icon(pic)}${label}${id === 'home' && count ? html`<em>${count}</em>` : ''}</a>`);
-}
-
 export async function start() {
   const preview = Boolean(window.localView);
-  // Words that are not saved yet: an open sheet, a wish for her, a field someone is typing in.
-  const held = () => Boolean(app.wish.trim() || page?.unsaved?.(app) || document.querySelector('dialog[open]') || [...document.querySelectorAll('#app input')].some(unsaved));
+  // Words that are not saved yet: an open sheet, a message for her, a field someone is typing in.
+  const held = () => Boolean(Object.values(app.drafts).some(x => x.trim()) || page?.unsaved?.(app) || document.querySelector('dialog[open]') || [...document.querySelectorAll('#app input')].some(unsaved));
   const phone = preview ? window.localView.viewer === 'phone' : $('meta[name=viewer]').content === 'phone';
   const api = preview ? (await import('/ui-preview.mjs')).createApi(window.localView) : transport($('meta[name=token]').content, {held, phone});
   const app = createApp({api, phone}), pages = new Map(), sheet = sheets(app, $('#sheet'), $('#ask'));
@@ -85,7 +63,7 @@ export async function start() {
     patch($('#scene'), sea(hourOf(app.now, app.zone), status(S).mood, app.look));
     patch($('#nav'), nav(app));
     patch($('#tabs'), html`${tabs(app)}`);
-    const name = view.title ?? title(app.route), deep = !wide() && (app.route.part && app.route.page !== 'skills' || view.deep);
+    const name = view.title ?? title(app.route), deep = !wide() && (app.route.part || view.deep);
     patch($('#bar'), html`${deep ? html`<a class="glass" data-lens href="${view.back || back()}" aria-label="返回">${icon('back')}</a>` : ''}
       ${view.bar ? html`${view.list && !view.deep ? '' : html`<h1 class="vh">${name}</h1>`}${view.bar}` : html`<div class="cut"><h1 class="cut">${view.flush ? html`<span class="vh">${name}</span>` : name}</h1>${view.sub ? html`<div class="sub cut">${view.sub}</div>` : ''}</div>`}<span class="gap"></span>${view.tools}`);
     const availability = S.unavailable?.length ? `${S.platform} 暂不支持：` + S.unavailable.join('、') : '';
@@ -152,6 +130,8 @@ export async function start() {
   document.addEventListener('keydown', e => {
     const el = e.target;
     if (e.isComposing || e.keyCode === 229) return; // Safari sends the Enter that picks a word after the composition has ended.
+    // With a keyboard Enter sends; on a phone it starts a new line, as everywhere else there.
+    if (e.key === 'Enter' && !e.shiftKey && el.matches?.('textarea[data-enter]') && matchMedia('(hover: hover)').matches) { e.preventDefault(); if (el.value.trim()) el.form.requestSubmit(); return; }
     if (e.key === 'Escape' && el.matches?.(TYPED)) { el.value = el.defaultValue; el.blur(); e.preventDefault(); }
     else if (e.key === 'Enter' && el.matches?.(TYPED) && el.tagName === 'INPUT') el.blur();
     else if (e.key === 'Escape' && app.ui.side && !$('dialog[open]')) shared['side-close']();

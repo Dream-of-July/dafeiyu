@@ -39,7 +39,8 @@ import zlib
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
-from . import owner as owner_info, selfupdate
+from . import dev_guide, owner as owner_info, selfupdate
+from .dev_chats import Chats
 from .dev_ledger import DevLedger, atomic_write, next_utc_midnight, read_json
 from .model import development_prompt as flatten
 from .workshop import WorkshopError
@@ -534,7 +535,10 @@ TOOL_GUIDE_TEMPLATE = """\
 - web_fetch(url, offset=0, limit=0, links=false, raw=false)：读公开网页或接口；HTML 会转成正文，links=true 附带链接，raw=true 给原文。
 - snow_docs(query)：查本机的 SnowLuma / OneBot 接口目录（动作名、参数、返回、档位）。
 - qq(action, params)：调用一个 QQ 接口并看到原样返回。status=needs_grant 表示这个动作要{owner_name}授权，已经在工作台挂了待办；sealed 表示永不开放。
-- list_harness(sub="") / read_harness(path, offset=0, limit=0)：只读你自己的源码（luo/、web/、README.md）。
+- guide(topic)：某一类改动的文件、步骤和测试。topic 见下面的目录。
+- map_harness(path="luo")：你自己的源码地图。"luo" 或 "web" 列出每个文件是做什么的，填文件路径列出里面的函数和行号。
+- search_harness(query, sub="")：在源码里搜一段文字，返回文件、行号、所在函数和那一行。
+- read_harness(path, part="", offset=0, limit=0)：只读源码。填 part 只给那一个函数或类；不填按字符分段读。
 - propose_patch(files={相对路径: 完整新内容} 和/或 edits={相对路径: [{"old": 原文片段, "new": 替换内容}]}, reason)：大文件一律用 edits，old 要在文件里恰好出现一次（带几行上下文）；改自己的 luo/、web/（也可以新增 tests/test_xxx.py）。宿主会立刻跑全量测试：没过就把输出还给你；过了就装成新版本，空闲时重启，观察 10 分钟，不健康自动退回。改到受保护核心（权限表、沙箱、密钥、更新器）要等{owner_name}在工作台同意。mac/** 和 *.command 是隔离用的文件，只能在 Mac 上安装。
 - note(text)：往 notes/devlog.md 记一笔，给以后的自己看。
 - finish(summary, published=[名字], waiting_grant="")：结束任务。"""
@@ -564,12 +568,15 @@ SYSTEM_PROMPT_TEMPLATE = """\
 ## 工具
 __TOOLS__
 
+## 你自己的说明书（guide 的 topic）
+__GUIDE__
+
 ## 做事方式
-- 先看再写：list_tools、list_files、read_file 了解现状；拿不准的接口先查（snow_docs、web_search、web_fetch、read_harness），不要凭印象写。
+- 先看再写：先用 guide 拿到这一类改动的步骤，照着做；拿不准的接口再查（snow_docs、web_search、web_fetch、search_harness），不要凭印象写。
 - 工具和测试一起写。run_tests 红了就读输出、改、再跑；再用 call_tool 拿真实参数预演一遍，然后才 publish_tool。
 - 修复任务（repair）：第一步用 call_tool 带上记录里的原失败参数把问题复现出来；修好以后必须用同一组参数再跑通，并把这组输入写进测试，才能 publish_tool。上线后我会用原失败参数对线上版本再跑一次：不过就自动退回上一版，这次修复不算数。
 - QQ 动作返回 needs_grant 时，授权要等{owner_name}在工作台点。如果任务只差这一步，就 finish 并把 waiting_grant 填成那个动作名；授权下来我会叫你继续。没有调用过、没有拿到 needs_grant 的动作不能说在等授权。
-- 想改自己的 harness（luo/、web/ 的源码）：read_harness 读懂，再用 propose_patch 交完整的新文件内容。
+- 想改自己的 harness（luo/、web/ 的源码）：按 guide 找到要改的函数，只读那几个，再用 propose_patch 的 edits 交改动。已经知道的不用再翻一遍。
 - 值得以后记住的坑和结论，用 note 记下来。
 - 诚实：finish 的 summary 写清楚实际做成了什么、没做成什么、还差什么。没上线就不要写上线了；published 只列这次真正发布成功的名字。做不到就说做不到和原因。"""
 
@@ -584,7 +591,7 @@ def _owner_prompts():
 
 def system_prompt(max_steps: int) -> str:
     return (SYSTEM_PROMPT_TEMPLATE.replace("__STEPS__", str(max_steps))
-            .replace("__TOOLS__", TOOL_GUIDE_TEMPLATE).replace("{owner_name}", owner_info.name))
+            .replace("__GUIDE__", dev_guide.INDEX).replace("__TOOLS__", TOOL_GUIDE_TEMPLATE).replace("{owner_name}", owner_info.name))
 
 
 def incident_signature(incident: dict) -> str:
@@ -602,11 +609,12 @@ class _Run:
         self.entries = entries
         self.ending: tuple[str, str, str] | None = None  # (state, summary, needs)
         self.services: dict | None = None
+        self.organized = self.summary_failed = False
 
 
 class DevAgent:
     def __init__(self, workshop, *, generate, ledger, services, harness_root, docs=None, web=None,
-                 settings=None, clock=None):
+                 settings=None, clock=None, lines=None, facts=None):
         """
         generate(system, messages, *, max_output_tokens, timeout) -> (text, usage_tokens)
         ledger    DevLedger (remaining / charge / usage)
@@ -634,6 +642,8 @@ class DevAgent:
         self._cancel: set[str] = set()
         self._current = ""
         self._last_scan = 0.0
+        self.chats = Chats(self, lines, facts)
+        self._paused = {}
         # Set by the studio to a selfupdate.SelfUpdate; None leaves patches stored only.
         self.updates = None
         self.owner = ""  # the owner's QQ number, set by the studio
@@ -647,6 +657,8 @@ class DevAgent:
             "web_fetch": self._tool_web_fetch, "web_search": self._tool_web_search,
             "snow_docs": self._tool_snow_docs, "qq": self._tool_qq,
             "read_harness": self._tool_read_harness, "list_harness": self._tool_list_harness,
+            "guide": self._tool_guide, "map_harness": self._tool_map_harness,
+            "search_harness": self._tool_search_harness,
             "propose_patch": self._tool_propose_patch, "note": self._tool_note,
             "finish": self._tool_finish,
         }
@@ -697,9 +709,11 @@ class DevAgent:
         Somebody who became the owner later did not approve what they asked before."""
         with self._lock:
             job = self._find(job_id) if isinstance(job_id, str) else None
-            origin = (job or {}).get("origin") or {}
+            origin = (job or {}).get("origin") or self.chats.origin(job_id)
+        if origin.get("via") == "phone":
+            return False
         if origin.get("kind") == "workbench":
-            return origin.get("via") != "phone"
+            return True
         return self._from_owner(origin) and job.get("by_owner") is True
 
     def _from_owner(self, origin: dict) -> bool:
@@ -709,7 +723,7 @@ class DevAgent:
     def from_phone(self, job_id) -> bool:
         with self._lock:
             job = self._find(job_id) if isinstance(job_id, str) else None
-            return ((job or {}).get("origin") or {}).get("via") == "phone"
+            return ((job or {}).get("origin") or self.chats.origin(job_id)).get("via") == "phone"
 
     def _find(self, job_id: str) -> dict | None:
         return next((job for job in self._jobs if job.get("id") == job_id), None)
@@ -777,10 +791,11 @@ class DevAgent:
                 except OSError:
                     pass
                 return True
+            self._paused.pop(job_id, None)
             self._end(job, "cancelled", job.get("summary", ""), "已取消")
             return True
 
-    def retry(self, job_id: str) -> bool:
+    def retry(self, job_id: str, *, viewer="mac") -> bool:
         """The owner's retry button: a queued job waiting out a backoff starts now; a
         finished, failed or cancelled job goes back in the queue with a fresh step
         allowance and continues from its workspace."""
@@ -802,6 +817,8 @@ class DevAgent:
                            resume_note=f"{owner_info.name}让你再试一次：先看看上次停在哪、为什么没做成，从工作区现在的状态接着做。")
             else:
                 return False
+            if viewer == "phone":
+                job.update(origin={"kind": "workbench", "via": "phone"}, by_owner=False)
             self._save()
         self._wake.set()
         return True
@@ -852,6 +869,7 @@ class DevAgent:
         """The owner granted ``action``: every job waiting for it goes back in the queue."""
         resumed = 0
         with self._lock:
+            resumed += self.chats.grant(action, "granted")
             answered = self._answer(action, "granted")
             for job in self._jobs:
                 if job.get("state") == "waiting_grant" and job.get("grant_action") == action:
@@ -866,13 +884,14 @@ class DevAgent:
     def deny_grant(self, action: str) -> int:
         """The owner said no to ``action``: every job waiting for it ends here."""
         with self._lock:
+            resumed = self.chats.grant(action, "denied")
             if self._answer(action, "denied"):
                 self._save()
             waiting = [job for job in self._jobs
                        if job.get("state") == "waiting_grant" and job.get("grant_action") == action]
             for job in waiting:
                 self._end(job, "failed", job.get("summary", ""), self._refusal(action), stopped=True)
-        return len(waiting)
+        return len(waiting) + resumed
 
     def _answer(self, action: str, answer: str) -> bool:
         """Keep an answer that came before the job that asked stopped to wait for it (see _end)."""
@@ -962,6 +981,8 @@ class DevAgent:
             repairs = [dict(record, signature=signature) for signature, record in self._repairs.items()]
             return {
                 "jobs": jobs,
+                "chats": self.chats.recent(),
+                "spend": self.ledger.spend(),
                 "budget": self.ledger.usage(),
                 "settings": dict(self.settings, dev_tokens=self.ledger.daily_tokens),
                 "worker": {"alive": bool(self._thread and self._thread.is_alive()), "current": self._current},
@@ -1018,13 +1039,31 @@ class DevAgent:
         id, or None when nothing can run now.  The worker thread calls this in
         a loop; tests call it directly."""
         with self._lock:
-            job = self._next()
+            if self._current:
+                return None
+            chat = self.chats.next()
+            job = chat["turn"] if chat else self._next()
             if job is None:
                 return None
-            self._current = job["id"]
+            if chat:
+                self.chats.live[chat["id"]] = self.chats.records(chat)
+            self._current = chat["id"] if chat else job["id"]
+        if chat:
+            try:
+                self._work(_Run(job, []))
+            except Exception:
+                with self._lock:
+                    chat.update(state="failed", activity="", unread=True)
+                    self.chats.append(chat, "her", text="这一步没能完成，请再说一句让我继续。", generated=True)
+                    self.chats.save(chat)
+            finally:
+                with self._lock:
+                    self.chats.live.pop(chat["id"], None)
+                    self._current = ""
+            return chat["id"]
         try:
             self._set(job, state="running", needs="", not_before=0)
-            run = _Run(job, self._open_conversation(job))
+            run = self._paused.pop(job["id"], None) or _Run(job, self._open_conversation(job))
             try:
                 self._work(run)
             except Exception as error:
@@ -1071,20 +1110,37 @@ class DevAgent:
     def _work(self, run: _Run) -> None:
         job = run.job
         max_steps = int(self.settings["dev_max_steps"])
+        chat = self.chats.get(job["chat_id"]) if "chat_id" in job else None
         while True:
-            if self._stop.is_set():
+            if chat:
+                if not self.chats.prepare(chat, run):
+                    return
+            elif self._stop.is_set():
                 self._set(job, state="queued", needs="", resume_note="上次做到一半服务停了，从工作区现在的状态接着做。")
                 return
             if job["id"] in self._cancel:
                 self._end(job, "cancelled", job.get("summary", ""), "已取消")
                 return
-            if job["step"] - int(job.get("step_start") or 0) >= max_steps:
+            if not chat and job["step"] - int(job.get("step_start") or 0) >= max_steps:
                 shipped = f"；已经上线的：{', '.join(job['published'])}" if job["published"] else ""
                 self._end(job, "failed", job.get("summary", ""), f"用完了 {max_steps} 步还没做完{shipped}")
                 return
+            if not chat:
+                with self._lock:
+                    if self.chats.next():
+                        self._paused[job["id"]] = run
+                        self._set(job, state="queued")
+                        return
             call, tokens, problem = self._ask(run)
             if call is None:
-                if problem == "budget":
+                if chat:
+                    # The provider's limit was lower than expected: organize once by itself, then try again.
+                    if problem == "model:context_too_large" and not run.organized and not run.summary_failed:
+                        self.chats.organize(chat, run, force=True)
+                        if run.organized:
+                            continue
+                    self.chats.trouble(chat, problem)
+                elif problem == "budget":
                     self._set(job, state="queued", needs=BUDGET_NEEDS, not_before=next_utc_midnight(self._clock()),
                               resume_note="前一天的自我迭代额度用完了，今天接着做。")
                 elif problem.startswith("model:"):
@@ -1093,9 +1149,28 @@ class DevAgent:
                     self._end(job, "failed", job.get("summary", ""),
                               f"模型连续 {MALFORMED_RETRIES + 1} 次没有按协议输出一步：{problem}")
                 return
+            if chat:
+                with self._lock:
+                    chat["activity"] = _short(call["thought"], 100) or "正在做"
+                before = self._file_content(call)
             result = self._execute(run, call["tool"], call["args"])
-            shown = _whole(clip(_json(result), int(self.settings["dev_result_bytes"])))
+            limit = int(self.settings["dev_result_bytes"])
+            shown = _whole(clip(_json(result), limit))
+            if chat and _size(shown) > limit:
+                shown = shown.encode()[:max(0, limit)].decode("utf-8", "ignore")
             ok = not (isinstance(result, dict) and result.get("ok") is False)
+            if chat:
+                if isinstance(result, dict):
+                    if call["tool"] == "run_python":
+                        ok = ok and result.get("exit") == 0 and not result.get("timed_out")
+                    elif call["tool"] == "qq":
+                        ok = ok and result.get("status") in ("ok", "needs_grant")
+                run.changed = before != self._file_content(call)
+                if self.chats.record(chat, run, call, result, shown, ok):
+                    if chat["state"] != "stopped":
+                        self.chats.organize(chat, run)
+                    return
+                continue
             with self._lock:
                 job["step"] += 1
                 job["tokens"] = job.get("tokens", 0) + tokens
@@ -1121,36 +1196,86 @@ class DevAgent:
                 self._end(job, *run.ending)
                 return
 
-    def _ask(self, run: _Run) -> tuple[dict | None, int, str]:
-        """One model step: (call, tokens, "") or (None, tokens, problem).
+    def _file_content(self, call):
+        if call["tool"] in ("run_python", "run_tests", "call_tool"):
+            files = {}
+            for item in self.workshop.list_files():
+                try:
+                    files[item["path"]] = hashlib.sha256(self.workshop.read_file(item["path"]).encode()).digest()
+                except WorkshopError:
+                    continue
+            return files
+        if call["tool"] not in ("write_file", "edit_file", "note"):
+            return None
+        path = "notes/devlog.md" if call["tool"] == "note" else str(call["args"].get("path") or "")
+        try:
+            return self.workshop.read_file(path)
+        except WorkshopError:
+            return None
 
-        Malformed output is answered with a correction and retried twice."""
-        job, spent, why = run.job, 0, ""
+    def _develop(self, system, messages, *, talk=False, line=None, limit=None):
+        estimate = (len(system) + sum(len(message["content"]) for message in messages)) // 3
+        try:
+            reply = self._generate(system, messages,
+                                   max_output_tokens=limit or int(self.settings["dev_max_output_tokens"]),
+                                   timeout=float(self.settings["dev_model_timeout"]),
+                                   **({"line": line} if line is not None else {}))
+        except Exception as error:
+            if getattr(error, 'code', '') in ('invalid_output', 'incomplete', 'output_limit', 'timeout',
+                                              'bad_response', 'response_too_large'):
+                self.ledger.charge(estimate, talk=talk)
+            raise
+        text, tokens = reply
+        text = _whole(text if isinstance(text, str) else _json(text))
+        used = tokens if isinstance(tokens, int) and tokens > 0 else estimate + len(text) // 3
+        self.ledger.charge(used, talk=talk, reply=reply)
+        return text, reply, used
+
+    def _system(self, chat):
         system = system_prompt(int(self.settings["dev_max_steps"]))
-        for _ in range(MALFORMED_RETRIES + 1):
-            if self.ledger.remaining() <= 0:
+        if chat:
+            system = re.sub(r"本任务最多 .*?步，做完就调用 finish。", "做完就回复主人。", system)
+            system += """
+## 与主人对话
+- reply(text, ask=false)：回复并结束这一轮。可以只回答，也可以反问。只有要求不清楚、猜错会白做时才问，反问时设 ask=true。
+- finish(summary) 等同于 reply(summary)。等 QQ 授权时仍用 finish 的 waiting_grant。
+- title(text)：可以给这段对话改一次更贴切的标题。
+用大白话，不说文件名和代号。做完用一句话说清现在能用什么。"""
+        return system
+
+    def _ask(self, run: _Run) -> tuple[dict | None, int, str]:
+        """One model step, including corrections for malformed JSON."""
+        job, spent, why = run.job, 0, ""
+        chat = "chat_id" in job
+        system = self._system(chat)
+        shrunk = False
+        failures = 0
+        while failures <= MALFORMED_RETRIES:
+            if not chat and self.ledger.remaining() <= 0:
                 return None, spent, "budget"
             messages = [{"role": entry["role"], "content": entry["content"]} for entry in run.entries]
-            estimate = (len(system) + sum(len(message["content"]) for message in messages)) // 3
             try:
-                text, tokens = self._generate(
-                    system, messages,
-                    max_output_tokens=int(self.settings["dev_max_output_tokens"]),
-                    timeout=float(self.settings["dev_model_timeout"]),
-                )
-            except Exception as error:  # the provider path raises ModelError(code)
-                if getattr(error, 'code', '') in ('invalid_output','incomplete','output_limit','timeout','bad_response','response_too_large'):
-                    self.ledger.charge(estimate); spent += estimate
-                return None, spent, "model:" + str(getattr(error, "code", "") or type(error).__name__)
-            text = _whole(text if isinstance(text, str) else _json(text))
-            used = tokens if isinstance(tokens, int) and tokens > 0 else estimate + len(text) // 3
-            self.ledger.charge(used)
+                text, reply, used = self._develop(system, messages, talk=chat, line=getattr(run, "line", None))
+            except Exception as error:
+                code = str(getattr(error, "code", "") or type(error).__name__)
+                if chat and not shrunk and code == "context_too_large":
+                    shrunk = True
+                    old = [e for e in run.entries if e["kind"] == "result"][:-6]
+                    compact([{"content": ""}, *old], 0, keep_recent=0)
+                    continue
+                return None, spent, "model:" + code
             spent += used
-            if job.get("model_errors"):
-                job["model_errors"] = 0
+            job["model_errors"] = 0
             call, why = parse_step(text)
+            if chat:
+                run.raw = text
+                run.prompt = getattr(reply, "prompt", 0)
+                run.model = getattr(reply, "model", "") or self.chats.facts(run.line)["model"]
+                if not call:
+                    return dict(tool="invalid", args={}, thought=why), spent, ""
             if call:
                 return call, spent, ""
+            failures += 1
             run.entries.append({"role": "assistant", "kind": "bad", "content": clip(text, 2000)})
             run.entries.append({
                 "role": "user", "kind": "fix",
@@ -1211,6 +1336,22 @@ class DevAgent:
             self._save()
 
     def _execute(self, run: _Run, tool: str, args: dict):
+        if "chat_id" in run.job:
+            if tool in ("title", "reply"):
+                text = args.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    return {"ok": False, "error": "请填写内容"}
+                if tool == "reply":
+                    run.ending = ("waiting" if args.get("ask") is True else "done", text, "")
+                else:
+                    with self._lock:
+                        chat = self.chats.get(run.job["chat_id"])
+                        if chat.get("named"):
+                            return {"ok": False, "error": "标题已经定好了"}
+                        chat.update(title=text.strip()[:40], named=True)
+                return {"ok": True}
+            if tool == "invalid":
+                return {"ok": False, "error": "请只输出一个包含工具名和参数的 JSON 对象"}
         handler = self._tools.get(tool)
         if handler is None:
             return {"ok": False, "error": f"没有 {tool} 这个工具。可用：{', '.join(self._tools)}"}
@@ -1242,18 +1383,20 @@ class DevAgent:
                         job.get("grant_answers", {}).pop(action, None)  # it is asked again
                 return result
             services["qq"] = recorded
-        services.setdefault("ask_model", self.ask_model)
+        if "chat_id" in job:
+            services.setdefault("ask_model", lambda prompt, max_tokens=800:
+                                self.ask_model(prompt, max_tokens, talk=True, line=run.line))
+        else:
+            services.setdefault("ask_model", self.ask_model)
         return services
 
-    def ask_model(self, prompt: str, max_tokens: int = 800) -> str:
+    def ask_model(self, prompt: str, max_tokens: int = 800, *, talk=False, line=None) -> str:
         """host.ask_model for workshop code: one short answer, charged to the dev ledger."""
-        if self.ledger.remaining() <= 0:
+        if not talk and self.ledger.remaining() <= 0:
             raise DevError(BUDGET_NEEDS)
         system = '按要求回答下面的内容。只输出一个 JSON 对象：{"text": "你的回答"}。'
-        text, tokens = self._generate(system, [{"role": "user", "content": str(prompt)[:20000]}],
-                                      max_output_tokens=max(64, min(int(max_tokens), 4000)),
-                                      timeout=float(self.settings["dev_model_timeout"]))
-        self.ledger.charge(tokens if isinstance(tokens, int) and tokens > 0 else (len(str(prompt)) + len(str(text))) // 3)
+        text, _, _ = self._develop(system, [{"role": "user", "content": str(prompt)[:20000]}],
+                                talk=talk, line=line, limit=max(64, min(int(max_tokens), 4000)))
         try:
             value = json.loads(text)
             if isinstance(value, dict) and isinstance(value.get("text"), str):
@@ -1595,7 +1738,63 @@ class DevAgent:
             raise DevError(f"没有这个文件：{clean}")
         if real.stat().st_size > 2 * 1024 * 1024:
             raise DevError("文件太大")
-        return dict(self._slice(real.read_bytes().decode("utf-8", "replace"), args), path=clean)
+        text = real.read_bytes().decode("utf-8", "replace")
+        if name := str(args.get("part") or "").strip():
+            text = self._parsed(dev_guide.part, text, clean, name)
+            if text is None:
+                raise DevError(f"{clean} 里没有 {name}，先用 map_harness 看看有什么")
+        return dict(self._slice(text, args), path=clean)
+
+    @staticmethod
+    def _parsed(work, text, path, *rest):
+        try:
+            return work(text, path, *rest)
+        except (SyntaxError, ValueError):
+            raise DevError(f"{path} 读不出结构，直接用 read_harness 分段读") from None
+
+    def _sources(self, sub):
+        """Readable text files with their contents. Pictures and fixtures are left out."""
+        for item in self._tool_list_harness(None, {"sub": sub})["files"]:
+            path = item["path"]
+            if path.endswith((".py", ".mjs", ".js", ".css", ".html", ".md")) and "/fixtures/" not in path and item["size"] <= 512 * 1024:
+                yield path, self._harness_path(path)[0].read_bytes().decode("utf-8", "replace")
+
+    def _tool_guide(self, run, args):
+        try:
+            return {"text": dev_guide.recipe(str(args.get("topic") or ""))}
+        except ValueError:
+            raise DevError("topic 只能是 " + "、".join(dev_guide.RECIPES)) from None
+
+    def _tool_map_harness(self, run, args):
+        path = str(args.get("path") or "luo").strip("/")
+        if self._harness_path(path)[0].is_file():
+            real, clean = self._harness_path(path)
+            text = real.read_bytes().decode("utf-8", "replace")
+            found = self._parsed(dev_guide.outline, text, clean)
+            return {"path": clean, "about": dev_guide.about(text, clean),
+                    "parts": "\n".join(f"{first}-{last} {name}{'：' + note if note else ''}" for name, first, last, note in found)}
+        return {"files": "\n".join(f"{file[len(path) + 1:]}：{dev_guide.about(text, file)}" for file, text in self._sources(path))}
+
+    def _tool_search_harness(self, run, args):
+        query, sub = str(args.get("query") or ""), str(args.get("sub") or "")
+        if not query.strip() or len(query) > 200:
+            raise DevError("query 要是 1 到 200 个字")
+        found, total = [], 0
+        for sub in [sub] if sub else ["luo", "web"]:
+            for path, text in self._sources(sub):
+                if query.lower() not in text.lower():
+                    continue
+                try:
+                    parts = dev_guide.outline(text, path) if path.endswith((".py", ".mjs", ".js")) else []
+                except (SyntaxError, ValueError):
+                    parts = []
+                for number, line in enumerate(text.split("\n"), 1):
+                    if query.lower() in line.lower():
+                        total += 1
+                        if len(found) < 60:
+                            inside = [name for name, first, last, _ in parts if first <= number <= last]
+                            found.append(f"{path}:{number} {inside[-1] if inside else ''}｜{line.strip()[:160]}")
+        return {"total": total, "found": "\n".join(found)}
 
     def _apply_edits(self, rel, changes):
         """Turn [{old, new}, ...] into the whole new text of one existing harness file."""
@@ -1663,14 +1862,21 @@ class DevAgent:
             atomic_write(folder / "files" / clean, new.encode("utf-8"))
         text = "".join(diff)
         atomic_write(folder / "patch.diff", text.encode("utf-8"))
-        meta = {"id": patch_id, "job_id": run.job["id"], "reason": reason[:2000], "at": self._now(),
+        job_id = run.job["id"]
+        if "chat_id" in run.job:
+            with self._lock:
+                chat = self.chats.get(run.job["chat_id"])
+                job_id = secrets.token_hex(12)
+                chat["approvals"][job_id] = run.job["origin"].copy()
+                self.chats.save(chat)
+        meta = {"id": patch_id, "job_id": job_id, "reason": reason[:2000], "at": self._now(),
                 "status": "proposed", "files": listed, "diff_bytes": len(text.encode("utf-8")),
                 "needs_owner": any(item["protected"] for item in listed)}
         atomic_write(folder / "meta.json", _json(meta).encode("utf-8"))
         result = {"ok": True, "id": patch_id, "files": [item["path"] for item in listed],
                   "needs_owner": meta["needs_owner"], "diff": clip(text, 4000),
                   "note": "补丁已存下，等更新流程测试和安装；现在线上还是旧代码。"}
-        return self._run_update(patch_id, result, run.job.get("id"))
+        return self._run_update(patch_id, result, job_id)
 
     def _run_update(self, patch_id, result, job_id=None):
         """Test and, when allowed, install a stored patch in this job's thread."""
@@ -1740,7 +1946,11 @@ class DevAgent:
 
     def _tool_finish(self, run, args):
         job = run.job
-        summary = str(args.get("summary") or "").strip()[:2000]
+        summary = str(args.get("summary") or "").strip()
+        if "chat_id" in job and summary and not args.get("waiting_grant"):
+            run.ending = ("done", summary, "")
+            return {"ok": True}
+        summary = summary[:2000]
         if not summary:
             raise DevError("summary 不能为空：写清楚做成了什么、没做成什么")
         claimed = args.get("published")

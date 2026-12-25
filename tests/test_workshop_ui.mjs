@@ -133,7 +133,7 @@ await check('which jobs are open, their states, and their collapsed summaries', 
   const active = render(app), past = render(app, 'history');
   const queued = row(active, 'job-j1'), grant = row(active, 'job-j2');
   const finished = row(past, 'job-j3'), update = row(active, 'job-j5');
-  contains(active, '描述需要的新能力', 'data-submit="teach"', '学习中');
+  contains(active, '后台任务', '记录', '进行中');
   contains(queued, '写工具 ' + escaped, '排队中', '前面还有 1 项任务。', 'aria-expanded="false"');
   contains(grant, '改群名', '等待授权', '需要一项 QQ 权限');
   contains(finished, '记笔记', '已完成，无需安装', 'aria-expanded="false"');
@@ -175,7 +175,7 @@ await check('completed jobs may be retried even with a pending patch', async () 
 await check('ability source, old versions, hooks and unsaved workspace changes', async () => {
   const {app, calls} = setup();
   const known = render(app, 'known');
-  contains(known, '已掌握', '正文 ' + escaped, '描述 ' + escaped);
+  contains(known, '她会的', '正文 ' + escaped, '描述 ' + escaped);
   omits(known, 'before_turn');
   noInjection(known);
   await skills.actions.ability(app, el('tool-page_text'));
@@ -231,8 +231,11 @@ await check('the unavailable workshop explains why without injecting its reason'
   const {app} = setup({available: false, reason: '还没有完成 QQ 接入 ' + injection});
   const html = render(app);
   contains(html, '连接 QQ 后才能学习新能力。');
-  assert.match(html, /<textarea\b[^>]*\bdisabled\b/);
   noInjection(html);
+  const page = chat(app);
+  contains(page, '连接 QQ 后才能学习新能力。');
+  assert.match(page, /<textarea\b[^>]*\bdisabled\b/);
+  noInjection(page);
 });
 
 await check('unavailable update service disables patch decisions', () => {
@@ -272,61 +275,120 @@ await check('only unsuperseded failed tool builds and ongoing work stay active',
   assert.deepEqual(args(render(app, 'history'), 'work').sort(), past.map(x => x.key).sort());
 });
 
-await check('submitting a goal keeps the draft through failure and clears it after success', async () => {
-  const {app, calls} = setup();
-  const goal = '草稿 <b>', field = {value: goal};
-  const form = {querySelector: () => field};
-  skills.actions.draft(app, el('', ''));
-  await skills.actions.teach(app, form);
-  assert.deepEqual(calls, []);
-  skills.actions.draft(app, el('', goal));
-  contains(render(app), '草稿 &lt;b&gt;');
+/** The conversation page. Without an id it is a new one. */
+const CHAT = 'ab'.repeat(12);
+function chat(app, id = '') {
+  app.route = {page: 'skills', part: 'chat', rest: id};
+  const {list, side, body} = skills.view(app);
+  return [list, side, body].join('');
+}
+const said = (n, who, words, more) => ({n, at: now, who, text: words, via: '', steps: [], published: [], ask: false, grant: '', pending: false, ...more});
+const about = {id: CHAT, title: '标题 ' + injection, state: 'ready', activity: '', updated_at: now, unread: true, line: null, model: 'sample', about: null};
+
+await check('a first message keeps the draft through failure, opens the chat and clears it after success', async () => {
+  const {app, calls} = setup(), gone = [], goal = '草稿 <b>', field = {value: goal}, form = {querySelector: () => field};
+  app.go = hash => gone.push(hash);
+  chat(app);
+  calls.length = 0;
+  await skills.actions.talk(app, form);
+  assert.deepEqual(calls, [], 'an empty message is not sent');
+  skills.actions['talk-draft'](app, el('', goal));
   render(app, 'history');
-  contains(render(app), '草稿 &lt;b&gt;');
+  contains(chat(app), '草稿 &lt;b&gt;');
   app.reply = () => { throw Error('暂时无法提交，请重试。'); };
-  try {
-    await skills.actions.teach(app, form);
-    assert.equal(field.value, goal);
-    contains(render(app), '草稿 &lt;b&gt;', '暂时无法提交，请重试。');
-    app.reply = () => app.ws;
-    await skills.actions.teach(app, form);
-    assert.equal(field.value, '');
-    omits(render(app), '草稿 &lt;b&gt;');
-    await skills.actions.teach(app, form);
-    assert.deepEqual(calls, [
-      ['ws-submit', {goal, open: []}], ['ws-submit', {goal, open: []}],
-    ]);
-  } finally {
-    skills.actions.draft(app, el('', ''));
-  }
+  await skills.actions.talk(app, form);
+  assert.equal(field.value, goal);
+  contains(chat(app), '草稿 &lt;b&gt;', '暂时无法提交，请重试。');
+  app.reply = route => route === 'ws-chat-send' ? {id: CHAT, n: 1} : app.ws;
+  await skills.actions.talk(app, form);
+  assert.equal(field.value, '');
+  omits(chat(app), '草稿 &lt;b&gt;');
+  assert.deepEqual(gone, ['skills/chat/' + CHAT]);
+  assert.deepEqual(calls.filter(([route]) => route === 'ws-chat-send'), [['ws-chat-send', {text: goal, line: null}], ['ws-chat-send', {text: goal, line: null}]]);
 });
 
-await check('overlong goals are refused before submission', async () => {
-  const {app, calls} = setup();
-  const goal = '字'.repeat(4001), field = {value: goal};
-  assert.match(render(app), /<textarea\b[^>]*maxlength="4000"/);
-  skills.actions.draft(app, el('', goal));
-  try {
-    await skills.actions.teach(app, {querySelector: () => field});
-    assert.equal(calls.length, 0, 'more than 4000 characters must not be posted');
-  } finally {
-    skills.actions.draft(app, el('', ''));
-  }
-});
-
-await check('failed submissions never show private diagnostic text', async () => {
-  const {app} = setup();
-  const goal = '练习写测试', diagnostic = 'private upstream diagnostic at /internal/example';
-  const field = {value: goal};
-  skills.actions.draft(app, el('', goal));
+await check('overlong and unanswered messages', async () => {
+  const {app, calls} = setup(), long = '字'.repeat(20001);
+  assert.match(chat(app), /<textarea\b[^>]*maxlength="20000"/);
+  calls.length = 0;
+  skills.actions['talk-draft'](app, el('', long));
+  await skills.actions.talk(app, {querySelector: () => ({value: long})});
+  assert.equal(calls.length, 0, 'more than 20000 characters must not be posted');
+  const diagnostic = 'private upstream diagnostic at /internal/example';
+  skills.actions['talk-draft'](app, el('', '练习写测试'));
   app.reply = () => { throw new ApiError(words('任务没有收下：' + diagnostic, 409), 409); };
-  try {
-    await skills.actions.teach(app, {querySelector: () => field});
-    assert.equal(field.value, goal);
-    omits(render(app), diagnostic);
-  } finally {
-    skills.actions.draft(app, el('', ''));
-  }
+  await skills.actions.talk(app, {querySelector: () => ({value: '练习写测试'})});
+  omits(chat(app), diagnostic);
+});
+
+await check('a conversation shows every kind of line, stays safe and keeps what was loaded above', async () => {
+  const {app, calls} = setup();
+  app.ws.chats = [{...about}];
+  const items = [said(5, 'you', '问 ' + injection), said(9, 'her', '答 ' + injection + '\n\n- **重点** 和 `代码`\n```js\n<b>x</b>\n```', {steps: [{n: 1, at: now, tool: 'run_tests', thought: '想 ' + injection, args: {a: injection}, result: '结果 ' + injection, ok: true}], published: [{kind: 'tool', name: 'page_text', title: '名 ' + injection, version: 2}]}),
+    said(10, 'note', '已整理较早的对话'), said(11, 'you', '等等', {pending: true}), said(12, 'her', '', {steps: [{n: 1, at: now, tool: 'read_file', thought: '正在看代码', args: {}, result: 'ok', ok: true}]})];
+  app.reply = (route, body) => route !== 'ws-chat' ? app.ws : body.before ? {chat: about, items: [said(2, 'you', '很早的话')], more: false} : {chat: {...about, state: 'working', unread: false}, items, more: true};
+  chat(app, CHAT);
+  skills.enter(app);
+  await new Promise(done => setTimeout(done, 20));
+  const page = chat(app, CHAT);
+  contains(page, '<b>重点</b>', '<code>代码</code>', '<pre>&lt;b&gt;x&lt;/b&gt;', '经过，1 步', '已可使用', '已整理较早的对话', '做完这一步就会看到', '正在看代码', 'data-do="talk-stop"', '显示更早的内容');
+  noInjection(page);
+  await skills.actions['talk-older'](app);
+  await skills.actions['talk-again'](app);
+  await new Promise(done => setTimeout(done, 20));
+  const longer = chat(app, CHAT);
+  contains(longer, '很早的话', '等等');
+  omits(longer, '显示更早的内容');
+  assert(longer.indexOf('很早的话') < longer.indexOf('等等'));
+  clearTimeout(app.ui.timer);
+  calls.length = 0;
+  await skills.actions['talk-stop'](app);
+  assert.deepEqual(calls[0], ['ws-chat-stop', {id: CHAT}]);
+});
+
+await check('deleting a chat asks first, and a tool leads to the chat it was made in', async () => {
+  const {app, calls} = setup(), gone = [];
+  app.go = hash => gone.push(hash);
+  app.ws.chats = [{...about}];
+  chat(app, CHAT);
+  app.answer = false;
+  await skills.actions['talk-delete'](app);
+  assert.deepEqual(calls.filter(([r]) => r === 'ws-chat-delete'), []);
+  app.answer = true;
+  await skills.actions['talk-delete'](app);
+  assert.deepEqual(calls.filter(([r]) => r === 'ws-chat-delete'), [['ws-chat-delete', {id: CHAT}]]);
+  app.reply = () => ({id: CHAT});
+  await skills.actions['talk-about'](app, el('page_text'));
+  assert.equal(app.about, null);
+  app.reply = () => ({id: ''});
+  await skills.actions['talk-about'](app, el('page_text'));
+  assert.equal(app.about.name, 'page_text');
+  assert.deepEqual(gone, ['skills', 'skills/chat/' + CHAT, 'skills/chat']);
+});
+
+await check('the list of models keeps the newest of each family, both lines of one model and the one in use', async () => {
+  const {newest} = await import('../web/ui-talk-models.mjs'), at = (route, model, profile) => ({line: {route, model, ...profile && {profile}}, label: model});
+  const all = [{line: null, label: '和聊天相同'}, at('subscription', 'gpt-6.1-terra'), ...['gpt-6.1-terra', 'gpt-5.6-terra', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-5.5', 'gpt-5.5-2026-04-23', 'gpt-4o', 'gpt-4.1-mini'].map(m => at('openai', m)),
+    ...['claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-8', 'claude-opus-5-6', 'claude-opus-5'].map(m => at('anthropic', m)), ...['deepseek-flash', 'deepseek-v4-pro'].map(m => at('profile', m, 'p'))];
+  const names = now => newest(all, now).map(l => l.line ? l.line.route[0] + ' ' + l.label : '');
+  assert.deepEqual(names(null), ['', 's gpt-6.1-terra', 'o gpt-6.1-terra', 'o gpt-6.3-astra', 'o gpt-5.5', 'a claude-sonnet-5-6', 'a claude-haiku-5-5', 'a claude-opus-5-6', 'p deepseek-flash', 'p deepseek-v4-pro']);
+  assert(names({route: 'openai', model: 'gpt-4o'}).includes('o gpt-4o'));
+});
+
+await check('the model of a new chat follows the last one, and a paid line says who receives the words', async () => {
+  const {app, calls} = setup(), line = {route: 'anthropic', model: 'sample-paid'};
+  app.lines = [{line: null, label: '和聊天相同', paid: false, to: ''}, {line, label: '付费模型', paid: true, provider: 'Anthropic', to: '内容会发给Anthropic'}];
+  app.ws.chats = [{...about, line}];
+  contains(chat(app), '按量计费，内容会发送到 Anthropic');
+  await skills.actions['talk-line'](app, el('', ''));
+  omits(chat(app), '内容会发送到');
+  assert.deepEqual(calls, []);
+  app.reply = () => { throw Error('请选择已配置的模型线路'); };
+  app.ui = {};
+  chat(app, CHAT);
+  app.ui.chat = app.ws.chats[0];
+  await skills.actions['talk-line'](app, el('', ''));
+  assert.equal(app.ui.line, undefined, 'a refused choice goes back');
 });
 
 await check('opening a job reads its steps and carries open into retry and cancel', async () => {
@@ -470,19 +532,22 @@ await check('maintenance explains how to restart when the service has no restart
   contains(upkeep(app), '请在这台 Mac 上操作');
 });
 
-await check('the learning budget shows usage, size choices, and today-only bonus', async () => {
+const spend = {day: '2026-12-19', cap: 2, talk: {usd: .42, tokens: 1, unpriced: 0}, auto: {usd: .8, tokens: 1, unpriced: 0, cap_usd: 2, cap_tokens: 2_000_000, left: .6}, subscription: false};
+await check('spending: talking is not limited, working by herself is, and more is only offered once it is used up', async () => {
   const {app, calls} = setup();
-  const html = render(app);
-  contains(html, '学习额度', '今日已用 25%', '500,000', '2,000,000', '今日临时额度', '仅今天有效', '半天的额度');
-  const bonus = html.match(/<select\b[^>]*data-change="dev-bonus"[^>]*>[\s\S]*?<\/select>/)?.[0] || '';
-  contains(bonus, 'value="1000000"');
-  await skills.actions['dev-bonus'](app, el('', '1000000'));
-  assert.deepEqual(calls, [['ws-bonus', {tokens: 1_000_000, open: []}]]);
-});
-
-await check('the learning budget shows how many units remain', () => {
-  const {app} = setup();
-  contains(render(app), '1,500,000');
+  app.ws.spend = structuredClone(spend);
+  contains(render(app), '跟你聊', '$0.42', '不设上限', '$0.80 / $2.00', 'width:40%', '以账单为准');
+  omits(render(app), 'data-do="spend-more"');
+  contains(chat(app), '今天花了 $1.22');
+  Object.assign(app.ws.spend.auto, {usd: 2.1, left: 0});
+  contains(render(app), '你仍然可以跟她聊', 'data-do="spend-more"');
+  await skills.actions['spend-more'](app, el());
+  await skills.actions['spend-cap'](app, el('', '5'));
+  assert.deepEqual(calls.filter(([r]) => r.startsWith('ws-spend')), [['ws-spend-more', {}], ['ws-spend-cap', {usd: 5}]]);
+  app.ws.spend = {...spend, subscription: true};
+  contains(chat(app), '订阅内，今天约合 $1.22');
+  app.ws.spend = {...spend, talk: {usd: 0, tokens: 30000, unpriced: 30000}, auto: {...spend.auto, usd: 0}};
+  contains(chat(app), '今天用了 3 万 token');
 });
 
 await check('unavailable round limits say why the settings are absent', () => {
@@ -517,11 +582,8 @@ await check('saving the original long-term rules is a no-op', async () => {
   assert.equal(calls.length, 0, 'an unchanged overlay requires no save');
 });
 
-await check('daily amount, steps and per-round limits have bounded choices', () => {
+await check('steps and per-round limits have bounded choices', () => {
   const {app} = setup();
-  const daily = render(app).match(/<select\b[^>]*data-change="dev-daily"[^>]*>[\s\S]*?<\/select>/)?.[0] || '';
-  const amounts = [...daily.matchAll(/<option value="([^"]*)"/g)].map(m => Number(m[1]));
-  assert.deepEqual(amounts, [0, 1_000_000, 2_000_000, 4_000_000, 10_000_000, 20_000_000]);
   for (const [object, key, action, low, high, step, view] of [
     [app.ws.settings, 'dev_max_steps', 'dev.steps', 5, 200, 5, render],
     [app.ws.limits.values, 'model_calls_per_turn', 'limits.model_calls_per_turn', 1, 16, 1, upkeep],
@@ -536,18 +598,16 @@ await check('daily amount, steps and per-round limits have bounded choices', () 
   }
 });
 
-await check('saving daily amount, step count and round limit sends only the chosen changes', async () => {
+await check('saving step count and round limit sends only the chosen changes', async () => {
   const {app, calls} = setup();
   render(app);
   upkeep(app);
   assert.deepEqual(calls, []);
-  await skills.actions['dev-daily'](app, el('', '4000000'));
   const step = (arg, to) => ({dataset: {arg, to: String(to)}});
   skills.actions.step(app, step('dev.steps', 60));
   system.actions.step(app, step('limits.model_calls_per_turn', 12));
   await new Promise(done => setTimeout(done, 500));
   assert.deepEqual(calls, [
-    ['ws-dev-config', {dev_tokens: 4_000_000, open: []}],
     ['ws-dev-config', {dev_max_steps: 60, open: []}],
     ['ws-limits', {patch: {model_calls_per_turn: 12}, open: []}],
   ]);

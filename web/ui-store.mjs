@@ -8,7 +8,7 @@ const named = S => { const room = S?.current && S.rooms?.find(r => r.room === S.
 export function createApp({api, phone = false, draw = () => {}, sleep = ms => new Promise(r => setTimeout(r, ms)), now = () => Date.now()}) {
   let state = null, ws = null, wsTurn = 0, turn = 0; // turn counts what changed here, so an answer asked for earlier is not taken
   const app = {
-    get S() { return state; }, set S(value) { state = named(value); turn++; }, get ws() { return ws; }, set ws(value) { ws = value; wsTurn++; }, room: '', error: '', wish: '', route: null, ui: {}, notes: new Map(), saving: 0,
+    get S() { return state; }, set S(value) { state = named(value); turn++; }, get ws() { return ws; }, set ws(value) { ws = value; wsTurn++; }, room: '', error: '', drafts: {}, about: null, lines: null, route: null, ui: {}, notes: new Map(), saving: 0,
     draw, api, phone, // phone: this page is open on a phone, where some steps are left to the Mac
     get zone() { return app.S?.settings?.timezone || 'Asia/Shanghai'; },
     get now() { return app.S?.now || now() / 1000; },

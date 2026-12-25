@@ -334,6 +334,8 @@ ALLOWED = frozenset("""
     ws-bonus ws-cancel ws-dev-config ws-file ws-grant ws-incident ws-limits ws-overlay
     ws-patch ws-repair ws-restart ws-retry ws-revert ws-revoke ws-rollback ws-state
     ws-submit ws-update-approve
+    ws-chat ws-chat-send ws-chat-open ws-chat-stop ws-chat-delete ws-chat-rename ws-chat-line
+    ws-chat-lines ws-spend-cap ws-spend-more
     phone-state phone-leave
 """.split())
 
@@ -412,6 +414,14 @@ class _Reader(io.RawIOBase):
             raise TimeoutError()
         self.conn.settimeout(min(_READ_TIMEOUT, remaining))
         return self.conn.recv_into(buf)
+
+
+# A JSON string supplied by a client cannot be this server-side marker.
+class _PhoneViewer(str):
+    pass
+
+
+PHONE_VIEWER = _PhoneViewer("phone")
 
 
 class PhoneHandler(Handler):
@@ -510,8 +520,8 @@ class PhoneHandler(Handler):
             return {'ok': True}
         if route == 'ws-update-approve':
             check(p.get('allow') is False, mac_only, 403)
-        if route == 'ws-submit':
-            p = dict(p, viewer='phone')
+        if route == 'ws-submit' or (route in ('ws-retry', 'ws-chat-send') and p):
+            p = dict(p, viewer=PHONE_VIEWER)
         if route == 'controls':
             check('credentials' not in p or p['credentials'] == {}, mac_only, 403)
         return super()._action(route, p)

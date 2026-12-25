@@ -19,9 +19,24 @@ def reusable(system):
     return [dict(type='text', text=system, cache_control=dict(type='ephemeral'))] if system else system
 
 
-def _post(key, body, timeout, *, connect=None):
+def development(messages):
+    """Merge turns without rewriting text. Mark the last two user boundaries."""
+    turns, users = [], []
+    for message in messages:
+        if not turns or turns[-1]['role'] != message['role']:
+            turns.append(dict(role=message['role'], content=[]))
+        block = dict(type='text', text=message['content'])
+        turns[-1]['content'].append(block)
+        if message['role'] == 'user':
+            users.append(block)
+    for block in users[-2:]:
+        block['cache_control'] = dict(type='ephemeral')
+    return turns
+
+
+def _post(key, body, timeout, *, connect=None, development=False):
     # A fixed TLS destination, with the same single deadline as every other route.
-    options = {}
+    options = dict(limit=model.DEV_RESPONSE_BYTES) if development else {}
     if connect is not None:
         options['connection'] = http.client.HTTPSConnection('api.anthropic.com', timeout=timeout)
         options['connection']._create_connection = connect

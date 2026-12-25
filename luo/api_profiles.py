@@ -257,6 +257,39 @@ def paid_route(home, settings):
     return dict(base='https://api.openai.com/v1', model=settings['apiModel'], style=settings['apiStyle']), key
 
 
+def check_line(line):
+    from . import controls
+    if type(line) is not dict or not model_id(line.get('model')):
+        raise client.ModelError('bad_input')
+    route, name = line.get('route'), line['model']
+    if route == 'profile':
+        if set(line) == {'route','model','profile'} and type(line['profile']) is str and ID.fullmatch(line['profile']):
+            return
+    elif set(line) == {'route','model'} and (
+            route == 'subscription' and controls.CHAT.fullmatch(name)
+            or route == 'openai' and (controls.CHAT.fullmatch(name) or controls.EXTRA.fullmatch(name))
+            or route == 'anthropic' and controls.claude_id(name)):
+        return
+    raise client.ModelError('bad_input')
+
+
+def development_route(home, settings, line):
+    """Select only the requested slot, even when the saved chat route is subscription-only."""
+    check_line(line)
+    route = line['route']
+    if route == 'subscription':
+        raise client.ModelError('not_configured')
+    if route == 'profile' and not any(p['id'] == line['profile'] for p in settings['apiProfiles']):
+        raise client.ModelError('not_configured')
+    selected = paid_route(home, dict(settings, route='api', apiProvider=route, apiProfile=line.get('profile','')))
+    if not selected:
+        raise client.ModelError('not_configured')
+    row, key = selected
+    if key == line['model'] or len(key) >= 8 and key in line['model']:
+        raise client.ModelError('bad_input')
+    return dict(row, model=line['model']), key
+
+
 def _profile_connection(url, timeout):
     """Match the gateway's DNS policy. Preserve SNI and connect to a checked IP."""
     import socket
@@ -273,7 +306,7 @@ def _profile_connection(url, timeout):
     return conn
 
 
-def _paid_request(request, route, *, long=False):
+def _paid_request(request, route, *, long=False, multi=False):
     style, name = route['style'], route['model']
     cap = request['max_tokens']
     if style == 'chat':
@@ -284,6 +317,17 @@ def _paid_request(request, route, *, long=False):
             if name == 'gpt-6.1-terra':
                 request['reasoning_effort'] = 'medium'
         return request
+    if multi:
+        from . import anthropic
+        system, messages = request['messages'][0]['content'], request['messages'][1:]
+        if style == 'responses':
+            return dict(model=name, instructions=system, input=messages, store=False, stream=False,
+                        max_output_tokens=cap, text=dict(format=dict(type='json_object')))
+        body = dict(model=name, system=anthropic.reusable(system), messages=anthropic.development(messages),
+                    max_tokens=cap, stream=False)
+        if 'id' not in route and not anthropic._NO_EFFORT.match(name):
+            body['output_config'] = dict(effort='medium')
+        return body
     system, user = (m['content'] for m in request['messages'])
     parts = [dict(type='text', text=user)] if isinstance(user, str) else user
     content = [dict(type='text', text='请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。'), *parts]
@@ -385,19 +429,28 @@ def _saved(home, ident, receipt):
     return row, key
 
 
-def profile_models(home, ident, receipt):
-    row, key = _saved(home, ident, receipt)
-    raw = _fetch(row, key, None, 8)
+def profile_models(home, ident, receipt, *, facts=False):
+    return _catalog(*_saved(home, ident, receipt), facts=facts)
+
+
+def _catalog(row, key, *, facts=True, connect=None):
+    from . import model_facts
+    raw = _fetch(row, key, None, 8, 2097152 if facts else 131072, connect=connect)
     entries = raw if isinstance(raw, list) else raw.get('data', raw.get('models'))
     need(isinstance(entries, list))
     ids = {}
     for entry in entries:
         name = entry.get('id', entry.get('name')) if isinstance(entry, dict) else entry
+        if 'id' not in row and isinstance(entry, dict):
+            if entry.get('visibility', 'list') != 'list':
+                continue
+            if entry.get('owned_by') and entry['owned_by'] not in ('openai','openai-internal','system','openai-public'):
+                continue
         if model_id(name) and key not in name and name not in key:
-            ids[name] = None
+            ids[name] = model_facts.catalog_entry(entry) if facts else None
         if len(ids) == 250:
             break
-    return dict(models=list(ids))
+    return dict(models=list(ids), facts=ids) if facts else dict(models=list(ids))
 
 
 def _fetch(route, key, request, timeout, limit=131072, *, connect=None, unsupported=None):
@@ -423,6 +476,8 @@ def _ask(route, key, request, timeout, limit=131072, **options):
     if 'id' not in route or plain == request:
         return _fetch(route, key, request, timeout, limit, **options)
     saved, start = (route['id'], route['base'], route['model']), time.monotonic()
+    if limit == client.DEV_RESPONSE_BYTES:
+        saved += ('development',)
     if saved not in _no_format:
         try:
             return _fetch(route, key, request, timeout, limit, unsupported=_FORMAT_COMPLAINT.search, **options)
@@ -455,11 +510,19 @@ class PaidModel(client.Model):
         long = limit == client.DEV_RESPONSE_BYTES  # only complete() asks for this much
         request = json.loads(body)
         want_move = not long and bool(re.search(r'\bmove\b', request['messages'][0]['content'], re.A))
-        request = _paid_request(request, route, long=long)
+        request = _paid_request(request, route, long=long, multi=getattr(self, 'multi_turn', False))
         options = {'connect': self.connect} if self.connect is not None else {}
         result = _ask(route, key, request, timeout, limit, **options)
         try:
+            if long and client.context_error(result):
+                raise client.ModelError('context_too_large')
             reply = _paid_reply(result, style, partial=long)
+            if long:
+                total, prompt, cached, written, output = client._dev_usage(result, style)
+                reply['usage'] = dict(total_tokens=total, prompt_tokens=prompt, completion_tokens=output,
+                                      cache_read_input_tokens=cached, cache_creation_input_tokens=written)
+                actual = result.get('model')
+                reply['model'] = actual if model_id(actual) and key not in actual else route['model']
             choice = reply['choices'][0]
             text = choice['message']['content']
             if not isinstance(text, str) or key in text:

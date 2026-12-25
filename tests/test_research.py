@@ -41,6 +41,74 @@ class Tools(unittest.TestCase):
             self.assertNotIn('画报',str(t.run([dict(op='recent',scope=2)])))
         self.app.controls['lookup']='local'
         self.assertFalse(self.tools().catalog())
+    def old_day(self,marked=520):
+        """A day that only QQ still has, with one known message near it. Every ten minutes somebody says something."""
+        import json
+        noon=1773460800  # 2026-03-14 12:00 in Shanghai
+        rows=[dict(message_id=str(5000+n),group_id='10',user_id='102' if n%2 else '101',time=noon-3*86400+n*600,order=n,
+                   message=[dict(type='text',data=dict(text=f'旧话第{n}句'))]) for n in range(900)]
+        with self.db:
+            self.db.executemany("INSERT INTO self_diary(room,day,did) VALUES('10',?,?)",[
+                ('2026-03-20',json.dumps(['跟人争粽子甜咸'],ensure_ascii=False)),
+                ('2026-03-14',json.dumps(['约好去看浮世绘'],ensure_ascii=False))])
+            self.db.execute("INSERT OR REPLACE INTO diary_marks VALUES('10','2026-03-20',?,?)",(str(5000+marked),rows[marked]['time']))
+        self.asked=[]
+        def history(room,guard,mid,older):
+            assert guard()
+            self.asked.append((room,older))
+            n=int(mid)-5000
+            return rows[max(0,n-99):n+1] if older else rows[n:n+100]
+        self.app.transport.history=history
+        self.app.catchup=NS(_event=lambda x:x)
+        return rows
+    def test_a_day_that_only_qq_still_has(self):
+        for marked,ways in ((700,{True}),(400,{True,False}),(100,{False})):
+            with self.subTest(marked=marked):
+                self.db.execute('DELETE FROM self_diary')
+                self.old_day(marked)
+                for t in (self.tools(),self.tools('101','10')):
+                    out,_=t.history('2026-03-14',scope=1)
+                    self.assertEqual(out['日记'],[dict(日期='2026-03-14',记了=['约好去看浮世绘'])])
+                    self.assertEqual((out['共有'],len(out['原话'])),(144,40))
+                    self.assertNotIn('说明',out)
+                    self.assertEqual(set(self.asked),{('10',way) for way in ways})
+                    late,_=t.history('2026-03-14',scope=1,at=23)
+                    self.assertEqual(late['共有'],6)
+                    self.assertTrue(late['原话'][0].startswith('23:'))
+                    one,_=t.history('2026-03-14',scope=1,q='第400句')
+                    self.assertEqual(len(one['原话']),1)
+    def test_a_number_qq_forgot_gives_way_to_the_next(self):
+        rows=self.old_day(700)
+        with self.db:
+            self.db.execute("INSERT INTO diary_marks VALUES('10','2026-03-15','5450',?)",(rows[450]['time']+86400,))
+        read=self.app.transport.history
+        def history(room,guard,mid,older):
+            if mid=='5450':raise ValueError('unknown message')
+            return read(room,guard,mid,older)
+        self.app.transport.history=history
+        self.assertEqual(self.tools().history('2026-03-14',scope=1)[0]['共有'],144)
+    def test_the_diary_finds_the_day(self):
+        self.old_day()
+        t=self.tools('101','10')
+        self.assertEqual([x['日期'] for x in t.history(q='浮世绘')[0]['日记']],['2026-03-14'])
+        self.assertEqual(len(t.history('2026-03')[0]['日记']),2)
+        self.assertEqual(self.asked,[])
+    def test_an_old_day_without_what_was_cleared_or_recalled(self):
+        rows=self.old_day()
+        with self.db:
+            self.db.execute('INSERT INTO person_cutoff VALUES(?,?)',('102',rows[-1]['time']))
+            self.db.execute('INSERT INTO withdrawn VALUES(?,?,?)',('10',rows[400]['message_id'],0))
+        self.assertEqual(self.tools().history('2026-03-14',scope=1)[0]['共有'],71)
+    def test_qq_has_nothing_or_fails(self):
+        self.old_day()
+        for history in (Mock(side_effect=ValueError('busy')),lambda *a:[]):
+            self.app.transport.history=history
+            out,_=self.tools().history('2026-03-14',scope=1)
+            self.assertEqual(out['原话'],[])
+            self.assertIn('没翻全',out['说明'])
+        for bad in (dict(day='昨天'),dict(day='2026-13-01'),dict(),dict(day='2026-03-14',at=24)):
+            with self.assertRaises(ValueError):self.tools().history(scope=1,**bad)
+        with self.assertRaises(ValueError):self.tools('102').history('2026-03-14',scope=2)
     def test_match_expand(self):
         t=self.tools()
         first=t.run([dict(op='find',scope=0,q='光圈')])

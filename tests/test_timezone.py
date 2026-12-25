@@ -27,6 +27,12 @@ NY = 'America/New_York'
 TOKYO = 'Asia/Tokyo'
 FIXTURE = Path(__file__).with_name('fixtures') / 'model_input_shanghai.json'
 # Her manner was softened on purpose on 2026-12-25. Everything else in the frozen prompts stays byte for byte.
+# Looking back is no longer cut off at sixty days, and one tool reads a day of long ago.
+LOOKBACK = [
+    ('可选 hours 小时数(最多1440)、by 为 me 本人、bot 大肥鱼或 all。',
+     '可选 hours 小时数、by 为 me 本人、bot 大肥鱼或 all。不填 hours 就从头找到现在，只含本机还留着的原话。'),
+]
+HISTORY = ('scope 为单个群序号。day 写 2026-11-03 看那天的日记和原话，本机没有就去 QQ 里翻，多久以前都行；去年的今天这种先自己算出日期。day 只写到月，或者只给 q，就从日记里找是哪天。可选 at 从几点看起(0–23)、q 2–36字关键词、by 同 find。')
 MANNER = [
     ('平平淡淡一句最像人。能笑就笑一声，好奇就直接问，想要就说想要，不服就说不服。损人就拿他自己刚说的那个细节损，别绕弯子编段子，别人得一眼看懂你在说什么。',
      '平平淡淡一句最像人。能笑就笑一声，好奇就直接问，想要就说想要，不服就说不服。逗人就拿他自己刚说的那个细节逗，别绕弯子编段子，别人得一眼看懂你在说什么。'),
@@ -179,10 +185,13 @@ class Turns(unittest.TestCase):
         addition = ('你也能在 QQ 里办事，禁言、解禁、撤回、发公告、改群名、给头衔都行。'
                     '要对谁做什么写进 need。只有「刚查到的」说办成了，你才能说办成了。\\n').encode()
         frozen = FIXTURE.read_bytes()
-        for old, new in MANNER:
+        for old, new in MANNER + LOOKBACK:
             old, new = (json.dumps(text, ensure_ascii=False)[1:-1].encode() for text in (old, new))
             self.assertGreaterEqual(frozen.count(old), 1)
             frozen = frozen.replace(old, new)
+        topics = '      "topics": '.encode()
+        self.assertEqual(frozen.count(topics), 1)
+        frozen = frozen.replace(topics, f'      "history": {json.dumps(HISTORY, ensure_ascii=False)},\n'.encode() + topics)
         self.assertEqual(frozen.count(before), 3)
         private = '禁言、解禁和撤回要到群里说才办得了。私聊里让你发群公告、改群名或给头衔，得先在工作台授权一次。\\n'.encode()
         group, personal = frozen.rsplit(before, 1)

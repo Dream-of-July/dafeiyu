@@ -7,7 +7,7 @@ import {createInterface} from 'node:readline';
 import {existsSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import {HER, SETTINGS, title, resolve} from '../web/ui-router.mjs';
+import {HER, SETTINGS, title, resolve, settle} from '../web/ui-router.mjs';
 
 const require = createRequire(import.meta.url);
 const bundled = join(homedir(), '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
@@ -93,7 +93,7 @@ async function lowContrast(page) {
   }, {texts, shot});
 }
 
-const ROUTES = ['home', 'chat/90000', 'private', ...HER.map(([id]) => 'her/' + id), 'skills', 'skills/known', 'skills/grants', 'skills/history', ...SETTINGS.map(([id]) => 'settings/' + id)];
+const ROUTES = ['home', 'chat/90000', 'private', ...HER.map(([id]) => 'her/' + id), 'skills', 'skills/chat', 'skills/chat/' + '1'.padStart(24, '0'), 'skills/active', 'skills/known', 'skills/grants', 'skills/history', ...SETTINGS.map(([id]) => 'settings/' + id)];
 const SIZES = [[1440, 900], [1024, 720], [768, 1024], [390, 844]];
 
 async function layout() {
@@ -118,7 +118,7 @@ async function layout() {
           };
         });
         if (seen.headings.length !== 1) fail(where, 'headings ' + JSON.stringify(seen.headings));
-        else if (!['chat', 'home'].includes(route.split('/')[0]) && seen.headings[0] !== title(resolve(route))) fail(where, 'heading ' + seen.headings[0]);
+        else if (!['chat', 'home'].includes(route.split('/')[0]) && !/^skills\/chat\/./.test(route) && seen.headings[0] !== title(settle(resolve(route), width >= 800))) fail(where, 'heading ' + seen.headings[0]);
         if (seen.wide > 1) fail(where, `scrolls sideways by ${seen.wide}`);
         if (seen.twice.length) fail(where, 'same id twice ' + seen.twice);
         if (seen.current < 1 && !(width < 800 && seen.thread)) fail(where, 'nothing marked as current');
@@ -493,14 +493,18 @@ async function actions() {
     await page.keyboard.press(' ');
     assert.equal(await page.evaluate(() => app.ui.side), null);
   });
-  await step('teach her something', 'skills', async () => {
-    const area = page.locator('form[data-submit="teach"] textarea'), go = page.locator('form[data-submit="teach"] button:not([type="button"])');
+  await step('talk with her', 'skills/chat', async () => {
+    const area = page.locator('.composer textarea'), go = page.locator('.composer .send');
     assert(await go.isDisabled());
     await area.fill('学会看天气');
-    await go.click();
-    const [route, body] = await one();
-    assert.equal(route, 'ws-submit'); assert.equal(body.goal, '学会看天气');
+    await area.press('Shift+Enter');
+    assert.equal(await area.inputValue(), '学会看天气\n');
+    await area.press('Enter');
+    await page.waitForFunction(() => /^#skills\/chat\/\w{24}$/.test(location.hash) && document.querySelector('.mine .bubble'));
     assert.equal(await area.inputValue(), '');
+    await page.waitForFunction(() => document.querySelector('.hers p')?.textContent === '好，记下了。');
+    await page.locator('.composer [data-do="talk-side"]').click();
+    await page.locator('#side').getByText('自动改进每天最多').waitFor();
   });
   await step('take a permission back', 'skills/grants', async () => {
     const before = await page.locator('[data-do="revoke"]').count();

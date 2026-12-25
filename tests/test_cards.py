@@ -166,7 +166,8 @@ class CardsTest(unittest.TestCase):
         future = NOW + 13 * DAY
         self.line(own=True, ts=future)
         self.run_compose(answer(me={"mood": "平静", "ev": [1]}), now=future)
-        self.assertEqual(self.db.execute("SELECT count(*) FROM self_diary").fetchone()[0], 1)
+        # The pages stay for good, each with a message QQ can be asked from.
+        self.assertEqual(self.db.execute("SELECT (SELECT count(*) FROM self_diary),(SELECT count(*) FROM diary_marks)").fetchone(), (2, 2))
         self.assertEqual(self.db.execute("SELECT memes,ongoing FROM room_cards").fetchone(), ("[]", "[]"))
         self.assertIn("今天", cards.diary(self.db, "r-a", future))
         self.line(own=True, ts=future, room="r-b")
@@ -436,6 +437,24 @@ class ImportTest(unittest.TestCase):
                 self.assertEqual(card["into"], ["拼图"])
             repeat = subprocess.run(cmd, cwd=APP, capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(repeat.stdout), {"mode": "preview", "changed": 0, "unchanged": 1})
+
+    def test_old_days_become_diary_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, file = Path(tmp) / "chat-fixture.sqlite", Path(tmp) / "days.json"
+            with closing(sqlite3.connect(path)) as db, db:
+                old_store(db)
+                cards.init(db)
+                db.execute("INSERT INTO self_diary(room,day,did) VALUES('r-a','2025-11-02','[\"自己写的\"]')")
+            page = lambda day, *did: dict(room="r-a", day=day, did=list(did), mark="77", mark_ts=9)
+            file.write_text(json.dumps([page("2025-11-01", "聊浮世绘展", "谁住在哪个家庭住址"), page("2025-11-02", "旧的一页")]),
+                            encoding="utf-8")
+            cmd = [sys.executable, "-B", "scripts/import_cards.py", "--home", tmp, "--file", str(file)]
+            for mode, extra in (("preview", []), ("apply", ["--apply"])):
+                done = subprocess.run(cmd + extra, cwd=APP, capture_output=True, text=True, check=True)
+                self.assertEqual(json.loads(done.stdout), {"mode": mode, "changed": 1, "unchanged": 1})
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT day,did,mid,ts FROM self_diary LEFT JOIN diary_marks USING(room,day) ORDER BY day").fetchall(),
+                                 [("2025-11-01", '["聊浮世绘展"]', "77", 9), ("2025-11-02", '["自己写的"]', None, None)])
 
     def test_invalid_import_rolls_back_the_batch(self):
         with tempfile.TemporaryDirectory() as tmp:

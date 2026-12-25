@@ -9,6 +9,7 @@ release can still change them. A new description from the owner sets all of it a
 import hashlib
 import json
 import re
+import threading
 from datetime import timedelta
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from platforms.base import atomic_write
 
 from . import cards, localtime, mate_text, memory, names, owner as owner_info
 
+_LOCK = threading.Lock()
 TASK = '说话心得'
 FILE = 'self-voice.json'
 MIN_TURNS, MAX_TURNS = 20, 140
@@ -114,6 +116,11 @@ def view(app, persona):
 
 def change(app, persona, op, text=''):
     """The owner's edits: take one line out, go back one day, or start over."""
+    with _LOCK:
+        return _change(app, persona, op, text)
+
+
+def _change(app, persona, op, text):
     state = load(app.home)
     if state['persona'] != key(persona):
         return False
@@ -166,7 +173,7 @@ def turns(db, rooms, since, now, withdrawn=None):
             if rows[i]['ts'] > since and 0 < len(say) <= 3:
                 before = [r for r in rows[max(0, i-4):i] if rows[i]['ts']-r['ts'] <= 600]
                 after = [r for r in rows[end+1:end+4] if r['side'] == 'human' and r['ts']-rows[end]['ts'] <= 180]
-                found.append(dict(ts=rows[i]['ts'], say=say,
+                found.append(dict(ts=rows[i]['ts'], say=say, room=room, mids=[r['mid'] for r in rows[i:end+1]],
                                   before=[('她：' if r['side'] == 'self' else '') + _clean(r['body']) for r in before],
                                   after=[_clean(r['body']) for r in after]))
             i = end+1
@@ -189,7 +196,7 @@ def _plain(text, limit, labels):
 
 def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
     """One daily pass. Returns its status; nothing changes unless both calls succeed."""
-    state = load(app.home)
+    state, before_all = load(app.home), load(app.home)
     if state['persona'] != key(persona):
         state = dict(at=0, note='', drop=[], add=[], persona=key(persona), past=[])
     rooms = [room for room in app.rooms if app.live_allowed(room)]
@@ -202,7 +209,7 @@ def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
                                                    for n, t in enumerate(found)]), ensure_ascii=False))
     if type(picked) is not dict:
         return 'failed'
-    add = []
+    add, source = [], {}
     for row in picked.get('add') if isinstance(picked.get('add'), list) else []:
         n = row.get('turn') if isinstance(row, dict) else None
         if type(n) is not int or not 0 <= n < len(found):
@@ -213,6 +220,7 @@ def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
         line = f"{when} → {' / '.join(said)}"
         if when and all(said) and line not in examples and line not in add and len(add) < 8:
             add.append(line)
+            source[line] = found[n]
     drop = _numbers(picked.get('drop'), len(examples))
     note = _plain(picked.get('note'), MAX_NOTE, labels)
     verdict = ask(REVIEW, json.dumps(dict(base, add=dict(enumerate(add)), drop=drop, note=note), ensure_ascii=False))
@@ -220,7 +228,9 @@ def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
         return 'failed'
     if not enabled():
         return 'stale'
-    kept = [add[n] for n in _numbers(verdict.get('add'), len(add))]
+    # What was recalled while the model was thinking is not learned from.
+    kept = [line for line in (add[n] for n in _numbers(verdict.get('add'), len(add)))
+            if not (withdrawn and any(withdrawn(source[line]['room'], mid) for mid in source[line]['mids']))]
     gone = [examples[n] for n in _numbers(verdict.get('drop'), len(examples)) if n in drop]
     gone = gone[:max(0, len(examples)+len(kept)-MIN_SHOWN)]
     before = _entry(state)
@@ -232,5 +242,8 @@ def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
     if before['at']:
         state['past'] = [*state['past'], before][-KEPT:]
     state['at'] = int(now)
-    _save(app.home, state)
+    with _LOCK:
+        if load(app.home) != before_all:
+            return 'stale'  # The owner changed it meanwhile. Theirs stays.
+        _save(app.home, state)
     return 'ok'

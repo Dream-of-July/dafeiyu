@@ -2,7 +2,7 @@
 from contextlib import closing, nullcontext
 import json,os,re,sqlite3,threading,time
 from platforms import native
-from . import storage, cards, limits, localtime, memory, names, search_policy, topic_trace
+from . import storage, cards, limits, localtime, lookback, memory, names, search_policy, topic_trace
 from .agent_loop import Session
 from .member_details import _text
 
@@ -50,9 +50,10 @@ class Tools(Session):
         pacing.attach(self)
         if room or self.mode=='adaptive':
             self.register('groups','核对会话','无参数。返回可查的群、会话序号 scope、最近活动和近一小时发言统计。先核对再判断哪个群。',self.groups)
-            self.register('find','查找发言','q 为2–36字符原话或截图关键词，scope 为会话序号，0 查可见群。可选 hours 小时数(最多1440)、by 为 me 本人、bot 大肥鱼或 all。',self.find)
+            self.register('find','查找发言','q 为2–36字符原话或截图关键词，scope 为会话序号，0 查可见群。可选 hours 小时数、by 为 me 本人、bot 大肥鱼或 all。不填 hours 就从头找到现在，只含本机还留着的原话。',self.find)
             self.register('recent','回看对话','scope、hours、by 同 find，默认近24小时。按群返回最近发言，保留作者和时间。',self.recent)
             self.register('around','展开前后文','ref 填命中结果的数字序号。取该条消息同群前后十分钟内的相邻发言。',self.around)
+            self.register('history','翻以前的日子','scope 为单个群序号。day 写 2026-11-03 看那天的日记和原话，本机没有就去 QQ 里翻，多久以前都行；去年的今天这种先自己算出日期。day 只写到月，或者只给 q，就从日记里找是哪天。可选 at 从几点看起(0–23)、q 2–36字关键词、by 同 find。',self.history)
             self.register('topics','核对过往话题','scope 必须为单个群序号。查询当前说话者提到过的话题，不代表偏好。',self.topics)
             self.register('member','核对群成员','scope 为单群序号，q 为昵称或群名片片段。只用于在本群核对身份线索。',self.member)
         if room and self.mode=='adaptive':
@@ -183,10 +184,10 @@ class Tools(Session):
         return sorted(rows.values(),key=lambda x:abs(x[1]-anchor) if anchor else -x[1])[:6]
 
     def records(self,scope,hours,by,q,anchor=0):
-        if type(hours) is not int or not 1<=hours<=1440 or by not in ('all','me','bot'):raise ValueError()
+        if type(hours) is not int or not 1<=hours<=876000 or by not in ('all','me','bot'):raise ValueError()
         targets=self.select(scope)
         items=[]
-        start=max(self.now-60*86400,anchor-600 if anchor else self.now-hours*3600)
+        start=max(0,anchor-600 if anchor else self.now-hours*3600)
         end=min(self.now,anchor+600) if anchor else self.now
         with self.connection() as db:
             for i,r in targets:
@@ -203,15 +204,69 @@ class Tools(Session):
             # Interleave sources so two busy rooms cannot hide another match.
             buckets={i:[x for x in items if x['scope']==i][::-1] for i,_ in targets}
             items=[b[k] for k in range(6) for b in buckets.values() if k<len(b)][:12]
-        summary=(self.name(targets[0][1]) if len(targets)==1 else f'{len(targets)} 个可见群')+' · '+(self.date(anchor)+' 附近' if anchor else f'近 {hours} 小时')+f' · 取到 {len(items)} 条'
+        summary=(self.name(targets[0][1]) if len(targets)==1 else f'{len(targets)} 个可见群')+' · '+(self.date(anchor)+' 附近' if anchor else ('全部时间' if hours>=87600 else f'近 {hours} 小时'))+f' · 取到 {len(items)} 条'
         return items,summary
 
-    def find(self,q,scope=0,hours=1440,by='all'):
+    def find(self,q,scope=0,hours=876000,by='all'):
         if not keyword(q):raise ValueError()
         return self.records(scope,hours,by,q.strip())
 
     def recent(self,scope=0,hours=24,by='all'):
         return self.records(scope,hours,by,'')
+
+    def history(self,day='',scope=0,at=None,q='',by='all'):
+        """Her diary finds the day, the messages themselves give the words."""
+        spaces=self.spaces()
+        if scope==0 and len(spaces)==1:scope=next(iter(spaces))
+        i,room=self.select(scope,True)[0]
+        if (type(q) is not str or q and not keyword(q) or not (q or day) or by not in ('all','me','bot')
+            or at is not None and (type(at) is not int or not 0<=at<=23)):raise ValueError()
+        first,last=lookback.parse_day(day,self.now,self.zone) if day else (None,None)
+        result=dict(群=self.name(room))
+        with self.connection() as db:
+            if db.execute('SELECT bot FROM owner WHERE id=1').fetchone()!=(self.app.bot,):raise ValueError()
+            whole_day=bool(first and (last-first).days==1)
+            diary=[dict(日期=x['day'],记了=[t for t in (safe(line,40) for line in x['lines']) if t])
+                   for x in cards.pages(db,room,q='' if whole_day else q,first=first,last=last,most=31 if first else 12)]
+            result['日记']=diary
+            if not whole_day:
+                result['说明']='要看原话，挑一天再查一次 day。'
+                return result,f'{self.name(room)} · 日记 {len(diary)} 天'
+            start,end=(localtime.day_start(x,self.zone) for x in (first,last))
+            if at is not None:start+=at*3600
+            end=min(end,self.now+1)
+            timeline=getattr(self.app,'timeline',None)
+            began,old=time.monotonic(),lookback.archive(self.app.directory.base/'search.sqlite',self.app.bot)
+            def alive():return self.allowed() and time.monotonic()-began<40
+            try:
+                rows,whole,asked=lookback.stored(db,old,room,start,end,self.app.bot),True,False
+                catchup=getattr(self.app,'catchup',None)
+                if not rows and start<end and catchup:
+                    def page(mid,older):
+                        return [x for x in map(catchup._event,self.wire.history(room,alive,mid,older)) if x]
+                    rows,whole=lookback.from_qq(db,old,room,start,end,page,alive)
+                    asked=True
+                rows=lookback.allowed(db,room,rows,(lambda mid:timeline.withdrawn(room,None,mid)) if timeline else None)
+            finally:
+                if old:old.close()
+        want=self.uid if by=='me' else self.app.bot if by=='bot' else ''
+        said=[(x,text) for x in rows if x['mid']!=self.mid and (not want or x['uid']==want)
+              and (not q or q.strip().lower() in x['body'].lower()) and (text:=safe(x['body'],80))]
+        total=len(said)
+        if at is None and not q and total>40:
+            # The liveliest stretch: forty messages in the shortest time.
+            n=min(range(total-39),key=lambda n:said[n+39][0]['ts']-said[n][0]['ts'])
+            said=said[n:]
+        members=self.app.directory.roster.get(room,{}).get('members',{})
+        def who(uid):
+            if uid==self.app.bot:return '大肥鱼'
+            if uid==self.uid:return '提问者本人'
+            m=members.get(uid,{})
+            return safe(m.get('name') or m.get('nickname'),16) or '群友'
+        result.update(日期=first.isoformat(),共有=total,原话=[
+            f"{localtime.local(x['ts'],self.zone):%H:%M} {who(x['uid'])}：{text}" for x,text in said[:40]])
+        if not whole:result['说明']='没翻全，或者 QQ 没给。别说成那天没人说话。'
+        return result,f"{self.name(room)} · {first.isoformat()} · {total} 条{'，去 QQ 翻的' if asked else ''}"
 
     def around(self,ref):
         if type(ref) is not int or ref not in self.refs:raise ValueError()

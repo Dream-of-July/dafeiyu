@@ -483,7 +483,7 @@ globalThis.setTimeout = realTimeout;
 
 // ---- ui-router -------------------------------------------------------------
 await check('every address, old ones included', () => {
-  const now = ['home', 'chat', 'chat/100200301', 'chat/100200301/m-1.2:3', 'private', 'private/a1b2', 'skills', 'skills/active', 'skills/known', 'skills/grants', 'skills/history', 'her', 'settings',
+  const now = ['home', 'chat', 'chat/100200301', 'chat/100200301/m-1.2:3', 'private', 'private/a1b2', 'skills', 'skills/chat', 'skills/chat/' + 'a1'.repeat(12), 'skills/active', 'skills/known', 'skills/grants', 'skills/history', 'her', 'settings',
     ...HER.map(([id]) => 'her/' + id), ...SETTINGS.map(([id]) => 'settings/' + id)];
   for (const hash of now) assert.equal(resolve(hash).hash, hash);
   const old = {
@@ -496,14 +496,14 @@ await check('every address, old ones included', () => {
     const route = resolve(from);
     assert.equal(route.hash, to, from);
     assert.deepEqual([route.page, route.part], [to.split('/')[0], to.split('/')[1] || '']);
-    for (const wide of [true, false]) assert.equal(settle(route, wide, '1').hash, to === 'her' ? 'her/persona' : to);
+    for (const wide of [true, false]) assert.equal(settle(route, wide, '1').hash, to === 'her' ? 'her/persona' : to === 'skills' && wide ? 'skills/chat' : to);
   }
   assert.deepEqual(resolve('chat/100/m1'), {page: 'chat', part: '100', rest: 'm1', hash: 'chat/100/m1'});
 });
 
 await check('unknown and hostile addresses open the first page', () => {
   for (const hash of ['', '/', 'nothing', '__proto__', 'constructor', 'toString', 'hasOwnProperty', '__proto__/x', 'constructor/prototype', '%5F%5Fproto%5F%5F', '%', '%E0%A4%A', 'her/__proto__', 'her/constructor',
-    'her/<script>', 'settings/toString', 'settings/usage/more', 'skills/x', 'home/x', 'chat/abc', 'chat/' + '1'.repeat(21), 'chat/1/<img>', 'chat/1/a b', 'private/<img src=x>', 'private/a/b', 'javascript:alert(1)', 'https://evil.invalid']) {
+    'her/<script>', 'settings/toString', 'settings/usage/more', 'skills/x', 'skills/chat/x', 'skills/known/' + 'a1'.repeat(12), 'home/x', 'chat/abc', 'chat/' + '1'.repeat(21), 'chat/1/<img>', 'chat/1/a b', 'private/<img src=x>', 'private/a/b', 'javascript:alert(1)', 'https://evil.invalid']) {
     const route = resolve(hash);
     assert.deepEqual(route, {page: 'home', part: '', rest: '', hash: 'home'}, hash);
     assert.equal(title(route), '首页');
@@ -512,8 +512,8 @@ await check('unknown and hostile addresses open the first page', () => {
 
 await check('wide windows open the first page, phones show the list', () => {
   const at = (hash, wide, room = '100') => settle(resolve(hash), wide, room).hash;
-  assert.deepEqual(['her', 'settings', 'chat', 'home', 'private', 'skills'].map(h => at(h, true)), ['her/persona', 'settings/usage', 'chat/100', 'home', 'private', 'skills']);
-  assert.deepEqual(['her', 'settings', 'chat'].map(h => at(h, false)), ['her', 'settings', 'chat']);
+  assert.deepEqual(['her', 'settings', 'chat', 'home', 'private', 'skills'].map(h => at(h, true)), ['her/persona', 'settings/usage', 'chat/100', 'home', 'private', 'skills/chat']);
+  assert.deepEqual(['her', 'settings', 'chat', 'skills'].map(h => at(h, false)), ['her', 'settings', 'chat', 'skills']);
   assert.equal(at('chat', true, ''), 'chat');
   assert.equal(at('her/voice', true), 'her/voice');
   assert.deepEqual([...HER, ...SETTINGS].map(([id, name]) => [title(resolve((HER.some(x => x[0] === id) ? 'her/' : 'settings/') + id)), name]).filter(([a, b]) => a !== b), []);
@@ -976,7 +976,7 @@ await check('every module loads without a page', async () => {
     assert.match(name, /^ui-[a-z0-9-]+\.mjs$/, 'the service only sends names like this');
     await import(new URL(name, WEB)).catch(error => { throw Error(`${name}: ${error.message}`); });
   }
-  const {start, nav} = await import(new URL('ui-main.mjs', WEB));
+  const {start} = await import(new URL('ui-main.mjs', WEB)), {nav} = await import(new URL('ui-nav.mjs', WEB));
   assert.equal(typeof start, 'function');
   const app = store(undefined, {...calm(), rooms: [{room: '2', alias: '<乙>', mode: 'mute'}, {room: '1', alias: '甲', mode: 'auto'}], ...asking(request)}).app;
   app.route = resolve('chat/2');

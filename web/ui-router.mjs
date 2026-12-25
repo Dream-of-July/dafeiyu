@@ -2,7 +2,7 @@
 export const HER = [['persona', '性格'], ['voice', '发言'], ['rhythm', '作息'], ['memory', '记忆'], ['emoji', '表情'], ['interests', '兴趣']];
 export const SETTINGS = [['usage', '用量'], ['model', '模型'], ['chats', '聊天对象'], ['groups', '群管理'], ['phone', '手机'], ['system', '维护']];
 export const ICONS = {chats: 'people', persona: 'face', voice: 'voice', rhythm: 'clock', memory: 'book', emoji: 'picture', interests: 'star', usage: 'gauge', model: 'chip', groups: 'shield', phone: 'phone', system: 'gear'};
-const SKILLS = ['active', 'known', 'grants', 'history'];
+const SKILLS = ['chat', 'active', 'known', 'grants', 'history'];
 
 const OLD = {
   'chat/private': 'private', memory: 'her/memory', grow: 'skills/history', browse: 'her/interests', emoji: 'her/emoji',
@@ -21,7 +21,7 @@ export function resolve(hash) {
   const rest = more.join('/');
   const ok = {
     home: !part, chat: /^\d{0,20}$/.test(part) && !/[^\w.:-]/.test(rest), private: !/[^\w.:-]/.test(part) && !rest,
-    her: !part || HER.some(([id]) => id === part), skills: !part || SKILLS.includes(part) && !rest,
+    her: !part || HER.some(([id]) => id === part), skills: !part || SKILLS.includes(part) && (!rest || part === 'chat' && /^[a-f0-9]{24}$/.test(rest)),
     settings: !part || SETTINGS.some(([id]) => id === part) && (!rest || part === 'chats' && rest === 'friends'),
   };
   return Object.hasOwn(ok, page) && ok[page] ? {page, part, rest, hash: text} : {page: 'home', part: '', rest: '', hash: 'home'};
@@ -30,8 +30,8 @@ export function resolve(hash) {
 /** On a wide window a bare section opens its first page; on a phone it is a list to choose from. */
 export function settle(route, wide, room) {
   if (route.part || !wide) return route;
-  const first = {chat: room, her: HER[0][0], settings: SETTINGS[0][0]}[route.page];
+  const first = {chat: room, her: HER[0][0], settings: SETTINGS[0][0], skills: 'chat'}[route.page];
   return first ? resolve(route.page + '/' + first) : route;
 }
-export const title = route => ({home: '首页', chat: '聊天', private: '私聊', skills: '能力',
+export const title = route => ({home: '首页', chat: '聊天', private: '私聊', skills: {chat: '新对话', known: '她会的', grants: '权限', active: '后台任务', history: '记录'}[route.part] || '能力',
   her: Object.fromEntries(HER)[route.part] || '她', settings: Object.fromEntries(SETTINGS)[route.part] || '设置'})[route.page];

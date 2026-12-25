@@ -277,7 +277,7 @@ function toolRoutes(data, w, state) {
   const moved = (row, change) => { Object.assign(row, change, {updated_at: now, time: now}); };
   const workshop = (p = {}) => ({...w, jobs: w.jobs.map(j => ({...j, steps: p.open?.includes(j.id) ? j.steps || [] : []}))});
   return {
-    'ws-state': workshop,
+    'ws-state': workshop, ...talkRoutes(data, w),
     'ws-cancel': p => { moved(job(p.id), {state: 'cancelled', label: '已取消', needs: '已取消'}); return workshop(p); },
     'ws-retry': p => { moved(job(p.id), {state: 'queued', label: '排队中', not_before: 0, needs: '等开发线程开工'}); return workshop(p); },
     'ws-incident': p => { w.incidents = w.incidents.filter(x => x.id !== p.id); return workshop(p); },
@@ -293,5 +293,44 @@ function toolRoutes(data, w, state) {
     'forge-revert': p => { const list = data.forge.tools, t = check(list.find(x => x.key === p.key && x.version === p.version), '工具已更新或已下架，请刷新'); if (t.candidate || !t.previous) list.splice(list.indexOf(t), 1); else Object.assign(t, {version: t.previous, previous: 0}); return state(p.room); },
     'forge-grant': p => { const t = check(data.forge.tools.find(x => p.parent ? x.id === p.parent : x.action === p.action), '工具已更新或已下架，请刷新'); t.route.granted = p.enabled; return state(p.room); },
     'release-mute': p => { check(order.active.some(x => x.id === p.id), '归属或权限已改变，未提交解除。'); setTimeout(() => { order.active = order.active.filter(x => x.id !== p.id); }, 700); return state(p.room); },
+  };
+}
+
+/** Conversations about what she can do. A sent message gets a short made-up answer a moment later. */
+function talkRoutes(data, w) {
+  const now = data.now, ago = m => now - m * 60, cid = n => String(n).padStart(24, '0'), fail = text => { throw Error(text); };
+  const paid = {route: 'anthropic', model: 'claude-sonnet-5-6'};
+  const step = (n, m, thought, tool, result, ok = true) => ({n, at: ago(m), thought, tool, args: {path: 'tools/weather.py'}, result, ok});
+  const you = (n, m, text, more) => ({n, at: ago(m), who: 'you', text, via: 'mac', steps: [], published: [], ask: false, grant: '', pending: false, ...more});
+  const her = (n, m, text, more) => ({...you(n, m, text), who: 'her', via: '', ...more});
+  const chat = (n, title, state, m, more) => ({id: cid(n), title, state, activity: '', updated_at: ago(m), unread: false, line: null, model: 'gpt-6.1-terra', about: null, ...more});
+  const tool = w.tools[0], about = tool && {kind: 'tool', name: tool.name, title: tool.title};
+  const logs = {
+    [cid(1)]: [you(1, 60, '下雨的时候，顺便提醒群里带伞'), her(4, 58, '小雨也要提醒吗？还是下得大一点再说？', {ask: true}), you(5, 50, '中雨以上再提醒，早上八点说一次就好'),
+      her(12, 44, '改好了，现在就能用。\n\n- 每天 `8:00` 看一次当天的天气\n- **中雨以上**才会提醒，小雨不说\n- 一天最多说一次', {steps: [step(1, 49, '先看看现在的天气工具是怎么写的。', 'read_file', 'def run(args, ctx): …'), step(2, 47, '加上雨量判断，中雨从 10 毫米算起。', 'edit_file', 'ok'), step(3, 46, '有一项测试没过，零点前后的日期算错了。', 'run_tests', '1 failed', false), step(4, 45, '改用当地时间，这次都过了。', 'run_tests', '6 passed')], published: about ? [{...about, version: 2}] : []}),
+      {...you(13, 44, '已整理较早的对话'), who: 'note', via: ''}, you(14, 1, '周末改成十点再说'), her(18, 0, '', {steps: [step(1, .6, '看一下现在定时是在哪里设的。', 'read_file', 'SCHEDULE = "0 8 * * *"'), step(2, .3, '周末和平时要分开写，先改时间表。', 'edit_file', 'ok')]})],
+    [cid(2)]: [you(1, 300, '帮大家记住谁答应过请客'), her(3, 290, '要不要等过了一周还没请，再提醒那个人？', {ask: true})],
+    [cid(3)]: [you(1, 3000, '你怎么知道一张图是哪部动画的？'), her(2, 2999, '我先看画面里的人和字，再上网对一下。认不准的时候会直说。')],
+  };
+  w.chats = [chat(1, '下雨提醒带伞', 'working', .3, {activity: '正在继续', about}), chat(2, '记住谁答应请客', 'waiting', 290, {unread: true}), chat(3, '认动画截图', 'ready', 2999)];
+  w.spend = {day: '2026-12-19', cap: 2, talk: {usd: .42, tokens: 210000, unpriced: 0}, auto: {usd: .8, tokens: 400000, unpriced: 0, cap_usd: 2, cap_tokens: 2000000, left: .6}, subscription: false};
+  const find = p => w.chats.find(c => c.id === p.id) || fail('找不到这段对话');
+  return {
+    'ws-chat': p => { const c = find(p); c.unread = false; return {chat: {...c}, items: structuredClone(logs[c.id]), more: false}; },
+    'ws-chat-lines': () => ({lines: [{line: null, label: '和聊天相同', provider: 'OpenAI', paid: false, to: '内容会发给OpenAI', context: 400000, compact_at: 240000, images: true, priced: true}, {line: paid, label: 'Claude Sonnet 5.6', provider: 'Anthropic', paid: true, to: '内容会发给Anthropic', context: 1000000, compact_at: 367000, images: true, priced: true}]}),
+    'ws-chat-open': p => ({id: w.chats.find(c => c.about?.name === p.about.name)?.id || ''}),
+    'ws-chat-send': p => {
+      let c = p.id && find(p);
+      if (!c) { c = chat(w.chats.length + 10, p.text.slice(0, 20), 'ready', 0, {line: p.line ?? null, about: p.about || null}); logs[c.id] = []; w.chats.unshift(c); }
+      const rows = logs[c.id], n = (rows.at(-1)?.n || 0) + 1;
+      rows.push(you(n, 0, p.text, {pending: c.state === 'working'}));
+      if (c.state !== 'working') { Object.assign(c, {state: 'working', activity: '正在看你的话', updated_at: now}); rows.push(her(n + 1, 0, '')); setTimeout(() => { Object.assign(rows.at(-1), {text: '好，记下了。'}); Object.assign(c, {state: 'ready', activity: ''}); }, 1200); }
+      return {id: c.id, n};
+    },
+    'ws-chat-stop': p => { const c = find(p); Object.assign(c, {state: 'stopped', activity: ''}); logs[c.id].push({...you(99, 0, '已停止'), who: 'note'}); return {ok: true}; },
+    'ws-chat-rename': p => { find(p).title = p.title; return {ok: true}; }, 'ws-chat-line': p => { find(p).line = p.line; return {ok: true}; },
+    'ws-chat-delete': p => { w.chats = w.chats.filter(c => c !== find(p)); return {ok: true}; },
+    'ws-spend-cap': p => { Object.assign(w.spend, {cap: p.usd}); w.spend.auto.cap_usd = p.usd; w.spend.auto.left = p.usd ? Math.max(0, 1 - w.spend.auto.usd / p.usd) : 0; return {ok: true}; },
+    'ws-spend-more': () => { w.spend.auto.cap_usd *= 2; w.spend.auto.left = .5; return {ok: true}; },
   };
 }

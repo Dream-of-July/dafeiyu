@@ -148,6 +148,19 @@ class TerraModel(Model):
         return endpoint,raw(fields),reserve
 
 
+_DEV_PROVIDERS={'subscription':'OpenAI','openai':'OpenAI','anthropic':'Anthropic','local':'本机模型'}
+_NON_CODE=re.compile(r'(?:^|[-_./:])(?:tts|audio|voice|speech|whisper|embedding[s]?|embed|vector|image[s]?|'
+                     r'imagegen|imagen|dall-e|moderation|moderate|transcribe|realtime|sora|rerank)(?:$|[-_./:])',re.I)
+
+
+def _dev_model(route,profile,name):
+    line=dict(route=route,model=name)
+    if profile:line['profile']=profile
+    try:api_profiles.check_line(line)
+    except ModelError:return False
+    return not _NON_CODE.search(name)
+
+
 class Pool:
     """A shared cost ledger, separate from user data and chat transaction rollbacks."""
     bounded=True
@@ -237,41 +250,171 @@ class Pool:
         try:yield
         finally:gate.release()
 
-    # --- W2 self-development -------------------------------------------------
-    def develop(self,system,messages,*,max_output_tokens=8000,timeout=180.0):
-        """One long-form call for the dev agent; returns (text, tokens).
+    def _gateway(self):
+        return (self.lane=='local' and not getattr(self.studio,'without_node',False)
+                and self.studio.session.get('base')=='http://127.0.0.1:18766/v1')
 
-        Same route as chat (subscription / API / saved profile, including the
-        one retry after the gateway reports the subscription is used up), but
-        with the larger output cap and timeout, outside the chat budget (the
-        dev ledger meters it) and without holding meter_gate, so chat turns
-        never wait behind a three-minute coding step."""
+    def _dev_client(self,line):
         if self.lane=='offline':
             raise ModelError('not_configured')
-        text=development_prompt(messages)
-        cap=int(max_output_tokens)
-        if self.lane=='local' and self.studio.session.get('base')=='http://127.0.0.1:18766/v1':
-            # The bundled gateway tells a long call from a chat turn by this exact size and
-            # answers 502 to any other. A smaller cap only matters to other providers.
-            cap=DEV_MAX_OUTPUT
+        if line is None:
+            return self.client
+        api_profiles.check_line(line)
+        if self._gateway():
+            if getattr(self.studio,'native_runtime',None) and line['route']!='subscription':
+                raise ModelError('not_configured')
+            return self.client
+        client=copy.copy(self.client)
+        if getattr(self.studio,'without_node',False):
+            client.selection=api_profiles.development_route(self.studio.home,self.studio.controls,line)
+        elif self.key and line['route']=={'terra':'openai','claude':'anthropic'}.get(self.lane):
+            client.model=line['model']
+        else:
+            raise ModelError('not_configured')
+        return client
+
+    def develop(self,system,messages,*,max_output_tokens=DEV_MAX_OUTPUT,timeout=180.0,line=None):
+        """One step outside the chat budget and gate. A pinned route never switches."""
+        if not isinstance(messages,list):
+            raise ModelError('bad_input')
         for retry in (False,True):
             if self.studio.stop.is_set() or self.studio.halt.is_set():
                 raise ModelError('interrupted')
             try:
                 with self._long_call():
-                    start=time.monotonic()  # Waiting for the other long call does not count.
+                    start=time.monotonic()
                     self._own_gateway()
-                    return model_complete(self.client,system,text,max_output=cap,timeout=float(timeout))
+                    return model_complete(self._dev_client(line),system,messages,max_output=max_output_tokens,
+                        timeout=timeout,gateway=self._gateway(),line=line,lookup=self._dev_entry,
+                        route={'terra':'openai','claude':'anthropic'}.get(self.lane,'local'))
             except ModelError as exc:
-                # Mirrors generate(): 424 is the bundled gateway saying "nothing was produced, the backup key may be used".
-                if (retry or exc.code!='http_424' or self.lane!='local' or not self.studio.links
-                        or self.studio.session.get('base')!='http://127.0.0.1:18766/v1'
-                        or time.monotonic()-start>10):
+                if (line is not None or retry or exc.code!='http_424' or not self._gateway()
+                        or not self.studio.links or time.monotonic()-start>10):
                     raise
                 route=self.studio.links.status()
                 if not route.get('available') or route.get('subscription') is not False:
                     raise
-    # --- end W2 ----------------------------------------------------------------
+
+    def _dev_cache(self):
+        app=self.studio
+        version=(self.lane,self.model,controls.version(getattr(app,'controls',{})),self._gateway())
+        cache=getattr(app,'_dev_catalog',None)
+        return cache if cache and cache['version']==version else dict(version=version,until=0,entries={},sources={},status={})
+
+    def _dev_entry(self,route,profile,name):
+        return self._dev_cache()['entries'].get((route,profile,name))
+
+    def _dev_default(self,status):
+        c=getattr(self.studio,'controls',controls.DEFAULTS)
+        if self._gateway() or getattr(self.studio,'without_node',False):
+            if self._gateway() and (c['route']=='subscription' or c['route']=='auto' and
+                    status.get('subscription',getattr(self.studio,'native_runtime',None) is not None)):
+                return 'subscription',None,c['channelModel']
+            if c['apiProfile']:
+                row=next((p for p in c['apiProfiles'] if p['id']==c['apiProfile']),None)
+                if row:return 'profile',row['id'],row['model']
+            return c['apiProvider'],None,c['claudeModel'] if c['apiProvider']=='anthropic' else c['apiModel']
+        return {'terra':'openai','claude':'anthropic','custom':'profile'}.get(self.lane,'local'),None,self.model
+
+    def dev_line_facts(self,line):
+        from . import model_facts
+        if line is None:
+            route,profile,name=self._dev_default(self._dev_cache()['status'])
+        else:
+            api_profiles.check_line(line)
+            route,profile,name=line['route'],line.get('profile'),line['model']
+        data=model_facts.facts(name,self._dev_entry(route,profile,name))
+        return dict(context=data['context'],compact_at=data['compact_at'],priced=data['priced'],
+                    subscription=route=='subscription',model=name)
+
+    def _dev_catalog(self,old):
+        import hashlib
+        app=self.studio
+        c=getattr(app,'controls',controls.DEFAULTS)
+        gateway,paid=self._gateway(),getattr(app,'without_node',False)
+        native=getattr(app,'native_runtime',None) is not None
+        status,options=old['status'],{}
+        if gateway and getattr(app,'links',None):
+            try:
+                current=app.links.status()
+                if current and current.get('available'):status=current
+            except Exception:pass
+            try:
+                result=app.links.rpc('model-options')
+                if isinstance(result,dict):options=result
+            except Exception:pass
+        sources={}
+        if gateway and (status.get('subscription') or status.get('authorized') and status.get('status')!='unsupported'):
+            sources['subscription',None]=('OpenAI',c['channelModel'])
+        if (gateway or paid) and not native and getattr(app,'home',None) is not None:
+            configured=controls.configured(app.home,c)
+            for service,label,setting in [('openai','OpenAI','apiModel'),('anthropic','Anthropic','claudeModel')]:
+                if configured[service]:sources[service,None]=(label,c[setting])
+            for row in c['apiProfiles']:
+                if api_profiles.configured(app.home,row):
+                    sources['profile',row['id']]=(row['name'],row['model'])
+        elif self.key and self.lane in ('terra','claude'):
+            route,_,name=self._dev_default(status)
+            sources[route,None]=('Anthropic' if route=='anthropic' else 'OpenAI',name)
+        entries={}
+        for (route,profile),(_,default) in sources.items():
+            ids,info=[],{}
+            try:
+                if profile:
+                    row=next(p for p in c['apiProfiles'] if p['id']==profile)
+                    receipt=hashlib.sha256(row['slot'].encode()).hexdigest()[:24]
+                    raw=(api_profiles.profile_models(app.home,profile,receipt,facts=True) if paid else
+                         app.links.rpc('profile-models/'+profile+'/'+receipt))
+                    ids,info=raw['models'],raw.get('facts',{})
+                elif paid:
+                    selected=api_profiles.development_route(app.home,c,dict(route=route,model=default))
+                    raw=api_profiles._catalog(*selected)
+                    ids,info=raw['models'],raw['facts']
+                elif not gateway:
+                    direct=dict(base='https://api.'+route+'.com/v1',style='messages' if route=='anthropic' else 'chat')
+                    raw=api_profiles._catalog(direct,self.key,connect=self.client._connect)
+                    ids,info=raw['models'],raw['facts']
+                else:
+                    key='api' if route=='openai' else route
+                    if options.get('confirmed',{}).get(key,1)>0:
+                        ids=options.get(key,[])
+                        if options.get('baseListed',{}).get(key) is False:
+                            ids=[name for name in ids if name!=controls.BASE]
+                    if route=='openai':ids=ids+options.get('apiOther',[])
+                    info=options.get('facts',{}).get(key,{})
+            except Exception:pass
+            for name in ids if isinstance(ids,list) else []:
+                if not _dev_model(route,profile,name):continue
+                entry=info.get(name,{}) if isinstance(info,dict) else {}
+                if not isinstance(entry,dict):entry={}
+                if route=='subscription' and not entry.get('pricing'):
+                    api=options
+                    for field in ('facts','api',name,'pricing'):
+                        api=api.get(field) if isinstance(api,dict) else None
+                    if isinstance(api,dict):entry=dict(entry,pricing=api)
+                entries[route,profile,name]=entry
+            if not any(k[:2]==(route,profile) for k in entries):
+                entries.update({k:v for k,v in old['entries'].items() if k[:2]==(route,profile)})
+                if not any(k[:2]==(route,profile) for k in entries) and _dev_model(route,profile,default):
+                    entries[route,profile,default]={}
+        return dict(version=old['version'],until=time.monotonic()+600,entries=entries,sources=sources,status=status)
+
+    def dev_lines(self,refresh=False):
+        from . import model_facts
+        cache=self._dev_cache()
+        if refresh or time.monotonic()>=cache['until']:
+            cache=self.studio._dev_catalog=self._dev_catalog(cache)
+        rows=[]
+        for index,(route,profile,name) in enumerate([self._dev_default(cache['status']),*cache['entries']]):
+            line=None
+            if index:
+                line=dict(route=route,model=name)
+                if profile:line['profile']=profile
+            provider=cache['sources'].get((route,profile),(_DEV_PROVIDERS.get(route,'自定义接口'),))[0]
+            facts=model_facts.facts(name,cache['entries'].get((route,profile,name)))
+            rows.append(dict(line=line,label=name if index else '和聊天相同',provider=provider,
+                             paid=route not in ('subscription','local'),to='内容会发给'+provider,**facts))
+        return rows
 
     @contextmanager
     def _long_call(self,wait=185):
@@ -504,8 +647,13 @@ class Studio:
         workbench page and the settings form to studio.workshop / studio.dev;
         until then the defaults in luo/devagent.py apply."""
         from . import devagent, workshop
-        def generate(system,messages,*,max_output_tokens,timeout):
-            return Pool(self).develop(system,messages,max_output_tokens=max_output_tokens,timeout=timeout)
+        def generate(system,messages,*,max_output_tokens,timeout,line=None):
+            return Pool(self).develop(system,messages,max_output_tokens=max_output_tokens,timeout=timeout,
+                                      **({'line':line} if line is not None else {}))
+        def lines(refresh=False):
+            return Pool(self).dev_lines(refresh=refresh)
+        def facts(line):
+            return Pool(self).dev_line_facts(line)
         def services(info):
             # --- W6b: the dev agent's QQ calls go through the broker with a development context.
             return {'qq':lambda action,params:self._dev_qq(action,params,info)}
@@ -513,7 +661,9 @@ class Studio:
             self.workshop=workshop.Workshop(self.home)
             self.dev=devagent.DevAgent(self.workshop,generate=generate,
                 ledger=devagent.DevLedger(self.home/'dev'/'ledger.json'),services=services,
-                harness_root=ROOT,docs=lambda q:self.forge.docs(q,8))
+                harness_root=ROOT,docs=lambda q:self.forge.docs(q,8),
+                lines=lines if hasattr(Pool,'dev_lines') else None,
+                facts=facts if hasattr(Pool,'dev_line_facts') else None)
             self._open_workshop_page()  # --- W6b
             self.dev.start()
         except Exception:
@@ -567,6 +717,8 @@ class Studio:
             entry=u.collect_result()
         except Exception:
             return None
+        if entry and entry.get('outcome')=='kept' and self.dev:
+            self.dev.chats.installed(entry)
         manual = entry and '手动回滚' in str(entry.get('reason') or '')
         if entry and entry.get('outcome')=='rolled_back' and not manual and self.dev:
             try:
@@ -734,6 +886,8 @@ class Studio:
         if not out['available']:
             out['reason']=('还没有完成 QQ 接入，工坊会在接入后启动。' if not getattr(self,'plan',None)
                            else '学习功能启动失败，请检查数据目录和 git。')
+            from .dev_ledger import DevLedger
+            out.update(chats=[],spend=DevLedger(self.home/'dev'/'ledger.json').spend())
             out['updates']=dict(available=False,patches=[])
             return out
         snap=dev.snapshot(opened)
@@ -751,7 +905,8 @@ class Studio:
                                   error=str(item.get('error') or '')[:2000],args=args[:1200]))
         try:files=ws.list_files()[:600]
         except Exception:files=[]
-        out.update(jobs=jobs,budget=snap.get('budget'),settings=snap.get('settings'),worker=snap.get('worker'),
+        out.update(chats=snap.get('chats',[]),spend=snap.get('spend'),
+                   jobs=jobs,budget=snap.get('budget'),settings=snap.get('settings'),worker=snap.get('worker'),
                    repairs=snap.get('repairs',[]),needs_human=snap.get('needs_human',[]),
                    tools=tools,hooks=self._ws_hooks(ws),incidents=incidents,files=files,
                    overlay=ws.overlay(),overlay_cap=6000,updates=self._ws_updates())
@@ -780,6 +935,8 @@ class Studio:
 
     def _workshop_action(self,route,p):
         from .devagent import DevError
+        from .dev_chats import ChatError
+        from .phones import PHONE_VIEWER
         from .workshop import WorkshopError
         opened=p.get('open') or []
         check(type(opened) is list and len(opened)<=5 and all(type(x) is str and len(x)<=40 for x in opened))
@@ -802,7 +959,36 @@ class Studio:
             except ValueError as err:raise Problem('上限超出范围：'+str(err)[:120]) from None
             return dict(self._ws_state(set(opened)),message='已保存，下一轮对话起生效')
         check(ws and dev,'学习功能未启动',409)
+        viewer='phone' if p.get('viewer') is PHONE_VIEWER else 'mac'
         try:
+            if route=='ws-chat':
+                return dev.chats.page(p.get('id'),p.get('before'))
+            if route=='ws-chat-open':
+                return dict(id=dev.chats.lookup(p.get('about')))
+            if route=='ws-chat-send':
+                return dev.chats.send(p.get('text'),id=p.get('id'),about=p.get('about'),
+                                      line=p.get('line',...),via=viewer)
+            if route=='ws-chat-lines':
+                check(type(p.get('refresh',False)) is bool)
+                return dict(lines=dev.chats.lines(refresh=True) if p.get('refresh') else dev.chats.lines())
+            if route in ('ws-chat-stop','ws-chat-delete','ws-chat-rename','ws-chat-line'):
+                if route=='ws-chat-line':
+                    check('line' in p,'请选择模型线路')
+                    dev.chats.change(p.get('id'),'line',p['line'])
+                elif route=='ws-chat-rename':dev.chats.change(p.get('id'),'rename',p.get('title'))
+                elif route=='ws-chat-stop':dev.chats.change(p.get('id'),'stop')
+                else:dev.chats.change(p.get('id'),'delete')
+                return dict(ok=True)
+            if route in ('ws-spend-cap','ws-spend-more'):
+                if route=='ws-spend-cap':
+                    usd=p.get('usd')
+                    check(type(usd) in (int,float) and 0<=usd<=100 and round(usd,2)==usd,
+                          '请填写 0 到 100 之间的金额，最多两位小数')
+                    dev.ledger.set_cap(usd)
+                else:
+                    dev.ledger.more()
+                dev._wake_budget()
+                return dict(ok=True)
             if route=='ws-file':
                 path=string(p.get('path'),300)
                 text=ws.read_file(path)
@@ -821,7 +1007,7 @@ class Studio:
                 dev.add_bonus(tokens)
                 message='今天的自我迭代额度已临时加 %s token，明天恢复常规上限' % format(tokens,',') if tokens else '已撤销今天的临时加额'
             elif route=='ws-retry':
-                check(type(p.get('id')) is str and dev.retry(p['id']),'此任务正在进行或不存在',409)
+                check(type(p.get('id')) is str and dev.retry(p['id'],viewer=viewer),'此任务正在进行或不存在',409)
                 message='已重新排队，马上开始'
             elif route=='ws-repair':
                 sig,op=p.get('signature'),p.get('op')
@@ -902,7 +1088,9 @@ class Studio:
                     message='正在安装；空闲时重启，看门狗观察 10 分钟，不过就自动回滚'
             else:
                 raise Problem('不支持此操作',404)
-        except (DevError,WorkshopError) as err:
+        except ModelError:
+            raise Problem('模型线路暂时不可用，请检查设置',409) from None
+        except (DevError,WorkshopError,ChatError) as err:
             raise Problem(str(err)[:300] or '操作未完成',409) from None
         return dict(self._ws_state(set(opened)),message=message)
     # --- end W6b ---------------------------------------------------------------
@@ -1269,6 +1457,13 @@ class Studio:
             valid=lambda:self.inbox._accepting and self.private_allowed(uid)
             tool=research.Tools(self,uid,int(time.time()),'',valid)
             rooms=tool.catalog()
+            if p.get('day'):
+                # How far back QQ itself can still be read. Counts only, no words.
+                began=time.monotonic()
+                try:out,note=tool.history(p['day'],scope=p.get('scope',0))
+                except ValueError:raise Problem('日期或群聊无效')
+                return dict(diary=sum(len(d['记了']) for d in out['日记']),lines=out.get('共有',0),
+                            whole='说明' not in out,asked=note.endswith('翻的'),seconds=round(time.monotonic()-began,1))
             result=tool.run([dict(op='recent',scope=0,hours=2)])
             check(tool.allowed(),'连接或授权已改变，请重查',409)
             return dict(verified=len(rooms),enabled=sum(self.live_allowed(r) for r in self.rooms),
@@ -1723,7 +1918,8 @@ class Handler(BaseHTTPRequestHandler):
         self._origin(web=True)
         return self.send(self._action(self.path[5:],self._json()))
 
-    def _json(self,limit=32768,**options):
+    def _json(self,limit=None,**options):
+        limit=limit or (131072 if self.path=='/api/ws-chat-send' else 32768)  # 20000 characters in a chat
         check(self.headers.get_content_type()=='application/json','请使用 JSON',415)
         check(not self.headers.get('Transfer-Encoding') and len(self.headers.get_all('Content-Length',[]))==1,'需要明确的长度')
         size=int(self.headers['Content-Length'])

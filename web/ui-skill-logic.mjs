@@ -31,7 +31,7 @@ export function short(goal) {
 }
 
 const NEEDS = [
-  [/总开关关着/, () => '需要打开“学习新能力”后才能开始。'], [/今日自我迭代额度用完/, () => '今日额度已用完，明天继续。'],
+  [/总开关关着/, () => '需要打开“自动改进”后才能开始。'], [/今日自我迭代额度用完/, () => '今日额度已用完，明天继续。'],
   [/前面还有 (\d+) 个任务/, n => `前面还有 ${n} 项任务。`], [/等开发线程开工/, () => '即将开始。'],
   [/模型调用失败.*约 (\d+) 分钟/, n => `模型没有响应，约 ${n} 分钟后自动重试。`], [/用完了 (\d+) 步还没做完/, n => `已达到 ${n} 步上限并暂停。可提高上限后重试。`],
   [/没有按协议输出|模型线路连续/, () => '模型未返回有效结果，任务已停止。'], [/^没有修好/, () => '修改后，原问题仍然存在。'],
@@ -115,6 +115,9 @@ export function broken(app) {
     ...list(ws.repairs).filter(r => !given(r)).map(r => ({key: 'fix-' + r.signature, id: r.signature, at: time(r.updated_at), title: titleOf(app, r.tool), line: r.attempts ? `正在自动修复，已尝试 ${r.attempts} 次。` : '正在自动修复。', label: '', tone: 'go', act: 'repair', detail: [['错误', r.last_error || r.error]]}))].sort((a, b) => b.at - a.at);
 }
 export const titleOf = (app, id) => list(app.ws?.tools).find(t => t.name === id)?.title || id;
+
+/** Why she cannot learn at all right now, or ''. The server's own words name its files, so they are not shown. */
+export const barred = w => !w || w.available ? '' : /接入/.test(w.reason || '') ? '连接 QQ 后才能学习新能力。' : '学习功能尚未就绪。请重新启动后再试。';
 
 /** Why abilities do not work right now, or ''. */
 export function stopped(app) {

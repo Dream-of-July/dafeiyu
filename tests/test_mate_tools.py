@@ -70,7 +70,7 @@ class ToolTurn(unittest.TestCase):
         return self.model.generate.call_args_list[index].args[1]
 
     def test_final_tools_depend_on_requester_only(self):
-        member = set('groups find recent around topics member members public web_search read_page '
+        member = set('groups find recent history around topics member members public web_search read_page '
                      'snow_docs qq_action dev_status reply_delay ws_demo custom_qq_demo'.split())
         extra = set('build request_tool learn_extension design_extension save_need future_tool'.split())
         for uid, expected in [('2', member), ('1', member | extra)]:

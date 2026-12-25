@@ -1,4 +1,4 @@
-"""Daily token budget for self-development, separate from the chat meter.
+"""Daily usage and budget for self-development, separate from the chat meter.
 
 One small JSON file on the host side (never inside the sandboxed workspace):
 ``{"days": {"2026-12-19": {"tokens": 1234, "calls": 7}}}``.  The day boundary
@@ -8,6 +8,7 @@ is UTC, like the chat meter in luo/model.py.  Standard library only.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -54,61 +55,91 @@ class DevLedger:
         self._clock = clock or time.time
         self._lock = threading.Lock()
 
-    def _days(self) -> dict:
-        days = read_json(self.path, {}).get("days")
-        return days if isinstance(days, dict) else {}
-
-    def _today(self, days: dict) -> tuple[str, dict]:
+    def _load(self):
+        data = read_json(self.path, {})
+        days = data.get("days")
+        if not isinstance(days, dict):
+            days = data["days"] = {}
         day = utc_day(self._clock())
-        entry = days.get(day)
-        if not isinstance(entry, dict):
-            entry = {}
-        tokens = entry.get("tokens")
-        calls = entry.get("calls")
-        bonus = entry.get("bonus")
-        return day, {
-            "tokens": tokens if isinstance(tokens, int) and tokens >= 0 else 0,
-            "calls": calls if isinstance(calls, int) and calls >= 0 else 0,
-            "bonus": bonus if isinstance(bonus, int) and bonus >= 0 else 0,
-        }
+        row = days.get(day)
+        if not isinstance(row, dict):
+            row = days[day] = {}
+        for key in ("tokens", "calls", "bonus", "extra"):
+            if type(row.get(key)) is not int or row[key] < 0:
+                row[key] = 0
+        for key in ("auto", "talk"):
+            old = row["tokens"] if key == "auto" else 0
+            if not isinstance(row.get(key), dict):
+                row[key] = dict(tokens=old, unpriced=old, usd=0.0)
+        return data, day, row
+
+    def _save(self, data):
+        for old in sorted(data["days"])[:-KEPT_DAYS]:
+            del data["days"][old]
+        atomic_write(self.path, json.dumps(data, sort_keys=True).encode())
+
+    def _spend(self, data, day, row):
+        count = 1 + row["extra"]
+        dollars = round(data.get("cap_usd", 2.0) * count, 2)
+        tokens = self.daily_tokens * count + row["bonus"]
+        auto = row["auto"]
+        left = min(1 - auto["usd"] / dollars if dollars else 0,
+                   1 - auto["unpriced"] / tokens if tokens else 0)
+        return dict(day=day, talk=row["talk"], subscription=bool(row.get("subscription")), cap=data.get("cap_usd", 2.0),
+                    auto=dict(auto, cap_usd=dollars, cap_tokens=tokens, left=max(0, left)))
+
+    def spend(self):
+        with self._lock:
+            return self._spend(*self._load())
 
     def usage(self) -> dict:
         with self._lock:
-            day, entry = self._today(self._days())
-        limit = self.daily_tokens + entry["bonus"]
-        return {
-            "day": day,
-            "used": entry["tokens"],
-            "calls": entry["calls"],
-            "limit": limit,
-            "bonus": entry["bonus"],
-            "remaining": max(0, limit - entry["tokens"]),
-        }
+            data, day, row = self._load()
+            auto = self._spend(data, day, row)["auto"]
+            return dict(day=day, used=row["tokens"], calls=row["calls"], limit=auto["cap_tokens"],
+                        bonus=row["bonus"], remaining=self._remaining(auto))
 
     def set_bonus(self, tokens: int) -> dict:
-        """The owner's one-off extra allowance for today (UTC); 0 removes it."""
-        tokens = max(0, int(tokens))
         with self._lock:
-            days = self._days()
-            day, entry = self._today(days)
-            entry["bonus"] = tokens
-            days[day] = entry
-            atomic_write(self.path, json.dumps({"days": days}, sort_keys=True).encode("utf-8"))
+            data, _, row = self._load()
+            row["bonus"] = max(0, int(tokens))
+            self._save(data)
         return self.usage()
 
-    def remaining(self) -> int:
-        return self.usage()["remaining"]
-
-    def charge(self, tokens: int) -> int:
-        """Record one model call; returns what is left today (never negative)."""
-        tokens = max(0, int(tokens or 0))
+    def set_cap(self, usd):
         with self._lock:
-            days = self._days()
-            day, entry = self._today(days)
-            entry["tokens"] += tokens
-            entry["calls"] += 1
-            days[day] = entry
-            for old in sorted(days)[:-KEPT_DAYS]:
-                del days[old]
-            atomic_write(self.path, json.dumps({"days": days}, sort_keys=True).encode("utf-8"))
-            return max(0, self.daily_tokens + entry["bonus"] - entry["tokens"])
+            data, _, _ = self._load()
+            data["cap_usd"] = usd
+            self._save(data)
+
+    def more(self):
+        with self._lock:
+            data, _, row = self._load()
+            row["extra"] += 1
+            self._save(data)
+
+    @staticmethod
+    def _remaining(auto):
+        return auto["cap_tokens"] - auto["unpriced"] if auto["left"] > 0 else 0
+
+    def remaining(self) -> int:
+        return self._remaining(self.spend()["auto"])
+
+    def charge(self, tokens: int, *, talk=False, reply=None) -> int:
+        """Old calls without pricing count towards the unpriced token allowance."""
+        tokens = max(0, int(tokens or 0))
+        usd = getattr(reply, "usd", None)
+        with self._lock:
+            data, day, row = self._load()
+            row["tokens"] += tokens
+            row["calls"] += 1
+            bucket = row["talk" if talk else "auto"]
+            bucket["tokens"] += tokens
+            if isinstance(usd, (float, int)) and math.isfinite(usd) and usd >= 0:
+                bucket["usd"] = round(bucket["usd"] + usd, 12)
+            else:
+                bucket["unpriced"] += tokens
+            if getattr(reply, "subscription", False):
+                row["subscription"] = True
+            self._save(data)
+            return self._remaining(self._spend(data, day, row)["auto"])

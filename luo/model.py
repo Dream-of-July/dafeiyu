@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from . import preview_image
+from . import model_facts, preview_image
 
 
 class ModelError(Exception):
@@ -181,8 +181,55 @@ def _check_image(uri):
 # Self-development calls (luo/devagent.py): long code in, long code out.
 DEV_MAX_OUTPUT = 8000
 DEV_MAX_TIMEOUT = 180.0
-DEV_INPUT_BYTES = 262144
+DEV_INPUT_BYTES = 4 * 1024**2
 DEV_RESPONSE_BYTES = 524288
+
+
+class DevReply(tuple):
+    """The historical pair, with a separate receipt for the development ledger."""
+
+    def __new__(cls, text, tokens, *, model, route, prompt, cached, cache_write, output, entry=None):
+        reply = super().__new__(cls, (text, tokens))
+        reply.model, reply.route = model, route
+        reply.prompt, reply.cached, reply.cache_write, reply.output = prompt, cached, cache_write, output
+        reply.subscription = route == 'subscription'
+        reply.usd = (model_facts.cost(model, prompt, cached, cache_write, output, entry)
+                     if tokens == prompt + output else None)
+        return reply
+
+
+_CONTEXT = re.compile(r'prompt is too long|context (?:length|window) (?:has been )?exceeded|'
+                      r'maximum context length is [0-9,]+ tokens|input (?:token count|length)(?: \([0-9,]+\))? exceeds '
+                      r'(?:the )?(?:maximum|limit)|exceeds? (?:the |your )?(?:model.s )?(?:maximum )?context window', re.I)
+
+
+def context_error(result):
+    if not isinstance(result, dict):
+        return False
+    if result.get('stop_reason') == 'model_context_window_exceeded':
+        return True
+    issue = result.get('error')
+    return isinstance(issue, dict) and (
+        (issue.get('code') or issue.get('type')) in ('context_length_exceeded', 'context_too_large', 'prompt_too_long',
+                              'context_window_exceeded', 'input_too_long') or
+        isinstance(issue.get('message'), str) and _CONTEXT.search(issue['message']))
+
+
+def _dev_usage(result, style):
+    usage = result.get('usage')
+    usage = usage if isinstance(usage, dict) else {}
+    def count(value):
+        return value if type(value) is int and 0 <= value <= 10**10 else 0
+    details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details') or {}
+    if not isinstance(details, dict):
+        details = {}
+    cached = count(details.get('cached_tokens', usage.get('cache_read_input_tokens', usage.get('prompt_cache_hit_tokens'))))
+    written = count(usage.get('cache_creation_input_tokens', details.get('cache_write_tokens')))
+    prompt = count(usage.get('prompt_tokens' if style == 'chat' else 'input_tokens'))
+    output = count(usage.get('completion_tokens' if style == 'chat' else 'output_tokens'))
+    if style == 'messages':
+        prompt += cached + written
+    return max(count(usage.get('total_tokens')), prompt + output), prompt, cached, written, output
 
 
 def _dial(address, timeout, source_address=None):
@@ -206,6 +253,9 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
     if connection is None:
         conn._create_connection = _dial
     headers = {'Content-Type': 'application/json', 'Accept': 'application/json', 'Connection': 'close'}
+    development = limit == DEV_RESPONSE_BYTES
+    if development and (host, port) == ('127.0.0.1', 18766):
+        headers['X-Development'] = '1'
     if auth is not None:
         headers.update(auth)
     elif key:
@@ -219,22 +269,31 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
             sock.settimeout(max(.05, start + timeout - time.monotonic()))
         with conn.getresponse() as response:
             if response.status != 200:
-                # Only the Responses client needs to distinguish unsupported tools.
+                # A development context refusal takes precedence over a format retry.
                 # Do not expose the response body in exceptions or logs.
-                if unsupported and 400 <= response.status < 500:
+                own = (host, port) == ('127.0.0.1', 18766) and response.getheader('X-Not-Sent')
+                if ((unsupported or development) and 400 <= response.status < 500
+                        or development and own and response.status == 503):
                     try:
                         error = bytearray()
                         while len(error)<8192 and time.monotonic()-start<timeout:
                             part = response.read1(8192-len(error))
                             if not part:break
                             error.extend(part)
-                        rejected = unsupported(error)
+                        if development:
+                            try:
+                                issue = json.loads(error)
+                            except (ValueError, RecursionError):
+                                issue = {}
+                            if context_error(issue):
+                                raise ModelError('context_too_large')
+                            if own and issue == {'error': {'code': 'not_configured'}}:
+                                raise ModelError('not_configured', unsent=True)
+                        rejected = unsupported and unsupported(error)
                     except (OSError, http.client.HTTPException, ValueError, RecursionError):
                         rejected = False
                     if rejected:
                         raise ModelError('unsupported_model')
-                # Only her own gateway can say that it passed nothing on.
-                own = (host, port) == ('127.0.0.1', 18766) and response.getheader('X-Not-Sent')
                 raise ModelError('http_' + str(response.status), unsent=bool(own))
             body = bytearray()
             while True:
@@ -451,49 +510,62 @@ class Model:
             self._settle(day, reserve, failed, total, prompt, output, code=code, estimate=estimate)
 
 
-def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX_TIMEOUT):
-    """One long-form call for the dev agent. Returns (reply text, total tokens).
-
-    The request goes exactly where ``client.generate`` would send it (same
-    endpoint, key and model; the client's own _request builds the body, so
-    subclass adjustments apply), with three differences: the user message is
-    the given plain text, the output cap and timeout are the larger ones
-    passed here, and nothing is written to the chat usage table. The caller
-    meters the call in the dev ledger.
-
-    The reply is not parsed. A reply cut off at the output cap comes back as
-    whatever text arrived (possibly empty) so the caller can ask for smaller steps.
-    """
-    if not (isinstance(system, str) and isinstance(text, str) and type(max_output) is int
-            and 1 <= max_output <= DEV_MAX_OUTPUT and 0.05 <= timeout <= DEV_MAX_TIMEOUT):
+def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX_TIMEOUT,
+             gateway=False, line=None, route='local', lookup=None):
+    """Unmetered development step. Keep the single-string entry point for older callers."""
+    from . import anthropic, api_profiles
+    multi = isinstance(text, list)
+    messages = text if multi else [dict(role='user', content=text)]
+    if not (isinstance(system, str) and messages and type(max_output) is int
+            and 1 <= max_output <= DEV_MAX_OUTPUT and type(timeout) in (int, float)
+            and .05 <= timeout <= DEV_MAX_TIMEOUT and all(
+                type(m) is dict and set(m) == {'role', 'content'} and m['role'] in ('user', 'assistant')
+                and isinstance(m['content'], str) for m in messages) and messages[-1]['role'] == 'user'):
         raise ModelError('bad_input')
-    if len(system.encode()) + len(text.encode()) > DEV_INPUT_BYTES:
-        raise ModelError('input_too_large')
-    clone = copy.copy(client)
-    clone.max_output = max_output
-    prepared = clone._request(system, {}, [])
     try:
-        fields = json.loads(prepared[-2])
-        fields['messages'][-1]['content'] = text
-        body = _encode(fields)
-    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+        if len(system.encode()) + sum(len(m['content'].encode()) for m in messages) > DEV_INPUT_BYTES:
+            raise ModelError('input_too_large')
+    except UnicodeError:
         raise ModelError('bad_input') from None
+    clone = copy.copy(client)
+    clone.max_output = DEV_MAX_OUTPUT if gateway else max_output
+    # Preserve subclass authentication, endpoint checks and body fields without the chat size limit.
+    prepared = clone._request('', {}, [])
+    fields = json.loads(prepared[-2])
+    name, profile = clone.model, None
     try:
         if len(prepared) == 3:
-            # Chat-completions shape: Model and its subclasses.
-            result = clone._send(prepared[0], body, timeout, DEV_RESPONSE_BYTES)
-            tokens = _meter(result)[0]
+            fields['messages'] = [dict(role='system', content=system), *messages]
+            if gateway:
+                fields['development'] = dict(line=line, max_output_tokens=max_output)
+            if isinstance(clone, api_profiles.PaidModel):
+                selected = prepared[0][0]
+                profile = selected.get('id')
+                route = 'profile' if profile else 'anthropic' if selected['style'] == 'messages' else 'openai'
+                name = selected['model']
+                clone.multi_turn = multi
+            result = clone._send(prepared[0], _encode(fields), timeout, DEV_RESPONSE_BYTES)
+            if context_error(result):
+                raise ModelError('context_too_large')
+            if gateway:
+                route = result.get('route', (line or {}).get('route', 'local'))
+                if route not in ('subscription', 'openai', 'anthropic', 'profile', 'local'):
+                    raise ModelError('bad_response')
+                profile = result.get('profile')
+                name = (line or {}).get('model', name)
+            tokens, prompt, cached, written, output = _dev_usage(result, 'chat')
             choice = result['choices'][0]
             if choice.get('finish_reason') not in ('stop', 'length', None):
                 raise ModelError('incomplete')
             reply = choice['message']['content']
         else:
-            # Messages shape: ClaudeModel returns (body, reserve).
-            from . import anthropic
-            body = _encode(dict(fields, system=anthropic.reusable(system)))
-            options = {'connect': clone._connect} if clone._connect is not None else {}
-            result = anthropic._post(clone.key, body, timeout, **options)
-            tokens = sum(anthropic._meter(result))
+            fields.update(system=anthropic.reusable(system),
+                          messages=anthropic.development(messages) if multi else messages)
+            result = anthropic._post(clone.key, _encode(fields), timeout, connect=clone._connect, development=True)
+            if context_error(result):
+                raise ModelError('context_too_large')
+            route = 'anthropic'
+            tokens, prompt, cached, written, output = _dev_usage(result, 'messages')
             if result.get('type') != 'message' or result.get('stop_reason') not in ('end_turn', 'max_tokens'):
                 raise ModelError('incomplete')
             reply = ''.join(block['text'] for block in result['content']
@@ -504,4 +576,9 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
         reply = ''
     if not isinstance(reply, str):
         raise ModelError('invalid_output')
-    return reply, tokens
+    actual = result.get('model')
+    if api_profiles.model_id(actual) and not (clone.key and clone.key in actual):
+        name = actual
+    entry = lookup(route, profile, name) if lookup else None
+    return DevReply(reply, tokens, model=name, route=route, prompt=prompt, cached=cached,
+                    cache_write=written, output=output, entry=entry)

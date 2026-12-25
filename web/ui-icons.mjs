@@ -23,6 +23,7 @@ const PATHS = {
   play: '<path d="M7 4.8v10.4l8.3-5.2Z"/>',
   at: '<circle cx="10" cy="10" r="2.7"/><path d="M12.7 7.5v3.4c0 2.7 3.9 2.2 3.9-1A6.6 6.6 0 1 0 14 15.3"/>',
   search: '<circle cx="8.8" cy="8.8" r="5"/><path d="m12.6 12.6 4 4"/>',
+  up: '<path d="M10 16V4.4M5.2 9.2 10 4.4l4.8 4.8" stroke-width="2"/>',
   back: '<path d="M12.3 4.5 6.8 10l5.5 5.5"/>', go: '<path d="M7.7 4.5 13.2 10l-5.5 5.5"/>', down: '<path d="m4.5 7.5 5.5 5.5 5.5-5.5"/>',
   close: '<path d="m5.5 5.5 9 9M14.5 5.5l-9 9"/>', plus: '<path d="M10 4.3v11.4M4.3 10h11.4"/>', check: '<path d="m4.6 10.6 3.6 3.6 7.2-8"/>',
   info: '<circle cx="10" cy="10" r="7"/><path d="M10 9.3v4M10 6.7v.1" stroke-width="1.8"/>',

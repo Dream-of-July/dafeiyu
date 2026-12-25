@@ -8,6 +8,7 @@ import copy
 import http.server
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -22,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from test_owner_name import use_legacy_owner as setUpModule
-from luo import devagent  # noqa: E402
+from luo import dev_guide, devagent  # noqa: E402
 from luo.dev_ledger import DevLedger  # noqa: E402
 from luo.devagent import BUDGET_NEEDS, DevAgent, DevError  # noqa: E402
 from luo.model import Model, ModelError, complete  # noqa: E402
@@ -631,6 +632,38 @@ class HarnessAndPatchTest(Base):
         listed = [item["path"] for item in self.tool(agent, "list_harness")["files"]]
         self.assertEqual(listed, ["luo/engine.py", "web/app.js", "README.md"])
         self.assertIs(self.tool(agent, "list_harness", sub="mac").get("ok"), False)
+
+    def test_the_map_finds_one_function_without_reading_files(self):
+        (self.harness / "luo" / "greet.py").write_text(
+            '"""Says hello."""\nLIMIT = 3\n\nclass Hello:\n    """A greeting."""\n    @property\n    def word(self):\n        return "hello"\n\ndef other():\n    return 1\n')
+        (self.harness / "web" / "ui-greet.mjs").write_text("// The greeting page.\n/** Draws it. */\nexport function draw(app) {\n  return 'hello';\n}\nconst last = 1;\n")
+        agent = self.agent()
+        self.assertIn("greet.py：Says hello.", self.tool(agent, "map_harness")["files"])
+        self.assertIn("ui-greet.mjs：The greeting page.", self.tool(agent, "map_harness", path="web")["files"])
+        self.assertIn("4-8 Hello：A greeting.\n7-8 Hello.word", self.tool(agent, "map_harness", path="luo/greet.py")["parts"])
+        self.assertIn("3-5 draw：Draws it.", self.tool(agent, "map_harness", path="web/ui-greet.mjs")["parts"])
+        self.assertEqual(self.tool(agent, "read_harness", path="luo/greet.py", part="word")["text"],
+                         '    @property\n    def word(self):\n        return "hello"')
+        self.assertIs(self.tool(agent, "read_harness", path="luo/greet.py", part="nothing")["ok"], False)
+        found = self.tool(agent, "search_harness", query="HELLO")
+        self.assertIn('luo/greet.py:8 Hello.word｜return "hello"', found["found"])
+        self.assertNotIn("sk-secret", json.dumps(self.tool(agent, "search_harness", query="sk-"), ensure_ascii=False))
+        for path in ("../outside.txt", "mac", "luo/model.secret", "luo/leak.py"):
+            self.assertNotIn("outside", json.dumps(self.tool(agent, "map_harness", path=path)).replace(path, ""))
+            self.assertIs(self.tool(agent, "search_harness", query="outside", sub=path).get("ok"), False, path)
+
+    def test_the_guide_names_only_what_exists(self):
+        root = Path(devagent.__file__).resolve().parents[1]
+        prompt = devagent.system_prompt(40)
+        for topic in dev_guide.RECIPES:
+            self.assertIn(f"- {topic}：", prompt)
+            text = self.tool(self.agent(), "guide", topic=topic)["text"]
+            for path in re.findall(r"(?:luo|web)/[\w-]+\.(?:py|mjs|css)", text.replace("luo/某文件.py", "")):
+                self.assertTrue((root / path).is_file(), path)
+            for name in re.findall(r"\btest_\w+", text.replace("test_<", "").replace("test_hook_", "").replace("test_xxx", "")):
+                self.assertTrue((root / "tests" / (name + ".py")).is_file(), name)
+        self.assertNotIn("__GUIDE__", prompt)
+        self.assertIs(self.tool(self.agent(), "guide", topic="x")["ok"], False)
 
     def test_propose_patch_is_stored_with_a_diff(self):
         agent = self.agent()

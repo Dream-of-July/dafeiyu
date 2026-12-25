@@ -25,10 +25,10 @@ _TOPIC_CN = '电饭煲'
 
 
 def _fake_post(endpoint, key, data, timeout, limit=None):
-    content = json.loads(data)['messages'][1]['content']
+    system,content = (m['content'] for m in json.loads(data)['messages'][:2])
     if isinstance(content,list):
         reply = dict(left='red',right='blue')
-    elif content.startswith('###'):  # Pool.develop wraps the payload in headings
+    elif system.startswith(cards.SYSTEM):
         reply = dict(people={},room=dict(vibe='合成闲聊',ev=[1,2]))
     elif 'intent' in json.loads(content):
         reply = dict(text='风车转起来了')

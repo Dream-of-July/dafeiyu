@@ -67,6 +67,9 @@ async function endpoint(){
       res.setHeader('connection','close');
       if(req.url==='/sub/v1/models'){
         const k=req.headers['x-api-key']||req.headers.authorization.slice(7);
+        if(mode==='directory')return res.end(JSON.stringify({data:[{id:'vendor/test:free',
+          context_length:64000,pricing:{prompt:'0.000001',completion:'0.000005',secret:hidden},
+          architecture:{input_modalities:['image','text']},description:hidden}]}));
         const catalog={data:[{id:'@cf/sample/model'},{id:'vendor/test:free'},{id:'bad name'},{id:'vendor/test:free'},{id:k}]};
         return res.end(JSON.stringify(catalog).replace(k,k.split('').map(c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0')).join('')));
       }
@@ -254,6 +257,29 @@ try{
   http.createServer=original.createServer;
   assert.equal(typeof listener,'function');
 
+  // Development selects a saved target per call, even while another profile handles chat.
+  const turns=[{role:'user',content:'one'},{role:'assistant',content:'two'},{role:'user',content:'three'}];
+  const step=p=>({...fixture,max_tokens:8000,messages:[fixture.messages[0],...turns],
+    development:{max_output_tokens:123,line:{route:'profile',profile:p.id,model:'vendor/override'}}});
+  for(const p of profiles){
+    const before=count();
+    const [status,answer]=await rpc('/v1/chat/completions',step(p));
+    assert.equal(status,200);
+    assertDelta(before,1,0);
+    assert.deepEqual([answer.route,answer.profile,answer.model],['profile',p.id,'vendor/override']);
+    const {base,headers,body}=local.at(-1);
+    assert.equal(base,p.base);
+    assert.equal((headers['x-api-key']||headers.authorization.slice(7))===keys.get(p.id),true);
+    assert.equal(body.model,'vendor/override');
+    assert.equal(body.max_tokens??body.max_output_tokens,123);
+    if(p.style==='messages')assert.equal(JSON.stringify(body).match(/cache_control/g).length,3);
+    else assert.deepEqual((body.input||body.messages).slice(-3),turns);
+  }
+  await health('api',chat.model);
+  const beforeInvalid=count();
+  assert.equal((await rpc('/v1/chat/completions',step({id:hex()})))[0],503);
+  assertDelta(beforeInvalid,0,0);
+
   // One gateway instance. Each switch must take effect without a process restart.
   for(const p of [chat,responses,messages,chat]){
     config(p);
@@ -317,6 +343,10 @@ try{
     assert.equal(last.body,null);
     assert.ok((last.headers['x-api-key']??last.headers.authorization.slice(7))===keys.get(p.id));
   }
+  mode='directory';
+  const digest=createHash('sha256').update(chat.slot).digest('hex').slice(0,24);
+  assert.deepEqual(await rpc('/profile-models/'+chat.id+'/'+digest),[200,{models:['vendor/test:free'],
+    facts:{'vendor/test:free':{context_length:64000,images:true,pricing:{prompt:0.000001,completion:0.000005}}}}]);
   for(mode of [401,429,503,424,'invalid','disconnect','redirect']){
     const before=count();
     const [status,value]=await call();

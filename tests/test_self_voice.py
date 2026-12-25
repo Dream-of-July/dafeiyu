@@ -74,6 +74,33 @@ class SelfVoice(unittest.TestCase):
         self.assertEqual(self.renew(), 'failed')
         self.assertFalse((self.home/self_voice.FILE).exists())
 
+    def test_changes_made_while_the_model_was_thinking_win(self):
+        self.talk()
+        self.answers = [dict(add=[dict(turn=1, when='有人问好')], drop=[], note=''), dict(add=[0], drop=[], note='')]
+        self.assertEqual(self.renew(), 'ok')
+        self.talk(at=NOW+3600)
+        self.answers = [dict(add=[dict(turn=2, when='有人难过')], drop=[], note=''), dict(add=[0], drop=[], note='')]
+        ask = self.ask
+        def reset(system, payload):
+            self_voice.change(self.app, PERSONA, 'reset')
+            return ask(system, payload)
+        self.ask = reset
+        self.assertEqual(self.renew(NOW+86400), 'stale')
+        self.assertIsNone(self_voice.current(self.app, PERSONA))
+
+    def test_what_was_recalled_meanwhile_is_not_learned(self):
+        self.talk()
+        gone = set()
+        self.answers = [dict(add=[dict(turn=1, when='有人问好'), dict(turn=2, when='有人难过')], drop=[], note=''),
+                        dict(add=[0, 1], drop=[], note='')]
+        ask = self.ask
+        def recall(system, payload):
+            gone.add(f'合成回答{{}}{NOW-3600}15')
+            return ask(system, payload)
+        self.ask = recall
+        self.assertEqual(self.renew(withdrawn=lambda room, mid: mid in gone), 'ok')
+        self.assertEqual(self_voice.current(self.app, PERSONA)[1], SEEDS+['有人难过 → 合成回答2'])
+
     def test_a_new_persona_sets_the_old_choices_aside(self):
         self.talk()
         self.answers = [dict(add=[], drop=[], note='多笑'), dict(add=[], drop=[], note='多笑')]
