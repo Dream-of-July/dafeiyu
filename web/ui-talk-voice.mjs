@@ -8,14 +8,12 @@ const MOST = 120, RATE = 16000; // DeepSeek takes two minutes at most, and WAV i
 const page = globalThis;
 /** Browsers only give the microphone to a page on this computer or behind https. */
 const can = app => Boolean(!app.phone && page.isSecureContext && page.navigator?.mediaDevices?.getUserMedia && page.AudioWorkletNode);
-/** Elsewhere a phone's own keyboard can listen. */
-const keyboard = app => app.phone || page.matchMedia?.('(pointer: coarse)').matches;
 const service = app => app.S?.hearing?.find(s => s.id === app.S.controls?.hearing);
 const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
 export function mic(app, off) {
   const now = app.voice?.state;
-  if (!can(app) && !keyboard(app)) return '';
+  if (!can(app)) return '';
   if (now === 'on') return html`<button type="button" class="round mic on" data-do="voice" aria-label="说完了" title="说完了"><i></i></button>`;
   return html`<button type="button" class="round mic" data-do="voice" aria-label="${now === 'reading' ? '正在转成文字' : '语音输入'}" title="语音输入"${attr('disabled', off || now === 'asking' || now === 'reading')}>${now === 'reading' ? html`<i class="spin"></i>` : icon('mic')}</button>`;
 }
@@ -117,7 +115,6 @@ export const voiceActions = {
     if (app.voice?.state === 'on') return done(app);
     if (['asking', 'reading'].includes(app.voice?.state)) return;
     if (can(app)) return listen(app);
-    page.document?.querySelector('.composer textarea')?.focus(); // The keyboard, with its own microphone, only opens straight from the press.
   },
   'voice-off': off,
   'voice-again': app => send(app),

@@ -441,19 +441,15 @@ await check('what she hears becomes words in the message field, and nothing is s
   assert.deepEqual([file.seconds, head.getUint32(24, true), head.getUint32(40, true), file.bytes.byteLength], [2, 16000, 64000, 64044]);
   assert.equal(head.getInt16(44, true), 16384);
   const {app, calls} = setup();
-  omits(chat(app), 'data-do="voice"'); // neither a microphone nor a keyboard that listens
-  app.phone = true;
-  contains(chat(app), 'aria-label="语音输入"');
-  let focused = 0; const back = put('document', {querySelector: s => { assert.equal(s, '.composer textarea'); return {focus() { focused++; }}; }});
-  try { skills.actions.voice(app); } finally { back(); }
-  assert.equal(focused, 1, 'the keyboard opens');
-  omits(chat(app), 'data-key="voice"');
-  app.phone = false; app.drafts = {}; app.voice = null;
+  omits(chat(app), 'data-do="voice"');
   let port, stopped = 0, refuse = null; const sent = [];
   class Context { sampleRate = 48000; destination = {}; audioWorklet = {addModule: async () => {}}; async resume() {} async close() {} createMediaStreamSource() { return {connect: x => x}; } }
   class Node { constructor() { this.port = port = {}; } connect(x) { return x; } }
   const undo = [put('isSecureContext', true), put('AudioContext', Context), put('AudioWorkletNode', Node), put('navigator', {mediaDevices: {getUserMedia: async () => { if (refuse) throw refuse; return {getTracks: () => [{stop() { stopped++; }}]}; }}})];
   try {
+    app.phone = true;
+    omits(chat(app), 'data-do="voice"'); // a phone's page is never allowed to record
+    app.phone = false;
     await skills.actions.voice(app);
     contains(chat(app), '请先选择语音识别服务', '#settings/model');
     app.S.hearing = [{id: 'h1', name: 'P ' + injection, host: 'x'}]; app.S.controls = {...app.S.controls, hearing: 'h1'};
