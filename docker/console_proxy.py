@@ -164,15 +164,27 @@ def make_handler(facade, public_port, internal_secret=None):
         def log_message(self, *args):
             pass
 
-        def _reply(self, code, body=b'', kind='text/plain; charset=utf-8', extra=()):
+        def _reply(self, code, body=b'', kind='text/plain; charset=utf-8', extra=(), *, head=False):
             self.send_response(code)
             self.send_header('Content-Type', kind)
             self.send_header('Content-Length', str(len(body)))
             for key, value in extra:
                 self.send_header(key, value)
             self.end_headers()
-            if body:
+            if body and not head:
                 self.wfile.write(body)
+
+        def _healthz(self, *, head=False):
+            _secret, ready = facade.worker_state()
+            code = 200 if ready else 503
+            flag = b'true' if ready else b'false'
+            return self._reply(
+                code,
+                b'{"ok": ' + flag + b', "tier": "' + facade.tier.encode() + b'"}',
+                'application/json',
+                extra=(('Cache-Control', 'no-store'),),
+                head=head,
+            )
 
         def _host_ok(self):
             hosts = self.headers.get_all('Host')
@@ -197,15 +209,7 @@ def make_handler(facade, public_port, internal_secret=None):
         def do_GET(self):
             path = self.path.split('?', 1)[0]
             if path == '/healthz':
-                _secret, ready = facade.worker_state()
-                code = 200 if ready else 503
-                flag = b'true' if ready else b'false'
-                return self._reply(
-                    code,
-                    b'{"ok": ' + flag + b', "tier": "' + facade.tier.encode() + b'"}',
-                    'application/json',
-                    extra=(('Cache-Control', 'no-store'),),
-                )
+                return self._healthz(head=False)
             if not self._host_ok():
                 return self._reply(403, '来源不被允许。已拒绝。'.encode())
             if path == '/subscription-return':
@@ -214,6 +218,16 @@ def make_handler(facade, public_port, internal_secret=None):
             if not facade.valid_cookie(self.headers.get('Cookie')):
                 return self._reply(200, login_page(), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
             self._proxy()
+
+        def do_HEAD(self):
+            path = self.path.split('?', 1)[0]
+            if path == '/healthz':
+                return self._healthz(head=True)
+            if not self._host_ok():
+                return self._reply(403, '来源不被允许。已拒绝。'.encode(), head=True)
+            if path != '/subscription-return' and not facade.valid_cookie(self.headers.get('Cookie')):
+                return self._reply(200, login_page(), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS, head=True)
+            return self._reply(405, '不支持此方法。'.encode(), head=True)
 
         def do_POST(self):
             if self.path == '/__login__':
@@ -274,11 +288,41 @@ def make_handler(facade, public_port, internal_secret=None):
             headers['Origin'] = f'http://127.0.0.1:{facade.internal_port}'
             headers['X-Dafeiyu-Internal'] = secret
             conn = http.client.HTTPConnection('127.0.0.1', facade.internal_port, timeout=120)
+            headers_sent = False
             try:
                 conn.request(self.command, self.path, body=body or None, headers=headers)
                 response = conn.getresponse()
-                data = response.read()
+                cl_values = response.headers.get_all('Content-Length')
+                has_te = response.headers.get('Transfer-Encoding') is not None
+                stream_len = None
+                if (not has_te and cl_values and len(cl_values) == 1
+                        and re.fullmatch(r'[0-9]{1,12}', cl_values[0].strip())):
+                    stream_len = int(cl_values[0].strip())
+                no_body = response.status in (204, 304) or (100 <= response.status < 200)
+                if not no_body and stream_len is not None:
+                    headers_sent = True
+                    self.send_response(response.status)
+                    for key, value in response.getheaders():
+                        if key.lower() in ('transfer-encoding', 'connection', 'content-length'):
+                            continue
+                        self.send_header(key, value)
+                    self.send_header('Content-Length', str(stream_len))
+                    self.end_headers()
+                    written = 0
+                    while chunk := response.read(65536):
+                        self.wfile.write(chunk)
+                        written += len(chunk)
+                    if written != stream_len:
+                        self.close_connection = True
+                    return
+                data = b'' if no_body else response.read()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                return
             except (OSError, http.client.HTTPException):
+                if headers_sent:
+                    self.close_connection = True
+                    return
                 return self._reply(503, '工作台还没准备好，请稍后再试。'.encode())
             finally:
                 conn.close()
@@ -287,9 +331,13 @@ def make_handler(facade, public_port, internal_secret=None):
                 if key.lower() in ('transfer-encoding', 'connection', 'content-length'):
                     continue
                 self.send_header(key, value)
-            self.send_header('Content-Length', str(len(data)))
+            if not no_body:
+                self.send_header('Content-Length', str(len(data)))
+            elif response.status == 304 and stream_len is not None:
+                self.send_header('Content-Length', str(stream_len))
             self.end_headers()
-            self.wfile.write(data)
+            if data:
+                self.wfile.write(data)
 
     return Handler
 

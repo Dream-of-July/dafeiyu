@@ -94,8 +94,11 @@ def bind_address():
 def init_dirs(manager):
     DATA.mkdir(parents=True, exist_ok=True)
     _chown(DATA, 0, 0, 0o711)
-    (DATA / 'staging').mkdir(mode=0o711, exist_ok=True)
-    _chown(DATA / 'staging', 0, 0, 0o711)
+    staging = DATA / 'staging'
+    if staging.exists() and not staging.is_symlink():
+        shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(mode=0o711, exist_ok=True)
+    _chown(staging, 0, 0, 0o711)
     (DATA / 'releases').mkdir(mode=0o750, exist_ok=True)
     _chown(DATA / 'releases', 0, 10001, 0o750)
     (DATA / 'run').mkdir(mode=0o711, exist_ok=True)
@@ -429,23 +432,12 @@ def main():
 
     # Base release sync / image upgrade settlement / image tag rollback.
     pin = os.environ.get('DAFEIYU_PIN_RELEASE') == '1'
-    current = manager.current_release()
-    if not current or not (manager.RELEASES / current).is_dir():
-        name = manager.install_tree(BASE, sdk_local=sdk, push=True)
-        manager.write(manager.BASE_RECORD, {'release': name})
-        log(f'已装入基础版本 {name}。')
-    else:
-        staged_name, _target = manager.stage(BASE, sdk_local=sdk)
-        recorded = (manager.read_or(manager.BASE_RECORD, {}) or {}).get('release')
-        if staged_name != recorded and not pin:
-            trial = manager.pending()
-            if trial:
-                manager.settle(trial, 'aborted', '镜像升级取代试用中的自更新')
-                log('试用中的自更新已结算为 aborted。')
-            manager.restack(staged_name)
-            manager.write(manager.BASE_RECORD, {'release': staged_name})
-            log(f'镜像基底已切换到 {staged_name}。')
-    release_name = manager.current_release()
+    prev_release = manager.current_release()
+    release_name, switched = manager.sync_base(BASE, sdk_local=sdk, pin=pin)
+    if not prev_release:
+        log(f'已装入基础版本 {release_name}。')
+    elif switched:
+        log(f'镜像基底已切换到 {release_name}。')
     release = manager.release_path(release_name)
 
     def on_restart():

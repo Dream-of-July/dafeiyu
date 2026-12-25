@@ -15,11 +15,16 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - name: Build the image beside settings and keys that must stay out of it
+      - name: Check packaging from checkout
+        run: python3 -B -m unittest docker.tests.check_packaging -v
+      - name: Prepare settings and keys that must stay out of the image
         run: |
           mkdir config
           touch config/live.json config/model.secret console.token .env luo/live.json
-          docker build -t dafeiyu:local .
+      - name: Build image
+        run: docker build -t dafeiyu:local .
+      - name: Verify settings and keys stayed out of the image
+        run: |
           docker run --rm --entrypoint find dafeiyu:local /opt/dafeiyu-base \
             '(' -name '*.secret' -o -name '*.token' -o -name '.env' -o -name live.json -o -name config ')' | tee found
           test ! -s found

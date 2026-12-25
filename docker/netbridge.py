@@ -11,7 +11,18 @@ import socket
 import threading
 
 RESERVED = set(range(18765, 18770))
+MAX_CONNECTIONS = 64
 _HOST = re.compile(r'[A-Za-z0-9_.-]+')
+
+
+def _tune_socket(sock):
+    """Reduce small-packet latency and detect dead half-open peers."""
+    for level, opt in ((socket.IPPROTO_TCP, socket.TCP_NODELAY),
+                       (socket.SOL_SOCKET, socket.SO_KEEPALIVE)):
+        try:
+            sock.setsockopt(level, opt, 1)
+        except OSError:
+            pass
 
 
 def parse_upstream(value, local_port):
@@ -37,9 +48,10 @@ def parse_upstream(value, local_port):
 
 
 class Bridge:
-    def __init__(self, upstream, local_port):
+    def __init__(self, upstream, local_port, *, max_connections=MAX_CONNECTIONS):
         self.host, self.port = parse_upstream(upstream, local_port)
         self.local_port = local_port
+        self.slots = threading.BoundedSemaphore(max(1, int(max_connections)))
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind(('127.0.0.1', local_port))
@@ -67,31 +79,53 @@ class Bridge:
                 continue
             except OSError:
                 return
-            threading.Thread(target=self._pump, args=(client,), daemon=True).start()
+            if not self.slots.acquire(blocking=False):
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                threading.Thread(target=self._pump, args=(client,), daemon=True).start()
+            except (RuntimeError, OSError):
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                finally:
+                    self.slots.release()
 
     def _pump(self, client):
+        upstream = None
         try:
-            upstream = socket.create_connection((self.host, self.port), timeout=10)
-            # Clear the connect timeout so idle OneBot WebSockets and slow LLM
-            # generations are never cut off at 10 seconds.
-            upstream.settimeout(None)
-            client.settimeout(None)
-        except OSError:
-            client.close()
-            return
-        pair = threading.Thread(target=_forward, args=(client, upstream), daemon=True)
-        pair.start()
-        _forward(upstream, client)
-        pair.join(timeout=2)
-        for sock in (client, upstream):
+            _tune_socket(client)
             try:
-                sock.shutdown(socket.SHUT_RDWR)
+                upstream = socket.create_connection((self.host, self.port), timeout=10)
+                # Clear the connect timeout so idle OneBot WebSockets and slow LLM
+                # generations are never cut off at 10 seconds.
+                upstream.settimeout(None)
+                client.settimeout(None)
+                _tune_socket(upstream)
             except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+                client.close()
+                return
+            pair = threading.Thread(target=_forward, args=(client, upstream), daemon=True)
+            pair.start()
+            _forward(upstream, client)
+            pair.join(timeout=2)
+        finally:
+            for sock in (client, upstream):
+                if sock is None:
+                    continue
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            self.slots.release()
 
 
 def _forward(source, dest):

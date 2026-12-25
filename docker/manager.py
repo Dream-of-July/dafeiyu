@@ -4,11 +4,13 @@ Mirrors ``mac/manager.py`` state files but rooted at ``/data`` and owned by
 the supervisor (root). ``contents``/``fingerprint`` are always loaded from
 the trusted base image copy of ``mac/manager.py`` — never from candidate code.
 """
+import compileall
+import hashlib
 import importlib.util
 import json
 import os
 import re
-import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -156,10 +158,18 @@ class Manager:
                     dest.write_bytes(src.read_bytes())
             name = self.fingerprint(temp)
             target = self.RELEASES / name
-            if target.exists() and not self.intact(name):
+            if (target.exists() or target.is_symlink()) and not self.intact(name):
                 # A power cut can leave a file of it empty. This source is the same version, intact.
                 target.rename(Path(folder) / 'damaged')
             if not target.exists():
+                # Precompile luo/ bytecode only; mac/platforms/windows/docker must
+                # stay .pyc-free so broker.protected() matches clean snapshots.
+                luo_dir = temp / 'luo'
+                if luo_dir.is_dir():
+                    compileall.compile_dir(
+                        str(luo_dir), quiet=2,
+                        stripdir=str(temp), prependdir=str(target),
+                    )
                 _chmod_tree(temp, dir_mode=0o755, file_mode=0o644, uid=0, gid=0)
                 os.replace(temp, target)
             return name, target
@@ -176,6 +186,43 @@ class Manager:
             self.restack(name)
         return name
 
+    def sync_base(self, source, *, sdk_local=None, pin=False):
+        """Sync BASE into volume releases, skipping disk copy when unchanged."""
+        current = self.current_release()
+        current_ok = bool(current and self.intact(current))
+        rec = self.read_or(self.BASE_RECORD, {})
+        recorded = rec.get('release') if isinstance(rec, dict) else None
+        recorded_ok = (current_ok if recorded == current else
+                       isinstance(recorded, str) and self.intact(recorded))
+        if pin and current_ok and recorded_ok:
+            return current, False
+        base_fp = self.fingerprint(source)
+        sdk_hash = ''
+        if sdk_local:
+            src = Path(sdk_local)
+            if src.is_file() and not src.is_symlink():
+                sdk_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+        if (current_ok and recorded_ok
+                and rec.get('base') == base_fp
+                and rec.get('sdk_sha256', '') == sdk_hash):
+            return current, False
+        if not current_ok:
+            name = self.install_tree(source, sdk_local=sdk_local, push=True)
+            self.write(self.BASE_RECORD, {'release': name, 'base': base_fp, 'sdk_sha256': sdk_hash})
+            return name, True
+        staged_name, _target = self.stage(source, sdk_local=sdk_local)
+        if pin:
+            return current, False  # a damaged base record is no reason to leave the pinned version
+        switched = False
+        if staged_name != recorded:
+            trial = self.pending()
+            if trial:
+                self.settle(trial, 'aborted', '镜像升级取代试用中的自更新')
+            self.restack(staged_name)
+            switched = True
+        self.write(self.BASE_RECORD, {'release': staged_name, 'base': base_fp, 'sdk_sha256': sdk_hash})
+        return self.current_release(), switched
+
     def stage_gateway(self, release_path, gateway_dir):
         """Materialize ``web/*.mjs`` in a 0700 dafeiyu-owned dir for ``plan.mjs``."""
         web_src = Path(release_path) / 'web'
@@ -184,19 +231,35 @@ class Manager:
         if os.geteuid() == 0:
             os.chown(gw, 10001, 10001)
         os.chmod(gw, 0o700)
+        is_root = os.geteuid() == 0
+        uid, gid = (10001, 10001) if is_root else (os.geteuid(), os.getegid())
         keep = set()
         for src in sorted(web_src.glob('*.mjs')):
             if src.is_symlink() or not src.is_file():
                 continue
             keep.add(src.name)
             dest = gw / src.name
+            data = src.read_bytes()
+            try:
+                fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    st = os.fstat(fd)
+                    if (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                            and stat.S_IMODE(st.st_mode) == 0o600
+                            and (st.st_uid, st.st_gid) == (uid, gid)
+                            and st.st_size == len(data)
+                            and os.read(fd, len(data) + 1) == data):
+                        continue
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
             tmp = gw / ('.' + src.name + '.tmp')
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             try:
-                if os.geteuid() == 0:
+                if is_root:
                     os.fchown(fd, 10001, 10001)
                 os.fchmod(fd, 0o600)
-                data = src.read_bytes()
                 view = memoryview(data)
                 while view:
                     view = view[os.write(fd, view):]

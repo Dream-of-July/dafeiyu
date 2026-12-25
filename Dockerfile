@@ -36,7 +36,7 @@ VOLUME ["/data"]
 EXPOSE 18765 18768
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD python3 -c "import http.client,os,sys; p=int(os.environ.get('DAFEIYU_PORT') or 18765); c=http.client.HTTPConnection('127.0.0.1',p,timeout=3); c.request('GET','/healthz'); sys.exit(0 if c.getresponse().status==200 else 1)"
+    CMD ["python3", "-B", "-c", "import http.client; from docker.supervisor import _env_port; c = http.client.HTTPConnection('127.0.0.1', _env_port('DAFEIYU_PORT', 18765), timeout=3); c.request('GET', '/healthz'); raise SystemExit(c.getresponse().status != 200)"]
 
 # tini collects the processes that a stopped decoder leaves behind.
 ENTRYPOINT ["tini", "--", "python3", "-I", "-B", "/opt/dafeiyu-base/docker/supervisor.py"]
