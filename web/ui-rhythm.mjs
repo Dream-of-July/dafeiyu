@@ -98,9 +98,9 @@ export default {
       ${group('每日安排', html`${rows.map(r => slot(app, r, time))}
         <div class="row" data-key="slot-more">${button('添加时段', 'slot-add', '', {disabled: rows.length >= MOST})}<span class="main sub">${rows.length >= MOST ? `最多 ${MOST} 个时段。` : ''}</span></div>`,
       {key: 'slots', aside: html`${app.ui.mark === 'all' ? said(app, PATH) : ''}${changed ? text('恢复默认', 'slot-first') : ''}`,
-        note: html`睡眠时不在群聊中发言，醒来后约 15 分钟内回复期间提到她的消息。仅在休息和闲聊时段主动分享。私聊不受作息影响。`})}
+        note: html`睡眠时不在群聊中发言，醒来后约 15 分钟内回复期间提到她的消息。私聊不受作息影响。`})}
       ${group('时区', html`<button type="button" class="row" data-do="city"><span class="main">${city}<small>${land ? land + '，' : ''}${app.zone}</small></span>${said(app, 'settings.timezone')}<span class="value num">${time}</span>${icon('go', 'go')}</button>`,
-        {key: 'zone', note: '作息、聊天和工作台中的时间都使用此时区。'})}
+        {key: 'zone'})}
     </div>`};
   },
   painted(app, el) {

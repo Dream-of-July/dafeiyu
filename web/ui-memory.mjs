@@ -60,7 +60,7 @@ function known(app) {
     : all.length ? html`<div class="people">${shown.map(cell)}</div>${shown.length < all.length ? html`<p class="people-more">${button(`显示其余 ${all.length - shown.length} 人`, 'everyone')}</p>` : ''}`
     : q ? empty('没有结果', `没有与“${q}”匹配的人。`) : empty('暂无记录', '在群聊中互动后，她会自动记录对每个人的印象。');
   return group('认识的人', body, {key: 'people', cls: 'known', aside: html`${p.busy && p.list ? html`<i class="spin"></i>` : ''}${p.list && p.error ? html`<span class="said err">${p.error}</span>` : ''}${all.length || q ? search('搜索名字或印象', 'people-type', p.q || '') : ''}`,
-    note: `${all.length >= 200 ? '仅显示最近更新的 200 人，可通过搜索查找其他人。' : ''}同一个 QQ 号合并为一人，昵称不同也不受影响。已停用印象的人可通过搜索找到。`});
+    note: `${all.length >= 200 ? '仅显示最近更新的 200 人，可通过搜索查找其他人。' : ''}已停用印象的人可通过搜索找到。`});
 }
 
 function keeping(app) {
@@ -68,8 +68,7 @@ function keeping(app) {
   return group('学习与记忆', html`
     ${toggle(app, 'settings.auto', '自动学习', {sub: '自动记录群友、写日记、识别新表情，并自行制作工具。'})}
     ${toggle(app, 'controls.background', '记录群友和日记', {disabled: !auto, sub: !auto ? '需要先打开“自动学习”。' : on ? '在群聊空闲时整理。' : '已暂停更新。聊天时仍会参考已有记录。'})}
-    ${auto && on && spent ? link('settings/usage', html`<span class="warn">今日记录已暂停</span>`, '', {sub: `“学习与日记”的额度已用完，${S.usage.resets_at ? clock(S.usage.resets_at, app.zone) : '明天'} 后继续。`}) : ''}`,
-    {note: '使用“学习与日记”的额度，用完后当天暂停。'});
+    ${auto && on && spent ? link('settings/usage', html`<span class="warn">今日记录已暂停</span>`, '', {sub: `“学习与日记”的额度已用完，${S.usage.resets_at ? clock(S.usage.resets_at, app.zone) : '明天'} 后继续。`}) : ''}`);
 }
 
 async function readPeople(app) {

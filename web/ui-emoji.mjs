@@ -76,7 +76,7 @@ function details(app) {
 
 function collecting(app) {
   const S = app.S, waits = app.ui.stats?.auto_reviewable, most = Math.min(10, Math.floor((S.settings.daily || 0) / 8));
-  return group('收集表情', html`${toggle(app, 'controls.collect', '自动收集', {sub: '收集群友发送的表情，仅在该群聊中使用。'})}
+  return group('收集表情', html`${toggle(app, 'controls.collect', '自动收集', {sub: '仅用于表情所在的群聊。'})}
     ${toggle(app, 'controls.review', '自动识别情绪', {disabled: !S.controls.collect, sub: S.controls.collect ? `${most ? `空闲时识别，每天最多 ${most} 张。` : '每日额度不足，已暂停识别。'}${waits ? `另有 ${waits} 张待识别。` : ''}` : '需要先打开“自动收集”。'})}
     ${S.mediaPaused ? link('settings/system', '表情处理已暂停', '前往恢复', {sub: '新收集的表情暂不识别或使用。'}) : ''}
     ${S.settings.auto === false && S.controls.review ? link('her/memory', '自动学习已关闭', '前往打开', {sub: '打开“记忆”中的“自动学习”后，才会识别新表情。'}) : ''}`, {key: 'collecting'});
@@ -88,7 +88,7 @@ export default {
   view(app) {
     const now = app.S.controls.stickers;
     return {side: details(app), body: html`<div class="page wide">
-      ${group('', segments(app, 'controls.stickers', '发送频率', USE, {sub: USE_NOTE[now]}), {key: 'use', note: '仅适用于群聊。私聊中不发送表情。'})}
+      ${group('', segments(app, 'controls.stickers', '发送频率', USE, {sub: USE_NOTE[now]}), {key: 'use', note: '私聊中不发送表情。'})}
       ${wall(app)}
       ${collecting(app)}
     </div>`};

@@ -368,7 +368,7 @@ await check('a recording is only sent out after the owner agrees, and the page n
   await act(app, 'hearing', element(''));
   await turn();
   assert.equal(asked.length, 2, 'turning it off needs no question');
-  has(shown(model, setup({hearing: ''}, {hearing: []}).app), '添加 OpenAI 或 DeepSeek 的密钥');
+  has(shown(model, setup({hearing: ''}, {hearing: []}).app), '需要 OpenAI 或 DeepSeek 的密钥');
   has(shown(model, setup({hearing: P2}, {hearing}).app), '所选服务已不可用');
 });
 

@@ -17,16 +17,13 @@ export function mic(app, off) {
   const now = app.voice?.state;
   if (!can(app) && !keyboard(app)) return '';
   if (now === 'on') return html`<button type="button" class="round mic on" data-do="voice" aria-label="说完了" title="说完了"><i></i></button>`;
-  return html`<button type="button" class="round mic" data-do="voice" aria-label="语音输入" title="语音输入"${attr('disabled', off || now === 'asking' || now === 'reading')}>${now === 'reading' ? html`<i class="spin"></i>` : icon('mic')}</button>`;
+  return html`<button type="button" class="round mic" data-do="voice" aria-label="${now === 'reading' ? '正在转成文字' : '语音输入'}" title="语音输入"${attr('disabled', off || now === 'asking' || now === 'reading')}>${now === 'reading' ? html`<i class="spin"></i>` : icon('mic')}</button>`;
 }
 export function heard(app) {
   const v = app.voice;
-  if (!v || v.state === 'keys' && app.drafts[id(app)]) return '';
+  if (!v || v.state === 'asking' || v.state === 'reading') return ''; // The browser asks by itself, and the button turns.
   const line = {
-    asking: () => '请允许使用麦克风。',
-    on: () => html`<span aria-hidden="true">${clock(v.seconds)}　</span>正在听，说完后由 ${v.name} 转成文字。${text('取消', 'voice-off')}`,
-    reading: () => '正在转成文字…',
-    keys: () => '点键盘上的麦克风，说的话会变成文字。',
+    on: () => html`<span aria-hidden="true">${clock(v.seconds)}　</span>${text('取消', 'voice-off')}`,
     none: () => html`请先选择语音识别服务。<a class="text" href="#settings/model">打开“模型”</a>`,
     failed: () => html`${v.error}${v.sound ? text('重试', 'voice-again') : ''}`,
   }[v.state]();
@@ -67,7 +64,7 @@ function off(app) {
 const fail = (app, v, error) => { quiet(v); if (app.voice !== v) return; Object.assign(v, {state: 'failed', error}); app.draw(); };
 
 async function listen(app) {
-  const s = service(app), v = app.voice = {state: s ? 'asking' : 'none', cid: id(app), parts: [], name: s?.name, seconds: 0};
+  const s = service(app), v = app.voice = {state: s ? 'asking' : 'none', cid: id(app), parts: [], seconds: 0};
   app.draw();
   if (!s) return;
   try {
@@ -120,9 +117,7 @@ export const voiceActions = {
     if (app.voice?.state === 'on') return done(app);
     if (['asking', 'reading'].includes(app.voice?.state)) return;
     if (can(app)) return listen(app);
-    page.document?.querySelector('.composer textarea')?.focus(); // The keyboard only opens straight from the press.
-    app.voice = {state: 'keys'};
-    app.draw();
+    page.document?.querySelector('.composer textarea')?.focus(); // The keyboard, with its own microphone, only opens straight from the press.
   },
   'voice-off': off,
   'voice-again': app => send(app),

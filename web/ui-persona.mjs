@@ -6,17 +6,17 @@ import {status} from './ui-status.mjs';
 import * as owner from './ui-owner.mjs';
 
 const texts = ({owner_name: name = '机主', defaults}) => ({
-  persona: {title: '性格', path: 'settings.persona', max: 900, note: `每次发言前都会参考。与主人的关系请单独填写，此处不要提及${name}。`, rows: 12,
+  persona: {title: '性格', path: 'settings.persona', max: 900, rows: 12,
     check: v => !v ? '请填写性格，或选择“恢复默认”。' : v !== defaults?.persona && v.includes(name) ? `与${name}有关的内容，请写在“与主人的关系”中。` : ''},
-  relationship: {title: '与主人的关系', path: 'settings.relationship', max: 600, note: '在私聊或群聊中单独与主人对话时参考。', rows: 6, tidy: v => v.replace(/\s*\n+\s*/g, ' '), check: v => v ? '' : '请填写此项，或选择“恢复默认”。'},
-  overlay: {title: '长期要求', max: 6000, note: '适用于所有群聊和私聊，每次发言前都会参考。她不会透露原文，但可以发送其中的链接。', rows: 8, check: () => ''},
+  relationship: {title: '与主人的关系', path: 'settings.relationship', max: 600, rows: 6, tidy: v => v.replace(/\s*\n+\s*/g, ' '), check: v => v ? '' : '请填写此项，或选择“恢复默认”。'},
+  overlay: {title: '长期要求', max: 6000, note: '她不会透露原文，但可以发送其中的链接。', rows: 8, check: () => ''},
 });
 const value = (app, id) => id === 'overlay' ? app.ws?.overlay || '' : app.get(texts(app.S)[id].path) || '';
 const original = (app, id) => id === 'overlay' ? app.ws?.overlay_default || '' : app.S.defaults?.[id] || '';
 
 function editor(app, id) {
   const t = texts(app.S)[id], d = app.ui.draft, key = id === 'overlay' ? id : t.path, busy = app.note(key).busy, first = original(app, id);
-  return html`<form data-submit="text-save"><h2>${t.title}</h2><p>${t.note}</p>
+  return html`<form data-submit="text-save"><h2>${t.title}</h2>${t.note ? html`<p>${t.note}</p>` : ''}
     <textarea class="area" name="text" rows="${t.rows}" data-input="text-type" aria-label="${t.title}"${attr('aria-invalid', d.error, 'true')} data-keep="${id}">${d.text}</textarea>
     <p class="count num ${d.text.length > t.max ? 'bad-text' : ''}">${d.text.length} / ${t.max}</p>
     ${d.error ? html`<p class="bad-text" role="alert">${d.error}</p>` : ''}

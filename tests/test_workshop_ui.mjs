@@ -444,10 +444,10 @@ await check('what she hears becomes words in the message field, and nothing is s
   omits(chat(app), 'data-do="voice"'); // neither a microphone nor a keyboard that listens
   app.phone = true;
   contains(chat(app), 'aria-label="语音输入"');
-  skills.actions.voice(app);
-  contains(chat(app), '点键盘上的麦克风');
-  skills.actions['talk-draft'](app, el('', '好'));
-  omits(chat(app), '点键盘上的麦克风');
+  let focused = 0; const back = put('document', {querySelector: s => { assert.equal(s, '.composer textarea'); return {focus() { focused++; }}; }});
+  try { skills.actions.voice(app); } finally { back(); }
+  assert.equal(focused, 1, 'the keyboard opens');
+  omits(chat(app), 'data-key="voice"');
   app.phone = false; app.drafts = {}; app.voice = null;
   let port, stopped = 0, refuse = null; const sent = [];
   class Context { sampleRate = 48000; destination = {}; audioWorklet = {addModule: async () => {}}; async resume() {} async close() {} createMediaStreamSource() { return {connect: x => x}; } }
@@ -458,7 +458,7 @@ await check('what she hears becomes words in the message field, and nothing is s
     contains(chat(app), '请先选择语音识别服务', '#settings/model');
     app.S.hearing = [{id: 'h1', name: 'P ' + injection, host: 'x'}]; app.S.controls = {...app.S.controls, hearing: 'h1'};
     app.api.upload = async (blob, name, {to}) => { sent.push([blob.size, to]); if (sent.length === 1) throw Error('x'); return {text: '帮我记账'}; };
-    const listen = async () => { await skills.actions.voice(app); contains(chat(app), '正在听', 'aria-label="说完了"'); noInjection(chat(app)); };
+    const listen = async () => { await skills.actions.voice(app); contains(chat(app), '0:00', '取消', 'aria-label="说完了"'); noInjection(chat(app)); };
     await listen(); port.onmessage({data: new Float32Array(48000)});
     await skills.actions.voice(app);
     contains(chat(app), '没有听到声音'); assert.deepEqual([sent.length, stopped], [0, 1]);
@@ -491,7 +491,7 @@ await check('files wait beside the message, show how far they are and go with it
   const input = pick('表 ' + injection, '加密.pdf');
   const adding = skills.actions['talk-files'](app, input);
   assert.equal(input.value, '', 'the same file can be picked again');
-  contains(chat(app), '正在上传 50%', '文件会先在电脑上转成文字和图片');
+  contains(chat(app), '正在上传 50%', '文件内容将发送到');
   noInjection(chat(app));
   assert.equal(finish.length, 1, 'one at a time');
   calls.length = 0;

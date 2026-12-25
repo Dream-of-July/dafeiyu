@@ -53,12 +53,12 @@ function friends(app) {
     ${group('好友', hits.length ? hits.map(f => { const key = 'chats-' + f.id; return html`<label class="row" data-key="f-${f.id}">${picture(local(f.avatar), f.name, 38)}
       <span class="main"><span class="cut name">${f.name}</span><small class="cut">${f.owner ? '主人，始终回复' : [f.nick, f.tail && `尾号 ${f.tail}`].filter(Boolean).join('，')}</small></span>${said(app, key)}
       <input class="switch" type="checkbox" role="switch" data-change="chats-friend" data-arg="${f.id}" aria-label="回复 ${f.name} 的私聊"${attr('checked', wanted(app, key, f.on))}${attr('disabled', f.owner)}></label>`; }) : list.length ? nobody : html`<div class="row"><span class="main quiet-line">暂无好友。</span></div>`,
-      {key: 'friends', aside: text('刷新', 'chats-again'), note: partial ? '无法获取 QQ 好友列表，当前仅显示与她私聊过的人。' : '更改立即生效。关闭后，不会读取或保存对方的新消息。'})}`;
+      {key: 'friends', aside: text('刷新', 'chats-again'), note: partial ? '无法获取 QQ 好友列表，当前仅显示与她私聊过的人。' : '关闭后，不会读取或保存对方的新消息。'})}`;
 }
 
 /** Counts in groups and private chats alike, the owner's own messages included. */
 const shield = app => group('', toggle(app, 'controls.shield', '忽略命令和代码', {sub: '忽略 #sl、/help 等机器人命令，以及伪装成系统消息的代码。'}),
-  {key: 'shield', note: '适用于所有群聊和私聊，包括主人发送的消息。被忽略的内容不会读取、回复或记录，普通对话不受影响。'});
+  {key: 'shield'});
 
 export default {
   title: '聊天对象',

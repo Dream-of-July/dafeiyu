@@ -67,7 +67,7 @@ function composer(app, off) {
     <div class="composer-box">${can ? adder(off) : ''}<textarea class="area" data-input="talk-draft" data-enter rows="1" maxlength="${MOST}" aria-label="给她的消息" placeholder="${cid ? '接着说' : '说说你想让她会什么'}"${attr('disabled', off)}>${words}</textarea>${mic(app, off)}
       ${working ? html`<button type="button" class="round stop" data-do="talk-stop" aria-label="停止" title="停止"${attr('disabled', app.note('talk-stop').busy)}><i></i></button>` : ''}
       <button class="round send" aria-label="发送" title="发送"${attr('disabled', off || busy || reading(app, cid) || refused(app, cid) || !words.trim() && !some.length)}>${busy ? html`<i class="spin"></i>` : icon('up')}</button></div>
-    ${heard(app)}${blind ? html`<p class="sub file-note">这个模型看不了图片，只能读文字。可以在下方换一个模型。</p>` : ''}
+    ${heard(app)}${blind ? html`<p class="sub file-note">这个模型看不了图片。</p>` : ''}
     ${said(app, 'talk')}${said(app, 'talk-file')}${said(app, 'talk-stop')}${said(app, 'talk-line')}
     <div class="composer-foot">${menu(list(app.lines), chosen(app))}<span class="gap"></span>${app.ws?.spend ? text(money(app.ws.spend), 'talk-side', 'cost') : ''}</div></form>`;
 }

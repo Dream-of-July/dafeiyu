@@ -10,7 +10,7 @@ const POKES = [['off', '关闭'], ['asked', '仅在被要求时'], ['group', '�
 function sharing(app) {
   const S = app.S, on = S.settings.share, wait = S.current?.cooldowns?.find(c => c.kind === 'share' && c.until > app.now);
   return group('分享', html`
-    ${toggle(app, 'settings.share', '主动分享到群聊', {sub: '群聊安静时，偶尔分享感兴趣的内容。'})}
+    ${toggle(app, 'settings.share', '主动分享到群聊')}
     ${on ? stepper(app, 'settings.shareDaily', '每个群聊每天最多', {min: 1, max: 20, unit: '条'}) : ''}
     ${on && wait ? row('分享已暂停', html`${said(app, 'share-now')}${button('立即恢复', 'share-now')}`, {sub: `${S.current.alias}刚刚分享过，将在 ${clock(wait.until, app.zone)} 后恢复。`, key: 'wait'}) : ''}
     ${toggle(app, 'controls.bili_card', '以卡片形式发送 B 站视频')}
@@ -28,7 +28,7 @@ function learned(app) {
     ${own.note ? row(own.note, act('移除', 'note'), {sub: '最近的心得', key: 'note'}) : ''}
     ${own.add.length ? fold(`从聊天中选出的 ${own.add.length} 个示例`, html`${own.add.map(line => row(line.split(' → ').slice(1).join(' → '), act('移除', 'remove', line), {sub: line.split(' → ')[0], key: line}))}`, {key: 'own-lines'}) : ''}
     ${own.undo || !empty || own.dropped ? row(own.at ? `上次整理：${when(own.at, app.now, app.zone)}` : '', html`${said(app, 'self-voice')}${own.undo ? act('撤销上次整理', 'undo') : ''}${act('恢复默认', 'reset')}`, {key: 'own-acts'}) : ''}`,
-  {key: 'self-voice', note: '每天自动回顾一次聊天，选出符合她性格的发言作为示例，并替换不合适的示例。更改性格后会重新整理。'});
+  {key: 'self-voice', note: '每天根据聊天自动更新。'});
 }
 
 export default {
@@ -37,7 +37,7 @@ export default {
     const S = app.S, now = level(S.settings.join);
     return {body: html`<div class="page">
       ${group('主动发言', html`${segments(app, 'settings.join', '频率', JOIN, {value: now, change: 'join', sub: JOIN_NOTE[now]})}
-        ${link('chat', '为单个群聊设置', '', {sub: '在群聊信息中，将参与方式设为“点名回复”或“暂停”。'})}`)}
+        ${link('chat', '为单个群聊设置', '')}`)}
       ${sharing(app)}
       ${S.forge?.extension ? group('戳一戳', choosePoke(app)) : ''}
       ${learned(app)}
@@ -54,4 +54,4 @@ export default {
     poke: (app, el) => app.run('poke', async () => { app.S = await app.api('forge-poke-mode', {room: app.room, mode: el.value}); }, '已保存'),
   },
 };
-const choosePoke = app => row('允许戳一戳', html`${said(app, 'poke')}<select class="pick" data-change="poke" aria-label="允许戳一戳">${POKES.map(([v, t]) => html`<option value="${v}"${attr('selected', app.S.forge.extension.mode === v)}>${t}</option>`)}</select>`, {sub: '不会戳已明确拒绝的人。'});
+const choosePoke = app => row('允许戳一戳', html`${said(app, 'poke')}<select class="pick" data-change="poke" aria-label="允许戳一戳">${POKES.map(([v, t]) => html`<option value="${v}"${attr('selected', app.S.forge.extension.mode === v)}>${t}</option>`)}</select>`);

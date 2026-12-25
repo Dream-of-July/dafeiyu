@@ -61,7 +61,7 @@ function inGroup(app, d, g) {
 function inPrivate(app, d) {
   const p = d.private;
   return p ? group('私聊', html`${p.items.map(x => row(ASKED[x.kind] || '约定', html`<span class="value">${x.text}</span>`, {sub: when(x.ts, app.now, app.zone)}))}
-    ${link('private/' + p.id, '查看私聊', '', {sub: p.last ? `最近联系：${when(p.last, app.now, app.zone)}` : ''})}`, {key: 'private', note: p.items.length ? 'TA 在私聊中提出的要求仅在私聊中使用。' : ''}) : '';
+    ${link('private/' + p.id, '查看私聊', '', {sub: p.last ? `最近联系：${when(p.last, app.now, app.zone)}` : ''})}`, {key: 'private'}) : '';
 }
 
 /** Everything about the person in app.ui.member. */

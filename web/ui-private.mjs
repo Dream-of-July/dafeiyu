@@ -75,8 +75,7 @@ function personSide(app, contact) {
       ${row('今日收到', html`<span class="value num">${contact.received} 条</span>`)}
       ${row('今日回复', html`<span class="value num">${contact.sent} 次${capped && cap && !apart ? `，最多 ${cap} 次` : ''}</span>`)}
       ${apart ? row('本次额度', html`<span class="value num">已用 ${contact.used} 次，最多 ${cap} 次</span>`) : ''}`)}
-    ${group('对方的偏好', notes.length ? notes.map(m => row(NOTED[m.title] || m.title, html`<span class="value">${m.text}</span>`, {sub: when(m.ts, app.now, app.zone)})) : html`<div class="pad sub">暂无。对方可以告诉她如何称呼或回复，她会记住。</div>`,
-      {note: '此处仅包含私聊中约定的内容。群聊中的印象可在“记忆”中查看。'})}`;
+    ${group('对方的偏好', notes.length ? notes.map(m => row(NOTED[m.title] || m.title, html`<span class="value">${m.text}</span>`, {sub: when(m.ts, app.now, app.zone)})) : html`<div class="pad sub">暂无</div>`)}`;
 }
 
 function settingsSide(app, box) {

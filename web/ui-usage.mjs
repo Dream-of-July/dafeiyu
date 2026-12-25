@@ -91,8 +91,8 @@ export default {
   view: app => ({body: html`<div class="page usage">
       ${today(app)}
       ${group('最近两周', history(app), {cls: 'chart', key: 'history', note: app.history?.days?.some(d => d.tokens) && `每日用量在 ${clock(resets(app), app.zone)} 重置。字数为估算值。日记和印象使用“学习与日记”额度，不计入每日上限。`})}
-      ${group('每日上限', html`${pick(app, 'settings.daily', '模型调用次数', TIMES, app.S.settings.daily, 'daily', {sub: '每次阅读群聊或回复会调用一次或多次。', unusual: n => `${num(n)} 次`})}
-        ${pick(app, 'settings.tokens', '处理字数', AMOUNTS, app.S.settings.tokens, 'tokens', {sub: '聊天记录越长，每次处理的字数越多。', unusual: words})}`,
+      ${group('每日上限', html`${pick(app, 'settings.daily', '模型调用次数', TIMES, app.S.settings.daily, 'daily', {unusual: n => `${num(n)} 次`})}
+        ${pick(app, 'settings.tokens', '处理字数', AMOUNTS, app.S.settings.tokens, 'tokens', {unusual: words})}`,
         {note: '由群聊、私聊和表情识别共用。任意一项达到上限后即停止。'})}
       ${study(app)}
       ${details(app)}

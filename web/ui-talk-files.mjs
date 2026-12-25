@@ -41,7 +41,7 @@ export const sent = (all, cid) => list(all).length ? html`<ul class="files sent"
 const KEY = 'dfy.filesTold';
 export const told = () => { try { return Boolean(localStorage.getItem(KEY)); } catch { return false; } };
 export const tell = () => { try { localStorage.setItem(KEY, '1'); } catch { /* it is said again next time */ } };
-export const notice = (app, cid, provider) => refused(app, cid) ? html`<p class="sub file-note">移除没有读成的文件后，就可以发送。</p>` : !files(app, cid).length || told() ? '' : html`<p class="sub file-note">文件会先在电脑上转成文字和图片，再发送到 ${provider || '你选择的模型服务'}。${app.phone ? '从手机上传时经过局域网，没有加密，请在信任的 Wi-Fi 下使用。' : ''}</p>`;
+export const notice = (app, cid, provider) => refused(app, cid) ? html`<p class="sub file-note">移除没有读成的文件后，就可以发送。</p>` : !files(app, cid).length || told() ? '' : html`<p class="sub file-note">文件内容将发送到 ${provider || '你选择的模型服务'}。${app.phone ? '上传时没有加密，请使用信任的 Wi-Fi。' : ''}</p>`;
 
 export function add(app, cid, picked) {
   const all = (app.files ||= {})[cid] ||= [], room = MOST - all.length, take = [...picked].slice(0, Math.max(0, room));

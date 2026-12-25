@@ -54,7 +54,7 @@ export function given(app) {
       ${own.length ? html`<div class="card place-card" data-key="own"><div class="place-head"><span class="place">${icon('tool')}</span><b>自制工具</b></div>
         ${own.map(x => row(x.title, html`${said(app, x.id)}${button('撤销', 'revoke-tool', x.id, {busy: app.note(x.id).busy})}`, {key: x.id, sub: [reach(x.t), touches(x.t)].filter(Boolean).join('，')}))}</div>` : ''}
       ${tail ? html`<footer>${tail}</footer>` : ''}</section>`
-    : group('已授予的权限', html`<div class="row"><span class="main quiet-line">暂无。执行需要批准的操作时，请求会显示在首页。</span></div>`, {key: 'given', note: tail})}`;
+    : group('已授予的权限', html`<div class="row"><span class="main quiet-line">暂无</span></div>`, {key: 'given', note: tail})}`;
 }
 /** The whole page where she has no workshop. */
 export function grants(app) {
