@@ -239,10 +239,15 @@ async function actions() {
     await ask.getByRole('button', {name: '删除'}).click();
     assert.deepEqual(await one(), ['person-card', {id, op: 'drop', field: 'into', value: '跑步'}]);
     await side.getByRole('button', {name: '删除“跑步”'}).waitFor({state: 'detached'});
+    await section('印象').getByRole('button', {name: '添加'}).click();
+    await side.getByLabel('新昵称').fill('阿棉');
+    await side.getByLabel('新昵称').press('Enter');
+    assert.deepEqual(await one(), ['person-card', {id, op: 'name-add', value: '阿棉'}]);
+    await side.getByRole('button', {name: '平时叫 TA“阿棉”'}).click();
+    assert.deepEqual(await one(), ['person-card', {id, op: 'name-use', value: '阿棉'}]);
     await section('印象').getByRole('button', {name: '编辑'}).click();
-    await sheet.getByLabel('称呼').fill('阿棉');
-    await sheet.getByRole('button', {name: '保存'}).click();
-    assert.deepEqual(await one(), ['person-card', {id, op: 'edit', card: {call: '阿棉'}}]);
+    assert.equal(await sheet.getByLabel('称呼').count(), 0, 'names are kept in one place');
+    await sheet.getByRole('button', {name: '取消'}).click();
     await section('周末散步社').getByRole('button', {name: '编辑'}).click();
     await sheet.getByLabel('和她的关系').fill('一起散步');
     await sheet.getByRole('button', {name: '保存'}).click();

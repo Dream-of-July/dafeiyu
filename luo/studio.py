@@ -1697,7 +1697,7 @@ class Studio:
                     raise Problem('清理未完成，请重试',409) from None
             elif write:
                 op=p.get('op')
-                check(op in ('drop','hide','show','edit','name-add','name-drop'))
+                check(op in ('drop','hide','show','edit','name-add','name-drop','name-use'))
                 with closing(_conn(self.path)) as db,db:
                     db.execute("BEGIN IMMEDIATE")
                     if op=='drop':
@@ -1706,9 +1706,9 @@ class Studio:
                         check(any(value in person._items(cards._person(db,r,uid),field) for r in self.rooms),
                               '这一条已经变了，请重新打开看看',409)
                         touched=person.drop(db,uid,field,value)
-                    elif op in ('name-add','name-drop'):
+                    elif op.startswith('name-'):
                         try:
-                            touched=person.nickname(db,uid,string(p.get('value'),40),add=op=='name-add',
+                            touched=person.nickname(db,uid,string(p.get('value'),40),op[5:],
                                                     owner=self.directory.owner)
                         except person.EditError as error:
                             raise Problem(str(error),409) from None

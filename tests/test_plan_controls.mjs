@@ -29,6 +29,8 @@ const identity=()=>{
  return text+'.'+sign('RSA-SHA256',Buffer.from(text),pair.privateKey).toString('base64url');
 };
 const original={server:http.createServer,fetch:globalThis.fetch,argv:process.argv,umask:process.umask()};
+const timers=[],every=globalThis.setInterval;
+globalThis.setInterval=(fn,ms,...rest)=>{timers.push({fn,ms});return every(fn,ms,...rest)};
 const seen=[],refreshed=[],writeFile=fs.writeFileSync;
 async function rpc(url='/health',value,headers={}){
  const payload=value===undefined?'':JSON.stringify(value);
@@ -260,6 +262,16 @@ try {
  const asked=refreshed.length;
  assert.equal(await call(),503);
  assert.equal(refreshed.length,asked);
+ // A sign-in nobody uses is renewed by itself, also while its allowance is used up. A recent one is left alone.
+ const ticks=timers.filter(t=>t.ms===1800000);assert.equal(ticks.length,1);
+ config('api');mode='ok';refreshed.length=0;
+ plan({...old,expires:now()-3600});await ticks[0].fn();assert.deepEqual(refreshed,[]);
+ plan({...old,expires:now()-13*3600,blockedUntil:now()+500});await ticks[0].fn();
+ assert.deepEqual([refreshed,read('subscription.json').refresh_token],[['first'],'second']);
+ assert.ok(read('subscription.json').blockedUntil>now());
+ plan({...old,expires:now()-13*3600});mode='token-down';await ticks[0].fn();
+ assert.equal(read('subscription.json').refresh_token,'first');
+ config('subscription');
  // On a full disk the renewed login is used from memory and saved once there is room.
  const files=()=>fs.readdirSync(data).filter(x=>x!=='route-status.json'&&x!=='plan-issue.json').sort();
  plan({...old,access_token:'spent'});mode='full-disk';refreshed.length=0;

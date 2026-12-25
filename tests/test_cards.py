@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from test_owner_name import use_legacy_owner as setUpModule
-from luo import cards, live, memory
+from luo import cards, names, live, memory
 
 
 DAY = 86400
@@ -331,6 +331,15 @@ class CardsTest(unittest.TestCase):
         card, = cards.listing(self.db, "r-a")
         self.assertEqual(card["into"], ["积木"])
         self.assertEqual(card["jokes"], [])
+
+    def test_nicknames_people_use_are_learned(self):
+        who = self.line("今天画了一张")
+        self.line("松宝画得真好", uid="fixture-b")
+        value = answer(people={who: {"names": ["松宝", "没人喊过"], "ev": [2]}, "self": {"names": ["松宝"]}, "p99": {"names": ["松宝"]}})
+        self.assertEqual(self.run_compose(value)["status"], "ok")
+        self.assertEqual(names.known(self.db, "fixture-a"), ["松宝"])
+        self.assertEqual(names.call(self.db, "r-a", "fixture-a"), "")  # learning one does not change what she calls them
+        self.assertEqual(names.known(self.db, "fixture-b"), [])
 
     def test_bad_items_are_dropped_and_good_ones_kept(self):
         who = self.line("平时做木工，也拼图")

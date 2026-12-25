@@ -34,8 +34,8 @@ function personEditor(app) {
   const d = app.ui.member?.data, s = d?.shared;
   if (!s) return '';
   return html`<form data-submit="person-save"><h2>对 ${d.name} 的印象</h2><p>在所有群聊和私聊中使用。手动修改的内容不会被自动覆盖。</p>
-    ${lineField('name', '备注名', 24, s.name, '仅显示在工作台中，她看不到')}
-    ${d.no_call ? '' : lineField('call', '称呼', 16, s.call, '她在聊天中如何称呼 TA')}
+    ${s.name || !s.nicknames ? lineField('name', '备注名', 24, s.name, '仅显示在工作台中，她看不到') : ''}
+    ${d.no_call || s.nicknames ? '' : lineField('call', '称呼', 16, s.call, '她在聊天中如何称呼 TA')}
     ${d.groups.length ? html`${listField('into', LISTS.into, s.into.draft)}
     ${lineField('note', '备注', 80, s.note.value, HINT)}` : html`<p class="sub">爱好和备注要在 TA 加入的群聊中填写，目前没有这样的群聊。</p>`}${foot(app.note('person'))}</form>`;
 }
@@ -76,9 +76,10 @@ export const memberActions = {
     if (refused(app, 'person-name', {value})) return;
     if (await change(app, 'person-name', {op: 'name-add', value}, '已添加')) { m.naming = false; app.draw(); }
   },
+  'name-use': (app, el) => { if (el.getAttribute('aria-pressed') !== 'true') change(app, 'person-name', {op: 'name-use', value: el.dataset.value}, '已保存'); },
   'name-drop': async (app, el) => {
     const {value} = el.dataset;
-    if (await app.confirm({title: `要删除昵称“${value}”吗？`, text: '她不会再用这个名字称呼或辨认 TA。可以随时重新添加。', yes: '删除', bad: true})) change(app, 'person-name', {op: 'name-drop', value}, '已删除');
+    if (await app.confirm({title: `要删除昵称“${value}”吗？`, text: '她不会再用这个名字称呼或辨认 TA，也不会自己加回来。可以随时重新添加。', yes: '删除', bad: true})) change(app, 'person-name', {op: 'name-drop', value}, '已删除');
   },
   'person-use': (app, el) => change(app, 'person-use', {op: el.checked ? 'show' : 'hide'}, '已保存'),
   'person-forget': async app => {

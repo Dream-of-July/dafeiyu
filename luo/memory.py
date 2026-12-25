@@ -55,13 +55,15 @@ def init(db: sqlite3.Connection, bot: str):
     names.init(db)
     from . import cards  # cards reads this module, so it cannot be imported above
     cards.init(db)
+    names.adopt(db)
     db.execute('INSERT OR IGNORE INTO owner VALUES(1,?)',(bot,))
     if db.execute('SELECT bot FROM owner').fetchone()[0] != bot:
         raise ValueError('use a separate store for each account')
 
 
 def handle(db,room,uid):
-    db.execute('INSERT OR IGNORE INTO handles(room,user) VALUES(?,?)',(room,uid))
+    if db.execute('INSERT OR IGNORE INTO handles(room,user) VALUES(?,?)',(room,uid)).rowcount == 1:
+        names.carry(db,room,uid)
     return 'p'+str(db.execute('SELECT id FROM handles WHERE room=? AND user=?',(room,uid)).fetchone()[0])
 
 

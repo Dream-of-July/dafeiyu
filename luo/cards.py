@@ -75,6 +75,7 @@ into：他真喜欢、常玩、常聊的东西，写具体名字，像「怪猎�
 jokes：他身上的梗，群友老拿来逗他的那种，不在场的人也能看懂，像「总被问工作做完没」「自称乡下人」。
 with_her：他平时怎么跟大肥鱼闹，像「老说要把她下锅」「管她叫笨鱼」。只来一次的请求不算。
 now：他这几天在忙或者惦记的事，过几天就不作数的，像「在赶期末」「等 offer」。now_days 写几天后作废。
+names：群里人平时喊他的别的名字，像「松宝」。得是真有人这么喊，而且你确定喊的是他。起哄现编的、「哥」「老师」这种谁都能叫的、他自己的群名片都不算。people 里的 names 已经有的不用再写。
 旧卡片里还对的就留着，跟新的合成一份再写出来，别丢。
 
 群记这几样：vibe 一句话说这群人平时怎么聊天。memes 是反复出现的梗，gloss 写清楚好笑在哪。ongoing 是这两天在聊的事。
@@ -85,11 +86,11 @@ me 是大肥鱼自己：did 今天跟谁闹了什么、做了什么；views 说�
 people 的键一定用 p 加数字的编号，别用名字。写在内容里的字反过来，不许有编号，要提到谁就用 people 里的 name。
 
 只输出一个 JSON，长这样，没有的项直接省掉：
-{"people":{"p3":{"into":["怪猎","击剑"],"jokes":["总被问工作做完没"],"with_her":"管她叫笨鱼","now":"在等 offer","now_days":7,"ev":[12,18]}},
+{"people":{"p3":{"into":["怪猎","击剑"],"jokes":["总被问工作做完没"],"with_her":"管她叫笨鱼","now":"在等 offer","now_days":7,"names":["松宝"],"ev":[12,18]}},
 "room":{"vibe":"嘴很损，聊着聊着就跑题","memes":[{"name":"今日猪猪","gloss":"每天抽一个人当猪"}],"ongoing":[{"topic":"圣诞去哪玩"}],"ev":[5,40]},
 "me":{"did":["跟人争烤鸭好不好吃"],"views":["烤鸭比鸡好吃"],"promises":["查那个展的时间"],"mood":"挺乐","ev":[7]}}
 ev 填这批 lines 里的 n。人的 ev 至少有一条是他自己说的，me 的 ev 必须全是 self 说的。
-字数上限：into 每个 10 字最多 3 个，jokes 每个 16 字最多 2 个，with_her 24 字，now 20 字，vibe 30 字，memes 最多 4 个名字 10 字解释 24 字，ongoing 最多 4 个每个 16 字，did 最多 4 条每条 24 字，views 最多 3 条每条 24 字，promises 最多 3 条每条 30 字，mood 6 字。"""
+字数上限：into 每个 10 字最多 3 个，jokes 每个 16 字最多 2 个，with_her 24 字，now 20 字，names 每个 2 到 10 字最多 2 个，vibe 30 字，memes 最多 4 个名字 10 字解释 24 字，ongoing 最多 4 个每个 16 字，did 最多 4 条每条 24 字，views 最多 3 条每条 24 字，promises 最多 3 条每条 30 字，mood 6 字。"""
 
 
 def init(db):
@@ -573,6 +574,8 @@ def _payload(db, room, lines, now, owner="", zone=localtime.DEFAULT):
     for who, _ in roster.most_common(14):
         card = _person(db, room, uids[who])
         current[who] = {"name": labels.get(who, "")}
+        if more := [n for n in names.known(db, uids[who]) if n != labels.get(who)]:
+            current[who]["names"] = more[:8]
         if card and not hidden(db, uids[who]):
             current[who].update({field: card[field] for field in _PERSON_FIELDS
                                  if card[field] and (field != "now" or card["now_until"] > now)})
@@ -661,6 +664,17 @@ def _tolerant(answer):
             group[field] = [{key: item[key] for key in widths} for item in items if type(item) is dict
                             and all(type(item.get(key)) is str for key in widths)]
     return {"people": found, "room": group, "me": part(answer.get("me"), _DIARY_LISTS, ("mood",))}
+
+
+def _nicknames(answer, lines):
+    """What people call each other: [(uid, name)]. Somebody must have said the name in these lines."""
+    uids = {line["speaker"]: line["uid"] for line in lines if line["uid"] is not None}
+    said = [norm(line["text"]) for line in lines if line["text"] and not line["instruction"]]
+    entries = answer.get("people") if type(answer) is dict else None
+    return [(uids[who], name) for who, entry in (entries.items() if type(entries) is dict else ())
+            if who in uids and type(entry) is dict and type(entry.get("names")) is list
+            for name in entry["names"][:2] if type(name) is str and norm(name)
+            and any(norm(name) in text for text in said) and _text(name, 10)]
 
 
 def _validated(value, lines, now):
@@ -850,7 +864,9 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
             line["instruction"] = bool(_INSTRUCTIONS.search(unicodedata.normalize("NFKC", cleaned)))
             line["text"] = cleaned[:120]
         payload = _payload(db, room, lines, now, owner, zone)
-        updates, room_update, diary_update = _validated(_tolerant(ask(SYSTEM, payload)), lines, now)
+        answer = ask(SYSTEM, payload)
+        updates, room_update, diary_update = _validated(_tolerant(answer), lines, now)
+        nicknames = _nicknames(answer, lines)
     except Unavailable:
         return {"status": "unavailable", "cursor": cursor}
     except Exception:
@@ -862,6 +878,9 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
                 return {"status": "stale", "cursor": current}
             recheck()
             count = sum(_write_composed_person(db, room, *update, now) for update in updates)
+            for uid, name in nicknames:
+                if uid != owner and not hidden(db, uid) and len(names.known(db, uid)) < 8:
+                    names.add(db, uid, name, source="card", use=False)
             _write_room(db, room, *room_update, now, batch_end)
             _write_diary(db, room, *diary_update, now, zone)
             _finish_run(db, room, now)

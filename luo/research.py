@@ -288,6 +288,7 @@ class Tools(Session):
         said=dict(ok='改好了，以后按新名字认',ambiguous=f'有 {detail} 个人用这个名字，得说清楚是谁',
                   swapped='多半填反了：你现在正用 right 这个名字叫人，没人叫 wrong。对调 wrong 和 right 再来一次',
                   taken='这个名字已经是别人的，什么都没改',nowhere='没找到这个人，什么都没改',
+                  blocked='这个叫法之前被删过或纠正过，什么都没改',
                   unknown='没有人被记成这个名字，什么都没改',invalid='这个名字不能用，什么都没改')[status]
         return dict(status='ok' if status=='ok' else 'refused',message=said),said
 
@@ -390,7 +391,7 @@ class Tools(Session):
                         self.personal_names.extend(label for label in labels if label)
                         self.personal_names.extend(names._alias_key(label) for label in labels if label)
                 for uid,(_,right) in names.fixes(db).items():
-                    self.personal_names.append(right)
+                    if right:self.personal_names.append(right)
         body['local_time']=self.date(self.now)
         self.pictures=images
         if hasattr(self,'read_programs'):self.read_programs(body)

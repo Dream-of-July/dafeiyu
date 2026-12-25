@@ -125,7 +125,7 @@ class Nicknames(Fixture):
         return names.known(self.db, '2')
 
     def edit(self, value, add):
-        return person.nickname(self.db, '2', value, add=add, owner='1')
+        return person.nickname(self.db, '2', value, 'add' if add is True else 'drop' if add is False else add, owner='1')
 
     def test_wrong_one_removed_and_right_one_added(self):
         self.assertEqual(self.known(), ['阿桃', '松宝', '松姐'])
@@ -155,6 +155,33 @@ class Nicknames(Fixture):
         self.assertEqual(names.notes(self.db, '阿桃在吗', '10'), [])
         self.assertEqual(self.correct('阿桃', '小雨')[0], 'ok')
         self.assertEqual(self.label(), '小雨')
+
+    def test_nickname_follows_into_another_group(self):
+        self.edit('松果', True)
+        self.edit('松果', 'use')
+        with self.db:
+            memory.handle(self.db, '20', '2')
+        self.assertEqual(names.call(self.db, '20', '2'), '松果')
+        self.assertEqual(names.mentioned(self.db, '20', '松宝来了'), {})  # an imported name of the first group
+
+    def test_one_is_picked(self):
+        self.edit('松宝', 'use')
+        self.assertEqual((self.label(), self.known()[0]), ('松宝', '松宝'))
+        self.assertEqual(person.call(self.db, '2'), '松宝')
+        self.assertEqual(set(self.known()), {'阿桃', '松宝', '松姐'})
+
+    def test_removed_one_is_not_learned_again(self):
+        self.edit('阿桃', False)
+        self.assertEqual(names.add(self.db, '2', '阿桃', source='card', use=False)[0], 'blocked')
+        self.assertEqual(names.add(self.db, '2', '小暖炉', source='card', use=False)[0], 'ok')
+        self.assertEqual(self.label(), '松果松果住')  # learning a name does not change what she calls them
+
+    def test_earlier_setting_becomes_a_nickname(self):
+        with self.db:
+            self.db.executemany('INSERT INTO person_shared VALUES(?,?,?,?)', [('2', 'call', '大福', 1), ('77', 'call', '远山', 1)])
+            names.adopt(self.db)
+        self.assertEqual((self.label(), self.known()[0]), ('大福', '大福'))
+        self.assertEqual(self.db.execute('SELECT uid FROM person_shared').fetchall(), [('77',)])  # known from private chat only
 
     def test_refused(self):
         for value in ('系统', '好', '一个特别特别长的昵称呀', '石头'):

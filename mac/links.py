@@ -223,7 +223,7 @@ def reap(port,identify):
         pid=identify(port)
         if pid and identify(port)==pid:
             os.kill(pid,signal.SIGTERM)
-            for _ in range(40):
+            for _ in range(120):
                 if not port_up(port):return
                 time.sleep(.05)
             if identify(port)==pid:
@@ -264,6 +264,6 @@ def tunnel(cancelled=None):
 def stop(proc):
     if proc and proc.poll() is None:
         proc.terminate()
-        try:proc.wait(timeout=1.5)
+        try:proc.wait(timeout=6)  # the model gateway may be keeping a renewed sign-in
         except subprocess.TimeoutExpired:
             proc.kill();proc.wait(timeout=1)

@@ -49,8 +49,8 @@ async function request(url,opts={},timeout=8000){
   return await fetchProvider(url,{...opts,signal:AbortSignal.timeout(timeout),redirect:'error'});
 }
 // The provider spends a refresh token or a login code on receipt, so a late answer still has to be kept.
-// The Mac keeps the short limit: there a chat turn waits for this before it uses the API key instead.
-const tokenTimeout=()=>transport?31000:8000;
+// A chat turn on the Mac does not wait that long: see patient().
+const tokenTimeout=()=>31000;
 async function json(url,opts,timeout){
   const r=await request(url,opts,timeout);
   requireOK(r.ok);return r.json()
@@ -354,10 +354,26 @@ function readStatus(file){
 // Chat and self-development requests can overlap; they must share one token refresh.
 const spent=['invalid_grant','invalid_refresh_token','token_expired','refresh_token_expired','refresh_token_invalidated','refresh_token_reused'];
 let activating=null;
-function active(){return activating??=activeOnce().finally(()=>{activating=null})}
-async function activeOnce(){
+async function active(idle=false){
+  if(!idle&&!ready(stored()))return null;
+  return activating??=activeOnce(idle).finally(()=>{activating=null})
+}
+// The Mac uses the API key instead after 8 seconds. The renewal goes on and is kept for the next call.
+function patient(){
+  if(transport)return active();
+  return Promise.race([active(),new Promise(done=>setTimeout(done,8000,null).unref())])
+}
+// She may chat on a paid key for weeks. Renew an unused sign-in now and then, so that it does not lapse meanwhile.
+const idleLogin=12*3600;
+async function tend(){
+  try{
+    const p=stored();
+    if(p?.refresh_token&&p.expires<now()-idleLogin)await active(true)
+  }catch{} // No network or a full disk. The next round tries again.
+}
+async function activeOnce(idle){
   let p=stored();
-  if(!ready(p))return null;
+  if(!ready(idle&&p?{...p,blockedUntil:0}:p))return null;
   if(p===unsaved?.login)await keep(p);
   if(!(p.expires>now()+90)){
     if(!p.refresh_token||p.earliest_refresh_at>now())return null;
@@ -532,7 +548,7 @@ async function dispatch(body,signal){
   try{c=pinned(controls(),line)}catch{return multi?unavailable:notSent}
   let p=null;
   if(c.route!=='api'){
-    try{p=await active()}catch{}
+    try{p=await patient()}catch{}
     if(!p&&c.route==='subscription')return multi?unavailable:notSent
   }
   const selected=p?'subscription':'api',upstream=p?c.channelModel:paidModel(c);
@@ -709,9 +725,15 @@ function handler(){
 export function virtualGateway(adapter){
   requireOK(transport===null);
   transport=adapter;
+  setTimeout(tend,60000).unref();
+  setInterval(tend,1800000).unref();
   return handler()
 }
 function serve(){
+  setTimeout(tend,60000).unref();
+  setInterval(tend,1800000).unref();
+  // Stopping in the middle of a renewal would lose the new login after the old one is spent.
+  process.once('SIGTERM',()=>{Promise.resolve(activating).catch(()=>{}).finally(()=>process.exit(0))});
   const http=createRequire(import.meta.url)('node:http');
   const server=http.createServer(handler());
   server.requestTimeout=12000;

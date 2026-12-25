@@ -17,21 +17,22 @@ export async function openMember(app, who) {
 }
 const from = list => list?.length ? html`<small>${list.join('、')}</small>` : '';
 const cross = (label, action, data) => html`<button type="button" class="text" data-do="${action}"${Object.entries(data).map(([k, v]) => attr('data-' + k, true, v))} aria-label="${label}">${icon('close')}</button>`;
-const chips = (label, items, action, data, sub = '', more = '') => html`<div class="row"><span class="main"><small>${label}</small><span class="chips">${items.map(x => html`<span class="chip">${x}<button type="button" data-do="${action}"${Object.entries(data).map(([k, v]) => attr('data-' + k, true, v))} data-value="${x}" aria-label="删除“${x}”">${icon('close')}</button></span>`)}${more}</span>${sub}</span></div>`;
+const chips = (label, items, action, data, sub = '') => html`<div class="row"><span class="main"><small>${label}</small><span class="chips">${items.map(x => html`<span class="chip">${x}<button type="button" data-do="${action}"${Object.entries(data).map(([k, v]) => attr('data-' + k, true, v))} data-value="${x}" aria-label="删除“${x}”">${icon('close')}</button></span>`)}</span>${sub}</span></div>`;
 
 /** What people call this person. She knows them by these names, besides the card in each group. */
 function nicknames(app, d) {
-  const {nicknames: list, called, call} = d.shared, n = app.note('person-name');
+  const {nicknames: list, called} = d.shared, n = app.note('person-name');
   if (!list) return '';
   const more = app.ui.member.naming ? html`<form class="chip chip-new" data-submit="name-add"><input name="nick" maxlength="10" placeholder="新昵称" aria-label="新昵称" autocomplete="off" autofocus${attr('disabled', n.busy)}><button${attr('disabled', n.busy)}>添加</button></form>`
     : html`<button type="button" class="chip chip-add" data-do="name-new">${icon('plus')}添加</button>`;
-  return chips('昵称', list, 'name-drop', {}, html`${n.error ? html`<small class="warn" role="alert">${n.error}</small>` : ''}${called && !call ? html`<small>她平时叫 TA“${called}”。</small>` : ''}`, more);
+  return html`<div class="row"><span class="main"><small>昵称</small><span class="chips">${list.map(x => html`<span class="chip${x === called ? ' on' : ''}"><button type="button" class="name" data-do="name-use" data-value="${x}" aria-pressed="${String(x === called)}" aria-label="平时叫 TA“${x}”">${x}</button><button type="button" data-do="name-drop" data-value="${x}" aria-label="删除“${x}”">${icon('close')}</button></span>`)}${more}</span>
+    ${n.error ? html`<small class="warn" role="alert">${n.error}</small>` : ''}${called ? html`<small>她平时叫 TA“${called}”。${list.length ? '点按昵称可更改。' : ''}</small>` : ''}</span></div>`;
 }
 
 function everywhere(app, d) {
   const s = d.shared, a = s.affinity || {}, items = s.into.items, sources = [...new Set(items.flatMap(x => x.from || []))];
   return group('印象', html`
-    ${s.call ? row('称呼', html`<span class="value">${s.call}</span>`) : ''}
+    ${s.call && !s.nicknames ? row('称呼', html`<span class="value">${s.call}</span>`) : ''}
     ${nicknames(app, d)}
     ${items.length ? chips('爱好', items.map(x => x.text), 'person-drop', {arg: 'into'}, d.groups.length > 1 ? from(sources) : '') : ''}
     ${s.note.sources.map(n => html`<div class="row"><span class="main"><small>备注</small>${n.text}${d.groups.length > 1 ? from(n.from) : ''}</span>${cross('删除备注', 'person-drop', {arg: 'note', value: n.text})}</div>`)}
@@ -70,8 +71,7 @@ export function memberSide(app) {
   if (!d) return waiting();
   // In a chat, the group being read comes first.
   const groups = app.route.page === 'chat' ? [...d.groups].sort((a, b) => (b.room === app.room) - (a.room === app.room)) : d.groups;
-  const listed = new Set(groups.map(g => g.name)), other = d.names.filter(n => n.kind !== 'alias' && n.name !== d.name && !(n.kind === 'group' && listed.has(n.name)));
-  return html`<div class="id">${picture(pic(d.avatar), d.name, 72)}<b>${d.name || '群友'}</b><small>${[d.is_owner ? '主人' : '', d.shared.affinity?.label].filter(Boolean).join('，')}</small>${other.length ? html`<small>也叫 ${[...new Set(other.map(n => n.name))].slice(0, 4).join('、')}</small>` : ''}</div>
+  return html`<div class="id">${picture(pic(d.avatar), d.name, 72)}<b>${d.name || '群友'}</b><small>${[d.is_owner ? '主人' : '', d.shared.affinity?.label].filter(Boolean).join('，')}</small></div>
     ${everywhere(app, d)}
     ${groups.map(g => inGroup(app, d, g))}
     ${inPrivate(app, d)}

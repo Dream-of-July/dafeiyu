@@ -76,7 +76,7 @@ function personRoutes(data, reply) {
     card: {into: [], jokes: [], with_her: '', now: '', note: '', hidden: false, updated: data.now - 4000, ...card}});
   const all = !here ? [] : [
     {name: '小满', owner: true, avatar: 1, score: 86, dm: ['demo-dm-0', [['address', '小七']]], groups: [own(here, 'demo-0', '小满', {into: ['拼图', '独立游戏'], jokes: ['欠我一座纸桥'], with_her: '爱逗她，经常互损', now: '在挑手柄', note: '别拿加班开玩笑'}, {role: '群主', biography: note})]},
-    {name: '木棉', avatar: 2, score: 54, call: '棉棉', dm: ['demo-dm-1', [['style', '说话直接一点']]], groups: [own(here, 'demo-1', '木棉', {into: ['跑步', '摄影'], jokes: ['三天找一块'], with_her: '会给她撑腰', note: '怕狗'}, {role: '管理员', topics: [{label: '胶片相机', ts: data.now - 9000}]}),
+    {name: '木棉', avatar: 2, score: 54, names: ['棉棉', '木木'], dm: ['demo-dm-1', [['style', '说话直接一点']]], groups: [own(here, 'demo-1', '木棉', {into: ['跑步', '摄影'], jokes: ['三天找一块'], with_her: '会给她撑腰', note: '怕狗'}, {role: '管理员', topics: [{label: '胶片相机', ts: data.now - 9000}]}),
       own(there || here, 'demo-11', '周末也要早起的木棉花', {into: ['摄影', '减肥餐'], jokes: ['路线永远绕远'], now: '在准备搬家', note: '喜欢安静的地方'})]},
     {name: '星河', avatar: 3, score: 40, groups: [own(here, 'demo-2', '星河', {into: ['天文', '睡觉'], jokes: ['汪'], with_her: '老被她抓包', now: '早睡计划第三天'})]},
     {name: '青柠', avatar: 4, score: 31, held: true, groups: [own(here, 'demo-3', '青柠', {into: ['烘焙']}), own(there || here, 'demo-13', '青柠', {into: ['桌游']})]},
@@ -84,7 +84,7 @@ function personRoutes(data, reply) {
     {name: '小葵', avatar: 0, score: 12, groups: [own(there || here, 'demo-14', '小葵', {jokes: ['另一位小葵']})]},
     {name: '南风', avatar: 6, score: 18, off: true, groups: [own(here, 'demo-5', '南风', {into: ['露营'], hidden: true})]},
     {name: '一个名字特别特别长的朋友', avatar: 5, score: null, dm: ['demo-dm-2', [['pacing', '慢慢回就行']]], groups: []},
-  ].map((x, i) => ({id: 'person-' + i, label: '', call: '', ...x, name: '', nick: x.name, names: x.owner ? ['小七'] : x.call ? ['木棉', '棉棉', '木木'] : []}));
+  ].map((x, i) => ({id: 'person-' + i, label: '', call: '', ...x, name: '', nick: x.name, names: x.owner ? ['小七'] : x.names || []}));
   const LOCAL = /减肥/, pack = (texts, max = Infinity) => [...new Set(texts)].slice(0, max);
   const spread = x => pack(x.held ? [] : x.groups.flatMap(g => g.card.into).filter(t => !LOCAL.test(t)), 3);
   const holds = (x, field, text) => x.groups.filter(g => g.card[field].includes(text)).map(g => g.alias);
@@ -109,6 +109,7 @@ function personRoutes(data, reply) {
     'person-card': p => { const x = find(p);
       if (p.op === 'drop') x.groups.forEach(g => drop(g, p.field, p.value));
       if (p.op === 'name-add') { const y = all.find(y => y !== x && (y.nick === p.value || y.names.includes(p.value))); if (y) throw Error(`“${p.value}”已经是“${y.nick}”的名字。如果不对，请先在 TA 的资料中删除`); x.names.push(p.value); }
+      if (p.op === 'name-use') x.names = [p.value, ...x.names.filter(n => n !== p.value)];
       if (p.op === 'name-drop') x.names = x.names.filter(n => n !== p.value);
       if (p.op === 'hide' || p.op === 'show') { x.off = p.op === 'hide'; x.groups.forEach(g => { g.card.hidden = x.off; }); }
       if (p.op === 'edit') { if (p.card.into?.some(t => LOCAL.test(t))) throw Error('“爱好”里有健康、感情、工作单位一类的内容，或别的群友和群的名字，不能用在所有聊天里。可以只写在某个群的资料里');

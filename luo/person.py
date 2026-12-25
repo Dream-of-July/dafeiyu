@@ -196,7 +196,7 @@ def group(db, room, uid, rooms, labels, index=None):
 
 def call(db, uid):
     row = db.execute("SELECT value FROM person_shared WHERE uid=? AND field='call'", (uid,)).fetchone()
-    return row[0] if row and not cards.hidden(db, uid) else ''
+    return (row[0] if row else names.chosen(db, uid)) if not cards.hidden(db, uid) else ''
 
 
 def _rooms_of(db, uid):
@@ -434,11 +434,11 @@ def _validated(records, uid, patch, now, owner, known):
     return cleaned
 
 
-def nickname(db, uid, value, *, add, owner=None):
-    """The owner adds or removes one name on the page. Returns the groups it is used in."""
+def nickname(db, uid, value, op, *, owner=None):
+    """The owner adds, removes or picks one name on the page. Returns the groups it is used in."""
     with cards._write(db):
-        if not add:
-            if not names.remove(db, uid, value):
+        if op != 'add':
+            if not (names.remove if op == 'drop' else names.choose)(db, uid, value):
                 raise EditError('这个昵称已经变了，请重新打开看看')
         else:
             status, other = names.add(db, uid, value, owner=uid == owner)

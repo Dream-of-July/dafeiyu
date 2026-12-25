@@ -119,6 +119,7 @@
 .chips { display: flex; flex-wrap: wrap; gap: 7px; } .chips + small { margin-top: 5px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 13px; border-radius: 16px; background: var(--fill); font-size: 13px; line-height: 19px; font-weight: 500; }
 .chip button { border: 0; background: none; padding: 0 0 0 2px; color: var(--label2); line-height: 1; }
+.chip .name { padding: 0; color: inherit; font: inherit; line-height: inherit; } .chip.on { background: var(--accent); color: #fff; } .chip.on button { color: inherit; }
 .chip-add { border: 0; color: var(--accent); cursor: pointer; } .chip-add svg { width: 13px; height: 13px; }
 .chip-new { margin: 0; } .chip-new input { width: 6.5em; border: 0; padding: 0; background: none; color: inherit; font: inherit; font-size: 13px; outline: none; } .chip-new:focus-within { box-shadow: 0 0 0 2px var(--accent); }
 .chip-new button { color: var(--accent); font: inherit; }

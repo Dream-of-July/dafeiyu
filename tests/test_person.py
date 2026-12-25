@@ -783,7 +783,9 @@ class PromptBoundary(unittest.TestCase):
                 self.assertIn(tag+word, text)
                 self.assertIn(other+word, text)
             self.assertIn(owner.name+'让你叫TA青果', text)
-            for word in ('树苗', '纸桥', '外号', '旅行', '减肥餐'):
+            self.assertIn('青果：', text)  # the picked nickname, not the card in this group
+            self.assertNotIn('树苗', text)
+            for word in ('纸桥', '外号', '旅行', '减肥餐'):
                 self.assertIn(tag+word, text)
                 self.assertNotIn(other+word, text)
             for word in ('私信标记', '雪泡芙', '私名', '仅展示名', '丙折纸', '丙备注', '丙近况', '丙笑话'):
@@ -1662,5 +1664,6 @@ db.close()
             self.assertEqual(cards.people(copy, A, [UID], NOW, shared={UID: layer}), ['爱好：拼图、京吹'])
             self.assertEqual(cards._person(copy, B, UID)['into'], ['观鸟'])
             self.assertEqual(dict(copy.execute('SELECT field,value FROM person_shared WHERE uid=?', (UID,))),
-                             dict(name='纸灯', call='青果'))
+                             dict(name='纸灯'))
+            self.assertEqual(names.call(copy, A, UID), '青果')
             self.assertFalse(cards.people(copy, A, [OWNER], NOW))

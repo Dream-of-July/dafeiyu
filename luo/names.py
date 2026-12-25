@@ -94,6 +94,11 @@ def fixes(db) -> dict:
     return found
 
 
+def _fix_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS name_fixes(uid TEXT NOT NULL, key TEXT NOT NULL, wrong TEXT NOT NULL,
+        call TEXT NOT NULL, about TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(uid,key))""")
+
+
 def _fix_rows(db, columns):
     try:
         return db.execute(f'SELECT {columns} FROM name_fixes ORDER BY at DESC,rowid DESC').fetchall()
@@ -256,6 +261,8 @@ def add(db, uid, name, *, owner=False, source='owner', use=True):
         return 'taken', min(others)
     if _alias_key(word) in map(_alias_key, known(db, uid)):
         return 'ok', ''
+    if source != 'owner' and uid in (wrong := fixes(db)) and _alias_key(word) in wrong[uid][0]:
+        return 'blocked', ''  # Taken off this person before. Only the owner puts it back.
     _settle(db, uid)
     if _fix_rows(db, 'uid'):
         db.execute('DELETE FROM name_fixes WHERE uid=? AND key=?', (uid, _alias_key(word)))
@@ -264,8 +271,45 @@ def add(db, uid, name, *, owner=False, source='owner', use=True):
     return 'ok', ''
 
 
+def choose(db, uid, name) -> bool:
+    """What she calls this person from now on: one of the names she already knows."""
+    word = next((w for w in known(db, uid) if _alias_key(w) == _alias_key(name)), '')
+    if not word:
+        return False
+    _settle(db, uid)
+    for rowid, alias in db.execute('SELECT rowid,alias FROM aliases WHERE uid=?', (uid,)).fetchall():
+        if _alias_key(alias) == _alias_key(word):
+            db.execute('DELETE FROM aliases WHERE rowid=?', (rowid,))
+    db.execute('UPDATE aliases SET preferred=? WHERE uid=?', (word, uid))
+    for room in _rooms(db, uid):
+        _add_aliases(db, room, uid, (word,), word, 'owner')
+    return True
+
+
+def carry(db, room, uid):
+    """Somebody she knows speaks in another group for the first time. Imported names stay where they came from."""
+    db.execute("""INSERT OR IGNORE INTO aliases SELECT ?,uid,alias,max(preferred),source,max(updated) FROM aliases
+                  WHERE uid=? AND room<>? AND source<>'seed' GROUP BY alias""", (room, uid, room))
+
+
+def chosen(db, uid) -> str:
+    """The name the owner picked for this person, if any."""
+    row = db.execute("""SELECT alias FROM aliases WHERE uid=? AND source='owner' AND alias=preferred
+                        ORDER BY updated DESC LIMIT 1""", (uid,)).fetchone()
+    return row[0] if row else ''
+
+
+def adopt(db):
+    """Earlier versions kept what to call a person apart from the nicknames. One list is enough."""
+    # Someone she must not use notes about keeps the old entry, which stays out of her sight as well.
+    for uid, value in db.execute("""SELECT uid,value FROM person_shared WHERE field='call' AND uid NOT IN
+                                    (SELECT uid FROM people_cards WHERE hidden)""").fetchall():
+        if add(db, uid, value)[0] == 'ok' and choose(db, uid, value):
+            db.execute("DELETE FROM person_shared WHERE uid=? AND field='call'", (uid,))
+
+
 def remove(db, uid, name) -> bool:
-    """Forget one name of a person. If she used it, the newest one that was added by hand takes its place."""
+    """Forget one name of a person, for good. If she used it, the newest one that was added by hand takes its place."""
     key = _alias_key(name)
     if key not in map(_alias_key, known(db, uid)):
         return False
@@ -282,6 +326,8 @@ def remove(db, uid, name) -> bool:
     for rowid, room, _, preferred in rows:
         if _alias_key(preferred) == key:
             db.execute('UPDATE aliases SET preferred=? WHERE rowid=?', (left.get(room, ''), rowid))
+    _fix_table(db)
+    db.execute('INSERT OR IGNORE INTO name_fixes VALUES(?,?,?,?,?,?)', (uid, key, name.strip(), '', '', int(time.time())))
     return True
 
 
@@ -361,9 +407,8 @@ def correct(db, rooms, wrong, right, about='', *, skip=(), repair=True, more=Fal
         return ('swapped' if _bearers(db, rooms, right).keys() - set(skip) else 'unknown'), ''
     (uid, shown), = found.items()
     if more:
-        return add(db, uid, right, source='chat', use=False)[0], ''
-    db.execute("""CREATE TABLE IF NOT EXISTS name_fixes(uid TEXT NOT NULL, key TEXT NOT NULL, wrong TEXT NOT NULL,
-        call TEXT NOT NULL, about TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(uid,key))""")
+        return add(db, uid, right, source='owner' if repair else 'chat', use=False)[0], ''
+    _fix_table(db)
     # A note may mean somebody else who is shown under the same name in that room.
     others = set().union(*(rooms for who, rooms in everyone.items() if who != uid))
     changed = sum(_repair_notes(db, room, wrong.strip(), right) for room in sorted(shown - others)) if repair else 0
