@@ -357,6 +357,7 @@ class Patches(updates.Base):
         u.advance()     # tested once more, on whatever is installed by now
         self.assertEqual((check.call_count, len(runs), len(u.manager.installed)), (4, 2, 1))
 
+    @unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
     def test_workbench_responsive(self):
         entered, done = threading.Event(), threading.Event()
         def check(pid, record):
