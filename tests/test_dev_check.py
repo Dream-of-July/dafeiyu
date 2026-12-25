@@ -1,5 +1,6 @@
 """Offline checks at the real publication and self-update boundaries."""
 import json
+import os
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -387,6 +388,7 @@ class Patches(updates.Base):
         self.assertEqual(u.status("p1")["state"], "check_failed")
 
 
+@unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
 class AgentPatches(updates.Base):
     def setUp(self):
         super().setUp()
