@@ -1901,7 +1901,7 @@ class DevAgent:
         if state == "rejected":
             return dict(result, ok=False, note=f"{owner_info.name}不同意这个补丁，没有安装，线上没变。别再提同样的。")
         if state == "waiting_owner" and self.from_phone(job_id):
-            return dict(result, note=f"这个任务是{owner_info.name}从手机上交代的。改自己的代码要等{owner_info.name}在 Mac 的工作台上同意，同意后才跑测试，现在线上没变。")
+            return dict(result, note=f"这个任务是{owner_info.name}从手机上交代的。改自己的代码要等{owner_info.name}在电脑版工作台同意，同意后才跑测试，现在线上没变。")
         if state == "waiting_owner":
             return dict(result, note=f"它改到了受保护的文件（已有测试或启动文件），这个任务不是{owner_info.name}发起的，所以测试要等{owner_info.name}在工作台同意后才跑，现在线上没变。")
         if state == "ready":

@@ -48,6 +48,9 @@ function upkeep(app, v) {
   if (app.S.unavailable?.includes('自我更新')) {
     return group('重新启动与版本', html`<div class="row"><span class="main"><small>${app.S.platform === 'Windows' ? 'Windows 暂不支持自我更新。请用 Windows 安装包升级，或用管理命令重新启动、恢复上一版本。' : 'Docker 版暂不支持自我更新。升级和重新启动请在装有 Docker 的电脑上操作，步骤见 docs/DOCKER.md。'}</small></span></div>`);
   }
+  if (!r && app.S.phones?.desktop === 'Docker') {
+    return group('重新启动与版本', html`<div class="row"><span class="main"><small>请在 Docker 管理界面重新启动大肥鱼容器。</small></span></div>`);
+  }
   if (!r) return group('重新启动与版本', html`<div class="row"><span class="main"><small>当前版本不支持在此重新启动，请在这台 Mac 上操作。</small></span></div>`);
   return group('重新启动与版本', html`${v.does === 'restart' ? '' : row('重新启动', html`${said(app, 'restart')}${button('重新启动', 'restart', '', {disabled: v.busy || r.probation?.running, busy: app.note('restart').busy})}`, {sub: '约 30 秒内无法接收或回复消息。', key: 'restart'})}
     ${v.does === 'rollback' ? '' : r.previous ? row('恢复上一版本', html`${said(app, 'rollback')}${button('恢复', 'rollback', '', {disabled: v.busy, busy: app.note('rollback').busy})}`, {sub: '约 1 分钟内无法回复，此页面将短暂断开。', key: 'rollback'})
@@ -81,7 +84,7 @@ export default {
     rollback(app) {
       const watched = app.S.restart?.probation?.running;
       return leave(app, 'rollback', 'ws-rollback', {title: '要恢复上一版本吗？', yes: '恢复', bad: true,
-        text: `${app.S.restart?.busy ? '正在生成的回复将取消。' : ''}约 ${watched ? '30 秒内无法回复' : '1 分钟内无法回复，此页面将短暂断开'}。本次更新将被撤销，记忆和设置不受影响。${app.phone ? '如果上一版本不支持手机访问，请在 Mac 上操作。' : ''}`}, {back: true, long: !watched});
+        text: `${app.S.restart?.busy ? '正在生成的回复将取消。' : ''}约 ${watched ? '30 秒内无法回复' : '1 分钟内无法回复，此页面将短暂断开'}。本次更新将被撤销，记忆和设置不受影响。${app.phone ? '如果上一版本不支持手机访问，请在电脑版工作台操作。' : ''}`}, {back: true, long: !watched});
     },
     ...advancedActions,
   },

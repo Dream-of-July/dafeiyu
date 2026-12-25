@@ -535,6 +535,9 @@ await check('maintenance explains how to restart when the service has no restart
   const {app} = setup();
   app.S.restart = null;
   contains(upkeep(app), '请在这台 Mac 上操作');
+  app.S.phones = {desktop: 'Docker'};
+  contains(upkeep(app), '重新启动大肥鱼容器');
+  omits(upkeep(app), 'Mac');
 });
 
 const spend = {day: '2026-12-19', cap: 2, talk: {usd: .42, tokens: 1, unpriced: 0}, auto: {usd: .8, tokens: 1, unpriced: 0, cap_usd: 2, cap_tokens: 2_000_000, left: .6}, subscription: false};

@@ -108,7 +108,7 @@ class Phones:
         self._summary = dict(on=self.on, state=state, count=sum(not self._stale(d) for d in self.devices))
 
     def summary(self):
-        return self._summary.copy()
+        return dict(self._summary, desktop=self.desktop) if self.desktop != 'Mac' else self._summary.copy()
 
     def start(self, app):
         self.app = app

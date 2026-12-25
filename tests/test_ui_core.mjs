@@ -881,6 +881,9 @@ await check('手机: every state has its own words, and a phone sees only itself
   const one = {id: 'a1', name: '安卓<手机>', added: NOW - 86400, seen: NOW - 60, stale: false};
   has(show({...base, on: false, state: 'off', address: ''}), '手机访问已关闭');
   assert(!show({...base, on: false, state: 'off'}).includes('phone-pair'), 'no code while it is off');
+  const docker = show({...base, desktop: 'Docker', state: 'off', on: false});
+  has(docker, '同一局域网', '容器停止后');
+  lacks(docker, 'Mac', '睡眠');
   has(show(base), '等待手机配对', '显示配对码');
   has(show({...base, phones: [one, {...one, id: 'a2', stale: true}]}), '1 台手机已配对', 'http://192.168.0.2:18768', '安卓&lt;手机&gt;', '要重新扫码', 'data-arg="a2"');
   has(show({...base, state: 'away', address: ''}), 'Wi-Fi 已更改', '在此 Wi-Fi 下打开');

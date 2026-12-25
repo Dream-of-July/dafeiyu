@@ -4,7 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {button, group, row, said, text, waiting, empty} from './ui-kit.mjs';
 import {lead} from './ui-settings-kit.mjs';
 
-const MAC_ONLY = '添加密钥、登录 ChatGPT 和批准代码更改仅可在 Mac 上操作。';
+const DESKTOP_ONLY = '请在电脑版工作台添加密钥、登录 ChatGPT 或批准代码更改。';
 const FIREWALL = '如果手机无法打开工作台，请在“Windows 安全中心 → 防火墙和网络保护 → 允许应用通过防火墙”中为 Python 勾选“专用”。需要管理员权限，更新后可能需要重新勾选。';
 
 /** Rows of 0 and 1 as one path. White tile and quiet zone in every appearance: cameras need them. */
@@ -57,10 +57,10 @@ const turn = (app, on) => app.run('phone-on', async () => {
 }, ' ');
 
 const HEADS = {
-  off: () => ['', '手机访问已关闭', '打开后，连接同一 Wi-Fi 的手机扫码即可使用工作台。'],
+  off: p => ['', '手机访问已关闭', p.desktop === 'Docker' ? '打开后，同一局域网内的手机可扫码访问工作台。' : '打开后，连接同一 Wi-Fi 的手机扫码即可使用工作台。'],
   open: p => { const n = p.phones.filter(x => !x.stale).length; return ['ok', n ? `${n} 台手机已配对` : '等待手机配对', n ? html`在手机浏览器打开 <b class="copy">${p.address}</b>` : '将手机连接到同一 Wi-Fi，然后扫码配对。']; },
   away: () => ['warn', 'Wi-Fi 已更改，访问已暂停', '当前 Wi-Fi 与打开手机访问时不同。如果信任此网络，请重新打开。'],
-  offline: p => ['warn', `这台 ${p.desktop || 'Mac'} 未连接 Wi-Fi`, '重新连接原来的 Wi-Fi 后，手机访问将自动恢复。'],
+  offline: p => p.desktop === 'Docker' ? ['warn', '局域网地址不可用', '请检查容器网络和手机访问端口。'] : ['warn', `这台 ${p.desktop || 'Mac'} 未连接 Wi-Fi`, '重新连接原来的 Wi-Fi 后，手机访问将自动恢复。'],
   public: () => ['warn', '当前 Wi-Fi 是公用网络', '请先在 Windows 设置中将此 Wi-Fi 设为专用网络，手机访问将自动恢复。如果 Windows 询问防火墙权限，请允许专用网络。'],
   unknown: () => ['warn', '无法识别当前 Wi-Fi', '稍后将自动重试。'],
   busy: () => ['warn', '暂时无法打开', '所需端口被其他程序占用，稍后将自动重试。'],
@@ -72,7 +72,7 @@ function code(app, p) {
   if (!c || left <= 0) return group('连接手机', row(c ? '配对码已过期' : '新的手机', html`${said(app, 'phone-pair')}${button(c ? '更新配对码' : '显示配对码', 'phone-pair', '', {cls: 'go', busy: note.busy})}`, {sub: '配对码 5 分钟内有效，仅可使用一次。'}), {key: 'pair'});
   return group('连接手机', html`<div class="pairing">
     ${c.qr.length ? drawn(c.qr) : ''}
-    <div><ol><li>将手机连接到与这台 ${p.desktop || 'Mac'} 相同的 Wi-Fi</li>${c.qr.length ? html`<li>用手机相机扫描二维码，然后打开链接</li>` : html`<li>在手机浏览器打开 <b class="copy">${p.address}</b></li><li>输入以下配对码</li>`}</ol>
+    <div><ol><li>${p.desktop === 'Docker' ? '将手机连接到与服务器相同的局域网' : `将手机连接到与这台 ${p.desktop || 'Mac'} 相同的 Wi-Fi`}</li>${c.qr.length ? html`<li>用手机相机扫描二维码，然后打开链接</li>` : html`<li>在手机浏览器打开 <b class="copy">${p.address}</b></li><li>输入以下配对码</li>`}</ol>
       ${c.qr.length && !c.codeDead ? html`<p class="sub">无法扫码时，请在手机浏览器打开 <b class="copy">${p.address}</b> 并输入：</p>` : ''}
       ${c.codeDead ? html`<p class="sub bad-text">连续 5 次输入错误，数字配对码已失效。${c.qr.length ? '二维码仍可使用。' : ''}</p>` : html`<output class="digits num" aria-label="配对码 ${[...c.code].join(' ')}">${c.code.slice(0, 3)} ${c.code.slice(3)}</output>`}
       <p class="sub">剩余 <span class="num">${remaining(left)}</span> ${text('更新配对码', 'phone-pair', '', {disabled: note.busy})}${said(app, 'phone-pair')}</p></div></div>`, {key: 'pair'});
@@ -86,7 +86,7 @@ function devices(app, p) {
 
 function here(app, p) {
   return html`${lead('ok', '此手机已连接', `${p.name}，${at(app, p.added)}配对。`, html`${button('断开', 'phone-leave', '', {busy: app.note('phone-leave').busy})}${said(app, 'phone-leave')}`)}
-    ${group('', row(`${p.desktop || 'Mac'} 的地址`, html`<span class="value copy">${p.address}</span>`), {note: `连接同一 Wi-Fi 且 ${p.desktop || 'Mac'} 未睡眠时可用。${p.desktop ? MAC_ONLY.replaceAll('Mac', p.desktop) : MAC_ONLY}`})}`;
+    ${group('', row(`${p.desktop || 'Mac'} 的地址`, html`<span class="value copy">${p.address}</span>`), {note: `${p.desktop === 'Docker' ? '容器运行时可在同一局域网内访问。' : `连接同一 Wi-Fi 且 ${p.desktop || 'Mac'} 未睡眠时可用。`}${DESKTOP_ONLY}`})}`;
 }
 
 function mac(app, p) {
@@ -96,7 +96,7 @@ function mac(app, p) {
     ${p.state === 'open' ? code(app, p) : ''}
     ${p.state === 'open' && p.reached === false ? html`<p class="quiet" data-key="wall">${FIREWALL}</p>` : ''}
     ${devices(app, p)}
-    <p class="quiet" data-key="care">连接未加密，请仅在家庭网络等可信的 Wi-Fi 下打开。更换 Wi-Fi 后将自动暂停，${p.desktop || 'Mac'} 睡眠时不可用。${p.desktop ? MAC_ONLY.replaceAll('Mac', p.desktop) : MAC_ONLY}</p>`;
+    <p class="quiet" data-key="care">连接未加密，请仅在可信的局域网内打开。${p.desktop === 'Docker' ? '容器停止后，手机访问将中断。' : `更换 Wi-Fi 后将自动暂停，${p.desktop || 'Mac'} 睡眠时不可用。`}${DESKTOP_ONLY}</p>`;
 }
 
 export default {
@@ -125,7 +125,7 @@ export default {
       if (x && await app.confirm({title: `要移除“${x.name}”吗？`, text: '该手机将立即无法使用工作台，再次使用需要重新扫码。', yes: '移除', bad: true})) app.run('phone-' + id, () => read(app, 'phone-remove', {id}), ' ');
     },
     async 'phone-leave'(app) {
-      if (await app.confirm({title: '要断开此手机吗？', text: `再次使用需要在 ${app.ui.phone?.desktop || 'Mac'} 上重新配对。`, yes: '断开', bad: true})) app.run('phone-leave', async () => { await app.api('phone-leave'); location.replace('/pair'); });
+      if (await app.confirm({title: '要断开此手机吗？', text: `再次使用需要在电脑版工作台重新配对。`, yes: '断开', bad: true})) app.run('phone-leave', async () => { await app.api('phone-leave'); location.replace('/pair'); });
     },
   },
 };
