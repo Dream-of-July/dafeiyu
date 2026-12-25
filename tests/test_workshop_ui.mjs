@@ -420,6 +420,19 @@ await check('deleting a chat asks first, and a tool leads to the chat it was mad
   await skills.actions['talk-about'](app, el('page_text'));
   assert.equal(app.about.name, 'page_text');
   assert.deepEqual(gone, ['skills', 'skills/chat/' + CHAT, 'skills/chat']);
+  app.ws.updates = {...app.ws.updates, pending: [{id: 'p77', reason: '示例更改'}]};
+  await skills.actions['talk-about'](app, el('patch:p77'));
+  assert.deepEqual(app.about, {kind: 'patch', name: 'p77', title: '示例更改'});
+});
+
+await check('an older small tool leads to a chat that asks for the same thing as a new ability', async () => {
+  const {app, calls} = setup(), gone = [];
+  app.go = hash => gone.push(hash);
+  app.close = () => {};
+  app.S.forge = {tools: [{key: 'old-one', id: 1, title: '示例工具', spec: '示例作用', kind: 'text', time: 1}]};
+  await skills.actions['talk-remake'](app, el('forge-old-one'));
+  assert.match(app.drafts[''], /示例工具.*重做.*示例作用/s);
+  assert.deepEqual([gone, calls.length], [['skills/chat'], 0]); // nothing is sent until the owner does
 });
 
 await check('files wait beside the message, show how far they are and go with it once they can be read', async () => {

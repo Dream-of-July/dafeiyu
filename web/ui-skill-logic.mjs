@@ -112,7 +112,8 @@ export function works(app) {
 }
 
 const HOOKS = {'hook:before_turn': '说话前的准备', 'hook:after_reply': '发出前的把关'};
-export const titleOf = (app, id) => list(app.ws?.tools).find(t => t.name === id)?.title || HOOKS[id] || String(id || '').replace(/^hook:/, '');
+const patchTitle = (app, id) => [...list(app.ws?.updates?.pending), ...list(app.ws?.updates?.patches)].find(p => p.id === id && p.reason)?.reason.slice(0, 60) || '对自身代码的更改';
+export const titleOf = (app, id) => String(id).startsWith('patch:') ? patchTitle(app, id.slice(6)) : list(app.ws?.tools).find(t => t.name === id)?.title || HOOKS[id] || String(id || '').replace(/^hook:/, '');
 
 /** Why she cannot learn at all right now, or ''. The server's own words name its files, so they are not shown. */
 export const barred = w => !w || w.available ? '' : /接入/.test(w.reason || '') ? '连接 QQ 后才能学习新能力。' : '学习功能尚未就绪。请重新启动后再试。';

@@ -166,6 +166,9 @@ export const talkActions = {
     if (app.ws) app.ws.chats = chats(app).filter(c => c.id !== cid);
     app.go('skills');
   },
-  /** From a tool that broke, or from the page of one. */
-  'talk-about'(app, el) { const key = el.dataset.arg, hook = key.startsWith('hook:'); return talkAbout(app, {kind: hook ? 'hook' : 'tool', name: hook ? key.slice(5) : key, title: titleOf(app, key)}); },
+  /** From a tool that broke, from the page of one, or from a change to her own code. */
+  'talk-about'(app, el) {
+    const key = el.dataset.arg, [, kind = 'tool', name] = key.match(/^(?:(hook|patch):)?(.+)$/);
+    return talkAbout(app, {kind, name, title: titleOf(app, key)});
+  },
 };

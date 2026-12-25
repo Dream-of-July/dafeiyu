@@ -18,7 +18,7 @@ class Trace(unittest.TestCase):
         (home/'directory').mkdir(mode=0o700)
         self.path=home/'directory/search.sqlite'
         self.now=int(time.time())-5
-        # Midnight in Shanghai must not fall between two messages that belong to one day.
+        # Two entries of the same day must stay in one day at any hour (UTC+8).
         since=(self.now+8*3600)%86400
         if since<3600:
             self.now-=since+1

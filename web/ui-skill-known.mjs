@@ -52,7 +52,7 @@ function built(app, x) {
 }
 export const openAbility = (app, id) => app.open(() => {
   const x = find(app, id), close = html`<button type="button" class="btn" data-do="sheet-no">关闭</button>`;
-  return x ? html`<h2>${x.title}</h2><p class="lead">${x.about || '暂无说明。'}</p>${x.kind === 'forge' ? built(app, x) : html`${said(app, x.id)}${made(app, x)}`}<div class="foot">${x.kind === 'forge' ? '' : html`${said(app, 'talk-open')}${button('跟她聊', 'talk-about', x.key)}`}${close}</div>`
+  return x ? html`<h2>${x.title}</h2><p class="lead">${x.about || '暂无说明。'}</p>${x.kind === 'forge' ? built(app, x) : html`${said(app, x.id)}${made(app, x)}`}<div class="foot">${x.kind === 'forge' ? button('跟她聊', 'talk-remake', x.id) : html`${said(app, 'talk-open')}${button('跟她聊', 'talk-about', x.key)}`}${close}</div>`
     : html`<h2>找不到这项能力</h2><p class="lead">可能已被替换或移除。</p><div class="foot">${close}</div>`;
 }, {size: 'wide'});
 
@@ -69,6 +69,16 @@ export const knownActions = {
   async version(app, el) {
     const [id, v] = el.dataset.arg.split('|'), x = find(app, id);
     if (x && await app.confirm({title: `要换到${version(v)}吗？`, text: `“${x.title}”将立即在所有聊天中使用这一版。之后仍可换回来。`, yes: '换到这一版'})) return ws(app, x.id, 'ws-revert', {kind: x.kind, name: x.name, version: Number(v)}, '已切换');
+  },
+  /** The older small tools cannot be changed in place, so she makes them again as an ability that has a switch. */
+  'talk-remake'(app, el) {
+    const x = find(app, el.dataset.arg);
+    if (!x) return;
+    const had = (app.drafts[''] || '').trim(), words = `请把旧工具“${x.title}”照原样重做成新能力。${x.about ? `它的作用：${x.about.trim()}` : ''}\n想改的地方：`;
+    app.drafts[''] = had && had !== words.trim() ? `${had}\n\n${words}` : words;
+    app.about = null;
+    app.close();
+    app.go('skills/chat');
   },
   code: (app, el) => app.run('code', async () => { const out = await app.api('ws-file', {path: el.dataset.arg}); app.ui['code-' + el.dataset.arg] = out.text + (out.clipped ? '\n（内容过长，仅显示部分）' : ''); }),
   async 'forge-back'(app, el) {
