@@ -69,6 +69,17 @@ export const memberActions = {
     const {arg: field, value} = el.dataset;
     if (await app.confirm({title: `要删除“${value}”吗？`, text: '她将在所有群聊和私聊中忘记此内容，以后也不会重新记录。', yes: '删除', bad: true})) change(app, 'person', {op: 'drop', field, value}, '已删除');
   },
+  'name-new': app => { app.notes.delete('person-name'); app.ui.member.naming = true; app.draw(); globalThis.document?.querySelector('.chip-new input')?.focus(); },
+  'name-add': async (app, form) => {
+    const m = app.ui.member, value = oneLine(form.elements.nick.value);
+    if (!value) { app.notes.delete('person-name'); m.naming = false; return app.draw(); }
+    if (refused(app, 'person-name', {value})) return;
+    if (await change(app, 'person-name', {op: 'name-add', value}, '已添加')) { m.naming = false; app.draw(); }
+  },
+  'name-drop': async (app, el) => {
+    const {value} = el.dataset;
+    if (await app.confirm({title: `要删除昵称“${value}”吗？`, text: '她不会再用这个名字称呼或辨认 TA。可以随时重新添加。', yes: '删除', bad: true})) change(app, 'person-name', {op: 'name-drop', value}, '已删除');
+  },
   'person-use': (app, el) => change(app, 'person-use', {op: el.checked ? 'show' : 'hide'}, '已保存'),
   'person-forget': async app => {
     const {name} = app.ui.member.data;

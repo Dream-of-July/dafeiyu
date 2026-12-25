@@ -482,18 +482,18 @@ await check('too large, too many and empty files are refused here, and what was 
   noInjection(page);
 });
 
-await check('the list of models keeps the newest of each family, both lines of one model and the one in use', async () => {
+await check('the list of models keeps the newest of each family, everything in the subscription, both lines of one model and the one in use', async () => {
   const {newest} = await import('../web/ui-talk-models.mjs'), at = (route, model, profile) => ({line: {route, model, ...profile && {profile}}, label: model});
-  const all = [{line: null, label: '和聊天相同'}, at('subscription', 'gpt-6.1-terra'), ...['gpt-6.1-terra', 'gpt-5.6-terra', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-5.5', 'gpt-5.5-2026-04-23', 'gpt-4o', 'gpt-4.1-mini'].map(m => at('openai', m)),
+  const all = [{line: null, label: '正在用的'}, ...['gpt-6.1-terra', 'gpt-5.6-terra', 'gpt-6-sol'].map(m => at('subscription', m)), ...['gpt-6.1-terra', 'gpt-5.6-terra', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-5.5', 'gpt-5.5-2026-04-23', 'gpt-4o', 'gpt-4.1-mini'].map(m => at('openai', m)),
     ...['claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001', 'claude-opus-4-8', 'claude-opus-5-6', 'claude-opus-5'].map(m => at('anthropic', m)), ...['deepseek-flash', 'deepseek-v4-pro'].map(m => at('profile', m, 'p'))];
   const names = now => newest(all, now).map(l => l.line ? l.line.route[0] + ' ' + l.label : '');
-  assert.deepEqual(names(null), ['', 's gpt-6.1-terra', 'o gpt-6.1-terra', 'o gpt-6.3-astra', 'o gpt-5.5', 'a claude-sonnet-5-6', 'a claude-haiku-5-5', 'a claude-opus-5-6', 'p deepseek-flash', 'p deepseek-v4-pro']);
+  assert.deepEqual(names(null), ['', 's gpt-6.1-terra', 's gpt-5.6-terra', 's gpt-6-sol', 'o gpt-6.1-terra', 'o gpt-6.3-astra', 'o gpt-5.5', 'a claude-sonnet-5-6', 'a claude-haiku-5-5', 'a claude-opus-5-6', 'p deepseek-flash', 'p deepseek-v4-pro']);
   assert(names({route: 'openai', model: 'gpt-4o'}).includes('o gpt-4o'));
 });
 
 await check('the model of a new chat follows the last one, and a paid line says who receives the words', async () => {
   const {app, calls} = setup(), line = {route: 'anthropic', model: 'sample-paid'};
-  app.lines = [{line: null, label: '和聊天相同', paid: false, to: ''}, {line, label: '付费模型', paid: true, provider: 'Anthropic', to: '内容会发给Anthropic'}];
+  app.lines = [{line: null, label: 'usual-model', paid: false, to: ''}, {line, label: '付费模型', paid: true, provider: 'Anthropic', to: '内容会发给Anthropic'}];
   app.ws.chats = [{...about, line}];
   app.reply = () => ({lines: app.lines});
   contains(chat(app), '按量计费，内容会发送到 Anthropic');
@@ -509,6 +509,19 @@ await check('the model of a new chat follows the last one, and a paid line says 
   app.ui.chat = app.ws.chats[0];
   await skills.actions['talk-line'](app, el('', ''));
   assert.equal(app.ui.line, undefined, 'a refused choice goes back');
+});
+
+await check('a conversation that follows her chat shows the name of that model, once', async () => {
+  const {menu} = await import('../web/ui-talk-models.mjs'), at = (route, model) => ({line: {route, model}, label: model, provider: 'P', paid: route !== 'subscription'});
+  const a = at('anthropic', 'claude-sonnet-5-6'), b = at('subscription', 'gpt-6-sol'), usual = {line: null, same: a.line, label: a.label};
+  const page = now => String(menu([usual, a, b], now));
+  contains(page(null), '<option value="" selected="">claude-sonnet-5-6</option>');
+  assert.equal(page(null).split('claude-sonnet-5-6').length, 2);
+  assert(!page(b.line).includes('value="" selected'));
+  contains(page(b.line), 'selected="">gpt-6-sol</option>');
+  contains(page(a.line), '<option value="" selected="">claude-sonnet-5-6</option>');
+  contains(String(menu([{...usual, label: 'local-one', same: {route: 'local', model: 'local-one'}}, b], null)), '<option value="" selected="">local-one</option>');
+  contains(String(menu([], null)), '正在载入');
 });
 
 await check('opening a job reads its steps and carries open into cancel', async () => {

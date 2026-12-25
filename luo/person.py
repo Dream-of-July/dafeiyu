@@ -434,6 +434,24 @@ def _validated(records, uid, patch, now, owner, known):
     return cleaned
 
 
+def nickname(db, uid, value, *, add, owner=None):
+    """The owner adds or removes one name on the page. Returns the groups it is used in."""
+    with cards._write(db):
+        if not add:
+            if not names.remove(db, uid, value):
+                raise EditError('这个昵称已经变了，请重新打开看看')
+        else:
+            status, other = names.add(db, uid, value, owner=uid == owner)
+            if status == 'taken':
+                name = next((n for r in _rooms_of(db, other) if (n := names.call(db, r, other, owner=owner))), '另一位群友')
+                raise EditError(f'“{value.strip()}”已经是“{name}”的名字。如果不对，请先在 TA 的资料中删除')
+            if status == 'nowhere':
+                raise EditError('TA 还没有在群聊中发过言，暂时不能添加昵称')
+            if status != 'ok':
+                raise EditError('无法添加此昵称。请输入 2 到 10 个字，且不要使用“管理员”一类的称呼或与主人相似的名字')
+        return _rooms_of(db, uid)
+
+
 def edit(db, uid, patch, now, labels, *, rooms=None, owner=None):
     """Validate against all rooms, but remove only items in the selected-room draft."""
     with cards._write(db):
@@ -621,6 +639,8 @@ def detail(directory, inbox, db, rooms, uid, now, zone=localtime.DEFAULT):
     common = dict(affinity=dict(score=_closeness_score(value), label=rhythm.closeness_label(value)),
                   into=dict(items=hobbies, owned=layer['owned'], held=layer['held'], draft=draft),
                   note=dict(value='；'.join(notes), sources=[source(s, rs) for s, rs in notes.items()]),
+                  nicknames=names.known(db, uid) if groups else None,
+                  called=names.call(db, groups[0]['room'], uid, owner=directory.owner) if groups else '',
                   call=page.saved[uid].get('call', ''), name=page.saved[uid].get('name', ''))
     cutoff = cards.cutoffs(db).get(uid)
     for group in groups:

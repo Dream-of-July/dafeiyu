@@ -19,7 +19,7 @@ def default_facts(line):
 
 
 def default_lines(refresh=False):
-    return [dict(line=None, label="和聊天相同", provider="", paid=False, to="和聊天相同",
+    return [dict(line=None, label="默认模型", provider="", paid=False, to="",
                  context=128000, compact_at=100000, images=None, priced=False)]
 
 

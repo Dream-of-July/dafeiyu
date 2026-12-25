@@ -166,7 +166,8 @@ class Lines(unittest.TestCase):
                  facts={'vendor/model':dict(context_length=40960, pricing=dict(prompt='.000003',completion='.000012'))})]
         with patch.object(studio.time, 'monotonic', return_value=10) as clock:
             lines = self.pool.dev_lines()
-            self.assertEqual([r['label'] for r in lines], ['和聊天相同','o3','vendor/model'])
+            self.assertEqual([r['label'] for r in lines], ['fallback','o3','vendor/model'])
+            self.assertEqual(lines[0]['same'], dict(route='profile', model='fallback', profile=row['id']))
             self.assertEqual((lines[-1]['context'], lines[-1]['compact_at'], lines[-1]['priced']), (40960,32768,True))
             self.assertEqual(lines[-1]['provider'], 'Demo')
             clock.return_value = 609
@@ -177,7 +178,7 @@ class Lines(unittest.TestCase):
             self.assertEqual(self.pool.dev_lines(), lines)
             self.assertEqual(rpc.call_count, 4)
             app.controls.update(apiProfiles=[], apiProfile='')
-            self.assertEqual([r['label'] for r in self.pool.dev_lines()], ['和聊天相同', app.controls['apiModel']])
+            self.assertEqual([r['label'] for r in self.pool.dev_lines()], [app.controls['apiModel']]*2)
 
     def test_external_local_input_bytes_and_errors(self):
         server = self.server()
@@ -326,7 +327,7 @@ class Lines(unittest.TestCase):
             facts={'subscription':{'gpt-6':dict(context_window=400000, auto_compact_token_limit=150000)},
                    'api':{'gpt-6':dict(pricing=dict(prompt='0.000001', completion='0.000002'))}})
         lines = self.pool.dev_lines()
-        self.assertEqual([x['label'] for x in lines], ['和聊天相同', 'gpt-6'])
+        self.assertEqual([x['label'] for x in lines], [app.controls['channelModel'], 'gpt-6'])
         self.assertEqual((lines[1]['paid'], lines[1]['context'], lines[1]['compact_at']), (False,400000,150000))
         saved = lines[1]['line']
         self.assertTrue(studio.Pool(app).dev_line_facts(saved)['priced'])

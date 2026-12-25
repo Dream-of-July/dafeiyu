@@ -41,7 +41,7 @@ class Found:
 
 _SECONDS = 90
 _MEMBER = frozenset('groups find recent history around topics member members public web_search read_page '
-                    'snow_docs qq_action dev_status reply_delay direct image_match'.split())
+                    'snow_docs qq_action dev_status reply_delay direct image_match fix_name'.split())
 _LOCAL = frozenset('groups find recent history around topics member image_match'.split())
 # The account's request queue, filesets and posts, and the public feed/comment objects
 # required by the corresponding writes. No friends' timeline or private inbox.
@@ -266,6 +266,8 @@ def _restrict(s, ask, owner, clock, urls, given):
                       (not isinstance(value[0], dict) or value[0].get('status') not in
                        ('refused', 'denied', 'sealed', 'failed', 'unavailable', 'not_sent'))):
                     s.other_results = True
+                if key == 'fix_name' and isinstance(value[0], dict) and value[0].get('status') == 'ok':
+                    s.name_fixed = value[0]['message']  # It stays changed, whatever happens to the rest of the turn.
                 # Collect actual results before the loop trims old events.
                 found = list(_links(value[0]))
                 if key == 'read_page':
@@ -318,7 +320,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
             error, text, urls = '超时了' if expired else '中断了', '', ()
             # A timed-out model cannot cancel an acknowledged write. Never
             # release unrelated lookup data without its final scope check.
-            sent = getattr(s, 'qq_sent', '')
+            sent = getattr(s, 'qq_sent', '') or getattr(s, 'name_fixed', '')
             if expired and (sent or getattr(s, 'moderation_succeeded', False)):
                 try:
                     if s.qq_alive():
@@ -385,13 +387,14 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         prefix = ' '.join([*(r[2] for r in s.moderation_receipts), getattr(s, 'qq_clarify', '')]).strip()
         if prefix and (failure or not s.other_results):
             return finish(text=prefix)
+        fixed = getattr(s, 'name_fixed', '')
         if failure:
-            return finish(failure)
+            return finish(text=fixed) if fixed else finish(failure)
         text = out.get('text') if type(out) is dict and out.get('move') == 'answer' else None
         if isinstance(text, str):
             text = ''.join(c for c in text if not unicodedata.category(c).startswith('C')).strip()[:1200]
         else:
-            text = ''
+            text = fixed
         if prefix:
             text = prefix + ('\n其余结果（群管以回执为准）\n' + text if text else '')
         if not text:

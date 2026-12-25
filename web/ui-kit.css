@@ -119,6 +119,9 @@
 .chips { display: flex; flex-wrap: wrap; gap: 7px; } .chips + small { margin-top: 5px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 13px; border-radius: 16px; background: var(--fill); font-size: 13px; line-height: 19px; font-weight: 500; }
 .chip button { border: 0; background: none; padding: 0 0 0 2px; color: var(--label2); line-height: 1; }
+.chip-add { border: 0; color: var(--accent); cursor: pointer; } .chip-add svg { width: 13px; height: 13px; }
+.chip-new { margin: 0; } .chip-new input { width: 6.5em; border: 0; padding: 0; background: none; color: inherit; font: inherit; font-size: 13px; outline: none; } .chip-new:focus-within { box-shadow: 0 0 0 2px var(--accent); }
+.chip-new button { color: var(--accent); font: inherit; }
 .spin { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--fill-press); border-top-color: currentColor; animation: spin .8s linear infinite; display: inline-block; vertical-align: -2px; }
 @keyframes spin { to { rotate: 1turn; } }
 
@@ -156,4 +159,4 @@ dialog::backdrop { background: rgb(8 18 48/.3); }
 }
 @media (prefers-reduced-transparency: reduce) { .glass, :is(#sheet, #ask) { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--pane-solid); } }
 @media (prefers-contrast: more) { .btn, .card, .glass, .seg { box-shadow: inset 0 0 0 1px var(--label2); } }
-@media (max-width: 799px) { .row:has(> .seg) { flex-wrap: wrap; } .row:has(> .seg) > .main { flex-basis: 100%; } .row > .seg { width: 100%; } .row > .seg span { padding-inline: 4px; } }
+@media (max-width: 799px) { .chip-new input { font-size: 16px; } .row:has(> .seg) { flex-wrap: wrap; } .row:has(> .seg) > .main { flex-basis: 100%; } .row > .seg { width: 100%; } .row > .seg span { padding-inline: 4px; } }

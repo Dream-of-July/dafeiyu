@@ -592,6 +592,17 @@ class Routes(unittest.TestCase):
         self.post('person', dict(room=OUT, speaker=self.who), 403)
         self.assertIsNone(directory.Directory(self.app.home, self.app.bot, [A], OWNER).person_uid(row['id']))
 
+    def test_nicknames_on_the_page(self):
+        row, = self.post('persons')
+        def change(op, value, status=200):
+            return self.post('person-card', dict(id=row['id'], op=op, value=value), status)
+        before = self.post('person', dict(id=row['id']))['shared']['nicknames']
+        shared = change('name-add', '小暖炉')['shared']
+        self.assertCountEqual(shared['nicknames'], [*before, '小暖炉'])
+        self.assertEqual(change('name-drop', '小暖炉')['shared']['nicknames'], before)
+        self.assertIn('已经变了', change('name-drop', '小暖炉', 409)['error'])
+        self.assertIn('无法添加', change('name-add', '管理员', 409)['error'])
+
     def test_drop_and_switch_revoke_selected_rooms_once(self):
         row, = self.post('persons')
         def change(op, status=200, **extra):

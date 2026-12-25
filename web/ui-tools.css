@@ -100,8 +100,8 @@
 .composer .area { flex: 1; min-width: 0; min-height: 36px; max-height: min(40dvh, 320px); padding: 7px 10px 7px 13px; border: 0; background: none; box-shadow: none; outline: none; font-size: 15px; line-height: 22px; resize: none; field-sizing: content; }
 .round { flex: none; display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; color: #fff; background: linear-gradient(var(--accent-hi), var(--accent) 80%); box-shadow: inset 0 1px 0 rgb(255 255 255/.4); transition: opacity .2s, scale .25s var(--spring); }
 .round:active { scale: .92; } .round:disabled { background: var(--fill); color: var(--label3); box-shadow: none; } .round.stop { background: var(--fill); color: var(--label); box-shadow: none; } .round.stop i { width: 12px; height: 12px; border-radius: 3px; background: currentColor; }
-.composer-foot { display: flex; align-items: center; gap: 8px; min-height: 30px; margin-top: 5px; padding: 0 8px; font-size: 12.5px; } .composer-foot .gap { flex: 1; } .composer-foot .sub { min-width: 0; font-size: 12px; }
-.composer-foot .pick { max-width: 210px; font-size: 12.5px; } .composer-foot .text { flex: none; font-size: 12.5px; color: var(--label2); }
+.composer-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-height: 30px; margin-top: 8px; padding: 0 8px 0 2px; font-size: 12.5px; } .composer-foot .gap { flex: 1; } .composer-foot .sub { order: 1; flex: 1 0 100%; padding: 0 12px; font-size: 12px; }
+.composer-foot .model { flex: none; max-width: 100%; } .composer-foot .pick { max-width: 230px; height: 30px; field-sizing: content; font-size: 12.5px; color: var(--label2); background-color: transparent; } .composer-foot .pick:hover { background-color: var(--fill); } .composer-foot .text { flex: none; font-size: 12.5px; color: var(--label2); }
 .composer > .said { display: block; margin: 6px 14px 0; text-align: left; white-space: normal; }
 .round.add { position: relative; overflow: hidden; background: none; color: var(--label2); box-shadow: none; cursor: pointer; } .round.add:hover { background: var(--fill); } .round.add input { position: absolute; inset: 0; opacity: 0; cursor: pointer; font-size: 0; } .round.add:has(:focus-visible) { box-shadow: 0 0 0 3px var(--ring); } .round.add:has(:disabled) { opacity: .4; } .round.add + .area { padding-left: 4px; }
 .files { display: flex; gap: 8px; margin: 0 0 8px; padding: 2px; overflow-x: auto; list-style: none; scrollbar-width: none; } .files.sent { flex-wrap: wrap; justify-content: flex-end; margin: 0 0 2px; overflow: visible; }
@@ -115,7 +115,7 @@
   .session { min-height: calc(100dvh - 60px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); } .hers { font-size: 16px; }
   .composer { width: calc(100% - 20px); padding-bottom: 8px; } .composer::before { inset-inline: -10px; } .composer .area { font-size: 17px; line-height: 24px; min-height: 44px; padding-block: 10px; } .round { width: 44px; height: 44px; }
   .file-chip { width: 260px; } .file-off { width: 44px; height: 44px; margin: -8px -8px -8px -4px; align-self: center; }
-  .composer-foot { min-height: 44px; margin-top: 0; font-size: 14px; } .composer-foot :is(.pick, .text) { min-height: 44px; font-size: 14px; } .composer-foot .pick { max-width: 170px; }
+  .composer-foot { min-height: 44px; margin-top: 2px; font-size: 14px; } .composer-foot :is(.pick, .text) { min-height: 44px; font-size: 14px; } .composer-foot .pick { max-width: min(230px, 56vw); }
   .hers > .fold > summary { min-height: 44px; font-size: 14px; } .places .item { padding-block: 11px; } .list-head .new { display: inline-flex; }
 .list-part { font-size: 14px; } .ideas .btn { min-height: 44px; }
 }

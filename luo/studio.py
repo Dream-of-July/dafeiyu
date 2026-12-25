@@ -432,7 +432,9 @@ class Pool:
                 entries.update({k:v for k,v in old['entries'].items() if k[:2]==(route,profile)})
                 if not any(k[:2]==(route,profile) for k in entries) and _dev_model(route,profile,default):
                     entries[route,profile,default]={}
-        return dict(version=old['version'],until=time.monotonic()+600,entries=entries,sources=sources,status=status)
+        # What the subscription offers could not be read. Ask again soon, not in ten minutes.
+        missing=('subscription',None) in sources and options.get('confirmed',{}).get('subscription',0)<0
+        return dict(version=old['version'],until=time.monotonic()+(20 if missing else 600),entries=entries,sources=sources,status=status)
 
     def dev_lines(self,refresh=False,*,cached=False):
         from . import model_facts
@@ -447,7 +449,8 @@ class Pool:
                 if profile:line['profile']=profile
             provider=cache['sources'].get((route,profile),(_DEV_PROVIDERS.get(route,'自定义接口'),))[0]
             facts=model_facts.facts(name,cache['entries'].get((route,profile,name)))
-            rows.append(dict(line=line,label=name if index else '和聊天相同',provider=provider,
+            same={} if index else dict(same=dict(route=route,model=name,**({'profile':profile} if profile else {})))
+            rows.append(dict(line=line,label=name,provider=provider,**same,
                              paid=route not in ('subscription','local'),to='内容会发给'+provider,**facts))
         return rows
 
@@ -1694,7 +1697,7 @@ class Studio:
                     raise Problem('清理未完成，请重试',409) from None
             elif write:
                 op=p.get('op')
-                check(op in ('drop','hide','show','edit'))
+                check(op in ('drop','hide','show','edit','name-add','name-drop'))
                 with closing(_conn(self.path)) as db,db:
                     db.execute("BEGIN IMMEDIATE")
                     if op=='drop':
@@ -1703,6 +1706,12 @@ class Studio:
                         check(any(value in person._items(cards._person(db,r,uid),field) for r in self.rooms),
                               '这一条已经变了，请重新打开看看',409)
                         touched=person.drop(db,uid,field,value)
+                    elif op in ('name-add','name-drop'):
+                        try:
+                            touched=person.nickname(db,uid,string(p.get('value'),40),add=op=='name-add',
+                                                    owner=self.directory.owner)
+                        except person.EditError as error:
+                            raise Problem(str(error),409) from None
                     elif op=='edit':
                         try:
                             touched=person.edit(db,uid,p.get('card'),now,self.directory.labels(),

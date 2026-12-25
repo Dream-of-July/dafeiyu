@@ -170,6 +170,7 @@ try {
  config('api');
  assert.equal(await call(),200);
  assert.equal(seen.at(-1).sub,false);
+ assert.deepEqual(refreshed,[]);
  const metadataStart=seen.length;
  const fallback=await rpc('/model-options');
  assert.equal(fallback[0],200);
@@ -177,8 +178,15 @@ try {
  assert.equal(fallback[1].confirmed.subscription,-1);
  assert.equal(seen.length,metadataStart+1);
  assert.equal(seen.at(-1).sub,false);
+ // Asking what there is to choose from does renew it, or a login unused for an hour would offer nothing.
+ plan({sub:'a',expires:now()-5,refresh_token:'placeholder'});
+ mode='catalog-full';refreshed.length=0;
+ assert.equal((await rpc('/model-options'))[1].confirmed.subscription,9);
+ assert.deepEqual([refreshed,read('subscription.json').refresh_token],[['placeholder'],'second']);
+ assert.equal(await call(),200);
+ assert.equal(seen.at(-1).sub,false);
+ refreshed.length=0;
  plan();
- mode='catalog-full';
  const full=(await rpc('/model-options'))[1];
  assert.deepEqual(new Set(full.subscription),new Set(visible));
  assert.deepEqual(new Set(full.api),new Set([...general,'gpt-5.1']));

@@ -286,9 +286,11 @@ function selection(c,subscription){
 }
 async function catalog(key,subscription,facts){
   const failed={ids:[model],confirmed:-1,catalogued:-1,other:[],baseListed:false};
-  if(!key)return failed;
   try{
-    const result=await json(api+'/models',{headers:{Authorization:'Bearer '+key}});
+    const until=Date.now()+8000;
+    key=await key;
+    if(!key)return failed;
+    const result=await json(api+'/models',{headers:{Authorization:'Bearer '+key}},Math.max(1,until-Date.now()));
     const entries=subscription?result.models:result.data;
     if(!Array.isArray(entries))return failed;
     const listed=new Set();
@@ -309,9 +311,11 @@ async function catalog(key,subscription,facts){
   }catch{return failed}
 }
 async function modelOptions(){
-  // No generation, OAuth refresh, or credentials from the caller.
+  // No generation, or credentials from the caller. While she chats on a paid key nothing else renews
+  // the sign-in, and an expired one can list nothing. A late renewal is still kept for the next time.
   let p;try{p=stored()}catch{}
-  const key=p?.eligible&&scopeOK(p)&&p.expires>now()+5?p.access_token:'';
+  const key=!p?.eligible||!scopeOK(p)?'':p.expires>now()+5?p.access_token:
+    Promise.race([active().then(x=>x?.access_token||'',()=>''),new Promise(done=>setTimeout(done,5000,'').unref())]);
   const c=controls();
   const facts={subscription:{},api:{},anthropic:{}};
   const [subscription,paid,anthropic]=await Promise.all([catalog(key,true,facts.subscription),

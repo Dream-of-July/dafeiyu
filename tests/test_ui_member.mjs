@@ -88,3 +88,13 @@ test('a save that ends late closes only its own sheet', async () => {
     assert.deepEqual(closed, ['the one it was pressed in']);
   }
 });
+test('nicknames are added and removed one at a time', async () => {
+  const {app, sent} = open(person({}));
+  app.confirm = async () => true;
+  act['name-new'](app);
+  assert.equal(app.ui.member.naming, true);
+  await act['name-add'](app, {elements: {nick: {value: ' 松果 '}}});
+  assert.equal(app.ui.member.naming, false);
+  await act['name-drop'](app, {dataset: {value: '阿桃'}});
+  assert.deepEqual(sent.map(x => x[1]), [{id: 'x', op: 'name-add', value: '松果'}, {id: 'x', op: 'name-drop', value: '阿桃'}]);
+});

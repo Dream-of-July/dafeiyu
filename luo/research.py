@@ -17,7 +17,8 @@ def safe(text,n=96):
 
 _FIX_NAME=('说话的人纠正你认错了人、叫错了名字时用，马上生效，近况和日记里写错的名字也一起改。wrong 填你现在错叫的名字，'
            'right 填这个人真正该叫什么，别填反：他说「甲是乙的同学，不是乙本身」，就是你把乙叫成了甲，wrong=甲，right=乙，about=乙的同学。'
-           'about 可选，写 wrong 其实是谁，24字以内。改称呼和认人只用这个，别用 build。')
+           'about 可选，写 wrong 其实是谁，24字以内。只是多一个叫法、原来的没错，就加 also=true，wrong 填你现在用的名字，right 填多出来的那个。'
+           '别人说自己叫什么可以信；说到第三个人，看着像玩笑、起哄或者拿不准就先别改。改称呼和认人只用这个，别用 build。')
 
 def scope_ok(app,room,uid,guard):
     if not guard() or room not in app.rooms or not app.live_allowed(room):return False
@@ -63,7 +64,7 @@ class Tools(Session):
         if getattr(app,'browse',None):
             self.register('public','查公开资料','q 为话题词。只查本机已启用的公开信息源，不把聊天内容发送给网站。',self.public)
 
-        if uid and uid==getattr(app,'july',None) and getattr(app,'path',None):
+        if uid and (room or uid==getattr(app,'july',None)) and getattr(app,'path',None):
             self.register('fix_name','纠正认错的人',_FIX_NAME,self.fix_name)
         forge=getattr(app,'forge',None)
         if forge:forge.attach(self)
@@ -274,15 +275,19 @@ class Tools(Session):
         if self.spaces().get(i)!=r:raise ValueError()
         return self.records(i,1,'all','',ts)
 
-    def fix_name(self,wrong,right,about=''):
+    def fix_name(self,wrong,right,about='',also=False):
         about=safe(about,24)
-        if not (type(wrong) is type(right) is str and 1<=len(wrong.strip())<=24 and 1<=len(right.strip())<=10):raise ValueError()
+        owner=self.uid==getattr(self.app,'july',None)
+        if not (type(also) is bool and type(wrong) is type(right) is str and 1<=len(wrong.strip())<=24 and 1<=len(right.strip())<=10):raise ValueError()
         rooms=[self.room] if self.room else list(self.app.rooms)
         with closing(storage.connect(self.app.path,timeout=2)) as db, db:
             if db.execute('SELECT bot FROM owner WHERE id=1').fetchone()!=(self.app.bot,) or not self.allowed():raise ValueError()
-            status,detail=names.correct(db,rooms,wrong,right,about,skip=(self.app.bot,))
+            status,detail=names.correct(db,rooms,wrong,right,about,more=also,
+                # A member's word can be taken back on the page, so it leaves her diary and the owner alone.
+                skip=(self.app.bot,) if owner else (self.app.bot,self.app.july),repair=owner)
         said=dict(ok='改好了，以后按新名字认',ambiguous=f'有 {detail} 个人用这个名字，得说清楚是谁',
                   swapped='多半填反了：你现在正用 right 这个名字叫人，没人叫 wrong。对调 wrong 和 right 再来一次',
+                  taken='这个名字已经是别人的，什么都没改',nowhere='没找到这个人，什么都没改',
                   unknown='没有人被记成这个名字，什么都没改',invalid='这个名字不能用，什么都没改')[status]
         return dict(status='ok' if status=='ok' else 'refused',message=said),said
 

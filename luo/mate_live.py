@@ -819,7 +819,7 @@ class MateLive:
                 people.append(view.names[code]+'：'+'；'.join(parts).replace('。；','。'))
             if len(people)==5:
                 break
-        return people+names.notes(self.db,view.text,room)
+        return people+names.also(self.db,room,view.text,view.names)+names.notes(self.db,view.text,room)
 
     def _diary(self,t,now,zone=localtime.DEFAULT):
         room = t.room
@@ -1013,7 +1013,8 @@ class MateLive:
         extra = [video._MISSING_PHOTO] if failed_image else []
         if 'unseen_video' in missing:
             extra.append(video._MISSING)
-        if allow and cfg.july and self._uid(room,t.peer) == cfg.july and (mixed := names.hint(t.trigger_text)):
+        if allow and (mixed := names.hint(t.trigger_text, known=view.names.values(),
+                                          owner=bool(cfg.july and self._uid(room,t.peer) == cfg.july))):
             extra.append(mixed)
         if spoken := voice_text.hint(view,t.mid):
             extra.append(spoken)

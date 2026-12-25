@@ -84,7 +84,7 @@ function personRoutes(data, reply) {
     {name: '小葵', avatar: 0, score: 12, groups: [own(there || here, 'demo-14', '小葵', {jokes: ['另一位小葵']})]},
     {name: '南风', avatar: 6, score: 18, off: true, groups: [own(here, 'demo-5', '南风', {into: ['露营'], hidden: true})]},
     {name: '一个名字特别特别长的朋友', avatar: 5, score: null, dm: ['demo-dm-2', [['pacing', '慢慢回就行']]], groups: []},
-  ].map((x, i) => ({id: 'person-' + i, label: '', call: '', ...x, name: '', nick: x.name}));
+  ].map((x, i) => ({id: 'person-' + i, label: '', call: '', ...x, name: '', nick: x.name, names: x.owner ? ['小七'] : x.call ? ['木棉', '棉棉', '木木'] : []}));
   const LOCAL = /减肥/, pack = (texts, max = Infinity) => [...new Set(texts)].slice(0, max);
   const spread = x => pack(x.held ? [] : x.groups.flatMap(g => g.card.into).filter(t => !LOCAL.test(t)), 3);
   const holds = (x, field, text) => x.groups.filter(g => g.card[field].includes(text)).map(g => g.alias);
@@ -95,7 +95,7 @@ function personRoutes(data, reply) {
   const full = x => ({id: x.id, name: x.name || x.nick, is_owner: !!x.owner, avatar: avatar(x), use: !x.off, in_chats: true,
     names: [...x.groups.map(g => ({name: g.name, where: g.alias, kind: 'group'})), ...(x.name ? [{name: x.nick, where: '', kind: 'nick'}] : [])],
     shared: {affinity: affinity(x), into: {items: spread(x).map(text => ({text, from: holds(x, 'into', text)})), owned: false, held: !!x.held, draft: pack(x.groups.flatMap(g => g.card.into).filter(t => !LOCAL.test(t)), 3)},
-      note: {value: pack(x.groups.map(g => g.card.note).filter(Boolean)).join('；'), sources: pack(x.groups.map(g => g.card.note).filter(Boolean)).map(text => ({text, from: holds(x, 'note', text)}))}, call: x.call, name: x.name},
+      note: {value: pack(x.groups.map(g => g.card.note).filter(Boolean)).join('；'), sources: pack(x.groups.map(g => g.card.note).filter(Boolean)).map(text => ({text, from: holds(x, 'note', text)}))}, call: x.call, name: x.name, nicknames: x.groups.length ? x.names : null, called: x.names[0] || x.groups[0]?.name || ''},
     groups: x.groups.map(g => ({...g, affinity: affinity(x)})), private: contact(x) || null, can: ['drop', 'hide', 'edit', 'forget'], ...(x.owner ? {no_call: true} : {})});
   const line = x => { const d = full(x), each = field => x.groups.flatMap(g => [g.card[field]].flat().filter(Boolean).map(text => ({text, alias: g.alias})));
     return {id: x.id, name: d.name, is_owner: d.is_owner, avatar: d.avatar, affection: x.score, label: x.score == null ? '' : label(x.score), updated: data.now - 4000, use: d.use, into: spread(x), note: d.shared.note.value,
@@ -108,6 +108,8 @@ function personRoutes(data, reply) {
     person: p => full(find(p)),
     'person-card': p => { const x = find(p);
       if (p.op === 'drop') x.groups.forEach(g => drop(g, p.field, p.value));
+      if (p.op === 'name-add') { const y = all.find(y => y !== x && (y.nick === p.value || y.names.includes(p.value))); if (y) throw Error(`“${p.value}”已经是“${y.nick}”的名字。如果不对，请先在 TA 的资料中删除`); x.names.push(p.value); }
+      if (p.op === 'name-drop') x.names = x.names.filter(n => n !== p.value);
       if (p.op === 'hide' || p.op === 'show') { x.off = p.op === 'hide'; x.groups.forEach(g => { g.card.hidden = x.off; }); }
       if (p.op === 'edit') { if (p.card.into?.some(t => LOCAL.test(t))) throw Error('“爱好”里有健康、感情、工作单位一类的内容，或别的群友和群的名字，不能用在所有聊天里。可以只写在某个群的资料里');
         for (const k of ['name', 'call']) if (k in p.card) x[k] = p.card[k];
@@ -323,7 +325,7 @@ function talkRoutes(data, w) {
   const find = p => w.chats.find(c => c.id === p.id) || fail('找不到这段对话');
   return {
     'ws-chat': p => { const c = find(p); c.unread = false; return {chat: {...c}, items: structuredClone(logs[c.id]), more: false}; },
-    'ws-chat-lines': () => ({lines: [{line: null, label: '和聊天相同', provider: 'OpenAI', paid: false, to: '内容会发给OpenAI', context: 400000, compact_at: 240000, images: true, priced: true}, {line: paid, label: 'Claude Sonnet 5.6', provider: 'Anthropic', paid: true, to: '内容会发给Anthropic', context: 1000000, compact_at: 367000, images: true, priced: true}]}),
+    'ws-chat-lines': () => ({lines: [{line: null, same: {route: 'subscription', model: 'gpt-6.1-terra'}, label: 'gpt-6.1-terra', provider: 'OpenAI', paid: false, to: '内容会发给OpenAI', context: 400000, compact_at: 240000, images: true, priced: true}, ...['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'].map(model => ({line: {route: 'subscription', model}, label: model, provider: 'OpenAI', paid: false, to: '', context: 400000, compact_at: 240000, images: true, priced: true})), {line: paid, label: 'Claude Sonnet 5.6', provider: 'Anthropic', paid: true, to: '内容会发给Anthropic', context: 1000000, compact_at: 367000, images: true, priced: true}]}),
     'ws-chat-open': p => ({id: w.chats.find(c => c.about?.name === p.about.name)?.id || ''}),
     'ws-chat-send': p => {
       let c = p.id && find(p);

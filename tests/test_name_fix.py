@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
+from luo.model import ModelError
 from luo import cards, directory, mate_tools, memory, names, person
 import test_mate_tools
 
@@ -119,12 +120,67 @@ class Corrections(Fixture):
         self.assertIn('"阿桃桃赶录节目"', self.db.execute('SELECT ongoing FROM room_cards').fetchone()[0])
 
 
+class Nicknames(Fixture):
+    def known(self):
+        return names.known(self.db, '2')
+
+    def edit(self, value, add):
+        return person.nickname(self.db, '2', value, add=add, owner='1')
+
+    def test_wrong_one_removed_and_right_one_added(self):
+        self.assertEqual(self.known(), ['阿桃', '松宝', '松姐'])
+        self.edit('阿桃', False)
+        self.assertEqual(self.known(), ['松宝', '松姐'])
+        self.assertEqual(self.label(), '松果松果住')  # nothing chosen: her group card
+        self.assertEqual(names.mentioned(self.db, '10', '阿桃'), {})
+        self.edit('松果', True)
+        self.assertEqual((self.label(), self.known()[0]), ('松果', '松果'))
+        self.assertIn('松果', names.mentioned(self.db, '10', '松果在吗'))
+
+    def test_right_one_added_first(self):
+        self.edit('松果', True)
+        self.assertEqual(self.label(), '阿桃')
+        self.edit('阿桃', False)
+        self.assertEqual(self.label(), '松果')
+
+    def test_after_a_correction_in_the_chat(self):
+        self.correct('阿桃', '松果', '松果的同学')
+        self.assertEqual(self.known(), ['松果', '松宝', '松姐'])
+        self.edit('松果', False)
+        self.assertEqual(self.known(), ['松宝', '松姐'])
+        self.assertEqual(self.label(), '松果松果住')
+        self.assertIn('松果的同学', names.notes(self.db, '阿桃在吗', '10')[0])
+        self.edit('阿桃', True)  # it was hers after all
+        self.assertEqual(self.label(), '阿桃')
+        self.assertEqual(names.notes(self.db, '阿桃在吗', '10'), [])
+        self.assertEqual(self.correct('阿桃', '小雨')[0], 'ok')
+        self.assertEqual(self.label(), '小雨')
+
+    def test_refused(self):
+        for value in ('系统', '好', '一个特别特别长的昵称呀', '石头'):
+            with self.assertRaises(person.EditError):
+                self.edit(value, True)
+        with self.assertRaises(person.EditError):
+            self.edit('没有过', False)
+        self.assertEqual(self.known(), ['阿桃', '松宝', '松姐'])
+
+    def test_she_is_told_who_a_nickname_means(self):
+        labels = {self.code: self.label()}
+        self.assertEqual(names.also(self.db, '10', '松宝去哪了', labels), ['松宝就是阿桃'])
+        self.assertEqual(names.also(self.db, '10', '阿桃去哪了', labels), [])
+
+
 class Hint(unittest.TestCase):
     def test_only_for_words_that_correct_a_name(self):
         for text in ('记错了，阿桃是松果的同学，不是松果本身', '你认错人了', '以后别叫她阿桃', '记忆里面的也记得改'):
             self.assertTrue(names.hint(text), text)
         for text in ('晚上吃什么', '帮我查一下天气', ''):
             self.assertEqual(names.hint(text), '')
+
+    def test_member_wording(self):
+        self.assertTrue(names.hint('你叫错了，叫我松果', owner=False))
+        self.assertTrue(names.hint('不是阿桃，是松果', owner=False, known=['阿桃']))
+        self.assertEqual(names.hint('不是今天，是明天', owner=False, known=['阿桃']), '')
 
 
 class Tool(test_mate_tools.ToolTurn):
@@ -147,11 +203,31 @@ class Tool(test_mate_tools.ToolTurn):
         self.assertEqual(self.body()['tool_results'][0]['result']['status'], 'ok')
         self.assertEqual(self.names.label(), '松果')
 
-    def test_member_has_no_such_tool(self):
-        result = self.fix('2')
-        self.assertNotIn('fix_name', result.session.tools)
-        self.assertNotIn('fix_name', self.body(0)['toolbox'])
+    def test_member_fixes_the_name_but_not_what_she_wrote_down(self):
+        self.fix('4')
+        self.assertEqual(self.names.label(), '松果')
+        self.assertIn('阿桃赶录节目', self.db.execute('SELECT ongoing FROM room_cards').fetchone()[0])
+
+    def test_a_finished_change_is_not_reported_as_failed(self):
+        ask = mate_tools.Ask('10', '4', '31', '样例', 'p2', '阿桃是松果的同学，不是松果本人', '改名字')
+        result = self.collect(test_mate_tools.lookup(dict(op='fix_name', wrong='阿桃', right='松果')),
+                              ModelError('http_500'), ask=ask)
+        self.assertEqual((result.error, result.text), ('', '改好了，以后按新名字认'))
+
+    def test_member_cannot_rename_the_owner(self):
+        with self.db:
+            self.db.execute("INSERT INTO handles(room,user) VALUES('10','1')")
+            names.set_aliases(self.db, '10', '1', ('阿桃',), '阿桃')
+            names.set_aliases(self.db, '10', '2', ())
+        self.fix('4')
+        self.assertFalse(names.fixes(self.db))
+
+    def test_another_name_for_the_same_person(self):
+        ask = mate_tools.Ask('10', '4', '31', '样例', 'p2', '大福也是阿桃', '记下叫法')
+        self.collect(test_mate_tools.lookup(dict(op='fix_name', wrong='阿桃', right='大福', also=True)),
+                     test_mate_tools.ANSWER, ask=ask)
         self.assertEqual(self.names.label(), '阿桃')
+        self.assertIn('大福', names.mentioned(self.db, '10', '大福呢'))
 
 
 # Only the cases above, not the inherited ones.
