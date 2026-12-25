@@ -331,6 +331,14 @@ class Bridge:
         return text
 
 
+def switched_on(app):
+    """The owner's switch on the page of abilities. It stops everything of hers, not only the small tools."""
+    data = getattr(getattr(app, 'forge', None), 'data', None)
+    settings = getattr(app, 'settings', None)
+    return not (type(data) is dict and data.get('enabled') is False
+                or type(settings) is dict and settings.get('auto') is False)
+
+
 def attach(session):
     """Register her tools for one turn. A no-op without a workshop and a dev agent."""
     app = getattr(session, 'app', None)
@@ -341,13 +349,16 @@ def attach(session):
         return
     bridge = Bridge(session, shop, dev)
     session.workshop_bridge = bridge
+    on = switched_on(app)
     for key, title, spec, run in (('build', '交给后台开发', _BUILD, bridge.build),
                                   ('dev_status', '查看开发进度', _STATUS, bridge.dev_status)):
-        if key not in session.tools:
+        if key not in session.tools and (on or key == 'dev_status'):
             session.register(key, title, spec, run)
     if shop is None:
         return
     session.overlay = overlay_text(app)
+    if not on:
+        return
     try:
         tools = shop.list_tools()
     except Exception:

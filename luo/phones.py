@@ -331,8 +331,8 @@ ALLOWED = frozenset("""
     forge-discover forge-docs forge-example forge-extend forge-grant forge-mend
     forge-now forge-poke-mode forge-qq forge-qq-confirm forge-qq-revoke forge-request
     forge-retest forge-revert forge-run forge-search
-    ws-bonus ws-cancel ws-dev-config ws-file ws-grant ws-incident ws-limits ws-overlay
-    ws-patch ws-repair ws-restart ws-retry ws-revert ws-revoke ws-rollback ws-state
+    ws-all ws-bonus ws-cancel ws-dev-config ws-file ws-grant ws-incident ws-limits ws-overlay
+    ws-patch ws-repair ws-restart ws-retry ws-enable ws-revert ws-revoke ws-rollback ws-state
     ws-submit ws-update-approve
     ws-chat ws-chat-send ws-chat-open ws-chat-stop ws-chat-delete ws-chat-rename ws-chat-line
     ws-chat-lines ws-spend-cap ws-spend-more

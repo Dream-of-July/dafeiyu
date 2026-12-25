@@ -123,7 +123,7 @@ await check('settings panels have one owner per control', () => {
   }
   has(html.model, '聊天内容', '按用量计费');
   has(html.usage, '由群聊、私聊和表情识别共用。');
-  has(html.tools, '查询与工具', '私聊中还可查找双方共同所在群聊的记录', '私聊中无法查看群聊内容');
+  has(html.tools, '可以查什么', '私聊中还可查找双方共同所在群聊的记录', '私聊中无法查看群聊内容');
   assert.deepEqual(calls, []);
 });
 

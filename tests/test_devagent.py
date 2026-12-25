@@ -70,7 +70,11 @@ class Script:
             step = step()
         if isinstance(step, BaseException):
             raise step
-        return (step if isinstance(step, str) else json.dumps(step, ensure_ascii=False)), self.tokens
+        if isinstance(step, tuple):
+            step, tokens = step
+        else:
+            tokens = self.tokens
+        return (step if isinstance(step, str) else json.dumps(step, ensure_ascii=False)), tokens
 
 
 def step(tool, **args):
@@ -867,6 +871,10 @@ class WebTest(Base):
 
 @unittest.skipUnless(HAS_SANDBOX, "sandbox-exec cannot apply a deny profile")
 class BuildAndRepairTest(Base):
+    # These scenarios exercise the subsequent live verification, including a
+    # false positive from the independent checker.
+    approved = {"pass": True, "problems": []}
+
     def test_build_job_red_fix_green_publish(self):
         agent = self.agent([
             step("list_tools"),
@@ -878,7 +886,8 @@ class BuildAndRepairTest(Base):
             step("run_tests", names=["test_add"]),
             step("call_tool", name="add", args={"a": 20, "b": 22}),
             step("run_python", code="print(6 * 7)"),
-            step("publish_tool", name="add"),
+            # Keep the same 100-token fixture for this step across both calls.
+            (step("publish_tool", name="add"), 50), (self.approved, 50),
             finish("做了加法工具并上线", published=["add"]),
         ])
         job_id = agent.submit("做一个加法工具", origin={"kind": "group", "room": "g1"})
@@ -902,6 +911,7 @@ class BuildAndRepairTest(Base):
         self.assertEqual(self.shop.call("add", {"a": 1, "b": 2}, {}, {})["result"], {"sum": 3})
         self.assertEqual(agent.snapshot()["jobs"][0]["published"], ["add"])
         self.assertEqual(self.ledger.usage()["used"], 1100)
+        self.assertEqual(self.ledger.usage()["calls"], 12)
         self.assertEqual(agent.snapshot()["budget"]["limit"], 2_000_000)
 
     def test_tool_preview_reaches_the_job_services(self):
@@ -935,7 +945,7 @@ class BuildAndRepairTest(Base):
             step("write_file", path="tools/div.py", text=DIV_FIXED),
             step("write_file", path="tests/test_div.py", text=DIV_TEST_ZERO),
             step("call_tool", name="div", args={"a": 1, "b": 0}),
-            step("publish_tool", name="div"),
+            step("publish_tool", name="div"), self.approved,
             finish("除零现在返回说明", published=["div"]),
         ])
         (job_id,) = agent.scan_incidents()
@@ -963,8 +973,8 @@ class BuildAndRepairTest(Base):
         incident = self.break_div()
         attempt = [step("write_file", path="tools/div.py", text=DIV_NOT_FIXED),
                    step("publish_tool", name="div"),               # its own test passes; the old input does not
-                   finish("修好了", published=["div"])]
-        agent = self.agent(attempt + attempt + attempt[:2])
+                   self.approved, finish("修好了", published=["div"])]
+        agent = self.agent(attempt + attempt + attempt[:3])
         (job_id,) = agent.scan_incidents()
         agent.run_once()
         row = self.one(agent, job_id)
@@ -1010,7 +1020,7 @@ class BuildAndRepairTest(Base):
         self.break_div()
         agent = self.agent([step("write_file", path="tools/add.py", text=ADD_BUGGY.replace("-", "+")),
                             step("write_file", path="tests/test_add.py", text=ADD_TEST),
-                            step("publish_tool", name="add"), finish("顺手做了加法")])
+                            step("publish_tool", name="add"), self.approved, finish("顺手做了加法")])
         (job_id,) = agent.scan_incidents()
         agent.run_once()
         self.assertEqual(self.one(agent, job_id)["state"], "failed")
@@ -1020,7 +1030,7 @@ class BuildAndRepairTest(Base):
         incident = self.break_div()
         agent = self.agent([step("write_file", path="tools/div.py", text=DIV_FIXED),
                             step("write_file", path="tests/test_div.py", text=DIV_TEST_ZERO),
-                            step("publish_tool", name="div"), finish("修好了", published=["div"])])
+                            step("publish_tool", name="div"), self.approved, finish("修好了", published=["div"])])
         (job_id,) = agent.scan_incidents()
         real = self.shop.call
 

@@ -253,6 +253,7 @@ function toolRoutes(data, w, state) {
       {name: 'dice', title: '掷骰子', description: '群里拿不定主意的时候帮忙选一个，会带上她的点评。', params: [], active: true, version: 1, path: 'tools/dice.py', history: versions(620)},
       {name: 'weather', title: '看天气', description: '出门散步前看一眼会不会下雨。', params: [], active: false, version: 0, path: 'tools/weather.py', history: versions(300).map(h => ({...h, active: false}))},
     ];
+    w.hooks = [{name: 'after_reply', about: '太长的回复会拆短一点再发。', active: true, version: 2, at: ago(30), path: 'hooks/after_reply.py', history: versions(90, 30)}];
     w.incidents = [{id: 'f1', tool: 'calendar', version: 3, at: iso(5), error: 'KeyError: date', args: '{"title": "晚场"}'}];
     w.repairs = [{signature: 'r2', incidents: ['f1'], tool: 'calendar', attempts: 1, error: 'KeyError: date', updated_at: ago(.3)}];
     w.needs_human = [];
@@ -282,6 +283,8 @@ function toolRoutes(data, w, state) {
     'ws-retry': p => { moved(job(p.id), {state: 'queued', label: '排队中', not_before: 0, needs: '等开发线程开工'}); return workshop(p); },
     'ws-incident': p => { w.incidents = w.incidents.filter(x => x.id !== p.id); return workshop(p); },
     'ws-revert': p => { const t = w[p.kind + 's'].find(x => x.name === p.name); t.history.forEach(h => { h.active = h.version === p.version; }); Object.assign(t, {active: p.version > 0, version: p.version}); return workshop(p); },
+    'ws-enable': p => { const t = w[p.kind + 's'].find(x => x.name === p.name), v = t.history.at(-1).version; t.history.forEach(h => { h.active = h.version === v; }); Object.assign(t, {active: true, version: v}); return workshop(p); },
+    'ws-all': p => { data.forge.enabled = p.on; w.settings.dev_enabled = p.on; if (p.on && data.controls.lookup === 'off') data.controls.lookup = 'adaptive'; if (!p.on) w.jobs.filter(j => ['queued', 'running', 'waiting_grant'].includes(j.state)).forEach(j => { j.state = 'cancelled'; }); return workshop(p); },
     'ws-file': p => ({path: p.path, text: '# 合成示例\ndef run(args, ctx):\n    return {"ok": True}\n', clipped: false}),
     'ws-update-request': p => { const x = w.updates.patches.find(x => x.id === p.patch_id); x.busy = 'testing'; return workshop(p); },
     'ws-update-deploy': p => { w.updates.patches.find(x => x.id === p.patch_id).state = 'restarting'; return workshop(p); },

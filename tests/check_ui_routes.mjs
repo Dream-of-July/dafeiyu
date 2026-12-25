@@ -93,7 +93,7 @@ async function lowContrast(page) {
   }, {texts, shot});
 }
 
-const ROUTES = ['home', 'chat/90000', 'private', ...HER.map(([id]) => 'her/' + id), 'skills', 'skills/chat', 'skills/chat/' + '1'.padStart(24, '0'), 'skills/active', 'skills/known', 'skills/grants', 'skills/history', ...SETTINGS.map(([id]) => 'settings/' + id)];
+const ROUTES = ['home', 'chat/90000', 'private', ...HER.map(([id]) => 'her/' + id), 'skills', 'skills/chat', 'skills/chat/' + '1'.padStart(24, '0'), 'skills/known', 'skills/more', ...SETTINGS.map(([id]) => 'settings/' + id)];
 const SIZES = [[1440, 900], [1024, 720], [768, 1024], [390, 844]];
 
 async function layout() {
@@ -511,7 +511,7 @@ async function actions() {
     await page.locator('.composer [data-do="talk-side"]').click();
     await page.locator('#side').getByText('自动改进每天最多').waitFor();
   });
-  await step('take a permission back', 'skills/grants', async () => {
+  await step('take a permission back', 'skills/more', async () => {
     const before = await page.locator('[data-do="revoke"]').count();
     await page.locator('[data-do="revoke"]').first().click();
     await ask.getByRole('button', {name: '撤销'}).click();

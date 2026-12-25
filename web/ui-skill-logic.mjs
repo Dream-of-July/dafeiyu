@@ -7,20 +7,24 @@ export const time = v => typeof v === 'string' ? Date.parse(v) / 1000 || 0 : Num
 /** When the day's budget starts again, on her clock. */
 export const midnight = app => clock(Math.ceil((app.now + 1) / 86400) * 86400, app.zone);
 export const ACTIVE = ['queued', 'running', 'waiting_grant'];
-const PATCH_OPEN = ['waiting_owner', 'ready', 'restarting'], PATCH_FAILED = ['tests_failed', 'install_failed'];
+const PATCH_OPEN = ['waiting_owner', 'ready', 'restarting'], PATCH_FAILED = ['tests_failed', 'check_failed', 'install_failed'];
 const BUILDING = ['queued', 'building', 'testing'], CLOSED = ['kept', 'rolled_back'];
 
-/** State of one update to herself: [words, tone] */
-export const PATCH = {'': ['已完成，待测试', ''], refused: ['不可用，未安装', 'warn'], waiting_owner: ['等待批准', 'ask'], rejected: ['未批准', ''],
-  tests_failed: ['测试未通过，未安装', 'warn'], ready: ['测试已通过，待安装', 'ask'], restarting: ['已安装，将在空闲时重新启动', 'go'], kept: ['已安装', 'ok'],
-  rolled_back: ['安装后出现问题，已恢复上一版本', 'warn'], aborted: ['已中断，未安装', ''], install_failed: ['安装失败', 'warn']};
+/** Five words are enough for where something stands. What else there is to say comes as a sentence. */
+const DOING = ['在做', 'go'], YOURS = ['等你', 'ask'], GOOD = ['好了', 'ok'], FAILED = ['没做成', 'warn'], ENDED = ['已停止', ''], QUEUED = ['在排队', ''];
+/** One update to herself: [word, tone, sentence] */
+export const PATCH = {'': [...ENDED, '已保存，还没有安装。'], refused: [...FAILED, '这次更新不能用，没有安装。'], waiting_owner: [...YOURS, '批准后才会继续。'], rejected: [...ENDED, '你没有批准。'],
+  tests_failed: [...FAILED, '测试没有通过，没有安装。'], check_failed: [...FAILED, '检查没有通过，没有安装。'], ready: [...DOING, '测试已通过，检查后自动安装。'], restarting: [...GOOD, '已安装，将在空闲时重新启动。'], kept: GOOD,
+  rolled_back: [...FAILED, '安装后出现问题，已换回上一版。'], aborted: [...ENDED, '中途断了，没有安装。'], install_failed: [...FAILED, '安装失败。']};
 /** What is happening to an update, or where it ended. */
-export const stage = p => ({testing: ['正在测试', 'go'], deploying: ['正在安装', 'go']})[p.busy] || PATCH[p.state || ''] || PATCH[''];
+export const stage = p => ({testing: [...DOING, '正在测试。'], checking: [...DOING, '正在检查。'], deploying: [...DOING, '正在安装。']})[p.busy] || PATCH[p.state || ''] || PATCH[''];
 const MERGED = [['kept'], ['restarting'], ['ready'], ['waiting_owner'], PATCH_FAILED, ['rolled_back'], ['aborted', 'rejected', 'refused']];
-const DEV = {queued: ['排队中', ''], running: ['进行中', 'go'], waiting_grant: ['等待授权', 'ask'], published: ['已学会', 'ok'], done: ['已完成，无需安装', ''], failed: ['未完成', 'warn'], cancelled: ['已停止', '']};
-const FORGE = {queued: ['排队中', ''], building: ['进行中', 'go'], testing: ['正在测试', 'go'], live: ['已学会', 'ok'], prototype: ['仅通过模拟，暂不可用', ''], failed: ['未完成', 'warn'],
-  rolled_back: ['已恢复上一版本', ''], superseded: ['已被新版本替换', ''], stopped: ['已停止', ''], blocked: ['无法完成', 'warn']};
-const MEND = {waiting: ['等待额度或空闲时间', ''], queued: ['排队中', ''], building: ['正在修复', 'go'], testing: ['已修复，正在验证', 'go'], failed: ['修复失败', 'warn'], fixed: ['已修复', 'ok'], stopped: ['已停止', ''], permission: ['等待授权', 'ask']};
+const DEV = {queued: QUEUED, running: DOING, waiting_grant: YOURS, published: GOOD, done: GOOD, failed: FAILED, cancelled: ENDED};
+const FORGE = {queued: QUEUED, building: DOING, testing: DOING, live: GOOD, prototype: [...FAILED, '只在模拟中通过，还不能用。'], failed: FAILED, rolled_back: [...ENDED, '已换回上一版。'], superseded: [...ENDED, '已被新版本替换。'], stopped: ENDED, blocked: FAILED};
+const MEND = {waiting: [...QUEUED, '等待额度或空闲时间。'], queued: QUEUED, building: DOING, testing: [...DOING, '已修复，正在验证。'], failed: FAILED, fixed: GOOD, stopped: ENDED, permission: YOURS};
+const WHAT = ['状态未知', ''];
+/** What did not work stays in sight for a few days, then only in the record. */
+const RECENT = 3 * 86400;
 
 /** First sentence of a request, in her owner's words. */
 export function short(goal) {
@@ -31,9 +35,9 @@ export function short(goal) {
 }
 
 const NEEDS = [
-  [/总开关关着/, () => '需要打开“自动改进”后才能开始。'], [/今日自我迭代额度用完/, () => '今日额度已用完，明天继续。'],
+  [/总开关关着/, () => '后台任务已暂停，继续后才会开始。'], [/今日自我迭代额度用完/, () => '今日额度已用完，明天继续。'],
   [/前面还有 (\d+) 个任务/, n => `前面还有 ${n} 项任务。`], [/等开发线程开工/, () => '即将开始。'],
-  [/模型调用失败.*约 (\d+) 分钟/, n => `模型没有响应，约 ${n} 分钟后自动重试。`], [/用完了 (\d+) 步还没做完/, n => `已达到 ${n} 步上限并暂停。可提高上限后重试。`],
+  [/模型调用失败.*约 (\d+) 分钟/, n => `模型没有响应，约 ${n} 分钟后自动重试。`], [/用完了 (\d+) 步还没做完/, () => '做了很久还没做完，先停下了。'],
   [/没有按协议输出|模型线路连续/, () => '模型未返回有效结果，任务已停止。'], [/^没有修好/, () => '修改后，原问题仍然存在。'],
   [/修了 (\d+) 次/, n => `已尝试修复 ${n} 次但未成功，需要你查看。`], [/等待.{1,12}在工作台授权/u, () => '需要一项 QQ 权限，批准后继续。'], [/^已取消$/, () => ''],
 ];
@@ -56,22 +60,22 @@ function jobs(app, add) {
   for (const j of all) {
     const mine = patches.filter(p => p.job === j.id), active = ACTIVE.includes(j.state), has = states => mine.some(p => states.includes(p.state || ''));
     const patch = MERGED.map(states => mine.find(p => states.includes(p.state))).find(Boolean) || mine[0];
-    const [label, tone] = mine.length && !active ? stage(patch) : DEV[j.state] || ['状态未知', ''];
-    const open = j.state !== 'published' && !has(CLOSED) && (active || has(PATCH_OPEN) || last.get(same(j)) === j && (j.state === 'failed' || has(PATCH_FAILED)));
+    const [label, tone, more = ''] = mine.length && !active ? stage(patch) : DEV[j.state] || WHAT;
+    const open = j.state !== 'published' && !has(CLOSED) && (active || has(PATCH_OPEN) || last.get(same(j)) === j && (j.state === 'failed' || has(PATCH_FAILED)) && time(j.updated_at) > app.now - RECENT);
     const wait = j.state === 'queued' && j.not_before > app.now;
-    add({key: 'job-' + j.id, kind: 'job', open, at: time(j.updated_at), title: short(j.goal), full: j.goal, label, tone, job: j, patches: mine, ready: !active && mine.some(p => !p.busy && ['ready', 'waiting_owner'].includes(p.state)),
-      line: wait ? `${when(j.not_before, app.now, app.zone)} 开始` : needs(j.needs) || (active ? '' : j.summary || ''), wait,
-      stop: active, retry: ['failed', 'cancelled', 'done'].includes(j.state)});
+    add({key: 'job-' + j.id, kind: 'job', open, at: time(j.updated_at), title: j.incident?.tool ? `修复“${titleOf(app, j.incident.tool)}”` : short(j.goal), full: j.goal, label, tone, job: j, patches: mine, ready: !active && mine.some(p => !p.busy && ['ready', 'waiting_owner'].includes(p.state)),
+      line: wait ? `${when(j.not_before, app.now, app.zone)} 开始` : needs(j.needs) || (active ? '' : more || j.summary || ''), wait,
+      stop: active});
   }
   for (const p of patches) {
     if (all.some(j => j.id === p.job)) continue;
-    const [label, tone] = stage(p);
-    add({key: 'patch-' + p.id, kind: 'patch', open: !!p.busy || [...PATCH_OPEN, ...PATCH_FAILED].includes(p.state), ready: !p.busy && ['ready', 'waiting_owner'].includes(p.state), at: time(p.at || p.created_at), title: p.reason || '更新自身代码', label, tone, line: '', patches: [p]});
+    const [label, tone, more = ''] = stage(p), at = time(p.at || p.created_at);
+    add({key: 'patch-' + p.id, kind: 'patch', open: !!p.busy || PATCH_OPEN.includes(p.state) || PATCH_FAILED.includes(p.state) && (!at || at > app.now - RECENT), ready: !p.busy && p.state === 'waiting_owner', at, title: p.reason || '更新自身代码', full: p.reason, label, tone, line: more, patches: [p]});
   }
   for (const h of list(ws.updates?.history)) {
     if (!CLOSED.includes(h.outcome) || patches.some(p => p.id === h.patch_id && p.state === h.outcome)) continue;
-    const [label, tone] = PATCH[h.outcome];
-    add({key: 'past-' + h.patch_id, kind: 'patch', open: false, at: time(h.at), title: h.reason || '更新自身代码', label, tone, line: '', patches: [{id: h.patch_id, state: h.outcome}]});
+    const [label, tone, more = ''] = PATCH[h.outcome];
+    add({key: 'past-' + h.patch_id, kind: 'patch', open: false, at: time(h.at), title: h.reason || '更新自身代码', label, tone, line: more, patches: [{id: h.patch_id, state: h.outcome}]});
   }
 }
 
@@ -84,18 +88,18 @@ function builds(app, add) {
   const keyOf = t => t.key || keys.get(name(t)) || name(t);
   all.forEach((j, i) => {
     const key = keyOf(j), newer = live.some(t => keyOf(t) === key && later(t, j) > 0);
-    const newestFail = j.status === 'failed' && !all.some((o, k) => keyOf(o) === key && (later(o, j) > 0 || later(o, j) === 0 && k < i));
-    const [label, tone] = FORGE[j.status] || ['状态未知', ''];
-    add({key: 'tool-' + j.id, kind: 'tool', open: !newer && (BUILDING.includes(j.status) || newestFail), at: time(j.time), title: j.title, full: j.spec, label, tone, line: j.note || '', tool: j,
+    const newestFail = j.status === 'failed' && !all.some((o, k) => keyOf(o) === key && (later(o, j) > 0 || later(o, j) === 0 && k < i)) && time(j.time) > app.now - RECENT;
+    const [label, tone, more = ''] = FORGE[j.status] || WHAT;
+    add({key: 'tool-' + j.id, kind: 'tool', open: !newer && (BUILDING.includes(j.status) || newestFail), at: time(j.time), title: j.title, full: j.spec, label, tone, line: more || j.note || '', tool: j,
       wait: j.status === 'queued' && j.waiting_until > app.now, stop: j.status === 'queued'});
   });
   const mends = list(forge.autonomy?.repairs), source = r => keyOf(all.find(j => j.version === Number(r.replacement || r.version)) || r);
   const last = newest(mends, source, r => time(r.at));
   mends.forEach((r, i) => {
     const key = source(r), newer = live.some(t => keyOf(t) === key && t.version > Number(r.replacement || r.version || 0));
-    const [label, tone] = MEND[r.status] || ['状态未知', ''];
-    add({key: `mend-${r.version || ''}-${time(r.at)}-${i}`, kind: 'mend', open: ['waiting', 'permission', ...BUILDING].includes(r.status) || r.status === 'failed' && !newer && last.get(key) === r,
-      at: time(r.at), title: `修复“${r.title}”`, full: r.reason, label, tone, line: r.note || '', mend: r});
+    const [label, tone, more = ''] = MEND[r.status] || WHAT;
+    add({key: `mend-${r.version || ''}-${time(r.at)}-${i}`, kind: 'mend', open: ['waiting', 'permission', ...BUILDING].includes(r.status) || r.status === 'failed' && !newer && last.get(key) === r && time(r.at) > app.now - RECENT,
+      at: time(r.at), title: `修复“${r.title}”`, full: r.reason, label, tone, line: more || r.note || '', mend: r});
   });
 }
 
@@ -107,14 +111,8 @@ export function works(app) {
   return {open: rows.filter(x => x.open).sort((a, b) => weight(a) - weight(b) || b.at - a.at), past: rows.filter(x => !x.open).sort((a, b) => b.at - a.at)};
 }
 
-/** Things that broke while she used them, and what she is still mending herself. Those she gave up on are decisions, not listed here.
-    A repair takes its incidents along when it ends, so those are not listed twice. */
-export function broken(app) {
-  const ws = app.ws || {}, covered = new Set(list(ws.repairs).flatMap(r => list(r.incidents))), given = r => r.needs_human || list(ws.needs_human).some(x => x.signature === r.signature);
-  return [...list(ws.incidents).filter(x => !x.resolved && !covered.has(x.id)).map(x => ({key: 'fault-' + x.id, id: x.id, at: time(x.at), title: titleOf(app, x.tool), label: '', tone: 'warn', line: '使用时出错。', act: 'incident', tool: x, detail: [['错误', x.error], ['输入', x.args], ['版本', x.version]]})),
-    ...list(ws.repairs).filter(r => !given(r)).map(r => ({key: 'fix-' + r.signature, id: r.signature, at: time(r.updated_at), title: titleOf(app, r.tool), line: r.attempts ? `正在自动修复，已尝试 ${r.attempts} 次。` : '正在自动修复。', label: '', tone: 'go', act: 'repair', detail: [['错误', r.last_error || r.error]]}))].sort((a, b) => b.at - a.at);
-}
-export const titleOf = (app, id) => list(app.ws?.tools).find(t => t.name === id)?.title || id;
+const HOOKS = {'hook:before_turn': '说话前的准备', 'hook:after_reply': '发出前的把关'};
+export const titleOf = (app, id) => list(app.ws?.tools).find(t => t.name === id)?.title || HOOKS[id] || String(id || '').replace(/^hook:/, '');
 
 /** Why she cannot learn at all right now, or ''. The server's own words name its files, so they are not shown. */
 export const barred = w => !w || w.available ? '' : /接入/.test(w.reason || '') ? '连接 QQ 后才能学习新能力。' : '学习功能尚未就绪。请重新启动后再试。';
@@ -122,8 +120,7 @@ export const barred = w => !w || w.available ? '' : /接入/.test(w.reason || ''
 /** Why abilities do not work right now, or ''. */
 export function stopped(app) {
   const f = app.S.forge || {}, r = f.reason || '';
-  if (app.S.controls?.lookup === 'off' || r.includes('检索已关闭')) return '“查询与工具”已关闭，以下能力暂不可用。';
-  if (r.includes('学习已关闭')) return '“自动学习”已关闭，自制工具和联网搜索已暂停。';
-  if (r) return app.S.paused ? '发言已暂停，恢复后才能使用自制工具。' : '未连接 QQ，自制工具暂不可用。';
-  return f.enabled === false ? '“制作和使用工具”已关闭，自制工具和联网搜索已暂停。' : '';
+  if (app.S.controls?.lookup === 'off' || r.includes('检索已关闭') || f.enabled === false && !r) return '全部能力已停用。';
+  if (r.includes('学习已关闭')) return '“自动学习”已关闭，她做的能力和联网搜索已暂停。';
+  return !r ? '' : app.S.paused ? '发言已暂停，恢复后才能使用这些能力。' : '未连接 QQ，这些能力暂不可用。';
 }

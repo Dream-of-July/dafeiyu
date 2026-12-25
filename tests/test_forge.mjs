@@ -45,10 +45,10 @@ function workbench(forge, ws = {available: true}, reply) {
     return structuredClone(app.S);
   }});
   app.S = {now: NOW, settings: {}, controls: {lookup: 'adaptive'}, rooms: [{room: ROOM, alias: '示例<群>'}], ...(forge ? {forge} : {})};
-  Object.assign(app, {ws, room: ROOM, route: {page: 'skills', part: 'active'}});
+  Object.assign(app, {ws, room: ROOM, route: {page: 'skills', part: 'known'}});
   app.confirm = async question => { prompts.push(question); return app.answer === true; };
   app.open = view => { app.sheet = view; };
-  const view = (part = 'active') => {
+  const view = (part = 'known') => {
     app.route.part = part;
     return String(skills.view(app).body);
   };
@@ -190,11 +190,11 @@ await check('workshop-only QQ approvals use the compatible ws-grant shape', asyn
 await check('a permission past its own deadline is gone, and a late press sends nothing', async () => {
   const {app, answer, calls, view} = workbench(asking({...request, until: NOW + 1}));
   const [displayed] = todos(app);
-  assert(button(view('grants'), 'todo-yes'));
+  has(view(), '1 件事等你决定');
   app.S.now = NOW + 1;
   await answer(displayed, true);
   assert.equal(calls.length, 0);
-  assert(!button(view('grants'), 'todo-yes'));
+  lacks(view(), '件事等你决定');
 });
 
 await check('an upstream approval error stays out of rendered markup', async () => {
@@ -318,9 +318,9 @@ await check('versions of one installed tool share a row and its candidate is vis
   const {app, view} = workbench(inventory);
   const known = view('known');
   assert.equal(known.match(/data-do="ability" data-arg="forge-other"/g)?.length, 1);
-  has(known, '另一范围', '有新版本待批准');
+  has(known, '另一范围', '有新版本等你批准');
   skills.actions.ability(app, el('forge-other'));
-  has(app.sheet(), '第 2 版', '批准后启用');
+  has(app.sheet(), '新版本已完成', '批准后启用');
 });
 
 await check('a workshop tool and a small tool with one name stay two rows, each with its own controls', () => {
@@ -332,17 +332,17 @@ await check('a workshop tool and a small tool with one name stay two rows, each 
 
 await check('QQ scopes remain separately revocable and outcomes keep their meanings', () => {
   const {view} = workbench(inventory, {available: true, tools: [wsTool]});
-  const known = view('known'), permissions = view('grants');
+  const known = view('known'), permissions = view('more');
   assert.equal(permissions.match(/data-do="revoke"/g)?.length, 2);
   assert.equal(permissions.match(/data-do="revoke-tool"/g)?.length, 2);
   has(known, '&lt;说明&gt;');
   has(permissions, '所有群聊和私聊', '示例&lt;群&gt;', '全员&lt;禁言&gt;', '已完成', '结果未知', '未完成');
   lacks(known + permissions, 'data-approval', 'synthetic-');
-  has(workbench(inventory, {available: false}).view('known'), '她会的', '权限');
+  has(workbench(inventory, {available: false}).view('known'), '另一范围');
 });
 
 await check('QQ receipts show notes in words and keep protocol wording out', () => {
-  const noted = note => workbench({...inventory, qq: {...inventory.qq, receipts: inventory.qq.receipts.map(r => ({...r, note}))}}).view('grants');
+  const noted = note => workbench({...inventory, qq: {...inventory.qq, receipts: inventory.qq.receipts.map(r => ({...r, note}))}}).view('more');
   has(noted('你没有<同意>'), '你没有&lt;同意&gt;');
   lacks(noted('回执未核实，不重试'), '回执');
 });
@@ -393,7 +393,8 @@ await check('rolling a tool back asks first and pins its version', async () => {
   const {app, calls, prompts} = workbench({...inventory, tools: [live]});
   await skills.actions['forge-back'](app, el('forge-other'));
   assert.equal(calls.length, 0);
-  assert.match(prompts[0].title, /恢复到第 1 版/);
+  assert.match(prompts[0].title, /换回上一版/);
+  assert.match(prompts[0].text, /无法恢复/);
   app.answer = true;
   await skills.actions['forge-back'](app, el('forge-other'));
   assert.deepEqual(calls, [['forge-revert', {room: ROOM, key: live.key, version: live.version}]]);
@@ -424,7 +425,6 @@ await check('build detail is read only when opened and escapes model output', as
   assert.deepEqual(item.calls, [['forge-detail', {id: job.id}]]);
   has(html, '&lt;program&gt;', '&lt;in&gt;', '&lt;log&gt;');
   lacks(html, '<program>', '<in>', '<log>');
-  assert(button(html, 'retest', item.key));
   skills.painted(item.app);
   await settled();
   assert.deepEqual(item.calls, [['forge-detail', {id: job.id}]], 'the unchanged detail is not read every paint');
@@ -443,17 +443,13 @@ await check('closing a build hides detail that arrives after the close', async (
   lacks(view(), '&lt;program&gt;', '&lt;in&gt;', '&lt;log&gt;');
 });
 
-await check('build details offer retest only for eligible work, or mend instead', async () => {
-  for (const changes of [{source: '群聊'}, {scope: '原会话'}]) {
-    assert(!button(await build(changes).open(), 'retest'));
-  }
-  const amend = await build({}, {mend: true}).open();
-  assert(button(amend, 'mend') && !button(amend, 'retest'));
-  const stopped = await build({}, {mend: true}, false).open();
-  assert(!button(stopped, 'mend') && !button(stopped, 'retest'));
+await check('a build that failed leads to a conversation, not to buttons that try again', async () => {
+  const {key, open} = build({}, {mend: true}), html = await open();
+  assert(button(html, 'talk-job', key));
+  for (const old of ['retest', 'mend', 'retry']) assert(!button(html, old));
 });
 
-await check('cancel, run now, retest and mend pin the selected build id', async () => {
+await check('cancel and run now pin the selected build id', async () => {
   const {app, calls, prompts, key} = build({status: 'queued', waiting_until: NOW + 50});
   await skills.actions.stop(app, el(key));
   assert.equal(calls.length, 0);
@@ -461,10 +457,7 @@ await check('cancel, run now, retest and mend pin the selected build id', async 
   app.answer = true;
   await skills.actions.stop(app, el(key));
   await skills.actions.now(app, el(key));
-  app.S.forge.jobs[0].status = 'failed';
-  await skills.actions.retest(app, el(key));
-  await skills.actions.mend(app, el(key));
-  assert.deepEqual(calls, ['forge-cancel', 'forge-now', 'forge-retest', 'forge-mend'].map(name => [name, {room: ROOM, id: job.id}]));
+  assert.deepEqual(calls, ['forge-cancel', 'forge-now'].map(name => [name, {room: ROOM, id: job.id}]));
 });
 
 await check('queued builds show cancellation and only show run now before the start time', async () => {
@@ -487,25 +480,26 @@ function repairs() {
 await check('repair statuses, versions and results are represented with escaped details', async () => {
   const {app, view} = repairs();
   for (let i = 0; i < repairStates.length; i++) await skills.actions.work(app, el(`mend-3-${NOW - i}-${i}`));
-  const html = view() + view('history');
-  has(html, '等待额度或空闲时间', '排队中', '正在修复', '已修复，正在验证', '修复失败', '已修复', '已停止', '等待授权', '状态未知',
+  const html = view() + view('more');
+  has(html, '等待额度或空闲时间', '在做', '已修复，正在验证', '没做成', '好了', '已停止', '等你', '状态未知',
     '&lt;标题&gt;', '&lt;故障&gt;', '&lt;结论&gt;', '原版本</dt><dd>3', '修复版本</dt><dd>4',
     '验证</dt><dd>2', '已重新验证原问题，运行正常');
-  lacks(html, '<故障>', '<结论>', '<标题>', 'data-change="search"');
+  lacks(html, '<故障>', '<结论>', '<标题>');
+  lacks(view(), 'data-change="search"');
 });
 
 await check('a failed automatic repair is listed where she learns, since there is nothing to decide', () => {
   const {app} = repairs();
   assert.equal(todos(app).length, 1);
-  has(skills.view(app).body, '示例4&lt;标题&gt;', '修复失败');
+  has(skills.view(app).body, '示例4&lt;标题&gt;', '没做成');
 });
 
 await check('public search is scoped to permissions, reflects its switch and posts the requested state', async () => {
   const port = {autonomy: {search: false}};
   const {app, view, calls} = workbench(port);
-  const search = () => view('grants').match(/<input[^>]*data-change="search"[^>]*>/)?.[0];
+  const search = () => view('more').match(/<input[^>]*data-change="search"[^>]*>/)?.[0];
   assert(search() && !/\schecked\b/.test(search()));
-  has(view('grants'), '仅发送搜索关键词，不包含聊天内容或姓名', '也用于打开群友分享的链接');
+  has(view('more'), '仅发送搜索关键词，不包含聊天内容或姓名', '也用于打开群友分享的链接');
   lacks(view(), 'data-change="search"');
   app.S.forge.autonomy.search = true;
   assert.match(search(), /\schecked\b/);
@@ -514,63 +508,19 @@ await check('public search is scoped to permissions, reflects its switch and pos
   app.S.controls.lookup = 'adaptive';
   await skills.actions.search(app, el('', {checked: false}));
   assert.deepEqual(calls, [['forge-search', {room: ROOM, enabled: false}]]);
-  for (const forge of [{}, {autonomy: {}}]) lacks(workbench(forge).view('grants'), 'data-change="search"');
+  for (const forge of [{}, {autonomy: {}}]) lacks(workbench(forge).view('more'), 'data-change="search"');
 });
 
 const budget = {enabled: true, limit: 4, used: 4, extension: {mode: 'off', studio: {bonus: 0, maxCeiling: 100}}};
-const budgetState = (used, maxCeiling, bonus = 0) => ({...budget, used, extension: {...budget.extension, studio: {bonus, maxCeiling}}});
 
-await check('extra tool attempts are offered only after the daily quota is exhausted', () => {
-  const ready = workbench(budget).view();
-  assert(button(ready, 'forge-bonus', '9'));
-  for (const change of [{used: 3}, {limit: 0}, {enabled: false}, {reason: '未就绪'}]) {
-    assert(!button(workbench({...budget, ...change}).view(), 'forge-bonus'));
-  }
-});
-
-await check('bonus caps and removal use the exact ceiling', async () => {
-  for (const cap of [10, 20, 100]) {
-    const {app, view, calls} = workbench(budgetState(cap - 1, cap));
-    assert(button(view(), 'forge-bonus', String(cap)));
-    assert(!button(view(), 'forge-bonus', String(cap + 1)));
-    await skills.actions['forge-bonus'](app, el(String(cap)));
-    assert.deepEqual(calls, [['forge-bonus', {room: ROOM, ceiling: cap}]]);
-  }
-  const {app, view, calls} = workbench(budgetState(10, 100, 6));
-  assert(button(view(), 'forge-bonus', '0'));
-  await skills.actions['forge-bonus'](app, el('0'));
-  assert.deepEqual(calls, [['forge-bonus', {room: ROOM, ceiling: 0}]]);
-});
-
-// The budget stepper debounces the API write. Drive the queued callback without a wall-clock delay.
-async function step(app, value) {
-  const timeout = globalThis.setTimeout;
-  let save;
-  globalThis.setTimeout = (fn, ms, ...args) => {
-    if (ms !== 450) return timeout(fn, ms, ...args);
-    save = fn;
-  };
-  try { skills.actions.step(app, {dataset: {arg: 'forge.limit', to: String(value)}}); }
-  finally { globalThis.setTimeout = timeout; }
-  await save?.();
-}
-
-await check('tool limit exposes 0 through 100 and saves exact values', async () => {
-  for (const edge of [0, 100]) {
-    const {view} = workbench({...budget, limit: edge});
-    const stepTag = view().match(/<button[^>]*data-arg="forge.limit"[^>]*>/g).find(tag => tag.includes('data-to="' + (edge === 0 ? -1 : 101) + '"'));
-    assert(disabled(stepTag), 'the rendered limit cannot step past ' + edge);
-  }
-  const {app, calls} = workbench(budget);
-  await step(app, 0);
-  assert.deepEqual(calls, [['forge-config', {room: ROOM, enabled: true, limit: 0}]]);
-});
-
-await check('a tool limit the service refuses is explained and the old one comes back', async () => {
-  const {app} = workbench(budget, {available: true}, () => { throw new ApiError('次数超出范围', 400); });
-  await step(app, 101);
-  has(skills.view(app).body, '次数超出范围');
-  assert.equal(app.S.forge.limit, budget.limit);
+await check('the count of tries is no longer a setting, but a stop set earlier can be lifted', async () => {
+  const {app, view, calls} = workbench({enabled: true, limit: 20, used: 20});
+  lacks(view() + view('more'), 'forge.limit', 'forge-bonus', '尝试次数');
+  lacks(view(), 'small-on');
+  app.S.forge.limit = 0;
+  assert(button(view(), 'small-on'));
+  await skills.actions['small-on'](app);
+  assert.deepEqual(calls, [['forge-config', {room: ROOM, enabled: true, limit: 20}]]);
 });
 
 await check('poke mode reads and saves the choice from the voice page', async () => {

@@ -8,7 +8,7 @@ import re
 
 # Always in the prompt. One line for each kind of change, so that she knows where to start.
 INDEX = '''\
-- tool：做一个新工具，或者改现有的工具。在工作区里做，改完马上能用。能做成工具的，就别改自己的代码。
+- tool：做一个新工具，或者改现有的工具。在工作区里做，检查通过就能用。能做成工具的，就别改自己的代码。
 - hook：每次说话之前或之后自动做一件事，也在工作区里。
 - talk：改你怎么说话、什么时候说话。
 - memory：改你记住什么、怎么翻旧事。
@@ -23,13 +23,13 @@ RECIPES = {
 1. list_tools 看有没有现成的。有就 read_file 读它，在上面改。
 2. 要用 QQ 接口就先 snow_docs 查名字和参数，要用网站就先 web_fetch 看一眼真实返回。
 3. write_file 写工具和测试，run_tests 只跑这一个测试。
-4. call_tool 用真实参数试一次，再 publish_tool。
+4. publish_tool 用 try 给接近真实的参数试用，检查没过就按指出的改，不要绕开。
 一般 6 到 10 步就够。不用读 luo/ 的源码。''',
     'hook': '''\
 文件：hooks/<名字>.py 和 tests/test_hook_<名字>.py
 1. list_files 看有没有现成的 hook。
 2. before_turn 在说话前运行，返回的内容会进这次的提示；after_reply 在说完后运行。每句话都会跑一次，要快。
-3. 写好，run_tests，再 publish_hook。''',
+3. 写好，run_tests，再 publish_hook，用 try 给接近真实的 payload 试用。''',
     'talk': '''\
 先判断是哪一种：
 - 说话的感觉、语气、例子：luo/mate_text.py，全是提示词，没有逻辑。GROUP 是群聊，PRIVATE 是私聊，两边都有的句子要一起改。性格由主人在工作台写，示例每天自己更新（luo/self_voice.py），别动。
@@ -81,7 +81,7 @@ STEPS = '''\
 改自己代码的通用步骤：
 1. map_harness("luo/某文件.py") 看里面有什么，read_harness(path, part="函数名") 只读要改的那个函数。不知道在哪就 search_harness。不要整个文件从头翻。
 2. propose_patch 用 edits，只交改动的几行，再在 files 里加一个新的 tests/test_xxx.py 说明改了什么。
-3. 测试没过，就看输出改，再交一次。
+3. 测试或检查没过，就按指出的问题改，再交一次，不要绕开。
 一般 8 到 15 步就够。'''
 
 

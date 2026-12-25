@@ -1,14 +1,5 @@
 /* 能力 and 群管理 */
 
-/* The two halves of a page under 能力. */
-.tabs-in { position: relative; display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 4px; border-radius: 20px; background: var(--fill); box-shadow: inset 0 0 0 .5px var(--rim-low); anchor-scope: --part; }
-.tabs-in a { position: relative; z-index: 1; padding: 6px 18px; border-radius: 16px; color: inherit; font-weight: 500; line-height: 20px; text-align: center; white-space: nowrap; }
-.tabs-in a[aria-current] { font-weight: 650; background: light-dark(#fff, rgb(255 255 255/.19)); box-shadow: 0 2px 8px rgb(8 20 56/.16), inset 0 1px 0 var(--rim); }
-@supports (anchor-name: --a) and (top: anchor(top)) {
-  .tabs-in a[aria-current] { anchor-name: --part; background: none; box-shadow: none; }
-  .tabs-in::before { content: ""; position: absolute; position-anchor: --part; inset: anchor(top) anchor(right) anchor(bottom) anchor(left); border-radius: 16px; background: light-dark(#fff, rgb(255 255 255/.19)); box-shadow: 0 2px 8px rgb(8 20 56/.16), inset 0 1px 0 var(--rim); transition: inset .42s var(--spring); }
-}
-
 .quiet { padding: 26px 18px 4px; text-align: center; color: var(--label2); } .quiet-line { color: var(--label2); font-weight: 400 !important; }
 
 /* One thing she works on. */
@@ -44,24 +35,21 @@
 
 .spend { padding: 4px 0 13px; } .spend .sub { margin-top: 8px; }
 .spend + .row { border-top: 1px solid var(--line); }
-.spend-part { margin-top: 20px; padding-bottom: 4px; font-size: 13px; font-weight: 700; } .spend-part + .row { border-top: 0; }
 
 /* What she can do. */
 .halt { display: flex; align-items: center; gap: 10px; margin: 14px 0 0; padding: 11px 18px; border-radius: 22px; background: light-dark(rgb(245 147 49/.16), rgb(245 147 49/.2)); color: light-dark(#6d3200, #ffd9b0); }
 .halt span { flex: 1; } .halt a, .halt .text { color: inherit; font-weight: 650; white-space: nowrap; }
-.skills > .find { margin: 12px 0 0; }
+.skills > .find { margin: 26px 0 0; }
 .shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 .ability { position: relative; display: flex; border-radius: 24px; background: var(--card); box-shadow: inset 0 0 0 .5px var(--rim-low), inset 0 1px 0 var(--rim), 0 4px 18px rgb(8 20 56/.05); transition: scale .3s var(--spring), box-shadow .25s; }
 .ability:hover { box-shadow: inset 0 0 0 .5px var(--rim-low), inset 0 1px 0 var(--rim), 0 10px 28px rgb(8 20 56/.12); } .ability:has(.ability-open:active) { scale: .98; }
 .ability-open { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 118px; padding: 15px 18px 14px; border: 0; border-radius: inherit; background: none; color: inherit; text-align: left; }
 .ability-open b { padding-right: 58px; font-size: 15px; font-weight: 650; line-height: 26px; } .ability-open span { flex: 1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; max-height: 40px; margin-top: 2px; font-size: 13px; line-height: 20px; color: var(--label2); overflow-wrap: anywhere; }
-.ability-open small { margin-top: auto; padding-top: 10px; font-size: 12px; line-height: 16px; color: var(--label2); } .ability-open small.warn { color: var(--orange-text); }
+.ability-open small { margin-top: auto; padding-top: 10px; font-size: 12px; line-height: 16px; color: var(--label2); } .ability-open small.warn { color: var(--orange-text); } .ability-open small.go { color: var(--link); }
 .ability > .switch { position: absolute; top: 15px; right: 16px; } .ability > .said { position: absolute; right: 18px; bottom: 13px; }
 .ability.resting { background: var(--fill); box-shadow: none; } .ability.resting b { color: var(--label2); }
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 20px; margin: 4px 0 16px; } .facts dt { color: var(--label2); } .facts dd { overflow-wrap: anywhere; }
 .versions { margin: 6px 0 4px; } .versions .num { font-weight: 500; }
-.try { display: flex; gap: 9px; margin: 4px 0 8px; } .try .input { flex: 1; }
-.try-out { margin: 0 0 12px; padding: 11px 16px; border-radius: 18px; background: var(--fill); white-space: pre-wrap; overflow-wrap: anywhere; }
 #sheet .work-acts { justify-content: flex-start; margin-top: 12px; } #sheet .fold { margin-top: 6px; }
 
 /* 群管理 */
@@ -80,12 +68,11 @@
 .older { margin-top: 20px; text-align: center; }
 
 @media (max-width: 799px) {
+  .halt { padding-block: 2px; } .halt :is(a, .text) { display: inline-flex; align-items: center; min-height: 44px; }
   .place-row { gap: 10px 12px; } .place-row > .main { flex-basis: calc(100% - 50px) !important; }
-  .tabs-in { display: grid; margin: 4px 0 2px; border-radius: 26px; } .tabs-in a { padding: 12px 4px; border-radius: 22px; } .tabs-in::before { border-radius: 22px; }
   .work-head small { font-size: 13.5px; line-height: 19px; } .ability-open { min-height: 104px; } .ability-open b { font-size: 17px; line-height: 30px; padding-right: 68px; } .ability-open span { font-size: 14.5px; line-height: 21px; max-height: 42px; } .ability-open small { font-size: 13px; } .work-head { min-height: 56px; } .work-head time { display: none; }
   .work-body, .work > .said { padding-left: 0; } .work-now { margin-left: 0; max-width: 100%; }
-  .spend-part { font-size: 15px; } .place-head { font-size: 15px; } .try .btn { height: 44px; }
-  :is(.ability, .warden) > .switch::after { content: ""; position: absolute; inset: -8px; }
+    :is(.ability, .warden) > .switch::after { content: ""; position: absolute; inset: -8px; }
 }
 
 /* 对话: she writes on the page itself, you write in bubbles, the field stays at the bottom. */

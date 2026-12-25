@@ -483,14 +483,15 @@ globalThis.setTimeout = realTimeout;
 
 // ---- ui-router -------------------------------------------------------------
 await check('every address, old ones included', () => {
-  const now = ['home', 'chat', 'chat/100200301', 'chat/100200301/m-1.2:3', 'private', 'private/a1b2', 'skills', 'skills/chat', 'skills/chat/' + 'a1'.repeat(12), 'skills/active', 'skills/known', 'skills/grants', 'skills/history', 'her', 'settings',
+  const now = ['home', 'chat', 'chat/100200301', 'chat/100200301/m-1.2:3', 'private', 'private/a1b2', 'skills', 'skills/chat', 'skills/chat/' + 'a1'.repeat(12), 'skills/known', 'skills/more', 'her', 'settings',
     ...HER.map(([id]) => 'her/' + id), ...SETTINGS.map(([id]) => 'settings/' + id)];
   for (const hash of now) assert.equal(resolve(hash).hash, hash);
   const old = {
     connection: 'settings/model', supervision: 'settings/groups', persona: 'her/persona', memory: 'her/memory', emoji: 'her/emoji', browse: 'her/interests', library: 'her/interests',
-    'library/emoji': 'her/emoji', grow: 'skills/history', 'chat/private': 'private', 'her/schedule': 'her/rhythm', 'settings/persona': 'her/persona', 'settings/moderation': 'settings/groups',
-    'settings/service': 'settings/system', workshop: 'skills', 'workshop/active': 'skills/active', 'workshop/abilities': 'skills/known', 'workshop/tools': 'skills/known', 'workshop/history': 'skills/history',
-    'workshop/self': 'skills/history', 'workshop/jobs': 'skills/active', 'workshop/faults': 'skills/active', 'workshop/grants': 'skills/grants', 'workshop/overlay': 'her/persona', 'workshop/quota': 'skills/active',
+    'library/emoji': 'her/emoji', grow: 'skills/more', 'chat/private': 'private', 'her/schedule': 'her/rhythm', 'settings/persona': 'her/persona', 'settings/moderation': 'settings/groups',
+    'settings/service': 'settings/system', workshop: 'skills', 'workshop/active': 'skills/known', 'workshop/abilities': 'skills/known', 'workshop/tools': 'skills/known', 'workshop/history': 'skills/more',
+    'workshop/self': 'skills/more', 'workshop/jobs': 'skills/known', 'workshop/faults': 'skills/known', 'workshop/grants': 'skills/more', 'workshop/overlay': 'her/persona', 'workshop/quota': 'skills/more',
+    'skills/active': 'skills/known', 'skills/grants': 'skills/more', 'skills/history': 'skills/more',
   };
   for (const [from, to] of Object.entries(old)) {
     const route = resolve(from);
@@ -714,10 +715,10 @@ await check('updates to herself and repairs she gave up on', async () => {
   const ws = {updates: {available: true, pending: [patchOf()], patches: [{id: 'patch-1', state: 'waiting_owner'}, {id: 'patch-2', state: 'ready', reason: '已修复'}, {id: 'patch-3', state: 'ready', busy: true}]},
     needs_human: [{signature: 'sig-1', tool: '日历<导入>', needs_human: '请核对日期。', attempts: 3, updated_at: NOW - 60}, {tool: '没有编号'}]};
   const {app, calls, press} = deciding({}, ws, () => ({})), list = todos(app), card = String(todoList(app));
-  assert.deepEqual(list.map(t => t.yes), ['批准并测试', '安装', '重试']);
+  assert.deepEqual(list.map(t => t.yes), ['批准并测试', '再试一次'], 'a tested update installs itself');
   has(card, '调整&lt;日期&gt;', '日历&lt;导入&gt;', '受保护的文件');
-  for (const [i, allow] of [[0, true], [0, false], [1, true], [2, true], [2, false]]) await press(list[i].key, allow);
-  assert.deepEqual(calls.map(([r, {room, ...body}]) => [r, body]), [['ws-update-approve', {patch_id: 'patch-1', allow: true}], ['ws-update-approve', {patch_id: 'patch-1', allow: false}], ['ws-update-deploy', {patch_id: 'patch-2'}],
+  for (const [i, allow] of [[0, true], [0, false], [1, true], [1, false]]) await press(list[i].key, allow);
+  assert.deepEqual(calls.map(([r, {room, ...body}]) => [r, body]), [['ws-update-approve', {patch_id: 'patch-1', allow: true}], ['ws-update-approve', {patch_id: 'patch-1', allow: false}],
     ['ws-repair', {signature: 'sig-1', op: 'retry'}], ['ws-repair', {signature: 'sig-1', op: 'resolve'}]]);
   const changed = deciding({}, {...ws, updates: {...ws.updates, pending: [patchOf({files: []})]}});
   assert.notEqual(todos(changed.app)[0].key, list[0].key);
@@ -933,7 +934,7 @@ await check('手机: every state has its own words, and a phone sees only itself
 await check('on a phone, keys and her own code are left to the Mac', async () => {
   const {default: model} = await import(new URL('../web/ui-model.mjs', import.meta.url));
   const {works} = await import(new URL('../web/ui-skill-logic.mjs', import.meta.url)), {work} = await import(new URL('../web/ui-skill-work.mjs', import.meta.url));
-  const ws = {updates: {available: true, pending: [{id: 'patch-1', state: 'waiting_owner', reason: '已修复', files: []}, {id: 'patch-2', state: 'ready', reason: '已修复', files: []}], patches: []}};
+  const ws = {updates: {available: true, pending: [{id: 'patch-1', state: 'waiting_owner', reason: '已修复', files: []}, {id: 'patch-2', state: 'waiting_owner', reason: '已修复', files: []}], patches: []}};
   for (const phone of [false, true]) {
     const {app} = store(undefined, calm({modelLink: {available: true, authorized: false, selected: 'blocked'}, providers: {}, apiProfiles: [{id: 'own', name: '自己的', base: 'https://api.example.com/v1', format: 'openai', style: 'chat', model: 'demo', configured: false}]}));
     Object.assign(app, {phone, ws});
@@ -951,7 +952,7 @@ await check('on a phone, keys and her own code are left to the Mac', async () =>
       app.ws = {jobs: [{id: 'j1', state: 'done', goal: '修一下', updated_at: NOW, created_at: NOW, steps: []}], updates: {available: true, pending: [], patches: [{id: 'p1', job: 'j1', state, reason: '已修复', files: [], at: NOW}]}};
       const {open, past} = works(app), row = [...open, ...past][0];
       app.ui = {work: new Set([row.key])};
-      assert.equal(String(work(app, row)).includes('data-do="redo"'), !phone, `${state} ${phone}`);
+      assert(!/data-do="(?:redo|todo-yes)"/.test(String(work(app, row))), `${state} ${phone}: nothing is installed from a row`);
     }
   }
 });

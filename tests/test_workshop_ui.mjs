@@ -82,7 +82,7 @@ const escape = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAl
 const escaped = escape(injection);
 const noInjection = html => omits(html, '<img src=x', '<script>');
 const el = (arg, value) => ({dataset: {arg}, value});
-const render = (app, part = 'active') => {
+const render = (app, part = 'known') => {
   app.route = {page: 'skills', part};
   return String(skills.view(app).body);
 };
@@ -130,58 +130,76 @@ globalThis.location = {origin: 'http://127.0.0.1:18765'};
 
 await check('which jobs are open, their states, and their collapsed summaries', () => {
   const {app} = setup();
-  const active = render(app), past = render(app, 'history');
+  const active = render(app), past = render(app, 'more');
   const queued = row(active, 'job-j1'), grant = row(active, 'job-j2');
   const finished = row(past, 'job-j3'), update = row(active, 'job-j5');
-  contains(active, '后台任务', '记录', '进行中');
-  contains(queued, '写工具 ' + escaped, '排队中', '前面还有 1 项任务。', 'aria-expanded="false"');
-  contains(grant, '改群名', '等待授权', '需要一项 QQ 权限');
-  contains(finished, '记笔记', '已完成，无需安装', 'aria-expanded="false"');
+  contains(active, '后台任务');
+  contains(past, '记录', '后台任务');
+  contains(queued, '写工具 ' + escaped, '前面还有 1 项任务。', 'aria-expanded="false"');
+  contains(grant, '改群名', '等你', '需要一项 QQ 权限');
+  contains(finished, '记笔记', '好了', 'aria-expanded="false"');
   omits(active, '记笔记');
   omits(finished, 'write_file', 'data-do="diff"');
-  contains(update, '调整提示', '等待批准');
+  contains(update, '调整提示', '等你', '批准后才会继续。');
   noInjection(active + past);
 });
 
 await check('opening job details keeps thoughts, results, queue details and technical IDs safe', async () => {
   const {app} = setup();
   for (const id of ['j1', 'j3', 'j4', 'j5']) await skills.actions.work(app, el('job-' + id));
-  const active = render(app), past = render(app, 'history');
+  const active = render(app), past = render(app, 'more');
   const finished = row(past, 'job-j3'), changed = row(past, 'job-j4');
   contains(row(active, 'job-j1'), '前面还有 1 个任务 ' + escaped);
   contains(finished, 'aria-expanded="true"', '总结 ' + escaped, '想 ' + escaped, '结果 ' + escaped, 'write_file');
   omits(finished, 'data-do="diff"');
-  contains(changed, '已安装', '调整后的总结 ' + escaped, '测试已通过，待安装', '已测试 420 项，全部通过。');
+  contains(changed, '好了', '调整后的总结 ' + escaped, '测试已通过，检查后自动安装。', '420 项通过，0 项未通过');
+  omits(everyday(changed), '420');
   assert.deepEqual(args(changed, 'diff'), ['p2', 'p4&quot;' + escaped]);
   assert(changed.indexOf('调整后的总结 ' + escaped) < changed.indexOf('查看更改'), 'a job summary precedes its patches');
   omits(everyday(changed), 'p2', 'p4');
-  contains(past, '安装后出现问题，已恢复上一版本', '健康检查 ' + escaped);
+  contains(past, '安装后出现问题，已换回上一版。', '健康检查 ' + escaped);
   noInjection(active + past);
 });
 
 await check('cancel is offered only for active jobs', async () => {
   const {app} = setup();
   await skills.actions.work(app, el('job-j2'));
-  assert.deepEqual(args(render(app) + render(app, 'history'), 'stop').sort(), ['job-j1', 'job-j2']);
+  assert.deepEqual(args(render(app) + render(app, 'more'), 'stop').sort(), ['job-j1', 'job-j2']);
 });
 
-await check('completed jobs may be retried even with a pending patch', async () => {
-  const {app} = setup();
-  for (const id of ['j3', 'j4', 'j5']) await skills.actions.work(app, el('job-' + id));
-  assert.deepEqual(args(render(app) + render(app, 'history'), 'retry').sort(), ['job-j3', 'job-j4', 'job-j5'],
-    'all three completed jobs can be retried');
+await check('taking a job over stops it, fills the field and sends nothing', async () => {
+  const {app, calls} = setup(), gone = [];
+  app.go = hash => gone.push(hash);
+  for (const id of ['j1', 'j3']) await skills.actions.work(app, el('job-' + id));
+  contains(row(render(app), 'job-j1'), '停下，跟她聊');
+  assert.deepEqual(args(row(render(app, 'more'), 'job-j3'), 'talk-job'), ['job-j3']);
+  await skills.actions['talk-job'](app, el('job-j3'));
+  assert.equal(app.drafts[''], '接着做这件事：记笔记');
+  assert.deepEqual(calls, [], 'a finished job is not touched');
+  app.drafts[''] = '先写了半句';
+  await skills.actions['talk-job'](app, el('job-j1'));
+  assert.deepEqual(calls, [['ws-cancel', {id: 'j1'}]]);
+  assert.equal(app.drafts[''], '先写了半句\n\n接着做这件事：写工具 ' + injection, 'words already typed stay');
+  assert.deepEqual(gone, ['skills/chat', 'skills/chat']);
+  app.reply = () => { throw Error('连不上'); };
+  await skills.actions['talk-job'](app, el('job-j2'));
+  assert.equal(gone.length, 2, 'a job that could not be stopped is not started twice');
 });
 
 await check('ability source, old versions, hooks and unsaved workspace changes', async () => {
   const {app, calls} = setup();
   const known = render(app, 'known');
-  contains(known, '她会的', '正文 ' + escaped, '描述 ' + escaped);
+  contains(known, '正在使用', '正文 ' + escaped, '描述 ' + escaped);
   omits(known, 'before_turn');
+  contains(known, '修不好，等你决定');
   noInjection(known);
   await skills.actions.ability(app, el('tool-page_text'));
   const sheet = () => String(app.sheet());
-  contains(sheet(), '完成前仍使用当前版本', '第 1 版', '第 2 版', '使用此版本', '使用中', '查看代码');
-  assert.deepEqual(args(sheet(), 'version'), ['tool-page_text|1']);
+  contains(sheet(), '换回上一版', '第 1 版', '第 2 版', '使用此版本', '使用中', '查看代码');
+  assert.deepEqual(args(sheet(), 'version'), ['tool-page_text|1', 'tool-page_text|1']);
+  omits(everyday(sheet()), '第 1 版', '查看代码');
+  app.ws.needs_human = app.ws.repairs = app.ws.incidents = [];
+  contains(sheet(), '完成前仍使用当前版本');
   app.reply = () => ({path: 'tools/page_text.py', text: 'print("' + injection + '")\n</pre><script>x</script>'});
   await skills.actions.code(app, el('tools/page_text.py'));
   assert.deepEqual(calls, [['ws-file', {path: 'tools/page_text.py'}]]);
@@ -190,21 +208,58 @@ await check('ability source, old versions, hooks and unsaved workspace changes',
   noInjection(sheet());
 });
 
+await check('a hook is listed like a tool, is switched off, and comes back as the version it was', async () => {
+  const {app, calls, prompts} = setup();
+  app.ws.hooks = [{name: 'after_reply', about: '说明 ' + injection, active: true, version: 2, path: 'hooks/after_reply.py', history: [{version: 1, at: '2026-12-19T10:00:00Z'}, {version: 2, at: '2026-12-19T11:00:00Z', active: true}]}];
+  app.ws.repairs = app.ws.needs_human = [];
+  app.ws.incidents = [{id: 'i2', at: '2026-12-19T10:00:00Z', tool: 'hook:after_reply', error: 'x'}];
+  const known = render(app);
+  contains(known, '发出前的把关', '说明 ' + escaped, '正在修');
+  noInjection(known);
+  await skills.actions['ability-switch'](app, {...el('hook-after_reply'), checked: false});
+  assert.equal(prompts.length, 1);
+  await skills.actions['ability-switch'](app, {...el('hook-after_reply'), checked: true});
+  await skills.actions.version(app, el('hook-after_reply|1'));
+  assert.deepEqual(calls, [['ws-revert', {kind: 'hook', name: 'after_reply', version: 0, open: []}], ['ws-enable', {kind: 'hook', name: 'after_reply', open: []}],
+    ['ws-revert', {kind: 'hook', name: 'after_reply', version: 1, open: []}]]);
+  app.ws.settings.dev_enabled = false;
+  contains(render(app), '出过错，还没修', '后台任务已暂停');
+});
+
+await check('one switch stops everything, asks first, and turns it on again', async () => {
+  const {app, calls, prompts} = setup();
+  app.S.forge = {enabled: true};
+  contains(render(app, 'more'), '使用能力', 'data-change="all-switch"');
+  app.answer = false;
+  await skills.actions['all-switch'](app, {checked: false});
+  assert.deepEqual([calls.length, prompts.length], [0, 1]);
+  app.answer = true;
+  await skills.actions['all-switch'](app, {checked: false});
+  await skills.actions['all-switch'](app, {checked: true});
+  assert.deepEqual(calls.filter(([r]) => r === 'ws-all'), [['ws-all', {on: false}], ['ws-all', {on: true}]]);
+  assert.equal(prompts.length, 2, 'turning it on needs no question');
+  for (const off of [{forge: {enabled: false}}, {controls: {lookup: 'off'}}]) {
+    const {app: other} = setup();
+    Object.assign(other.S, off);
+    contains(render(other), '全部能力已停用。', '#skills/more');
+    assert.doesNotMatch(render(other, 'more').match(/<input[^>]*all-switch[^>]*>/)[0], /\schecked/);
+  }
+});
+
 await check('QQ and update approvals show the scope, consequences and folded diffs', () => {
   const {app} = setup();
   const shown = cards(app);
   const qq = row(shown, todos(app).find(t => t.key.startsWith('qq-')).key);
   const pending = row(shown, todos(app).find(t => t.id === 'p1').key);
-  const ready = row(shown, todos(app).find(t => t.id === 'p2').key);
-  const granted = render(app, 'grants');
+  assert(!todos(app).some(t => t.id === 'p2'), 'a tested update installs itself');
+  const granted = render(app, 'more');
   contains(qq, '设置群名 ' + escaped, '原因 ' + escaped, '始终允许', '拒绝', '在所有群聊和私聊中允许', '将更改 QQ 上的内容');
   contains(pending, '改回复 ' + escaped, '受保护的文件', '技术细节', '+' + escaped, '批准并测试');
-  contains(ready, '更新已通过测试，可以安装', '约 30 秒内无法回复');
-  assert.deepEqual(args(ready, 'todo-yes').length, 1);
   contains(granted, '所有群聊和私聊', '踢人 ' + escaped, '撤销');
   assert.equal(args(granted, 'revoke').length, 1);
   omits(render(app, 'known'), 'data-do="todo-yes"');
-  omits(render(app, 'history'), 'data-do="todo-yes"');
+  omits(granted, 'data-do="todo-yes"');
+  contains(render(app), '件事等你决定');
   noInjection(shown + granted);
 });
 
@@ -212,7 +267,7 @@ await check('a standing QQ grant can be revoked', () => {
   const {app} = setup();
   const approval = cards(app);
   contains(approval, '始终允许', '在所有群聊和私聊中允许');
-  contains(render(app, 'grants'), '撤销');
+  contains(render(app, 'more'), '撤销');
 });
 
 await check('an approval says whether anything happens at once', () => {
@@ -241,19 +296,19 @@ await check('the unavailable workshop explains why without injecting its reason'
 await check('unavailable update service disables patch decisions', () => {
   const {app} = setup({...fixture, updates: {available: false, patches: [{id: 'p1', reason: '示例'}]}});
   assert(!todos(app).some(t => t.key.startsWith('patch-')));
-  omits(render(app) + render(app, 'history'), 'data-do="redo"');
+  contains(render(app), '不会安装');
 });
 
 await check('unavailable update service explains that changes can only be saved', async () => {
   const {app} = setup({...fixture, updates: {available: false, patches: [{id: 'p1', job: 'j5', reason: '示例'}]}});
   await skills.actions.work(app, el('job-j5'));
-  const html = render(app) + render(app, 'history');
+  const html = render(app);
   assert.match(text(html), /尚未就绪.{0,80}将保存但不会安装/s, 'updates unavailable should explain saves without installation');
 });
 
 await check('only unsuperseded failed tool builds and ongoing work stay active', () => {
   const {app} = setup({available: true, updates: {available: true}});
-  contains(render(app), '暂无进行中的任务。');
+  omits(render(app), 'data-key="jobs"');
   const attempt = (id, key, status, version, kind = 'tool', title = '同名工具') => ({id, key, kind, title, status, version, time: now - version});
   app.S.forge = {
     tools: [attempt('installed', 'notes', 'live', 6), {...attempt('candidate', 'draft', 'live', 5), candidate: true},
@@ -272,7 +327,7 @@ await check('only unsuperseded failed tool builds and ongoing work stay active',
   assert.deepEqual(open.map(x => x.tool.id).sort(), wanted);
   assert.deepEqual(past.map(x => x.tool.id).sort(), app.S.forge.jobs.map(x => x.id).filter(id => !wanted.includes(id)).sort());
   assert.deepEqual(args(render(app), 'work').sort(), wanted.map(id => 'tool-' + id));
-  assert.deepEqual(args(render(app, 'history'), 'work').sort(), past.map(x => x.key).sort());
+  assert.deepEqual(args(render(app, 'more'), 'work').sort(), past.map(x => x.key).sort());
 });
 
 /** The conversation page. Without an id it is a new one. */
@@ -396,20 +451,25 @@ await check('the model of a new chat follows the last one, and a paid line says 
   assert.equal(app.ui.line, undefined, 'a refused choice goes back');
 });
 
-await check('opening a job reads its steps and carries open into retry and cancel', async () => {
+await check('opening a job reads its steps and carries open into cancel', async () => {
   const {app, calls} = setup();
   await skills.actions.work(app, el('job-j3'));
   await skills.painted(app);
-  await skills.actions.retry(app, el('job-j3'));
   await skills.actions.stop(app, el('job-j1'));
-  await skills.actions.work(app, el('job-j3'));
-  await skills.painted(app);
   assert.deepEqual(calls, [
     ['ws-state', {open: ['j3']}],
-    ['ws-retry', {id: 'j3', open: ['j3']}],
     ['ws-cancel', {id: 'j1', open: ['j3']}],
   ]);
-  assert.deepEqual(args(render(app, 'history'), 'retry'), [], 'closing a job hides its retry again');
+});
+
+await check('what did not work is in sight for three days, then only in the record', () => {
+  const {app} = setup();
+  const job = {id: 'j9', goal: '旧任务', state: 'failed', needs: '用完了 40 步还没做完', updated_at: now - 86400};
+  app.ws.jobs.push(job);
+  contains(row(render(app), 'job-j9'), '没做成', '做了很久还没做完', '跟她聊');
+  job.updated_at = now - 4 * 86400;
+  omits(render(app), '旧任务');
+  contains(render(app, 'more'), '旧任务');
 });
 
 await check('patch diff reads are escaped and read-only', async () => {
@@ -449,9 +509,7 @@ async function decide(app, id, allow) {
 for (const [name, id, allow, route, payload] of [
   ['approve an update', 'p1', true, 'ws-update-approve', {patch_id: 'p1', allow: true}],
   ['deny an update', 'p1', false, 'ws-update-approve', {patch_id: 'p1', allow: false}],
-  ['install a tested update', 'p2', true, 'ws-update-deploy', {patch_id: 'p2'}],
   ['retry a repair', 's', true, 'ws-repair', {signature: 's', op: 'retry'}],
-  ['resolve a repair', 's', false, 'ws-repair', {signature: 's', op: 'resolve'}],
 ]) {
   await check(name + ' with the current open jobs', async () => {
     const {app, calls, prompts} = setup();
@@ -464,6 +522,19 @@ for (const [name, id, allow, route, payload] of [
   });
 }
 
+await check('a repair she gave up on can be tried again, switched off or talked about', async () => {
+  const {app, calls} = setup();
+  const card = row(cards(app), todos(app).find(t => t.key.startsWith('fix-')).key);
+  contains(card, '修不好', '再试一次', '停用', '跟她聊', '需要处理 ' + escaped);
+  noInjection(card);
+  await decide(app, 's', false);
+  assert.deepEqual(calls.slice(0, 2), [['ws-revert', {kind: 'tool', name: 'page_text', version: 0}], ['ws-repair', {signature: 's', op: 'resolve'}]], 'off before the repair is closed');
+  const resting = setup();
+  resting.app.ws.tools[0].active = false;
+  await decide(resting.app, 's', false);
+  assert.equal(resting.calls[0][0], 'ws-repair', 'nothing to switch off');
+});
+
 await check('an update refused by the service keeps its reason and unrelated approvals', async () => {
   const {app, calls} = setup();
   const reason = '此请求已处理或已失效';
@@ -474,31 +545,27 @@ await check('an update refused by the service keeps its reason and unrelated app
   contains(shown, reason, '设置群名 ' + escaped);
 });
 
-await check('a failed update offers another test and sends exactly the patch ID', async () => {
-  const {app, calls} = setup();
-  const html = render(app);
-  assert.deepEqual(args(row(html, 'patch-p3'), 'redo'), ['patch-p3']);
+await check('an update that failed its tests or the check says so and leads to a conversation', async () => {
+  const {app} = setup();
   await skills.actions.work(app, el('patch-p3'));
-  contains(render(app), '测试未通过，未安装', '失败 ' + escaped);
-  await skills.actions.redo(app, el('patch-p3'));
-  assert.deepEqual(calls, [['ws-update-request', {patch_id: 'p3', open: []}]]);
+  contains(render(app), '没做成', '测试没有通过，没有安装。', '失败 ' + escaped);
+  assert.deepEqual(args(row(render(app), 'patch-p3'), 'talk-job'), ['patch-p3']);
+  app.ws.updates.patches.find(p => p.id === 'p3').state = 'check_failed';
+  contains(render(app), '检查没有通过，没有安装。');
 });
 
-await check('incidents and repairs have separate actions and diagnostics are escaped', async () => {
-  const {app, calls, prompts} = setup();
-  await skills.actions.work(app, el('fault-i1'));
+await check('what broke is a mark on the ability, without a list and without the raw error', () => {
+  const {app} = setup();
+  app.ws.needs_human = [];
   const html = render(app);
-  contains(html, '工具故障', 'Trace ' + escaped, '修复失败', '重试', '停止修复');
-  assert.deepEqual(args(row(html, 'fault-i1'), 'drop'), ['fault-i1']);
+  contains(html, '正在修');
+  omits(html, '工具故障', 'Trace');
   noInjection(html);
-  await skills.actions.drop(app, el('fault-i1'));
-  assert.deepEqual(calls, [['ws-incident', {id: 'i1', open: []}]]);
-  assert.equal(prompts.length, 0);
 });
 
 await check('restart and rollback are confined to maintenance and require confirmation', async () => {
   const {app, calls, prompts} = setup();
-  omits(render(app) + render(app, 'history'), 'data-do="restart"', 'data-do="rollback"');
+  omits(render(app) + render(app, 'more'), 'data-do="restart"', 'data-do="rollback"');
   contains(upkeep(app), '新版本已准备就绪', '立即安装', '最晚', '恢复上一版本');
   assert.equal(args(upkeep(app), 'restart').length, 1);
   assert.equal(args(upkeep(app), 'rollback').length, 1);
@@ -541,11 +608,11 @@ const spend = {day: '2026-12-19', cap: 2, talk: {usd: .42, tokens: 1, unpriced: 
 await check('spending: talking is not limited, working by herself is, and more is only offered once it is used up', async () => {
   const {app, calls} = setup();
   app.ws.spend = structuredClone(spend);
-  contains(render(app), '跟你聊', '$0.42', '不设上限', '$0.80 / $2.00', 'width:40%', '以账单为准');
-  omits(render(app), 'data-do="spend-more"');
+  contains(render(app, 'more'), '跟你聊', '$0.42', '不设上限', '$0.80 / $2.00', 'width:40%', '以账单为准');
+  omits(render(app, 'more'), 'data-do="spend-more"');
   contains(chat(app), '今天花了 $1.22');
   Object.assign(app.ws.spend.auto, {usd: 2.1, left: 0});
-  contains(render(app), '你仍然可以跟她聊', 'data-do="spend-more"');
+  contains(render(app, 'more'), '你仍然可以跟她聊', 'data-do="spend-more"');
   await skills.actions['spend-more'](app, el());
   await skills.actions['spend-cap'](app, el('', '5'));
   assert.deepEqual(calls.filter(([r]) => r.startsWith('ws-spend')), [['ws-spend-more', {}], ['ws-spend-cap', {usd: 5}]]);
@@ -587,10 +654,9 @@ await check('saving the original long-term rules is a no-op', async () => {
   assert.equal(calls.length, 0, 'an unchanged overlay requires no save');
 });
 
-await check('steps and per-round limits have bounded choices', () => {
+await check('the per-round limit has bounded choices', () => {
   const {app} = setup();
   for (const [object, key, action, low, high, step, view] of [
-    [app.ws.settings, 'dev_max_steps', 'dev.steps', 5, 200, 5, render],
     [app.ws.limits.values, 'model_calls_per_turn', 'limits.model_calls_per_turn', 1, 16, 1, upkeep],
   ]) {
     for (const [value, disabled, enabled] of [[low, low - step, low + step], [high, high + step, high - step]]) {
@@ -603,17 +669,15 @@ await check('steps and per-round limits have bounded choices', () => {
   }
 });
 
-await check('saving step count and round limit sends only the chosen changes', async () => {
+await check('saving the round limit sends only the chosen change', async () => {
   const {app, calls} = setup();
   render(app);
   upkeep(app);
   assert.deepEqual(calls, []);
   const step = (arg, to) => ({dataset: {arg, to: String(to)}});
-  skills.actions.step(app, step('dev.steps', 60));
   system.actions.step(app, step('limits.model_calls_per_turn', 12));
   await new Promise(done => setTimeout(done, 500));
   assert.deepEqual(calls, [
-    ['ws-dev-config', {dev_max_steps: 60, open: []}],
     ['ws-limits', {patch: {model_calls_per_turn: 12}, open: []}],
   ]);
 });

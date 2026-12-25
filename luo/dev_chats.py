@@ -430,6 +430,18 @@ class Chats:
                 self.save(m)
                 break
 
+    def requirements(self, m, limit=20000):
+        """Only the owner's words, independent of summaries and step output."""
+        words = []
+        with self.agent._lock:
+            for row in reversed(self.records(m)):
+                if row["type"] == "you":
+                    words.append(row["text"][-limit:])
+                    limit -= len(words[-1])
+                    if limit <= 0:
+                        break
+        return words[::-1]
+
     def entries(self, m):
         rows = self.live[m["id"]]
         words = {r["n"]: r["text"] for r in rows if r["type"] == "you"}

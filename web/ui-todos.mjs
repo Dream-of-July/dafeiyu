@@ -2,7 +2,7 @@
 import {html, attr, when} from './ui-dom.mjs';
 import {button, tech, said, text} from './ui-kit.mjs';
 import {why} from './ui-status.mjs';
-import {short} from './ui-skill-logic.mjs';
+import {short, titleOf} from './ui-skill-logic.mjs';
 
 const SCOPE = {$group: '本群', $actor: '当时的发言者', $self: '她自己', $message: '当时那条消息', $album: '当时的相册', $folder: '当时的文件夹', $reaction: '当时的表情回应', $face: '当时的表情', $post: '当时的动态', $voice: '当时的音色'};
 // The key changes with the content, so an answer can only reach the version that was on screen.
@@ -52,21 +52,23 @@ function tools(app) {
 function updates(app) {
   const u = app.ws?.updates;
   if (!u?.available) return [];
-  const list = new Map((u.pending || []).map(x => [x.id, x]));
-  for (const p of u.patches || []) if (p.state === 'ready' && !list.has(p.id)) list.set(p.id, p);
-  return [...list.values()].filter(x => !x.busy && !u.patches?.find(p => p.id === x.id)?.busy).map(x => {
-    const full = u.patches?.find(p => p.id === x.id), ready = x.state === 'ready';
-    return {key: 'patch-' + stamp([x.id, x.state, x.files, x.diff]), id: x.id, at: x.at || full?.at || full?.created_at, title: ready ? '更新已通过测试，可以安装' : '请求更新自身代码', where: '',
-      text: x.reason || full?.reason || '未说明原因', yes: ready ? '安装' : '批准并测试', mac: app.phone, no: ready ? '' : '拒绝', ready: true,
-      warn: ready ? '安装后将在空闲时重新启动，约 30 秒内无法回复。如果出现问题，将自动恢复。' : '通过测试后将自动安装，并在空闲时重新启动。',
+  // One that passed its tests is checked and installed without a question.
+  return (u.pending || []).filter(x => x.state !== 'ready' && !x.busy && !u.patches?.find(p => p.id === x.id)?.busy).map(x => {
+    const full = u.patches?.find(p => p.id === x.id);
+    return {key: 'patch-' + stamp([x.id, x.state, x.files, x.diff]), id: x.id, at: x.at || full?.at || full?.created_at, title: '请求更新自身代码', where: '',
+      text: x.reason || full?.reason || '未说明原因', yes: '批准并测试', mac: app.phone, no: '拒绝', ready: true,
+      warn: '通过测试和检查后将自动安装，并在空闲时重新启动。',
       detail: (x.files || []).map(f => [f.path, `+${f.added} −${f.removed}${f.protected ? '，受保护的文件' : ''}`]), diff: x.diff ? {diff: x.diff} : app.ui['diff-' + x.id],
-      run: allow => ready ? ['ws-update-deploy', {patch_id: x.id}] : ['ws-update-approve', {patch_id: x.id, allow}]};
+      run: allow => ['ws-update-approve', {patch_id: x.id, allow}]};
   });
 }
 function repairs(app) {
-  const list = (app.ws?.needs_human || []).filter(r => r.signature).map(r => ({key: 'fix-' + stamp(r), at: r.updated_at, title: `“${app.ws.tools?.find?.(t => t.name === r.tool)?.title || r.tool}”修复失败`, where: '', text: r.needs_human || r.error || '多次尝试均未成功。',
-    yes: '重试', no: '停止修复', ready: true, detail: [['错误', r.last_error || r.error], ['尝试', r.attempts ? r.attempts + ' 次' : '']], run: again => ['ws-repair', {signature: r.signature, op: again ? 'retry' : 'resolve'}]}));
-  return list;
+  return (app.ws?.needs_human || []).filter(r => r.signature).map(r => {
+    const hook = String(r.tool).startsWith('hook:'), name = hook ? r.tool.slice(5) : r.tool, live = (app.ws[hook ? 'hooks' : 'tools'] || []).some(t => t.name === name && t.active);
+    return {key: 'fix-' + stamp(r), at: r.updated_at, title: `“${titleOf(app, r.tool)}”修不好`, where: '', text: r.needs_human || r.error || '试了几次都没有成功。',
+      yes: '再试一次', no: live ? '停用' : '不修了', about: r.tool, ready: true, detail: [['错误', r.last_error || r.error], ['尝试', r.attempts ? r.attempts + ' 次' : '']],
+      run: again => ['ws-repair', {signature: r.signature, op: again ? 'retry' : 'resolve'}], first: again => again || !live ? null : ['ws-revert', {kind: hook ? 'hook' : 'tool', name, version: 0}]};
+  });
 }
 function unsent(app) {
   const S = app.S, seen = new Set(), out = [];
@@ -105,7 +107,7 @@ export const todoList = app => todos(app).map(t => {
       ${choosing ? html`<select class="pick" data-target data-change="todo-pick" data-arg="${t.key}" aria-label="选择群聊"${attr('disabled', busy)}><option value="-1">选择群聊</option>${t.targets.map((g, i) => html`<option value="${i}"${attr('selected', picked === String(i))}>${g.label}</option>`)}</select>` : ''}
       ${tech(t.detail, t.id ? changes(app, t.id, t.diff) : '')}
     </div>
-    <div class="todo-acts">${said(app, t.key)}${t.no ? button(t.no, 'todo-no', t.key, {disabled: busy}) : ''}${t.mac ? html`<span class="sub">请在电脑上批准</span>` : button(t.yes, 'todo-yes', t.key, {cls: t.key.startsWith('lost') ? '' : 'go', disabled: !t.ready || choosing && picked === '-1', busy})}</div>
+    <div class="todo-acts">${said(app, t.key)}${t.about ? button('跟她聊', 'talk-about', t.about, {disabled: busy}) : ''}${t.no ? button(t.no, 'todo-no', t.key, {disabled: busy}) : ''}${t.mac ? html`<span class="sub">请在电脑上批准</span>` : button(t.yes, 'todo-yes', t.key, {cls: t.key.startsWith('lost') ? '' : 'go', disabled: !t.ready || choosing && picked === '-1', busy})}</div>
     ${t.ready ? '' : html`<p class="sub">请求信息不完整，无法批准。</p>`}
   </article>`;
 });
@@ -118,6 +120,8 @@ todos.answer = async (app, el, allow) => {
   return app.run(el.dataset.arg, async () => {
     if (!item || answered(app).has(item.key)) throw Error('请求内容已更改，请重新查看。');
     if (allow && !item.ready) throw Error('请求信息不完整，无法批准。');
+    const before = item.first?.(allow);
+    if (before) await app.api(...before); // Off first: a repair that is only closed would leave the broken one running.
     const [route, body] = item.run(allow, box);
     const out = await app.api(route, route.startsWith('ws-') ? body : {room: app.room, ...body});
     if (/^(qq|tool)-/.test(item.key)) answered(app).add(item.key);

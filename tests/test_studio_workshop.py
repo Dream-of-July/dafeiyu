@@ -178,6 +178,24 @@ class Routes(Base):
         self.refused(400, 'ws-overlay', text='字' * 6001)
         self.refused(400, 'ws-overlay', text=None)
 
+    def test_one_switch_stops_everything_and_starts_nothing_old(self):
+        self.s.forge.data, self.s.forge.configure = dict(limit=7), Mock()
+        dev = self.s.dev
+        jobs = [dev.submit(goal, origin=dict(kind='workbench')) for goal in ('第一件事', '第二件事')]
+        talking = dev.chats.send('做一个小工具')['id']
+        out = self.act('ws-all', on=False)
+        self.s.forge.configure.assert_called_once_with(False, 7)
+        self.assertFalse(out['settings']['dev_enabled'])
+        self.assertEqual({j['id']: j['state'] for j in dev.status()}, dict.fromkeys(jobs, 'cancelled'))
+        self.assertEqual(dev.chats.all[talking]['state'], 'stopped')
+        self.assertFalse(json.loads((self.home / 'dev' / 'dev-settings.json').read_text())['dev_enabled'])
+        out = self.act('ws-all', on=True)
+        self.s.forge.configure.assert_called_with(True, 7)
+        self.assertTrue(out['settings']['dev_enabled'])
+        self.assertEqual({j['state'] for j in dev.status()}, {'cancelled'}, 'nothing that was stopped starts again')
+        for bad in ({}, dict(on='no'), dict(on=1)):
+            self.refused(400, 'ws-all', **bad)
+
     def test_dev_config_ranges_and_persistence(self):
         out = self.act('ws-dev-config', dev_enabled=False, dev_tokens=5_000_000, dev_max_steps=60)
         self.assertEqual((out['settings']['dev_enabled'], out['settings']['dev_tokens'], out['settings']['dev_max_steps']),

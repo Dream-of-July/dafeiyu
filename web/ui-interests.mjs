@@ -111,7 +111,7 @@ export default {
       ${feeds(app)}
       ${group('相关设置', html`${link('her/voice', '分享到群聊', s.share ? `每个群聊每天最多 ${s.shareDaily} 条` : '已关闭')}
         ${link('her/persona', '喜好', s.tastes?.length ? `${s.tastes.length} 条` : '未添加')}
-        ${typeof can === 'boolean' ? link('skills/grants', '联网搜索', can && tools ? '已打开' : '已关闭') : ''}`)}
+        ${typeof can === 'boolean' ? link('skills/more', '联网搜索', can && tools ? '已打开' : '已关闭') : ''}`)}
     </div>`};
   },
   actions: {

@@ -29,7 +29,7 @@ import time
 
 from platforms import native
 from . import owner as owner_info
-from . import outside
+from . import dev_check, outside
 
 
 # The platform implementations and tool process limits are install-only.
@@ -150,7 +150,7 @@ def label(state):
     """What became of a finished job that changed her own code, in words; None when unknown."""
     return dict(waiting_owner=f'写好了，等{owner_info.name}装', ready=f'写好了，等{owner_info.name}装',
                 restarting='已装好，等重启', kept='已上线', rolled_back='已回滚',
-                tests_failed='没写成：测试没通过', rejected=f'没装：{owner_info.name}没有同意',
+                tests_failed='没写成：测试没通过', check_failed='没装：检查没通过', rejected=f'没装：{owner_info.name}没有同意',
                 refused='没装上', install_failed='没装上', aborted='没装上').get(state)
 
 
@@ -273,7 +273,7 @@ def load_manager(release_root, home):
 class SelfUpdate:
     """State machine of her harness patches.
 
-    States: refused, waiting_owner, rejected, tests_failed, ready, restarting,
+    States: refused, waiting_owner, rejected, tests_failed, check_failed, ready, restarting,
     kept, rolled_back, aborted, install_failed.
     manager needs: ROOT (Path), install_tree(source_dir, note) -> release name,
     and optionally current_release().
@@ -283,7 +283,8 @@ class SelfUpdate:
 
     def __init__(self, home, release_root, *, manager=None, run_tests=None, now=time.time,
                  idle=None, health=None, probation_seconds=PROBATION_SECONDS,
-                 health_seconds=60, ready_seconds=120):
+                 health_seconds=60, ready_seconds=120, check=None):
+        self.check = check
         self.home = Path(home)
         self.release_root = Path(release_root).resolve()
         self._manager = manager
@@ -332,6 +333,10 @@ class SelfUpdate:
             data = self._load()
             record = data['patches'].setdefault(patch_id, {'id': patch_id})
             record.update(fields, updated=self.now())
+            if fields.get('state') == 'check_failed':
+                data['history'].append(dict(patch_id=patch_id, outcome='check_failed',
+                                            at=record['updated'], reason=record['reason']))
+                del data['history'][:-200]
             self._write(self.path, data)
             return dict(record)
 
@@ -496,20 +501,35 @@ class SelfUpdate:
 
     def request(self, patch_id, ask=False):
         with self.work:
-            return self._request(patch_id, ask)
+            record = self._request(patch_id, ask)
+            if self.check is not None and record['state'] == 'ready':
+                return self.check_ready(patch_id)
+            return record
 
     def _request(self, patch_id, ask):
         """Take a proposed patch as far as it can go without the owner. Returns the record.
         With ask it waits for her whatever it touches: not even its tests run before that."""
         verdict = self.evaluate(patch_id)
+        old = self._record(patch_id)
+        if self.check is not None:
+            ask = ask or old.get('ask', False)
         verdict['needs_owner'] = verdict['needs_owner'] or bool(ask)
         base = dict(files=verdict['files'], needs_owner=verdict['needs_owner'],
                     digest=verdict['digest'], reason='', test=None, staging_dir=None)
         if verdict['refused']:
             return self._set(patch_id, state='refused', **dict(base, reason=verdict['refused']))
-        old = self._record(patch_id)
+        if self.check is not None:
+            base['ask'] = bool(ask)
+            if old.get('digest') != verdict['digest']:
+                base.update(check=None, check_digest=None, check_retry=0, check_error='')
+            elif old.get('state') == 'check_failed':
+                return old
+            elif old.get('state') == 'ready' and old.get('check_retry', 0) > self.now() and not ask:
+                return old
         approved = old.get('approved') == verdict['digest']      # approval covers one exact patch
         if verdict['needs_owner'] and not approved:
+            if self.check is not None:
+                self._drop_staging(old)
             return self._set(patch_id, state='waiting_owner', approved=None, **base)
         self._drop_staging(old)
         built = self.prepare(patch_id)
@@ -518,6 +538,9 @@ class SelfUpdate:
             if now.get('state') == 'rejected' != old.get('state'):   # she said no while the tests ran
                 self._drop_staging(built)
                 return now
+            if self.check is not None and built['ok'] and built['digest'] != verdict['digest']:
+                self._drop_staging(built)
+                return self._set(patch_id, state='tests_failed', **dict(base, reason='补丁在测试期间变了，需要重新测试'))
             if not built['ok']:
                 return self._set(patch_id, state='tests_failed',
                                  **dict(base, test=built['test'],
@@ -594,13 +617,63 @@ class SelfUpdate:
                     continue
                 record = self.approve(patch_id, True, by='owner_request')
             elif state == 'ready':
+                if self.check is not None and record.get('check_retry', 0) > self.now():
+                    continue
+                if self.check is not None and record.get('staging_dir') and not self._checked(record):
+                    # Ask for the missing verdict first: running every test again only pays once it can be installed.
+                    if not self._checked(self.check_ready(patch_id)):
+                        return patch_id
                 record = self.request(patch_id)
             else:
                 continue
-            if record.get('state') == 'ready':
+            if record.get('state') == 'ready' and (self.check is None or self._checked(record)):
                 self.deploy(patch_id)
             return patch_id
         return None
+
+    @staticmethod
+    def _checked(record):
+        return bool(record.get('digest') and record.get('check_digest') == record['digest']
+                    and (record.get('check') or {}).get('pass') is True)
+
+    def check_ready(self, patch_id):
+        """Serialize with builds, but never hold the status lock over a model call."""
+        with self.work:
+            record = self._record(patch_id)
+            if self.check is None or record.get('state') != 'ready' or self._checked(record):
+                return record
+            if record.get('check_retry', 0) > self.now():
+                return record
+            digest = record['digest']
+            if not record.get('staging_dir'):
+                return self._set(patch_id, reason='需要重新测试和检查，暂不安装')
+            error = 'invalid_output'
+            try:
+                result = dev_check.verdict(self.check(patch_id, dict(record)))
+            except Exception as exc:
+                error = getattr(exc, 'code', '') or type(exc).__name__
+                result = None
+            with self.lock:
+                current = self._record(patch_id)
+                if current.get('state') != 'ready' or current.get('digest') != digest:
+                    return current
+                try:
+                    unchanged = load_patch(self.home, patch_id)[1] == digest
+                except (ValueError, OSError):
+                    unchanged = False
+                if not unchanged:
+                    self._drop_staging(current)
+                    return self._set(patch_id, state='tests_failed', staging_dir=None,
+                                     reason='补丁在检查期间变了，需要重新测试')
+                if not result:
+                    reason = dev_check.BUDGET if error == 'budget' else '检查暂时没有回应，稍后重试'
+                    return self._set(patch_id, reason=reason, check_error=error, check_retry=self.now() + 300)
+                fields = dict(check=result, check_digest=digest, check_retry=0, check_error='', reason='')
+                if not result['pass']:
+                    self._drop_staging(current)
+                    fields.update(state='check_failed', staging_dir=None,
+                                  reason='；'.join(result['problems']) or '检查没通过')
+                return self._set(patch_id, **fields)
 
     def deploy(self, patch_id):
         """Install the tested tree as a release and ask for a restart into it."""
@@ -608,6 +681,8 @@ class SelfUpdate:
             record = self._record(patch_id)
             if record.get('state') != 'ready':
                 return record or dict(id=patch_id, state='unknown')
+            if self.check is not None and not self._checked(record):
+                return self._set(patch_id, reason=record.get('reason') or '这份补丁还没通过检查，暂不安装')
             if self._busy():
                 return dict(record, busy='另一个更新还在观察期')
             staging = Path(record.get('staging_dir') or '')
@@ -617,10 +692,16 @@ class SelfUpdate:
                     and tree_digest(staging) == record.get('tree')
             except (ValueError, OSError):
                 fresh, digest = False, None
+            if self.check is not None and digest and digest != record.get('digest'):
+                self._drop_staging(record)
+                return self._set(patch_id, check=None, check_digest=None, staging_dir=None,
+                                 reason='补丁已变，需要重新测试和检查，暂不安装')
             if not fresh and digest == record.get('digest') and not staging.is_dir():
                 # A restart cleared the tested copy. It stays ready: advance() tests it again.
                 return dict(record, busy='刚重启过，正在重新测试')
             if not fresh:
+                if self.check is not None:
+                    self._drop_staging(record)
                 return self._set(patch_id, state='tests_failed', staging_dir=None,
                                  reason='补丁在测试之后又变了，需要重新提交')
             try:
@@ -804,7 +885,7 @@ class SelfUpdate:
         return entry
 
     def history(self):
-        """Applied, rolled back and aborted updates, oldest first."""
+        """Applied, rolled back, aborted and review-rejected updates, oldest first."""
         return list(self._load()['history'])
 
     def _drop_staging(self, record):

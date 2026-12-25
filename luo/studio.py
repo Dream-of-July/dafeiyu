@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import partial
 import hmac
 import stat
 from http.server import BaseHTTPRequestHandler
@@ -274,10 +276,22 @@ class Pool:
             raise ModelError('not_configured')
         return client
 
-    def develop(self,system,messages,*,max_output_tokens=DEV_MAX_OUTPUT,timeout=180.0,line=None):
+    def _direct_line(self):
+        # A standalone endpoint has no selectable profile. Bind delayed reviews
+        # to its original address without storing the address in the patch.
+        if self.lane in ('local','custom') and not self._gateway() and not getattr(self.studio,'without_node',False):
+            return dict(route='local',model=self.model,binding=controls.version(self.studio.session.get('base','')))
+
+    def develop(self,system,messages,*,max_output_tokens=DEV_MAX_OUTPUT,timeout=180.0,line=None,cached=False):
         """One step outside the chat budget and gate. A pinned route never switches."""
         if not isinstance(messages,list):
             raise ModelError('bad_input')
+        if cached:
+            if not line:
+                raise ModelError('not_configured')
+            if line['route']=='local':
+                if line!=self._direct_line():raise ModelError('not_configured')
+                line=None
         for retry in (False,True):
             if self.studio.stop.is_set() or self.studio.halt.is_set():
                 raise ModelError('interrupted')
@@ -285,9 +299,19 @@ class Pool:
                 with self._long_call():
                     start=time.monotonic()
                     self._own_gateway()
-                    return model_complete(self._dev_client(line),system,messages,max_output=max_output_tokens,
-                        timeout=timeout,gateway=self._gateway(),line=line,lookup=self._dev_price,
+                    # Remember the provider actually used, including an automatic fallback.
+                    used={}
+                    def price(route,profile,name):
+                        if not used:
+                            used.update(route=route,model=name)
+                            if profile:used['profile']=profile
+                        return (self._dev_entry if cached else self._dev_price)(route,profile,name)
+                    reply=model_complete(self._dev_client(line),system,messages,max_output=max_output_tokens,
+                        timeout=timeout,gateway=self._gateway(),line=line,lookup=price,
                         route={'terra':'openai','claude':'anthropic'}.get(self.lane,'local'))
+                    if used and hasattr(reply,'route'):
+                        reply.writer_line=line or self._direct_line() or used
+                    return reply
             except ModelError as exc:
                 if (line is not None or retry or exc.code!='http_424' or not self._gateway()
                         or not self.studio.links or time.monotonic()-start>10):
@@ -409,10 +433,10 @@ class Pool:
                     entries[route,profile,default]={}
         return dict(version=old['version'],until=time.monotonic()+600,entries=entries,sources=sources,status=status)
 
-    def dev_lines(self,refresh=False):
+    def dev_lines(self,refresh=False,*,cached=False):
         from . import model_facts
         cache=self._dev_cache()
-        if refresh or time.monotonic()>=cache['until']:
+        if not cached and (refresh or time.monotonic()>=cache['until']):
             cache=self.studio._dev_catalog=self._dev_catalog(cache)
         rows=[]
         for index,(route,profile,name) in enumerate([self._dev_default(cache['status']),*cache['entries']]):
@@ -657,11 +681,13 @@ class Studio:
         workbench page and the settings form to studio.workshop / studio.dev;
         until then the defaults in luo/devagent.py apply."""
         from . import devagent, workshop
-        def generate(system,messages,*,max_output_tokens,timeout,line=None):
-            return Pool(self).develop(system,messages,max_output_tokens=max_output_tokens,timeout=timeout,
-                                      **({'line':line} if line is not None else {}))
-        def lines(refresh=False):
-            return Pool(self).dev_lines(refresh=refresh)
+        def generate(system,messages,*,max_output_tokens,timeout,line=None,cached=False):
+            pool=Pool(self)
+            return pool.develop(system,messages,max_output_tokens=max_output_tokens,timeout=timeout,
+                                **({'cached':True} if cached else {}),**({'line':line} if line is not None else {}))
+        def lines(refresh=None):
+            # Explicit False reads only the cache. Opening the selector may refresh it.
+            return Pool(self).dev_lines(refresh=bool(refresh),cached=refresh is False)
         def facts(line):
             return Pool(self).dev_line_facts(line)
         def services(info):
@@ -669,7 +695,7 @@ class Studio:
             return {'qq':lambda action,params:self._dev_qq(action,params,info)}
         try:
             self.workshop=workshop.Workshop(self.home)
-            self.dev=devagent.DevAgent(self.workshop,generate=generate,
+            self.dev=devagent.DevAgent(self.workshop,generate=generate,generate_cached=partial(generate,cached=True),
                 ledger=devagent.DevLedger(self.home/'dev'/'ledger.json'),services=services,
                 harness_root=ROOT,docs=lambda q:self.forge.docs(q,8),
                 lines=lines if hasattr(Pool,'dev_lines') else None,
@@ -696,7 +722,8 @@ class Studio:
         self.updates=None
         try:
             from . import selfupdate
-            self.updates=selfupdate.SelfUpdate(self.home,ROOT,idle=self._ws_idle,health=self.health)
+            self.updates=selfupdate.SelfUpdate(self.home,ROOT,idle=self._ws_idle,health=self.health,
+                                              check=self.dev.check_patch)
             if hasattr(self.dev,'updates'):self.dev.updates=self.updates
             if hasattr(self.dev,'owner'):self.dev.owner=str(getattr(self,'july','') or '')
         except Exception:
@@ -757,6 +784,8 @@ class Studio:
         record=self.updates.status(patch_id) if patch_id else {}
         if record.get('state')=='refused' and str(record.get('reason')).startswith(selfupdate.STALE) and self.dev:
             self.dev.redo_patch(patch_id)
+        elif record.get('state')=='check_failed' and self.dev:
+            self.dev.redo_patch(patch_id,record['reason'])
 
     def _broker(self):
         return getattr(getattr(self,'forge',None),'qq',None)
@@ -824,7 +853,15 @@ class Studio:
         check(type(action) is str and type(scope) is str and len(action)<=80 and len(scope)<=28)
         check(broker.revoke(action,scope),'此权限已撤销',409)
 
+    def _ws_dev_save(self,clean):
+        path=self._ws_dev_path()
+        path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        check(not path.is_symlink(),'数据路径无效')
+        atomic(path,raw({**self._ws_dev_saved(),**clean}))
+        self.dev.configure(clean)
+
     def _ws_hooks(self,ws):
+        from .workshop import WorkshopError
         names=set()
         try:
             active=ws._load_active().get('hooks',{})
@@ -843,7 +880,14 @@ class Studio:
             entry=active.get(name)
             try:history=ws.hook_history(name)
             except Exception:history=[]
+            try:
+                source=(ws._snapshot_source('hooks',name,entry)[1].decode('utf-8','replace') if entry
+                        else ws.read_file('hooks/'+name+'.py'))
+                about=(ast.get_docstring(ast.parse(source)) or '').split('\n',1)[0]
+            except (SyntaxError,ValueError,RecursionError,WorkshopError):
+                about=''
             hooks.append(dict(name=name,path='hooks/'+name+'.py',active=bool(entry),
+                              about=about,at=history[-1].get('at','') if history else '',
                               version=int(entry.get('version') or 0) if entry else 0,history=history))
         return hooks
 
@@ -862,6 +906,8 @@ class Studio:
             if u is not None:
                 record=records.get(meta.get('id')) or {}
                 test=record.get('test') or {}
+                if record.get('check_digest')==record.get('digest') and record.get('check'):
+                    item['check']=record['check']
                 item.update(state=record.get('state',''),state_reason=str(record.get('reason') or '')[:600],
                             release=record.get('release',''),
                             test={k:test.get(k) for k in ('passed','failed')} if test else None)
@@ -937,9 +983,15 @@ class Studio:
         self.__dict__.setdefault('_ws_threads',[]).append(t)
         t.start()
 
+    def _ws_deploy(self,patch_id):
+        record=getattr(self.updates,'check_ready',self.updates.status)(patch_id)
+        if record.get('state')=='ready' and not record.get('check_error'):
+            self.updates.deploy(patch_id)
+        self._ws_redo(patch_id)
+
     def _ws_approve_and_deploy(self,patch_id):
         record=self.updates.approve(patch_id,True)
-        if (record or {}).get('state')=='ready':
+        if (record or {}).get('state')=='ready' and not record.get('check_error'):
             self.updates.deploy(patch_id)
         self._ws_redo(patch_id)
 
@@ -1045,25 +1097,37 @@ class Studio:
             elif route=='ws-cancel':
                 check(type(p.get('id')) is str and dev.cancel(p['id']),'此任务已结束或不存在',409)
                 message='已取消；正在进行的一步做完就停'
-            elif route=='ws-revert':
+            elif route in ('ws-revert','ws-enable'):
                 name,version,kind=p.get('name'),p.get('version'),p.get('kind','tool')
                 check(type(name) is str and kind in ('tool','hook') and (version is None or type(version) is int and 0<=version<=100000))
-                result=(ws.revert if kind=='tool' else ws.revert_hook)(name,version)
+                if route=='ws-enable':
+                    result=ws.enable(kind,name)
+                else:
+                    result=(ws.revert if kind=='tool' else ws.revert_hook)(name,version)
                 check(result.get('ok'),str(result.get('output') or '未恢复')[:200],409)
-                message='已下架' if result.get('version')==0 else '已回退到 v'+str(result['version'])
+                message=('已启用' if route=='ws-enable' else '已下架' if result.get('version')==0
+                         else '已回退到 v'+str(result['version']))
             elif route=='ws-overlay':
                 text=p.get('text')
                 check(type(text) is str and len(text)<=6000 and '\x00' not in text,'补充准则最多 6000 字')
                 ws.set_overlay(text)
                 message='已保存，她下一轮就按新的准则来'
             elif route=='ws-dev-config':
-                clean=self._ws_dev_clean({k:v for k,v in p.items() if k not in ('room','open')})
-                path=self._ws_dev_path()
-                path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-                check(not path.is_symlink(),'数据路径无效')
-                atomic(path,raw({**self._ws_dev_saved(),**clean}))
-                dev.configure(clean)
+                self._ws_dev_save(self._ws_dev_clean({k:v for k,v in p.items() if k not in ('room','open')}))
                 message='已保存'
+            elif route=='ws-all':
+                # One switch: her tools and QQ actions, what waits in the background, and what is being made now.
+                on=p.get('on')
+                check(type(on) is bool)
+                f=getattr(self,'forge',None)
+                if f:f.configure(on,f.data['limit'])
+                self._ws_dev_save(dict(dev_enabled=on))
+                if not on:
+                    for job in dev.status():
+                        if job.get('state') in ('queued','running','waiting_grant'):dev.cancel(job['id'])
+                    for cid,chat in list(dev.chats.all.items()):
+                        if chat['state'] in ('working','waiting_grant'):dev.chats.change(cid,'stop')
+                message='已启用' if on else '已全部停用'
             elif route=='ws-restart':
                 u=getattr(self,'updates',None)
                 check(u is not None,'重新启动功能尚未就绪',409)
@@ -1094,7 +1158,7 @@ class Studio:
                     message='已提交测试'
                 else:
                     check(state=='ready','仅可安装已通过测试的更新',409)
-                    self._ws_background(patch_id,'deploying',lambda:u.deploy(patch_id))
+                    self._ws_background(patch_id,'deploying',lambda:self._ws_deploy(patch_id))
                     message='正在安装；空闲时重启，看门狗观察 10 分钟，不过就自动回滚'
             else:
                 raise Problem('不支持此操作',404)

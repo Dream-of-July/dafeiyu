@@ -2,16 +2,17 @@
 export const HER = [['persona', '性格'], ['voice', '发言'], ['rhythm', '作息'], ['memory', '记忆'], ['emoji', '表情'], ['interests', '兴趣']];
 export const SETTINGS = [['usage', '用量'], ['model', '模型'], ['chats', '聊天对象'], ['groups', '群管理'], ['phone', '手机'], ['system', '维护']];
 export const ICONS = {chats: 'people', persona: 'face', voice: 'voice', rhythm: 'clock', memory: 'book', emoji: 'picture', interests: 'star', usage: 'gauge', model: 'chip', groups: 'shield', phone: 'phone', system: 'gear'};
-const SKILLS = ['chat', 'active', 'known', 'grants', 'history'];
+const SKILLS = ['chat', 'known', 'more'];
 
 const OLD = {
-  'chat/private': 'private', memory: 'her/memory', grow: 'skills/history', browse: 'her/interests', emoji: 'her/emoji',
+  'chat/private': 'private', memory: 'her/memory', grow: 'skills/more', browse: 'her/interests', emoji: 'her/emoji',
   persona: 'her/persona', supervision: 'settings/groups', connection: 'settings/model', library: 'her/interests',
   'library/emoji': 'her/emoji', 'settings/persona': 'her/persona', 'settings/moderation': 'settings/groups',
-  'settings/service': 'settings/system', 'her/schedule': 'her/rhythm', workshop: 'skills', 'workshop/active': 'skills/active',
-  'workshop/abilities': 'skills/known', 'workshop/history': 'skills/history', 'workshop/jobs': 'skills/active',
-  'workshop/tools': 'skills/known', 'workshop/grants': 'skills/grants', 'workshop/faults': 'skills/active',
-  'workshop/self': 'skills/history', 'workshop/overlay': 'her/persona', 'workshop/quota': 'skills/active',
+  'settings/service': 'settings/system', 'her/schedule': 'her/rhythm', workshop: 'skills', 'workshop/active': 'skills/known',
+  'workshop/abilities': 'skills/known', 'workshop/history': 'skills/more', 'workshop/jobs': 'skills/known',
+  'workshop/tools': 'skills/known', 'workshop/grants': 'skills/more', 'workshop/faults': 'skills/known',
+  'workshop/self': 'skills/more', 'workshop/overlay': 'her/persona', 'workshop/quota': 'skills/more',
+  'skills/active': 'skills/known', 'skills/grants': 'skills/more', 'skills/history': 'skills/more',
 };
 
 /** hash (without #) to {page, part, rest, hash}. page: home chat private her skills settings */
@@ -33,5 +34,5 @@ export function settle(route, wide, room) {
   const first = {chat: room, her: HER[0][0], settings: SETTINGS[0][0], skills: 'chat'}[route.page];
   return first ? resolve(route.page + '/' + first) : route;
 }
-export const title = route => ({home: '首页', chat: '聊天', private: '私聊', skills: {chat: '新对话', known: '她会的', grants: '权限', active: '后台任务', history: '记录'}[route.part] || '能力',
+export const title = route => ({home: '首页', chat: '聊天', private: '私聊', skills: {chat: '新对话', known: '她会的', more: '更多'}[route.part] || '能力',
   her: Object.fromEntries(HER)[route.part] || '她', settings: Object.fromEntries(SETTINGS)[route.part] || '设置'})[route.page];

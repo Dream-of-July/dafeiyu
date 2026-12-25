@@ -4,19 +4,19 @@ import {icon} from './ui-icons.mjs';
 import {button, fold, tech, waiting} from './ui-kit.mjs';
 import {todoList, todos} from './ui-todos.mjs';
 import {list} from './ui-skill-logic.mjs';
+import {abilities} from './ui-skill-list.mjs';
 
 /** The open conversation, or '' before the first message. */
 export const id = app => app.route.rest || '';
 export const chats = app => list(app.ws?.chats);
 export const unread = app => chats(app).filter(c => c.unread && c.id !== (app.route?.part === 'chat' ? id(app) : '')).length;
 
-const STATE = {working: ['正在做', 'go'], waiting: ['等你回答', 'ask'], failed: ['没有完成', 'warn'], stopped: ['已停止', '']};
+const STATE = {working: ['在做', 'go'], waiting: ['等你', 'ask'], failed: ['没做成', 'warn'], stopped: ['已停止', '']};
 export function side(app) {
-  const here = app.route.part, open = id(app), all = chats(app), w = app.ws, made = list(w?.tools).length + list(app.S.forge?.tools).filter(t => !t.candidate).length;
-  const doing = list(w?.jobs).filter(j => ['queued', 'running'].includes(j.state)).length;
+  const here = app.route.part, open = id(app), all = chats(app), w = app.ws, made = abilities(app).filter(x => x.on).length;
   const place = (hash, label, pic, value, on) => html`<a class="item" href="#${hash}"${attr('aria-current', on, 'true')}>${icon(pic)}<span class="main">${label}</span>${value ? html`<small class="num">${value}</small>` : ''}</a>`;
   return html`<div class="list-head">${here ? html`<h2>能力</h2>` : html`<h1>能力</h1>`}<a class="glass new" data-lens href="#skills/chat" aria-label="新对话" title="新对话">${icon('plus')}</a></div>
-    <nav class="folks places" aria-label="能力">${place('skills/known', '她会的', 'star', made, here === 'known' || here === 'grants')}${place('skills/active', '后台任务', 'clock', doing, here === 'active' || here === 'history')}</nav>
+    <nav class="folks places" aria-label="能力">${place('skills/known', '她会的', 'star', made, here === 'known')}${place('skills/more', '更多', 'gear', 0, here === 'more')}</nav>
     <h3 class="list-part">对话</h3>
     <div class="folks">${all.map(c => {
     const [word, tone] = STATE[c.state] || [];
@@ -38,8 +38,8 @@ function way(app, item, key) {
     ${tech([], html`<pre>${steps.map(s => [`${s.n} ${s.tool}`, typeof s.args === 'string' ? s.args : JSON.stringify(s.args), s.result].filter(Boolean).join('\n')).join('\n\n')}</pre>`)}`, {key: 'way-' + key});
 }
 function shipped(app, p, key) {
-  const tool = p.kind === 'tool' && list(app.ws?.tools).some(t => t.name === p.name);
-  return html`<div class="shipped" data-key="${key}">${icon('check')}<span class="main"><b>${p.title || p.name}</b><small>${p.kind === 'patch' ? '她自己的代码已更新' : '已可使用'}</small></span>${tool ? button('查看', 'ability', 'tool-' + p.name) : ''}</div>`;
+  const made = list(app.ws?.[p.kind + 's']).some(t => t.name === p.name);
+  return html`<div class="shipped" data-key="${key}">${icon('check')}<span class="main"><b>${p.title || p.name}</b><small>${p.kind === 'patch' ? '她自己的代码已更新' : '已可使用'}</small></span>${made ? button('查看', 'ability', `${p.kind}-${p.name}`) : ''}</div>`;
 }
 export function message(app, x, last, chat) {
   if (x.who === 'note') return html`<p class="notice" data-key="${x.n}">${x.text}</p>`;

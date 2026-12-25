@@ -131,6 +131,22 @@ class Registration(Base):
         self.assertEqual(s.run([dict(op='build', goal='做个工具')])[0]['result']['status'], 'failed')
         self.assertEqual(s.run([dict(op='dev_status')])[0]['result']['status'], 'failed')
 
+    def test_the_main_switch_stops_everything_she_made(self):
+        self.app.workshop, self.app.dev = FakeShop(), FakeDev()
+        self.app.workshop.text = '长期要求'
+        for off in (dict(forge=NS(data=dict(enabled=False), attach=lambda s: None)), dict(settings=dict(self.app.settings, auto=False))):
+            before = {k: getattr(self.app, k, None) for k in off}
+            for k, v in off.items():
+                setattr(self.app, k, v)
+            for s in (self.session(room='10'), self.session()):
+                self.assertFalse({'build', 'ws_echo'} & set(s.tools))
+                self.assertIn('dev_status', s.tools)
+                self.assertFalse(hasattr(s, 'before_turn') or hasattr(s, 'after_reply'))
+                self.assertIn('长期要求', s.overlay)
+            for k, v in before.items():
+                setattr(self.app, k, v)
+        self.assertIn('ws_echo', self.session(room='10').tools)
+
     def test_fake_workshop_tools(self):
         shop = self.app.workshop = FakeShop()
         s = self.session(room='10')

@@ -1129,13 +1129,13 @@ class Workshop:
     # publish / revert / history
     # ------------------------------------------------------------------
 
-    def publish(self, name: str) -> dict:
-        return self._publish("tools", name)
+    def publish(self, name: str, check=None) -> dict:
+        return self._publish("tools", name, check)
 
-    def publish_hook(self, name: str) -> dict:
-        return self._publish("hooks", name)
+    def publish_hook(self, name: str, check=None) -> dict:
+        return self._publish("hooks", name, check)
 
-    def _publish(self, kind: str, name: str) -> dict:
+    def _publish(self, kind: str, name: str, check=None) -> dict:
         label = "tool" if kind == "tools" else "hook"
 
         def refuse(reason: str, output: str = "") -> dict:
@@ -1151,10 +1151,25 @@ class Workshop:
                 check_hook_source(source.decode("utf-8", "replace"))
             if not self._exists(test_file):
                 return refuse(f"refused: {test_file} does not exist; write a test first")
+            if check is not None:
+                test_source = self._read_bytes(test_file)
             tests = self.run_tests([test_file.split("/")[-1][:-3]])
             if not tests["ok"]:
                 return refuse(f"refused: {test_file} does not pass", tests["output"])
+            if check is not None:
+                current = self._load_active()[kind].get(name)
+                old = self._snapshot_source(kind, name, current)[1] if current else None
+                verdict = check(dict(path=working, source=source.decode("utf-8", "replace"),
+                                     old=old.decode("utf-8", "replace") if old is not None else None,
+                                     tests={test_file: test_source.decode("utf-8", "replace")}, result=tests))
+                if not isinstance(verdict, dict) or verdict.get("pass") is not True:
+                    return refuse("refused: check failed")
             with self._lock:
+                if check is not None:
+                    if self._read_bytes(test_file) != test_source:
+                        return refuse(f"refused: {test_file} changed during review; publish again")
+                    if self._load_active()[kind].get(name) != current:
+                        return refuse("refused: active version changed during review; publish again")
                 if self._read_bytes(working) != source:
                     return refuse(f"refused: {working} changed while its tests ran; publish again")
                 index = self._load_index(kind, name)
@@ -1186,6 +1201,27 @@ class Workshop:
     def unpublish(self, name: str) -> dict:
         return self._revert("tools", name, 0)
 
+    def enable(self, kind: str, name: str) -> dict:
+        if kind not in ("tool", "hook"):
+            raise WorkshopError("unknown kind")
+        self._check_name(name)
+        folder = kind + "s"
+        with self._lock:
+            active = self._load_active()
+            current = active[folder].get(name)
+            if current:
+                return {"ok": True, "version": current["version"], "output": "already published"}
+            saved = active.get("disabled", {}).get(folder, {}).get(name)
+            if saved:
+                return self._revert(folder, name, saved)
+            for entry in reversed(self._load_index(folder, name)):
+                try:
+                    self._snapshot_source(folder, name, entry)
+                except (WorkshopError, ValueError, TypeError):
+                    continue
+                return self._revert(folder, name, entry["version"])
+            return {"ok": False, "version": 0, "output": f"{name} has no intact version"}
+
     def _revert(self, kind: str, name: str, version: int | None) -> dict:
         label = "tool" if kind == "tools" else "hook"
         try:
@@ -1203,6 +1239,7 @@ class Workshop:
                 if version == 0:
                     if not current:
                         return {"ok": False, "version": 0, "output": f"{label} {name} is not published"}
+                    active.setdefault("disabled", {}).setdefault(kind, {})[name] = current["version"]
                     del active[kind][name]
                     self._save_active(active)
                     note = self._commit(f"take down {label} {name}")
@@ -1244,17 +1281,23 @@ class Workshop:
     # ------------------------------------------------------------------
 
     def run_hook(self, name: str, payload, *, services: dict | None = None, timeout: float | None = None,
-                 record=None):
+                 record=None, preview=False):
         """Run a published hook.  Returns its dict, or None when there is no
         such hook or it failed (failures are recorded as incidents, see call())."""
         try:
             self._check_name(name)
-            entry = self._load_active()["hooks"].get(name)
-            if not entry or not self._exists(f"hooks/{name}.py"):
-                return None
-            version = int(entry["version"])
-            rel = self._snapshot_source("hooks", name, entry)[0]
+            if preview:
+                rel = f"hooks/{name}.py"
+                self._read_bytes(rel)
+            else:
+                entry = self._load_active()["hooks"].get(name)
+                if not entry or not self._exists(f"hooks/{name}.py"):
+                    return None
+                version = int(entry["version"])
+                rel = self._snapshot_source("hooks", name, entry)[0]
         except WorkshopError:
+            if preview:
+                raise
             return None
         job = self._base_job("hook")
         context = payload.get("context") if isinstance(payload, dict) and isinstance(payload.get("context"), dict) else {}
@@ -1267,6 +1310,8 @@ class Workshop:
         if not error and not isinstance(result, dict):
             error = f"hook returned {type(result).__name__}, expected dict or None"
         if error:
+            if preview:
+                raise WorkshopError(error)
             self._report(run, f"hook:{name}", version, payload, context, error, record)
             return None
         return result

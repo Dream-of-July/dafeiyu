@@ -95,6 +95,11 @@ def _lookup(name, entry, prompt=0):
     return context, compact, images, rates
 
 
+def output_price(name):
+    """Base output USD per million tokens, from the local table only."""
+    return _lookup(name, None)[3][3]
+
+
 def facts(name, entry=None):
     context, compact, images, rates = _lookup(name, entry)
     return dict(context=context, compact_at=compact, images=images,

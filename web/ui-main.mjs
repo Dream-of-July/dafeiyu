@@ -98,6 +98,7 @@ export async function start() {
     reload: (_, el) => { broken.delete(el.dataset.arg); app.draw(); },
     zoom: (_, el) => { patch($('#zoom'), html`<img src="${el.dataset.arg}" alt="${el.getAttribute('aria-label') || '图片'}">`); $('#zoom').showModal(); },
     'todo-yes': (_, el) => todos.answer(app, el, true), 'todo-no': (_, el) => todos.answer(app, el, false), 'todo-wide': (_, el) => todos.wide(app, el), diff: (_, el) => readChanges(app, el), 'todo-pick': (_, el) => todos.pick(app, el),
+    'talk-about': async (_, el) => (await import('./ui-talk.mjs')).talkActions['talk-about'](app, el),
   };
   const act = (name, el, event) => (page?.actions?.[name] || shared[name])?.(app, el, event);
 
