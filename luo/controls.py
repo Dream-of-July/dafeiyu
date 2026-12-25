@@ -171,7 +171,9 @@ def save(app,d,rev,credentials=None,manual=False):
     if not flags_only and data['apiProfile']:
         chosen=next(p for p in data['apiProfiles'] if p['id']==data['apiProfile'])
         if data['route']!='subscription' and not api_profiles.configured(app.home,chosen):raise api_profiles.Error('配置密钥失效，请编辑这套配置并重新填写密钥。')
-    elif not flags_only and getattr(app,'plan',None) and data['route']!='subscription':
+    elif (not flags_only and getattr(app,'plan',None) and data['route']!='subscription'
+          and not (getattr(app,'links',True) is None and app.controls['apiProfile']
+                   and not data['apiProfile'] and data['route']=='auto' and set(d)<={'route','apiProfile'})):
         provider=data['apiProvider']
         if provider not in credentials and not configured(app.home,data)[provider]:
             raise LookupError('API')

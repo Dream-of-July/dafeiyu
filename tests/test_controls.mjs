@@ -418,7 +418,7 @@ await check('profile list and editor explain saved endpoints without credential 
   lacks(sheet(app), sampleKey(), 'fixture-storage-slot');
   assert.doesNotMatch(sheet(app).match(/<input[^>]*name="key"[^>]*>/)?.[0] || '', /\bvalue=/);
   openProfile(app, P2);
-  has(sheet(app), '&lt;示例乙&gt;', 'https://relay.example.test/v1/messages', 'Claude 接口');
+  has(sheet(app), '&lt;示例乙&gt;', 'https://relay.example.test/v1/messages', 'Anthropic Messages');
   lacks(sheet(app), '<示例乙>', 'name="ack"');
   assert.deepEqual(calls, []);
 });
@@ -431,6 +431,42 @@ await check('profile editor refuses writes while provider state is missing', asy
   assert.deepEqual(calls, []);
 });
 
+await check('full endpoints select the matching protocol and preserve manual overrides', () => {
+  const {app} = setup();
+  openProfile(app);
+  has(sheet(app), 'OpenAI Chat Completions', 'Anthropic Messages', 'OpenAI Responses');
+  for (const [suffix, style] of [['messages','anthropic:messages'], ['responses','openai:responses'], ['chat/completions','openai:chat']]) {
+    edit(app, 'base', 'https://relay.test/custom/v1/' + suffix + '/');
+    assert.equal(app.ui.draft.format, style);
+    has(sheet(app), 'https://relay.test/custom/v1/' + suffix);
+  }
+  edit(app, 'format', 'openai:responses');
+  edit(app, 'base', 'https://relay.test/v1');
+  assert.equal(app.ui.draft.format, 'openai:responses');
+});
+
+await check('direct model keeps the initial choice and confirms before switching', async () => {
+  const {app, calls} = setup({apiProfile: ''}, {modelLink: null, session: {lane: 'custom', model: 'deepseek-flash'},
+    directBinding: {model: 'deepseek-flash', deepseek: true, active: '', presets: [['自定义', '', 'openai:chat'], ['DeepSeek', 'https://api.deepseek.com/v1', 'openai:chat']]}});
+  has(shown(model, app), '初始配置', '当前模型', '示例甲', '添加服务商');
+  openProfile(app);
+  const form = {...profileForm(), reset() {}};
+  act(app, 'preset', {value: '1', form});
+  has(sheet(app), '沿用初始 DeepSeek 密钥', '获取模型列表');
+  app.respond = () => ({models: ['new-model']});
+  await act(app, 'direct-names', {form});
+  has(sheet(app), 'new-model');
+  assert.equal(calls.shift()[1].reuse, true);
+  app.close();
+  app.respond = null;
+  app.answer = false;
+  await act(app, 'direct-use', element('', P1));
+  assert.deepEqual(calls, []);
+  app.answer = true;
+  await act(app, 'direct-use', element('', P1));
+  assert.deepEqual(calls, [controlsWrite({apiProfile: P1, route: 'api'}, VERSION, {}), stateRead]);
+});
+
 await check('profile addition validates all fields and saves without selecting', async () => {
   const {app, calls, asked} = setup({route: 'subscription', apiProfile: ''});
   const form = profileForm();
@@ -441,7 +477,7 @@ await check('profile addition validates all fields and saves without selecting',
   has(sheet(app), '请输入名称');
   edit(app, 'name', '新连接');
   await save();
-  has(sheet(app), '请输入以 https 开头的地址');
+  has(sheet(app), '请填写 HTTPS 地址');
   edit(app, 'base', 'https://New.Example.test/v1/chat/completions/');
   await save();
   has(sheet(app), '请输入此服务商的密钥');
@@ -477,6 +513,12 @@ await check('profile editor requires new credentials when changing endpoint or f
     lacks(sheet(app), '已保存，留空则保持不变');
   }
   assert.equal(canonicalBase('https://New.Example.test/v1/chat/completions/'), 'https://new.example.test/v1');
+  assert.equal(canonicalBase('http://192.168.1.50:3425', '192.168.1.50:3425'), 'http://192.168.1.50:3425/v1');
+  assert.equal(canonicalBase('http://192.168.1.50:3426', '192.168.1.50:3425'), '');
+  for (const host of ['10.0.0.1', '172.16.0.1', '172.31.0.1', '192.168.50.15'])
+    assert.equal(canonicalBase('http://' + host + ':80', 'private'), 'http://' + host + '/v1');
+  for (const host of ['172.15.0.1', '172.32.0.1', '192.168.1.1.example.test', '169.254.169.254', 'private'])
+    assert.equal(canonicalBase('http://' + host, 'private'), '');
   assert.equal(canonicalBase('http://localhost:19090/v1/responses'), 'http://127.0.0.1:19090/v1');
   for (const base of ['http://example.test/v1', 'https://example.test/v1?foo=bar', 'https://example.test/v1#part',
     'https://user@example.test/v1', 'http://127.0.0.1:18765/v1']) assert.equal(canonicalBase(base), '');

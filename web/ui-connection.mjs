@@ -8,7 +8,7 @@ import {OFFICIAL, choices, consequence, fits, keyFits} from './ui-model-facts.mj
 const PORTS = ['18765', '18766', '18767'];
 
 /** The address as the service stores it, or '' when it is not one she may use. */
-export function canonicalBase(raw) {
+export function canonicalBase(raw, httpLan = '') {
   const url = String(raw || '').trim();
   if (!/^https?:\/\//i.test(url) || /[\s%?#\\]/.test(url) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(url) || /sk-[a-z0-9_-]{8,}/i.test(url)) return '';
   try {
@@ -16,7 +16,9 @@ export function canonicalBase(raw) {
     if (u.username || u.password || !u.hostname) return '';
     if (u.hostname === 'localhost') u.hostname = '127.0.0.1';
     const local = ['127.0.0.1', '[::1]'].includes(u.hostname);
-    if (local ? !u.port || PORTS.includes(u.port) : u.protocol !== 'https:') return '';
+    const lan = /^(?:10\.\d+|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+$/.test(u.hostname)
+      && (httpLan === 'private' || u.host === httpLan);
+    if (local ? !u.port || PORTS.includes(u.port) : u.protocol !== 'https:' && !lan) return '';
     const path = u.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|messages|responses|models)$/, '').replace(/\/+$/, '');
     return u.origin + (path || '/v1');
   } catch { return ''; }
@@ -62,8 +64,14 @@ export const officialActions = {
     else if (el.name === 'ack') d.ack = el.checked;
     else if (d.provider && el.name === 'model') { d.other = !el.value; d.model = el.value || d.model; }
     else d[el.name] = el.value;
+    if (el.name === 'base' && canonicalBase(d.base, d.httpLan)) {
+      const path = new URL(d.base.trim()).pathname.replace(/\/+$/, '');
+      if (path.endsWith('/chat/completions')) d.format = 'openai:chat';
+      else if (path.endsWith('/responses')) d.format = 'openai:responses';
+      else if (path.endsWith('/messages')) d.format = 'anthropic:messages';
+    }
     if (el.name !== 'ack') d.ack = false;
-    if (el.name === 'base' || el.name === 'format') d.names = null;
+    if (el.name === 'base' || el.name === 'format' || el.name === 'key') d.names = null;
     d.error = null;
     app.draw();
   },

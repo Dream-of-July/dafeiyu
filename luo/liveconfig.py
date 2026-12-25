@@ -97,7 +97,7 @@ def _validate(doc, *, native_provider=False):
     if native_provider and isinstance(provider, dict) and provider.get('lane') == 'subscription':
         _require(provider == {'lane':'subscription','model':MODELS['terra'],'consent':True})
         key = 'gateway.secret'
-    elif native_provider and isinstance(provider, dict) and provider.get('lane') == 'custom':
+    elif isinstance(provider, dict) and provider.get('lane') == 'custom':
         from urllib.parse import urlsplit
         from . import api_profiles, public_reader
 
@@ -108,6 +108,9 @@ def _validate(doc, *, native_provider=False):
         url = urlsplit(base)
         _require(base == provider['base'] and url.scheme == 'https' and url.port is None
                  and public_reader.valid_host(url.hostname))
+        if not native_provider:
+            _require((base, provider['style'], provider['model']) ==
+                     ('https://api.deepseek.com/v1', 'chat', 'deepseek-flash'))
         key = private._reference(provider['key'], 'model.secret')
     else:
         key = private._provider(provider)

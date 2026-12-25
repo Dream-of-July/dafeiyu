@@ -18,8 +18,35 @@ class Error(ValueError):pass
 def need(cond,message='请检查配置名、接口格式、地址和模型名称。'):
     if not cond:raise Error(message)
 
+_LAN_NETWORKS = tuple(map(ipaddress.ip_network, ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')))
+
+
+def _lan_ip(host):
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return any(ip in net for net in _LAN_NETWORKS)
+
+
+def lan_http():
+    value = os.environ.get('DAFEIYU_MODEL_HTTP_LAN', '')
+    if value == 'private':
+        return value
+    host, _, port = value.partition(':')
+    if not re.fullmatch(r'[1-9][0-9]{0,4}', port) or int(port) > 65535 or int(port) in (80,18765,18766,18767):
+        return ''
+    return value if _lan_ip(host) else ''
+
+
+def _lan_allowed(url):
+    policy = lan_http()
+    return (url.scheme == 'http' and _lan_ip(url.hostname) and
+            (policy == 'private' or policy == url.netloc))
+
+
 def base_url(raw, *, saving=False):
-    msg='请填写完整的 HTTPS 地址。仅本机可使用 HTTP，不要包含密钥、查询参数或片段。'
+    msg='请填写完整的 HTTPS 地址。HTTP 仅限本机或已放行的局域网服务，不要包含密钥、查询参数或片段。'
     need(type(raw) is str and 1<=len(raw)<=512 and re.fullmatch(r'[\x21-\x7e]+',raw)
          and not re.search(r'[%\\?#]',raw) and not SECRET_HINT.search(raw),msg)
     try:
@@ -31,13 +58,15 @@ def base_url(raw, *, saving=False):
         and not u.netloc.endswith(':') and port!=0 and not host.endswith('.'),msg)
     if host=='localhost':host='127.0.0.1'
     local=host in ('127.0.0.1','::1')
-    if saving and outside.enabled():
+    lan = _lan_allowed(u)
+    if lan and port == 80:port = None
+    if saving and not lan and outside.enabled():
         need(port in (None, 443, 80) or (local and port in outside.call('state')['ports']),
              '隔离里连不到这个端口，请换成 https 地址。')
     if local:
         need(port and port not in (18765,18766,18767) and (u.scheme,port) not in (('http',80),('https',443)),msg)
         if host=='::1':host='[::1]'
-    else:
+    elif not lan:
         need(u.scheme=='https',msg)
         try:ip=ipaddress.ip_address(host)
         except ValueError:
@@ -53,7 +82,7 @@ def base_url(raw, *, saving=False):
             path=path[:-len(suffix)].rstrip('/')
             break
     need(re.fullmatch(r'(?:/[a-zA-Z0-9_~.+:@-]+)*',path) and not set(path.split('/'))&{'.','..'},msg)
-    suffix=':'+str(port) if port and (local or port!=443) else ''
+    suffix=':'+str(port) if port and (local or lan or port!=443) else ''
     return u.scheme+'://'+host+suffix+(path or '/v1')
 
 def model_id(s):
@@ -294,6 +323,8 @@ def _profile_connection(url, timeout):
     """Match the gateway's DNS policy. Preserve SNI and connect to a checked IP."""
     import socket
     from .public_reader import _public_ip
+    if _lan_allowed(url):
+        return None
     if url.hostname in ('127.0.0.1', '::1'):
         return None
     def connect(address, timeout, source_address=None):
@@ -311,7 +342,7 @@ def _paid_request(request, route, *, long=False, multi=False):
     cap = request['max_tokens']
     if style == 'chat':
         request['model'] = name
-        if 'id' not in route:
+        if 'id' not in route or route.get('base') == 'https://api.openai.com/v1':
             request['max_completion_tokens'] = request.pop('max_tokens')
             request['store'] = False
             if name == 'gpt-6.1-terra':

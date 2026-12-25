@@ -268,6 +268,7 @@ def spawn_worker(manager, release, tier, broker, media, internal_port):
         'ALUO_MEDIA_FD': str(media.client.fileno()),
         'ALUO_NODE': node_path,
         'ALUO_TUNNEL': '0',
+        'DAFEIYU_MODEL_HTTP_LAN': os.environ.get('DAFEIYU_MODEL_HTTP_LAN', ''),
     }
     proc = subprocess.Popen(
         [sys.executable, '-I', '-B', str(Path(release) / 'docker/worker.py')],

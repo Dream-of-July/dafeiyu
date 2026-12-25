@@ -59,8 +59,21 @@ export const trouble = x => TROUBLE[x.category] || {401: '登录或密钥已失�
   || (x.http >= 500 ? '服务商出错' : x.reason === 'transport' ? '无法连接服务商' : x.stage === 'incomplete' ? '响应中断' : '未收到有效响应');
 export const SIGNIN = {pending: '请在浏览器中完成登录，此处将自动更新', expired: '登录已过期，请重新登录', denied: '上次登录未获授权，请重新登录', unsupported: '当前订阅不包含所需的模型', failed: '上次登录未完成，请重试'};
 
+// Direct providers have no gateway status. The usage ledger is newest first.
+export function directStatus(S) {
+  const lane = S.session?.lane;
+  if (S.modelLink || !['local', 'terra', 'claude', 'custom'].includes(lane)) return null;
+  const last = S.operations?.find(op => op.lane === lane);
+  if (!last) return {tone: 'ok', head: '已配置直连', line: '暂无该线路的调用记录。'};
+  return last.outcome === 'ok'
+    ? {tone: 'ok', head: '最近调用成功', line: '该线路最近一次调用成功。'}
+    : {tone: 'bad', head: '最近调用失败', line: '该线路最近一次调用失败。请在“用量”中查看记录。'};
+}
+
 /** Which line answers right now and whether it works. fix: what the owner can do about it. */
 export function present(app) {
+  const direct = directStatus(app.S);
+  if (direct) return {...direct, direct: true};
   const S = app.S, m = S.modelLink, c = S.controls, p = paid(S), last = m?.last;
   const ago = last?.at ? when(last.at, app.now, app.zone) : '', good = last?.http === 200 && last.parsed !== false && !last.category;
   const recent = !last?.at ? '暂无调用记录。' : good ? `最近调用：${ago}，运行正常。` : `最近调用失败：${trouble(last)}（${ago}）。`;

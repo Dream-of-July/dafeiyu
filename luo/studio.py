@@ -162,6 +162,34 @@ def _dev_model(route,profile,name):
     return not _NON_CODE.search(name)
 
 
+def direct_binding(app):
+    return (not getattr(app, 'links', None) and not getattr(app, 'without_node', False)
+            and getattr(app, 'native_runtime', None) is None
+            and getattr(app, 'session', {}).get('lane') in ('local', 'terra', 'claude', 'custom'))
+
+
+def direct_profile(app):
+    if direct_binding(app) and getattr(app, 'controls', {}).get('route') == 'api':
+        return next((p for p in app.controls['apiProfiles'] if p['id'] == app.controls['apiProfile']), None)
+
+
+def profile_lane(row):
+    import hashlib
+    return 'profile-' + hashlib.sha256(raw(row)).hexdigest()[:20]
+
+
+def direct_draft(session, draft, reuse):
+    # Only the original DeepSeek endpoint can reuse the installation key.
+    api_profiles.need(type(draft) is dict)
+    row = dict(draft)
+    if reuse:
+        api_profiles.need(session['lane'] == 'custom' and row.get('base') == session['base']
+                          == 'https://api.deepseek.com/v1' and row.get('format') == 'openai'
+                          and row.get('style') == 'chat' and not row.get('key') and not row.get('id'))
+        row['key'] = session['key']
+    return row
+
+
 class Pool:
     """A shared cost ledger, separate from user data and chat transaction rollbacks."""
     bounded=True
@@ -171,6 +199,7 @@ class Pool:
         self.model=studio.session.get('model','')
         self.key=studio.session.get('key','')
         self.lane=studio.session['lane']
+        self.profile = direct_profile(studio)
         opts=studio.settings
         options={'LUO_DAILY_CALLS':str(opts['daily']),'LUO_DAILY_TOKENS':str(opts['tokens']),
                  'LUO_MAX_OUTPUT':'1536','LUO_TIMEOUT':'45'}
@@ -184,11 +213,21 @@ class Pool:
                            LUO_MODEL=self.model,LUO_API_KEY=self.key)
         elif self.lane=='local':
             options.update(LUO_BASE_URL=studio.session['base'],LUO_MODEL=self.model,LUO_API_KEY=self.key)
+        elif self.lane=='custom' and getattr(studio,'native_runtime',None) is None:
+            # liveconfig restricts this direct chat route to DeepSeek Flash.
+            options.update(LUO_ALLOW_REMOTE='1',LUO_BASE_URL=studio.session['base'],
+                           LUO_MODEL=self.model,LUO_API_KEY=self.key)
         self.reported=None
         self.billed=0
         self.guard=None
         runtime=getattr(studio,'native_runtime',None)
-        if runtime is not None and self.lane=='custom':
+        if self.profile:
+            self.lane='custom'
+            self.model=self.profile['model']
+            self.key=''
+            options.update(LUO_BASE_URL='http://127.0.0.1/v1', LUO_MODEL=self.model, LUO_API_KEY='')
+            self.client=api_profiles.PaidModel(studio, options)
+        elif runtime is not None and self.lane=='custom':
             route={name: studio.session[name] for name in ('base','model','style')}
             route['id']='windows'  # Reuse the existing compatible-provider response handling.
             options.update(LUO_ALLOW_REMOTE='1',LUO_BASE_URL='https://api.openai.com/v1',
@@ -218,6 +257,8 @@ class Pool:
         prepared=[preview_image.model_image(uri) for uri in images]  # outside the gate, a long animation takes seconds
         with self._place(gate,called_off) if seconds is None else writer.limited(client,gate,seconds):
             if called_off():
+                raise ModelError('interrupted')
+            if self.profile != direct_profile(self.studio):
                 raise ModelError('interrupted')
             # Budget changes take effect even for already queued messages.
             client.daily_calls=self.client.daily_calls=self.studio.settings['daily']
@@ -460,7 +501,7 @@ class Pool:
                 if total:self.reported=total
                 self.billed+=1
                 db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
-                           (actual,self.lane,'群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion'),outcome,
+                           (actual,profile_lane(self.profile) if self.profile else self.lane,'群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion'),outcome,
                             prompt,output,charge))
             elif getattr(self,'no_charge',None):
                 self.no_charge()
@@ -1330,12 +1371,26 @@ class Studio:
             paid=api_profiles.paid_route(self.home,self.controls)
             if paid:
                 model_link.update(available=True,selected='api',activeModel=paid[0]['model'])
+        active = direct_profile(self)
+        direct = None
+        for op in ops:
+            if op['lane'].startswith('profile-'):
+                op['lane']='custom' if active and op['lane']==profile_lane(active) else 'api'
+            elif active and op['lane']=='custom':
+                op['lane']='api'
+        if direct_binding(self):
+            direct = dict(httpLan=api_profiles.lan_http(), presets=[['自定义','','openai:chat'],
+                                   ['DeepSeek','https://api.deepseek.com/v1','openai:chat'],
+                                   ['OpenAI','https://api.openai.com/v1','openai:responses'],
+                                   ['Anthropic','https://api.anthropic.com/v1','anthropic:messages']],
+                          model=self.session['model'], active=active['id'] if active else '',
+                          deepseek=self.session['lane']=='custom' and self.session.get('base')=='https://api.deepseek.com/v1')
         # The installer compares /health with the prefix of its releases, so only the page gets the public number.
-        return dict(self.health(),version=__version__,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
+        return dict(self.health(),version=__version__,directBinding=direct,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
                     forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
                     providers=controls.configured(self.home,self.controls),apiProfiles=controls.public_profiles(self.home,self.controls),
                     controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
-                    session=dict(lane=self.session['lane'],model=self.session.get('model','')),
+                    session=dict(lane='custom',model=active['model']) if active else dict(lane=self.session['lane'],model=self.session.get('model','')),
                     mediaPaused=self.manual['mediaPaused'],onlineOverride=dict(until=until),
                     schedulePhase=rhythm.effective_phase(self.settings['schedule'],now,self.settings['timezone'],until),
                     usage=usage,recent=recent,feeling=feeling,operations=ops,feed=self.feed_state,alarm=self.alarm,
@@ -1481,8 +1536,17 @@ class Studio:
                         recent=sum(x['近一小时发言'] for x in rooms))
         if route in ('controls','model-options','api-profile','profile-models','profile-test','amend','forget','card','diary-clear','govern','release-mute','retire'):
             check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'请先检查接入',409)
+            if route=='profile-models' and 'draft' in p:
+                check(direct_binding(self) and p.get('version')==controls.version(self.controls),'请刷新后重试',409)
+                try:
+                    row=direct_draft(self.session,p['draft'],p.get('reuse'))
+                    row.update(id='draft',name='',model='',base=api_profiles.base_url(row['base'],saving=True))
+                    api_profiles.need(row['style'] in api_profiles.STYLES.get(row['format'],())
+                                      and api_profiles.usable(row['key'],row))
+                    return api_profiles._catalog(row,row['key'],facts=False)
+                except Exception:raise Problem('无法读取模型列表，请检查地址和密钥，或手填模型 ID。',503) from None
             if route=='profile-models':
-                check(self.links and type(p.get('id')) is str,'请先保存配置',409)
+                check((self.links or direct_binding(self)) and type(p.get('id')) is str,'请先保存配置',409)
                 with self.mutex:
                     check(p.get('version')==controls.version(self.controls) and
                           any(x['id']==p['id'] for x in self.controls['apiProfiles']),'设置已被更新，请刷新后再改。',409)
@@ -1491,14 +1555,14 @@ class Studio:
                     import hashlib
                     receipt=hashlib.sha256(slot.encode()).hexdigest()[:24]
                 try:
-                    if getattr(self,'without_node',False):
+                    if not self.links or getattr(self,'without_node',False):
                         return api_profiles.profile_models(self.home,ident,receipt)
                     response=self.links.rpc('profile-models/'+ident+'/'+receipt)
                     ids=[x for x in response['models'] if controls.api_profiles.model_id(x)]
                     return dict(models=ids[:250])
                 except Exception:raise Problem('无法读取该接口的模型目录，可手填模型 ID。',503) from None
             if route=='profile-test':
-                check(self.links and type(p.get('id')) is str,'请先保存配置',409)
+                check((self.links or direct_binding(self)) and type(p.get('id')) is str,'请先保存配置',409)
                 with self.mutex:
                     check(p.get('version')==controls.version(self.controls) and
                           any(x['id']==p['id'] for x in self.controls['apiProfiles']),'设置已被更新，请刷新后再改。',409)
@@ -1506,7 +1570,7 @@ class Studio:
                     import hashlib
                     receipt=hashlib.sha256(slot.encode()).hexdigest()[:24]
                 # One tiny request outside the chat ledger; the active profile is never switched.
-                direct = self.home if getattr(self,'without_node',False) else None
+                direct = self.home if not self.links or getattr(self,'without_node',False) else None
                 result=controls.api_profiles.run_test(self.links,p['id'],receipt,direct_home=direct)
                 try:
                     self.meter.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',(int(time.time()),'test','连接测试',
@@ -1526,6 +1590,9 @@ class Studio:
                 saved=None
                 try:
                     if route=='api-profile':
+                        if p.get('reuse'):
+                            check(direct_binding(self) and p.get('op')=='save')
+                            p=dict(p,profile=direct_draft(self.session,p.get('profile'),True))
                         saved=controls.edit_profile(self,p)
                         if self.controls['route']=='subscription' or saved['id']!=self.controls['apiProfile']:
                             return saved

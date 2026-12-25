@@ -8,6 +8,7 @@ import {readChanges, todos, todoList} from '../web/ui-todos.mjs';
 import persona from '../web/ui-persona.mjs';
 import skills from '../web/ui-skills.mjs';
 import system from '../web/ui-system.mjs';
+import model from '../web/ui-model.mjs';
 
 const sample = JSON.parse(readFileSync(new URL('./fixtures/ui_state.json', import.meta.url), 'utf8'));
 const injection = '<img src=x onerror=alert(1)>';
@@ -529,6 +530,37 @@ await check('maintenance distinguishes observation, busy replies and idle restar
   contains(upkeep(app), '运行正常', 'data-do="restart"');
   assert.doesNotMatch(upkeep(app), /<button[^>]*data-do="restart"[^>]*\sdisabled/);
   omits(upkeep(app), '正在观察', '立即安装');
+});
+
+await check('direct model status follows the latest call on its own lane', () => {
+  const {app} = setup();
+  const page = () => String(model.view(app).body);
+  Object.assign(app.S, {phones: {desktop: 'Docker'}, modelLink: null, operations: []});
+  for (const lane of ['local', 'terra', 'claude', 'custom']) {
+    app.S.session = {lane, model: 'demo'};
+    app.S.operations = [{lane: 'test', outcome: 'ok'}];
+    contains(upkeep(app), '已配置直连');
+    omits(upkeep(app), '无法获取模型状态');
+    contains(page(), '暂无该线路的调用记录', 'docker compose exec dafeiyu python3 docker/setup.py setup', '/config/live.json');
+    omits(page(), 'Setup.command', 'Manage-Dafeiyu.cmd');
+    app.S.operations.push({lane, outcome: 'ok'});
+    contains(upkeep(app), '最近调用成功');
+    contains(page(), '最近一次调用成功');
+    app.S.operations.unshift({lane, outcome: 'http_401'});
+    contains(upkeep(app), '最近调用失败');
+    contains(page(), '最近一次调用失败');
+  }
+  app.S.phones = {};
+  app.S.platform = 'Windows';
+  contains(page(), 'Manage-Dafeiyu.cmd setup');
+  delete app.S.platform;
+  contains(page(), 'Setup.command');
+  app.S.modelLink = {available: false};
+  contains(upkeep(app), '未连接');
+  omits(upkeep(app), '最近调用失败');
+  app.S.modelLink = null;
+  app.S.session = {lane: 'offline'};
+  contains(upkeep(app), '无法获取模型状态');
 });
 
 await check('maintenance explains how to restart when the service has no restart control', () => {

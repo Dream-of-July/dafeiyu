@@ -2,8 +2,9 @@
 import {html, attr, when} from './ui-dom.mjs';
 import {button, choose, empty, fold, group, row, said, tech, text} from './ui-kit.mjs';
 import {flip, lead, pick, safe} from './ui-settings-kit.mjs';
-import {COOLDOWNS, SIGNIN, catalog, choices, consequence, fits, paid, present, trouble} from './ui-model-facts.mjs';
+import {COOLDOWNS, SIGNIN, catalog, choices, consequence, directStatus, fits, paid, present, trouble} from './ui-model-facts.mjs';
 import {change, officialActions} from './ui-connection.mjs';
+import {directView, directActions} from './ui-direct.mjs';
 import {profileActions, profiles} from './ui-profiles.mjs';
 
 const WAYS = [['auto', '优先使用 ChatGPT 订阅', '订阅不可用时切换到付费接口，并按用量计费。'], ['subscription', '仅使用 ChatGPT 订阅', '不产生额外费用。订阅不可用时停止回复。'], ['api', '仅使用付费接口', '始终按用量计费，不使用订阅。']];
@@ -83,8 +84,13 @@ export default {
   enter: app => { if (!app.catalog && app.S?.modelLink?.available && app.S.modelLink.status !== 'node_missing') load(app); },
   view(app) {
     const S = app.S;
-    if (!S.modelLink && ['local', 'terra', 'claude', 'custom'].includes(S.session?.lane)) {
-      return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: SETUP[S.platform] || '要更换线路，请先停止工作台，再运行 Setup.command。'}))}</div>`};
+    const direct = directStatus(S);
+    if (direct) {
+      if (S.directBinding) return directView(app, direct);
+      const changeLine = S.phones?.desktop === 'Docker'
+        ? '要更换线路，请在项目目录运行 docker compose exec dafeiyu python3 docker/setup.py setup，然后重启容器。若挂载了 /config/live.json，请直接修改挂载的配置后重启。'
+        : SETUP[S.platform] || '要更换线路，请先停止工作台，再运行 Setup.command。';
+      return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: direct.line}), {note: changeLine})}</div>`};
     }
     if (!S.controls) return {body: html`<div class="page model">${empty('无法载入模型设置', '请重新启动后再试。', html`<a class="btn" href="#settings/system">打开“维护”</a>`)}</div>`};
     if (S.modelLink?.subscriptionOnly) return {body: html`<div class="page model">${plan(app)}${details(app)}</div>`};
@@ -100,6 +106,7 @@ export default {
   },
   actions: {
     catalog: load,
+    ...directActions,
     async route(app, el) {
       const S = app.S, route = el.value;
       app.ui.way = route;
