@@ -1125,7 +1125,9 @@ class MateLive:
 
     def _ask(self,t,view,images):
         trigger = self.metadata.get((t.room,t.mid))
-        recent = tuple(dict(who=x.who,said=x.text) for x in [x for x in view.lines if not x.away][-12:])
+        # She sees only the title of a shared card. Its link goes to the lookup, whoever asks about it.
+        recent = tuple(dict(who=x.who,said=x.text+''.join(' '+s['url'] for s in self.metadata.get((t.room,x.mid),((),)*5)[4][:1]))
+                       for x in [x for x in view.lines if not x.away][-12:])
         own = [x for x in view.lines if x.who==t.peer and x.seq>t.batch.baseline and not x.away]
         if own:
             text = '\n'.join(self.metadata.get((t.room,x.mid),(None,None,voice_text.typed(x.text)))[2] for x in own[-6:])

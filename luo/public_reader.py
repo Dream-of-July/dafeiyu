@@ -515,7 +515,10 @@ def read_article(item,guard):
     fields=fetch(item,guard,links_out=found).split('|')
     if len(fields)!=8 or not any(fields[2:7]) or fields[1]=='html' and not fields[6]:
         return dict(available=False,reason='no_content')
-    return dict(available=True,title=fields[2],description=fields[5],excerpt=fields[6],links=found)
+    result=dict(available=True,title=fields[2],description=fields[5],excerpt=fields[6],links=found)
+    if fields[1]=='bili':
+        result.update(author=fields[3],seconds=fields[4],note='这是视频的标题、作者、时长和简介，画面和声音没有看')
+    return result
 
 
 def examples(host):

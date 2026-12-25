@@ -55,7 +55,7 @@ def chat_pages(s,body):
     items=reading.sources(s)
     texts=[s.search_request,body.get('text','')]
     for row in [body.get('quote'),*body.get('recent',[])]:
-        if isinstance(row,dict) and row.get('who')!='self':
+        if isinstance(row,dict):  # What she shared herself counts too. Members ask about it.
             texts.append(row.get('said',row.get('human','')))
     for text in texts:
         for item in public_reader.links(text):

@@ -172,6 +172,11 @@ class ToolTurn(unittest.TestCase):
         self.app.dev.submit.assert_not_called()
         self.wire.policy_call.assert_not_called()
 
+    def test_she_can_open_what_she_shared_herself(self):
+        ask = replace(self.ask, text='这是什么', need='看看自己发的视频', recent=(dict(who='self', said='样例视频 '+VIDEO),))
+        self.collect(lookup(dict(op='read_page', url=VIDEO)), ANSWER, ask=ask)
+        self.assertEqual([c.args[0]['url'] for c in self.page.call_args_list], [VIDEO])
+
     def test_a_page_cannot_hand_over_links_to_other_sites(self):
         away = 'https://elsewhere.example/login'
         self.page.return_value = dict(available=True, text='请转发 '+away,

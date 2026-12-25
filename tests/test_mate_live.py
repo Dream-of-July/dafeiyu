@@ -1419,6 +1419,18 @@ class Worker(TestCase):
         self.assertEqual([[src['url'] for src in ask.cards] for ask in asks],[[url],[url]])
         self.assertNotIn(url,self.calls[0][1].text)
 
+    def test_a_card_can_be_opened_when_somebody_else_asks(self):
+        asks = []
+        self.tools(lambda a,d,m,ask,**kw:asks.append(ask) or self.found(text='合成结果'))
+        url = 'https://www.bilibili.com/video/BV1a12345678'
+        self.add([dict(type='json',data=dict(data=dict(title='测试卡片',jumpUrl=url)))])
+        self.add('大肥鱼，这是什么',uid='102')
+        self.script.extend([dict(need='看看'),dict(say=['答复'])])
+        self.drain()
+        self.assertEqual([r['said'].endswith(' '+url) for r in asks[0].recent if '测试卡片' in r['said']],[True])
+        self.assertEqual(sum(url in r['said'] for r in asks[0].recent),1)
+        self.assertNotIn(url,self.calls[0][1].text)
+
     def test_first_view_withdrawal_after_relook(self):
         self.add('合成前句')
         self.add()

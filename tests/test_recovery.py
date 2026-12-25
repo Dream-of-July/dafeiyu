@@ -456,7 +456,7 @@ class Line(TestCase):
         self.assertEqual([e['message_id'] for e in self.heard], ['41'])
 
     def test_a_wrong_clock_is_said(self):
-        clock = [time.monotonic()]
+        clock = [float(int(time.monotonic())+1)]  # Whole seconds: five steps of 15 are then exactly a minute apart.
         with patch.object(onebot.time, 'monotonic', lambda: clock[0]):
             old = int(time.time())-300
             # What was missed while the line was down comes at once.

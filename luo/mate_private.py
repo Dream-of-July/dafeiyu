@@ -452,6 +452,7 @@ class Turn:
             if item and item.text and not getattr(j,'heard',''):
                 j.heard, news = item.text, True
                 j.images.extend((dict(url=uri),'') for uri in item.pictures)
+                self.pictures.pop(j.mid, None)  # Its own pictures are read again together with these.
         for mid in self.opened - self.earlier.keys() - {j.mid for j in self.burst}:
             item = self.voices.get(self.scope,mid)
             if item and item.pictures:

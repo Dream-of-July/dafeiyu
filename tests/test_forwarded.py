@@ -306,6 +306,14 @@ class Private(unittest.TestCase):
         self.assertIn(voice_text.CLOSED, p.calls[-1][1].text)
 
 
+    def test_a_picture_next_to_it_does_not_hide_its_own(self):
+        p = self.p
+        self.asked.answer = [said('甲', '看这个', dict(type='image', data=dict(url='x')))]
+        p.script = [dict(say=[], open=8), dict(say=['好看'])]
+        with patch.object(forwarded, 'picture', return_value=URI):
+            p.feed(1, [CHAT, dict(type='image', data=dict(file=URI))])
+        self.assertEqual([len(c[2]) for c in p.calls], [1, 2])
+
     def test_an_earlier_one_with_its_picture(self):
         p = self.p
         self.asked.answer = [said('甲', '看这个', dict(type='image', data=dict(url='x')))]
