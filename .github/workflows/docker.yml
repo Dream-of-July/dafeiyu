@@ -15,11 +15,22 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - name: Build the image beside settings and keys that must stay out of it
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Prepare settings and keys that must stay out of the image
         run: |
           mkdir config
           touch config/live.json config/model.secret console.token .env luo/live.json
-          docker build -t dafeiyu:local .
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: dafeiyu:local
+          cache-from: type=gha,scope=dafeiyu-docker
+          cache-to: type=gha,scope=dafeiyu-docker,mode=max
+      - name: Verify settings and keys stayed out of the image
+        run: |
           docker run --rm --entrypoint find dafeiyu:local /opt/dafeiyu-base \
             '(' -name '*.secret' -o -name '*.token' -o -name '.env' -o -name live.json -o -name config ')' | tee found
           test ! -s found

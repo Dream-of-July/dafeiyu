@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -77,6 +78,15 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(len(idx), 9)
         self.assertEqual((idx[0], idx[-1]), (0, 16))
         self.assertEqual(idx, sorted(set(idx)))
+
+    def test_parse_proc_stat_handles_parens_and_rss(self):
+        # Field 3 (state) through field 24 (rss = 256 pages) after the last ')'.
+        stat_line = '123 (a (b) c) S 10 20 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100 9999 256 0'
+        self.assertEqual(native._parse_proc_stat(123, stat_line, 4096), (123, 10, 20, 256 * 4096))
+        neg_rss = '123 (z) Z 10 20 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100 9999 -1 0'
+        self.assertEqual(native._parse_proc_stat(123, neg_rss, 4096), (123, 10, 20, 0))
+        self.assertIsNone(native._parse_proc_stat(123, '123 (bad) S 10 20', 4096))
+        self.assertIsNone(native._parse_proc_stat(123, 'no-parens-here', 4096))
 
 
 class TestHooks(unittest.TestCase):
@@ -188,6 +198,100 @@ class TestDecodeMedia(unittest.TestCase):
         self.assertGreaterEqual(int.from_bytes(result[:4], 'big'), 2)
         self.assertEqual(int.from_bytes(result[4:8], 'big'), len(result) - 8)
         self.assertTrue(result[8:11] == b'\xff\xd8\xff')
+
+    def test_video_uses_single_ffmpeg_call(self):
+        clip = synthetic('mp4')
+        calls = []
+        real_run = native._run
+
+        def spy(args, deadline, folder):
+            calls.append(Path(args[0]).name)
+            return real_run(args, deadline, folder)
+
+        with patch.object(native, '_run', side_effect=spy):
+            result = native.decode_media('video', clip, 10)
+        self.assertEqual(int.from_bytes(result[:4], 'big'), 2)
+        rest = result[4:]
+        for _ in range(3):
+            size = int.from_bytes(rest[:4], 'big')
+            self.assertEqual(rest[4:7], b'\xff\xd8\xff')
+            rest = rest[4 + size:]
+        self.assertEqual(rest, b'')
+        self.assertEqual(calls.count('ffmpeg'), 1, f'expected 1 ffmpeg call, got {calls}')
+
+    def test_grid_gif_uses_single_ffmpeg_call(self):
+        for frame_count, expected_cells in ((2, 2), (4, 4), (12, 9)):
+            with tempfile.TemporaryDirectory() as folder:
+                out = Path(folder) / 'sample.gif'
+                subprocess.run(
+                    [FFMPEG, '-y', '-f', 'lavfi', '-i', 'testsrc=s=64x48:r=4',
+                     '-frames:v', str(frame_count), str(out)],
+                    capture_output=True, timeout=20, check=True,
+                )
+                clip = out.read_bytes()
+            calls = []
+            real_run = native._run
+
+            def spy(args, deadline, folder):
+                calls.append(Path(args[0]).name)
+                return real_run(args, deadline, folder)
+
+            with patch.object(native, '_run', side_effect=spy):
+                result = native.decode_media('grid', clip, 10)
+            self.assertEqual(int.from_bytes(result[:4], 'big'), expected_cells)
+            self.assertEqual(int.from_bytes(result[4:8], 'big'), len(result) - 8)
+            self.assertEqual(result[8:11], b'\xff\xd8\xff')
+            self.assertEqual(calls.count('ffmpeg'), 1, f'frame_count={frame_count} calls={calls}')
+
+    def test_tile_frames_single_ffmpeg_call(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            frames = []
+            for idx, size in enumerate(('64x48', '48x64', '32x32', '80x40')):
+                path = root / f'f{idx}.jpg'
+                subprocess.run(
+                    [FFMPEG, '-y', '-f', 'lavfi', '-i', f'color=c=blue:s={size}',
+                     '-frames:v', '1', str(path)],
+                    capture_output=True, timeout=20, check=True,
+                )
+                frames.append(path)
+            calls = []
+            real_run = native._run
+
+            def spy(args, deadline, folder_arg):
+                calls.append(Path(args[0]).name)
+                return real_run(args, deadline, folder_arg)
+
+            with patch.object(native, '_run', side_effect=spy):
+                jpeg = native._tile_frames(FFMPEG, frames, root, time.monotonic() + 10)
+            self.assertEqual(jpeg[:3], b'\xff\xd8\xff')
+            self.assertEqual(calls.count('ffmpeg'), 1, f'expected 1 ffmpeg call, got {calls}')
+
+    def test_grid_rejects_inflated_ffprobe_and_bounds_ffmpeg_threads(self):
+        with tempfile.TemporaryDirectory() as folder:
+            one_frame = Path(folder) / 'one.gif'
+            subprocess.run(
+                [FFMPEG, '-y', '-f', 'lavfi', '-i', 'color=c=red:s=32x32',
+                 '-frames:v', '1', str(one_frame)],
+                capture_output=True, timeout=20, check=True,
+            )
+            clip = one_frame.read_bytes()
+        real_run = native._run
+        ffmpeg_cmds = []
+
+        def fake_run(args, deadline, folder_arg):
+            if Path(args[0]).name == 'ffprobe':
+                return subprocess.CompletedProcess(args, 0, stdout=b'{"streams":[{"nb_read_frames":"4"}]}', stderr=b'')
+            if Path(args[0]).name == 'ffmpeg':
+                ffmpeg_cmds.append(list(args))
+            return real_run(args, deadline, folder_arg)
+
+        with patch.object(native, '_run', side_effect=fake_run):
+            self.assertEqual(native.decode_media('grid', clip, 10), b'')
+        self.assertTrue(ffmpeg_cmds)
+        self.assertIn('-threads', ffmpeg_cmds[0])
+        idx = ffmpeg_cmds[0].index('-threads')
+        self.assertEqual(ffmpeg_cmds[0][idx + 1], '1')
 
     def test_grid_webp_with_anim_dump(self):
         encoders = subprocess.run([FFMPEG, '-hide_banner', '-encoders'], capture_output=True,

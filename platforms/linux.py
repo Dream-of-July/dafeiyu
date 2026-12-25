@@ -60,6 +60,23 @@ def git_executable():
     return shutil.which('git') or ('/usr/bin/git' if os.access('/usr/bin/git', os.X_OK) else None)
 
 
+def _parse_proc_stat(pid, stat_text, page_size=4096):
+    """Parse ``(pid, ppid, pgid, rss_bytes)`` from one ``/proc/<pid>/stat`` line."""
+    end = stat_text.rfind(')')
+    if end == -1:
+        return None
+    fields = stat_text[end + 2:].split()
+    if len(fields) <= 21:
+        return None
+    try:
+        ppid = int(fields[1])
+        pgid = int(fields[2])
+        rss_pages = int(fields[21])
+    except ValueError:
+        return None
+    return (int(pid), ppid, pgid, max(0, rss_pages) * page_size)
+
+
 def _proc_table():
     """(pid, ppid, pgid, VmRSS bytes) for every readable process under /proc."""
     rows = []
@@ -67,31 +84,20 @@ def _proc_table():
         names = os.listdir('/proc')
     except OSError:
         return rows
+    try:
+        page_size = os.sysconf('SC_PAGE_SIZE')
+    except (AttributeError, OSError, ValueError):
+        page_size = 4096
     for name in names:
         if not name.isdigit():
             continue
         try:
-            text = Path('/proc', name, 'status').read_text(errors='replace')
+            stat_text = Path('/proc', name, 'stat').read_text(errors='replace')
         except OSError:
             continue
-        fields = {}
-        for line in text.splitlines():
-            key, _, value = line.partition(':')
-            fields[key.strip()] = value.strip()
-        rss = fields.get('VmRSS', '')
-        try:
-            ppid = int(fields.get('PPid', '0'))
-            pgid = ppid
-            try:
-                stat_text = Path('/proc', name, 'stat').read_text()
-                pgid = int(stat_text[stat_text.rfind(')') + 2:].split()[2])
-            except Exception:
-                pgid = int(fields.get('NSpgid', '0').split()[0] or 0)
-            # VmRSS is in kB.
-            size = int(rss.split()[0]) * 1024 if rss else 0
-        except (ValueError, IndexError):
-            continue
-        rows.append((int(name), ppid, pgid, size))
+        row = _parse_proc_stat(int(name), stat_text, page_size)
+        if row is not None:
+            rows.append(row)
     return rows
 
 
@@ -385,28 +391,79 @@ def _video(ffmpeg, folder, data, deadline):
         return b''
     if not 1 <= duration <= 3600:
         return b''
+    fractions = (0.1, 0.5, 0.9)
+    outputs = [folder / f'frame{idx}.jpg' for idx in range(len(fractions))]
+    cmd = [ffmpeg, '-v', 'error', '-threads', '1']
+    for fraction in fractions:
+        cmd += ['-ss', f'{pictured * fraction:.3f}', '-i', str(source)]
+    for idx, out in enumerate(outputs):
+        cmd += ['-map', f'{idx}:v:0', '-frames:v', '1', '-vf', _FIT, '-q:v', '4', '-y', str(out)]
     pictures = []
-    for fraction in (0.1, 0.5, 0.9):
-        out = folder / f'frame{len(pictures)}.jpg'
-        # Few pictures a second can leave nothing after this point, so look further back.
-        for at in (pictured * fraction, pictured * fraction / 2, 0):
-            _run([ffmpeg, '-v', 'error', '-ss', f'{at:.3f}', '-i', str(source), '-frames:v', '1',
-                  '-vf', _FIT, '-q:v', '4', '-y', str(out)], deadline, folder)
+    try:
+        _run(cmd, deadline, folder)
+    except Exception:
+        pass
+    if all(_jpeg_ok(out) for out in outputs):
+        pictures = [out.read_bytes() for out in outputs]
+    else:
+        for idx, fraction in enumerate(fractions):
+            out = outputs[idx]
             if _jpeg_ok(out):
-                break
-        else:
-            return b''
-        pictures.append(out.read_bytes())
+                pictures.append(out.read_bytes())
+                continue
+            # Few pictures a second can leave nothing after this point, so look further back.
+            for at in (pictured * fraction / 2, 0):
+                _run([ffmpeg, '-v', 'error', '-threads', '1', '-ss', f'{at:.3f}', '-i', str(source),
+                      '-frames:v', '1', '-vf', _FIT, '-q:v', '4', '-y', str(out)], deadline, folder)
+                if _jpeg_ok(out):
+                    break
+            else:
+                return b''
+            pictures.append(out.read_bytes())
     result = int(round(duration)).to_bytes(4, 'big')
     for picture in pictures:
         result += len(picture).to_bytes(4, 'big') + picture
     return result
 
 
+def _tile_frames(ffmpeg, frames, folder, deadline):
+    """Scale, pad and tile sampled image files into a single JPEG in one ffmpeg call."""
+    cells = len(frames)
+    if cells < 2:
+        return b''
+    cols = 3 if cells >= 3 else cells
+    rows = -(-cells // cols)
+    out = folder / 'grid.jpg'
+    cmd = [ffmpeg, '-v', 'error', '-threads', '1']
+    filters = []
+    labels = []
+    for idx, frame in enumerate(frames):
+        cmd += ['-i', str(frame)]
+        # Unique pad names per input because _WHITE uses split/drawbox/overlay.
+        filters.append(
+            f'[{idx}:v]format=rgba,split[a{idx}][b{idx}];'
+            f'[a{idx}]drawbox=c=white:t=fill:replace=1[w{idx}];'
+            f'[w{idx}][b{idx}]overlay=format=auto,'
+            f'scale=426:426:force_original_aspect_ratio=decrease,'
+            f'pad=426:426:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgba[v{idx}]'
+        )
+        labels.append(f'[v{idx}]')
+    filters.append(
+        f'{"".join(labels)}concat=n={cells}:v=1:a=0,'
+        f'tile={cols}x{rows}:margin=8:padding=8[out]'
+    )
+    cmd += ['-filter_complex', ';'.join(filters), '-map', '[out]',
+            '-frames:v', '1', '-q:v', '4', '-y', str(out)]
+    try:
+        _run(cmd, deadline, folder)
+    except Exception:
+        return b''
+    return out.read_bytes() if _jpeg_ok(out) else b''
+
+
 def _grid(ffmpeg, folder, data, deadline):
     source = folder / 'input.bin'
     source.write_bytes(data)
-    frames = []
     if _is_animated_webp(data):
         dump = shutil.which('anim_dump')
         if not dump:
@@ -418,73 +475,64 @@ def _grid(ffmpeg, folder, data, deadline):
         except Exception:
             return b''
         found = sorted(p for p in work.rglob('*') if p.is_file() and p.suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp'})
-        if not found:
+        if len(found) < 2:
             return b''
         frames = [found[i] for i in _sample_indices(len(found), 9)]
-    else:
-        probe = shutil.which('ffprobe')
-        frames_dir = folder / 'frames'
-        frames_dir.mkdir()
-        total = 0
-        if probe:
-            try:
-                shown = _run([probe, '-v', 'error', '-count_frames', '-select_streams', 'v:0',
-                              '-show_entries', 'stream=nb_read_frames', '-of', 'json', str(source)],
-                             deadline, folder)
-                total = int(json.loads(shown.stdout)['streams'][0]['nb_read_frames'])
-            except Exception:
-                total = 0
-        if total < 2:
-            # Unknown length: sample by time with a hard cap on extracted frames.
-            try:
-                _run([ffmpeg, '-v', 'error', '-i', str(source), '-vf',
-                      f'fps=2,{_WHITE},scale=426:426:force_original_aspect_ratio=decrease',
-                      '-frames:v', '45', '-y', str(frames_dir / 'f%03d.jpg')], deadline, folder)
-            except Exception:
-                return b''
-            found = sorted(frames_dir.glob('*.jpg'))
-            if len(found) < 2:
-                return b''
-            frames = [found[i] for i in _sample_indices(len(found), 9)]
-        else:
-            indices = _sample_indices(total, 9)
-            expr = '+'.join(f'eq(n\\,{idx})' for idx in indices)
-            try:
-                _run([ffmpeg, '-v', 'error', '-i', str(source), '-vf',
-                      f"select='{expr}',{_WHITE},scale=426:426:force_original_aspect_ratio=decrease",
-                      '-fps_mode', 'vfr', '-frames:v', str(len(indices)), '-y',
-                      str(frames_dir / 'f%03d.jpg')], deadline, folder)
-            except Exception:
-                return b''
-            frames = sorted(frames_dir.glob('*.jpg'))[:9]
-    if len(frames) < 2:
-        return b''
-    cells = len(frames)
-    cols = 3 if cells >= 3 else cells
-    rows = -(-cells // cols)
-    # Normalise every sampled frame to a JPEG first; tile then needs one stream.
-    sequence = folder / 'sequence'
-    sequence.mkdir()
-    for index, frame in enumerate(frames):
-        target = sequence / f's{index:03d}.jpg'
+        jpeg = _tile_frames(ffmpeg, frames, folder, deadline)
+        return len(frames).to_bytes(4, 'big') + len(jpeg).to_bytes(4, 'big') + jpeg if jpeg else b''
+
+    probe = shutil.which('ffprobe')
+    total = 0
+    if probe:
         try:
-            _run([ffmpeg, '-v', 'error', '-i', str(frame), '-frames:v', '1',
-                  '-vf', f'{_WHITE},scale=426:426:force_original_aspect_ratio=decrease,pad=426:426:(ow-iw)/2:(oh-ih)/2',
-                  '-q:v', '4', '-y', str(target)], deadline, folder)
+            shown = _run([probe, '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                          '-show_entries', 'stream=nb_read_frames', '-of', 'json', str(source)],
+                         deadline, folder)
+            total = int(json.loads(shown.stdout)['streams'][0]['nb_read_frames'])
+        except Exception:
+            total = 0
+    if total >= 2:
+        indices = _sample_indices(total, 9)
+        cells = len(indices)
+        cols = 3 if cells >= 3 else cells
+        rows = -(-cells // cols)
+        expr = '+'.join(f'eq(n\\,{idx})' for idx in indices)
+        out = folder / 'grid.jpg'
+        meta = folder / 'frames.txt'
+        try:
+            _run([ffmpeg, '-v', 'error', '-threads', '1', '-i', str(source), '-vf',
+                  f"select='{expr}',{_WHITE},scale=426:426:force_original_aspect_ratio=decrease,"
+                  f"pad=426:426:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgba,"
+                  f"metadata=mode=add:key=dfy:value=1,metadata=mode=print:file=frames.txt,"
+                  f"tile={cols}x{rows}:margin=8:padding=8",
+                  '-fps_mode', 'vfr', '-frames:v', '1', '-q:v', '4', '-y', str(out)],
+                 deadline, folder)
         except Exception:
             return b''
-        if not _jpeg_ok(target):
+        if not _jpeg_ok(out) or not meta.is_file():
             return b''
-    out = folder / 'grid.jpg'
+        actual = sum(1 for line in meta.read_text(errors='ignore').splitlines()
+                     if line.startswith('frame:'))
+        if actual < 2:
+            return b''
+        jpeg = out.read_bytes()
+        return min(actual, cells).to_bytes(4, 'big') + len(jpeg).to_bytes(4, 'big') + jpeg
+
+    # Unknown length: sample by time with a hard cap on extracted frames, then tile in one call.
+    frames_dir = folder / 'frames'
+    frames_dir.mkdir()
     try:
-        _run([ffmpeg, '-v', 'error', '-framerate', '1', '-i', str(sequence / 's%03d.jpg'),
-              '-vf', f'tile={cols}x{rows}:margin=8:padding=8', '-frames:v', '1',
-              '-q:v', '4', '-y', str(out)], deadline, folder)
+        _run([ffmpeg, '-v', 'error', '-threads', '1', '-i', str(source), '-vf',
+              f'fps=2,{_WHITE},scale=426:426:force_original_aspect_ratio=decrease',
+              '-frames:v', '45', '-y', str(frames_dir / 'f%03d.jpg')], deadline, folder)
     except Exception:
         return b''
-    if not _jpeg_ok(out):
+    found = sorted(frames_dir.glob('*.jpg'))
+    if len(found) < 2:
         return b''
-    return cells.to_bytes(4, 'big') + out.stat().st_size.to_bytes(4, 'big') + out.read_bytes()
+    frames = [found[i] for i in _sample_indices(len(found), 9)]
+    jpeg = _tile_frames(ffmpeg, frames, folder, deadline)
+    return len(frames).to_bytes(4, 'big') + len(jpeg).to_bytes(4, 'big') + jpeg if jpeg else b''
 
 
 def _local_decode(operation, data, seconds):

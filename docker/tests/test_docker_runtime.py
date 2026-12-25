@@ -8,6 +8,9 @@ import http.client
 import io
 import ipaddress
 import json
+import marshal
+import os
+import re
 import shutil
 import socket
 import subprocess
@@ -25,10 +28,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from docker import broker as docker_broker
 from docker import fence as docker_fence
 from docker import setup, supervisor
-from docker.broker import Broker, Refused, protected
+from docker.broker import Broker, Refused, _copy_safe_tree, _snapshot_writable, protected
 from docker.console_proxy import Facade, serve
 from docker.manager import Manager
-from docker.netbridge import parse_upstream, start_bridges
+from docker.netbridge import Bridge, _tune_socket, parse_upstream, start_bridges
 from docker.phone_worker import DockerHostListener, DockerListener, DockerPhones, bridge_observed
 from docker.supervisor import _parse_advertise
 from luo import __version__, liveconfig, selfupdate
@@ -39,11 +42,32 @@ class _Dummy(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == '/large':
+            body = b'0123456789abcdef' * (32 * 1024)  # 512 KiB
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == '/nocl':
+            body = b'no-content-length-body'
+            self.send_response(200)
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+            return
         body = ('internal:' + ('yes' if self.headers.get('X-Dafeiyu-Internal') else 'no')).encode()
         self.send_response(200)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_HEAD(self):
+        body = b'internal:yes'
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
 
 
 def _free_port():
@@ -64,6 +88,86 @@ class TestNetbridge(unittest.TestCase):
                      ('127.0.0.1:3001', 3001)):
             with self.assertRaises(ValueError, msg=str(args)):
                 parse_upstream(*args)
+
+    def test_bridge_sets_nodelay_keepalive_and_caps_connections(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            _tune_socket(s)
+            self.assertNotEqual(s.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
+            self.assertNotEqual(s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+        finally:
+            s.close()
+
+        upstream = socket.create_server(('127.0.0.1', 0))
+        up_port = upstream.getsockname()[1]
+        local_port = _free_port()
+        stop = threading.Event()
+        accepted = []
+
+        def accept_loop():
+            upstream.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = upstream.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                accepted.append(conn)
+                def echo(c):
+                    try:
+                        while chunk := c.recv(4096):
+                            c.sendall(chunk)
+                    except OSError:
+                        pass
+                    finally:
+                        c.close()
+                threading.Thread(target=echo, args=(conn,), daemon=True).start()
+
+        t = threading.Thread(target=accept_loop, daemon=True)
+        t.start()
+        bridge = Bridge(f'127.0.0.1:{up_port}', local_port, max_connections=2).start()
+        try:
+            c1 = socket.create_connection(('127.0.0.1', local_port), timeout=3)
+            c2 = socket.create_connection(('127.0.0.1', local_port), timeout=3)
+            try:
+                c1.sendall(b'one')
+                c2.sendall(b'two')
+                self.assertEqual(c1.recv(16), b'one')
+                self.assertEqual(c2.recv(16), b'two')
+                # 3rd concurrent connection exceeds max_connections=2 and is closed immediately.
+                c3 = socket.create_connection(('127.0.0.1', local_port), timeout=3)
+                try:
+                    c3.settimeout(2)
+                    self.assertEqual(c3.recv(16), b'')
+                finally:
+                    c3.close()
+            finally:
+                c1.close()
+                c2.close()
+            # After releasing slots, a new connection succeeds.
+            for _ in range(20):
+                try:
+                    with socket.create_connection(('127.0.0.1', local_port), timeout=2) as c4:
+                        c4.sendall(b'ok')
+                        if c4.recv(16) == b'ok':
+                            break
+                except OSError:
+                    pass
+                import time
+                time.sleep(0.05)
+            else:
+                self.fail('bridge did not accept new connection after slots freed')
+        finally:
+            stop.set()
+            bridge.close()
+            upstream.close()
+            for conn in accepted:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            t.join(timeout=2)
 
 
 class TestConsoleProxy(unittest.TestCase):
@@ -213,6 +317,108 @@ class TestConsoleProxy(unittest.TestCase):
                 self.assertIn(str(expected).encode(), first, first)
             finally:
                 sock.close()
+
+    def test_head_healthz_returns_status_without_body(self):
+        response, body = self._request('HEAD', '/healthz', headers={'Host': f'127.0.0.1:{self.port}'})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(body, b'')
+        self.assertGreater(int(response.getheader('Content-Length') or '0'), 0)
+        self.facade.set_worker('', False)
+        response, body = self._request('HEAD', '/healthz', headers={'Host': f'127.0.0.1:{self.port}'})
+        self.assertEqual(response.status, 503)
+        self.assertEqual(body, b'')
+
+    def test_proxy_streams_large_content_length_and_handles_no_cl(self):
+        cookie = self._login()
+        hdrs = {'Host': f'127.0.0.1:{self.port}', 'Cookie': cookie}
+        response, body = self._request('GET', '/large', headers=hdrs)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(len(body), 512 * 1024)
+        self.assertEqual(body, b'0123456789abcdef' * (32 * 1024))
+        response, body = self._request('GET', '/nocl', headers=hdrs)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(body, b'no-content-length-body')
+        response, body = self._request('HEAD', '/', headers=hdrs)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(body, b'')
+
+    def test_proxy_streaming_post_header_error_te_cl_and_204(self):
+        # Raw TCP upstream to craft truncated, conflicting TE+CL, and 204 responses.
+        raw_srv = socket.create_server(('127.0.0.1', 0))
+        raw_port = raw_srv.getsockname()[1]
+        stop = threading.Event()
+        raw_srv.settimeout(0.2)
+
+        def serve_raw():
+            while not stop.is_set():
+                try:
+                    conn, _ = raw_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    req = conn.recv(4096)
+                    first = req.split(b'\r\n', 1)[0]
+                    if b' /truncated ' in first:
+                        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello')
+                    elif b' /te-cl ' in first:
+                        body = b'0123456789abcdefghij'
+                        conn.sendall(
+                            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n'
+                            + f'{len(body):x}\r\n'.encode() + body + b'\r\n0\r\n\r\n'
+                        )
+                    elif b' /nocontent ' in first:
+                        conn.sendall(b'HTTP/1.1 204 No Content\r\n\r\n')
+
+        t = threading.Thread(target=serve_raw, daemon=True)
+        t.start()
+        p = _free_port()
+        fac = Facade('tok', raw_port, 'docker-uid')
+        srv = serve(fac, p, 'sec')
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', p, timeout=5)
+            c.request('POST', '/__login__', body='token=tok',
+                      headers={'Host': f'127.0.0.1:{p}', 'Content-Type': 'application/x-www-form-urlencoded'})
+            r = c.getresponse()
+            r.read()
+            cookie = r.getheader('Set-Cookie').split(';')[0]
+            c.close()
+
+            # 1. Conflicting TE+CL must not emit Content-Length: 5 followed by 20 bytes.
+            c = http.client.HTTPConnection('127.0.0.1', p, timeout=5)
+            c.request('GET', '/te-cl', headers={'Host': f'127.0.0.1:{p}', 'Cookie': cookie})
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader('Content-Length'), '20')
+            self.assertEqual(data, b'0123456789abcdefghij')
+
+            # 2. 204 No Content must not add a Content-Length header.
+            c = http.client.HTTPConnection('127.0.0.1', p, timeout=5)
+            c.request('GET', '/nocontent', headers={'Host': f'127.0.0.1:{p}', 'Cookie': cookie})
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            self.assertEqual(r.status, 204)
+            self.assertIsNone(r.getheader('Content-Length'))
+            self.assertEqual(data, b'')
+
+            # 3. Post-header upstream truncation must never inject a raw 503 response into the body.
+            with socket.create_connection(('127.0.0.1', p), timeout=5) as s:
+                s.settimeout(3)
+                s.sendall(f'GET /truncated HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n'.encode())
+                raw = bytearray()
+                while chunk := s.recv(4096):
+                    raw.extend(chunk)
+            self.assertNotIn(b'503 Service Unavailable', raw)
+        finally:
+            stop.set()
+            srv.shutdown()
+            srv.server_close()
+            raw_srv.close()
+            t.join(timeout=2)
 
 
 class TestPhoneVerify(unittest.TestCase):
@@ -492,6 +698,178 @@ class TestManagerStage(unittest.TestCase):
             self.assertTrue((gw / 'plan.mjs').is_file())
             self.assertTrue((gw / 'profile_gateway.mjs').is_file())
             self.assertEqual((gw / 'plan.mjs').stat().st_mode & 0o777, 0o600)
+
+
+class TestManagerPerformance(unittest.TestCase):
+    def test_sync_base_skips_stage_when_unchanged_and_re_stages_on_sdk_change(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            src = data / 'base-src'
+            for rel in Manager(data, base=root).contents(root):
+                dst = src / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((root / rel).read_bytes())
+            manager = Manager(data, base=root)
+            name, changed = manager.sync_base(src)
+            self.assertTrue(changed)
+            release = manager.release_path(name)
+            pycs = list((release / 'luo/__pycache__').glob('*.pyc'))
+            self.assertTrue(pycs)
+            code = marshal.loads(pycs[0].read_bytes()[16:])
+            self.assertTrue(code.co_filename.startswith(str(release / 'luo')), code.co_filename)
+            self.assertFalse((release / 'docker/__pycache__').exists())
+            self.assertFalse((release / 'platforms/__pycache__').exists())
+            self.assertEqual(manager.fingerprint(release), name)
+            rel_protected = protected(release, commands=False)
+            self.assertFalse(any('__pycache__' in p.parts for p in rel_protected))
+            self.assertIn(Path('docker/broker.py'), rel_protected)
+
+            with patch.object(manager, 'stage', side_effect=AssertionError('must not re-stage')):
+                again, changed_again = manager.sync_base(src)
+            self.assertEqual(again, name)
+            self.assertFalse(changed_again)
+
+            manager.write(manager.BASE_RECORD, {'release': name})
+            refreshed, _ = manager.sync_base(src)
+            self.assertEqual(refreshed, name)
+            self.assertEqual(manager.read(manager.BASE_RECORD).get('base'), name)
+
+            sdk = data / '_sdk_local.json'
+            sdk.write_text('{"synthetic": true}\n', encoding='utf8')
+            sdk_name, sdk_changed = manager.sync_base(src, sdk_local=sdk)
+            self.assertTrue(sdk_changed)
+            self.assertNotEqual(sdk_name, name)
+            with patch.object(manager, 'stage', side_effect=AssertionError('must not re-stage same sdk')):
+                sdk_again, sdk_changed_again = manager.sync_base(src, sdk_local=sdk)
+            self.assertEqual(sdk_again, sdk_name)
+            self.assertFalse(sdk_changed_again)
+
+            sdk.write_text('{"synthetic": 2}\n', encoding='utf8')
+            pinned_name, pinned_changed = manager.sync_base(src, sdk_local=sdk, pin=True)
+            self.assertEqual(pinned_name, sdk_name)
+            self.assertFalse(pinned_changed)
+            self.assertEqual(manager.read(manager.BASE_RECORD).get('release'), sdk_name)
+            unpinned_name, unpinned_changed = manager.sync_base(src, sdk_local=sdk, pin=False)
+            self.assertTrue(unpinned_changed)
+            self.assertNotEqual(unpinned_name, sdk_name)
+
+    def test_stage_gateway_skips_unchanged_files_and_repairs_drift(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder:
+            manager = Manager(Path(folder), base=root)
+            name = manager.install_tree(root)
+            release = manager.release_path(name)
+            gw = Path(folder) / 'gateway'
+            manager.stage_gateway(release, gw)
+            plan = gw / 'plan.mjs'
+            first_ino = plan.stat().st_ino
+
+            manager.stage_gateway(release, gw)
+            self.assertEqual(plan.stat().st_ino, first_ino)
+
+            stray = gw / 'stray.mjs'
+            stray.write_text('stale', encoding='utf8')
+            os.chmod(plan, 0o644)
+            manager.stage_gateway(release, gw)
+            self.assertEqual(plan.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(stray.exists())
+
+            plan.write_bytes(b'corrupted')
+            os.chmod(plan, 0o600)
+            manager.stage_gateway(release, gw)
+            self.assertEqual(plan.read_bytes(), (release / 'web/plan.mjs').read_bytes())
+
+    def test_prune_releases_preserves_active_rollback_base_and_pending(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manager = Manager(Path(folder))
+            manager.RELEASES.mkdir(parents=True, exist_ok=True)
+            names = [f'1.0-{i:020x}' for i in range(1, 6)]
+            old1, old2, prev, curr, trial = names
+            for name in names:
+                (manager.RELEASES / name).mkdir()
+            manager.save_stack([old1, old2, prev, curr])
+            manager.write(manager.BASE_RECORD, {'release': old1})
+            manager.write(manager.PENDING, {
+                'from_release': curr, 'to_release': trial, 'patch_id': 'p1',
+            })
+            removed = manager.prune_releases(keep_stack=2)
+            self.assertEqual(removed, [old2])
+            self.assertFalse((manager.RELEASES / old2).exists())
+            for kept in (old1, prev, curr, trial):
+                self.assertTrue((manager.RELEASES / kept).is_dir(), kept)
+
+
+class TestWorkshopStaging(unittest.TestCase):
+    def test_copy_safe_tree_skips_git_and_records_same_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ws = root / 'workshop'
+            box = root / 'box'
+            for rel, body in (
+                ('.git/objects/pack.bin', b'git-history' * 100),
+                ('tools/hello.py', b'print("hi")\n'),
+                ('state/data.json', b'{"ok": true}\n'),
+                ('state/tmp/scratch.txt', b'ephemeral\n'),
+                ('published/p.py', b'x = 1\n'),
+                ('active.json', b'{}'),
+            ):
+                p = ws / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(body)
+            recorded = {}
+            _copy_safe_tree(
+                ws, box,
+                dir_mode=0o750, file_mode=0o640, uid=os.getuid(), gid=os.getgid(),
+                writable_dirs=docker_fence.WRITABLE_DIRS,
+                skip_rel=('state/tmp', '.git'),
+                record_writable=recorded,
+            )
+            self.assertFalse((box / '.git').exists())
+            self.assertFalse((box / 'state/tmp').exists())
+            self.assertTrue((box / 'published/p.py').is_file())
+            self.assertEqual(recorded, _snapshot_writable(box))
+            self.assertEqual(set(recorded), {'tools/hello.py', 'state/data.json'})
+
+
+class TestDockerPackaging(unittest.TestCase):
+    def test_bash_healthcheck_matches_facade_readiness(self):
+        root = Path(__file__).resolve().parents[2]
+        dockerfile = (root / 'Dockerfile').read_text(encoding='utf8')
+        match = re.search(r'HEALTHCHECK[^\n]*\\\n\s*CMD\s+(\[[^\n]+\])', dockerfile)
+        self.assertIsNotNone(match, 'Dockerfile HEALTHCHECK must use JSON exec-form bash probe')
+        cmd = json.loads(match.group(1))
+        self.assertEqual(cmd[:2], ['/bin/bash', '-c'])
+        self.assertNotIn('python3', cmd[2])
+
+        port = _free_port()
+        facade = Facade('tok', 1, 'docker-uid')
+        server = serve(facade, port, 'sec')
+        try:
+            env = {'PATH': '/usr/bin:/bin', 'DAFEIYU_PORT': str(port)}
+            ok = subprocess.run(cmd, env=env, capture_output=True, timeout=5)
+            self.assertEqual(ok.returncode, 0, ok.stderr.decode('utf8', 'replace'))
+            facade.set_worker('', False)
+            down = subprocess.run(cmd, env=env, capture_output=True, timeout=5)
+            self.assertNotEqual(down.returncode, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_compose_and_workflow_invariants(self):
+        root = Path(__file__).resolve().parents[2]
+        compose = (root / 'docker-compose.yml').read_text(encoding='utf8')
+        self.assertIn('stop_grace_period: 20s', compose)
+        self.assertIn('max-size: "10m"', compose)
+        self.assertIn('DAFEIYU_PORT:', compose)
+        self.assertNotIn('healthcheck:', compose)
+
+        wf_path = root / '.github/workflows/docker.yml'
+        if wf_path.is_file():
+            workflow = wf_path.read_text(encoding='utf8')
+            self.assertIn('docker/setup-buildx-action@', workflow)
+            self.assertIn('docker/build-push-action@', workflow)
+            self.assertIn('type=gha', workflow)
 
 
 if __name__ == '__main__':

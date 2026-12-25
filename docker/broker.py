@@ -194,7 +194,7 @@ def _mkdir_owned(path, mode, uid, gid):
 
 
 def _copy_safe_tree(src_root, dst_root, *, dir_mode, file_mode, uid, gid,
-                    writable_dirs=(), skip_rel=()):
+                    writable_dirs=(), skip_rel=(), record_writable=None):
     """Copy a workspace using dir_fd + O_NOFOLLOW; never follows symlinks."""
     _mkdir_owned(dst_root, dir_mode, uid, gid)
     budget = [SYNC_TOTAL_LIMIT]
@@ -240,6 +240,11 @@ def _copy_safe_tree(src_root, dst_root, *, dir_mode, file_mode, uid, gid,
                         st = os.fstat(fd)
                         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                             continue
+                        track = (record_writable is not None and bool(rel_parts)
+                                 and rel_parts[0] in writable_dirs and depth <= 20
+                                 and rel != 'state/tmp' and not rel.startswith('state/tmp/'))
+                        digest = hashlib.sha256() if (track and st.st_size <= SYNC_FILE_LIMIT) else None
+                        written = 0
                         out_path = dst_path / name
                         out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, cur_file_mode)
                         try:
@@ -250,11 +255,19 @@ def _copy_safe_tree(src_root, dst_root, *, dir_mode, file_mode, uid, gid,
                                 budget[0] -= len(chunk)
                                 if budget[0] < 0:
                                     raise Refused('工作区文件总量超过限制。')
+                                if digest is not None:
+                                    digest.update(chunk)
+                                written += len(chunk)
                                 view = memoryview(chunk)
                                 while view:
                                     view = view[os.write(out_fd, view):]
                         finally:
                             os.close(out_fd)
+                        if track:
+                            record_writable[rel] = (
+                                written,
+                                digest.hexdigest() if (digest is not None and written <= SYNC_FILE_LIMIT) else None,
+                            )
                     finally:
                         os.close(fd)
 
@@ -614,12 +627,15 @@ class Broker:
         over = False
         self._note(1)
         try:
+            before = {}
             _copy_safe_tree(
                 workspace, box,
                 dir_mode=0o750, file_mode=0o640, uid=0, gid=10002,
                 writable_dirs=fence_mod.WRITABLE_DIRS,
-                skip_rel=('state/tmp',),
+                skip_rel=('state/tmp', '.git'),
+                record_writable=before,
             )
+            _mkdir_owned(box / '.git', 0o750, 0, 0)
             for name in fence_mod.WRITABLE_DIRS:
                 target = box / name
                 if not target.exists():
@@ -627,7 +643,6 @@ class Broker:
             _mkdir_owned(box / 'state/tmp', 0o700, 10002, 10002)
             box_stub = box / '.runtime/workshop_stub.py'
             require(box_stub.is_file() and not box_stub.is_symlink())
-            before = _snapshot_writable(box)
             command = [sys.executable, '-I', '-B', str(shim),
                        str(rpc_out), str(rpc_in), str(box_stub),
                        str(workspace), str(box)]

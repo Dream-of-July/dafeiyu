@@ -18,6 +18,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
+      DAFEIYU_PORT: "${DAFEIYU_PORT:-18765}"
       DAFEIYU_OAUTH_CALLBACK_PROXY: "1"
       DAFEIYU_ONEBOT_UPSTREAM: ${DAFEIYU_ONEBOT_UPSTREAM:-}
       DAFEIYU_MODEL_UPSTREAM: ${DAFEIYU_MODEL_UPSTREAM:-}
@@ -26,6 +27,11 @@ services:
       DAFEIYU_BEHIND_HTTPS: ${DAFEIYU_BEHIND_HTTPS:-}
     volumes:
       - dafeiyu-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   dafeiyu-data:
