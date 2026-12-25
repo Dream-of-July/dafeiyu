@@ -467,6 +467,8 @@ class Studio:
                                       self.live.submit,self.halt,self._status,**connect)
         self.live.transport=self.transport
         self.transport.timeline=self.timeline
+        from .catchup import Catchup
+        self.catchup=self.transport.catchup=Catchup(self)
         self.moderator=moderation.Moderator(self)
         self.review=recall.Review(self,lambda:Pool(self))
         self.transport.moderator=self.moderator

@@ -276,7 +276,7 @@ def _diary(box, first, now):
     return '\n'.join(result), silent
 
 
-_MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现在|怎么|心里有数|输出)|下面是你没看过的|'
+_MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现在|怎么|心里有数|输出)|下面是你没看过的|你有一阵不在，下面是|你回来了，从这里起|'
                      r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
                      r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
 _QUESTION = re.compile(r'[?？]|怎么|什么|谁|哪|为啥|几时|几点|多少|能不能|有没有|是不是|[吗呢嘛][。！! ]*$')

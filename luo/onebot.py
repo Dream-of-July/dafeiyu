@@ -331,7 +331,7 @@ class OneBot:
         self._connect = connect
         self.halt = halt
         self.on_message = on_message
-        self.inbox=self.moderator=self._verified_recall=None
+        self.inbox=self.moderator=self.catchup=self._verified_recall=None
         self.on_status = on_status
         self._current = None
         self._runner = threading.Lock()
@@ -457,6 +457,15 @@ class OneBot:
         data=self._admin_call('fetch_ptt_text',room,dict(message_id=int(mid)),guard,
                               private_peer='' if room else uid,extension=True)
         return data.get('text') if type(data) is dict else ''
+
+    def history(self,room,guard,mid='',older=True):
+        """One page of a group's own messages, oldest first. Without a message it is the newest page."""
+        params=dict(group_id=int(room),count=100)
+        if mid:params.update(message_id=int(mid),reverse_order=older)
+        data=self._admin_call('get_group_msg_history',room,params,guard,extension=True)
+        rows=data.get('messages') if type(data) is dict else None
+        if type(rows) is not list:raise ValueError('history')
+        return rows
 
     def bound_protocol(self,action,plan,room,uid,mid,guard):
         from . import protocol
@@ -948,6 +957,9 @@ class OneBot:
                     self._current = wire
                     self._status('connected')
                     self._refresh_qq_faces()
+                    if self.catchup:
+                        try:self.catchup.start(wire)
+                        except Exception:pass
                     for event in deferred:
                         self._incoming(event)
                     deferred.clear()

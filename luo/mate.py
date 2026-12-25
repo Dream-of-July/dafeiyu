@@ -201,7 +201,7 @@ def _outside_quotes(text, index):
 
 
 def echo(reply, scene):
-    humans = [x for x in scene.lines if x.who != 'self']
+    humans = [x for x in scene.lines if x.who != 'self' and not getattr(x, 'away', False)]
     recent = {turns.norm(line.text) or line.text for line in humans[-20:]}
     return any((turns.norm(text) or text) in recent for text in reply.say)
 

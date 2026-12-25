@@ -24,6 +24,7 @@ class Line:
     reply_hint: str
     new: bool
     quote_mid: str = ''
+    away: bool = False
 
 
 @dataclass(frozen=True)
@@ -40,11 +41,13 @@ class Scene:
 
 
 _NEW = '—— 下面是你没看过的 ——'
+_AWAY = '—— 你有一阵不在，下面是回来后补看的，早就过去了。心里有数就行，别回头去接 ——'
+_BACK = '—— 你回来了，从这里起是现在的 ——'
 _BREAK = re.compile(r'\r\n|[\n\r\v\f\x85\u2028\u2029]')
 _HEADER = re.compile(r'[#＃]\s*(?=[0-9]{1,3}\s+[0-9]{1,2}[:：][0-9]{2}(?![0-9]))')
-_MARKER = re.compile(r'——\s*下面是你没看过的\s*——|（(?:隔了\d+分钟|\d+月\d+日)）')
+_MARKER = re.compile(r'——\s*(?:下面是你没看过的|你有一阵不在[^—]{0,60}|你回来了，从这里起是现在的)\s*——|（(?:隔了\d+分钟|\d+月\d+日)）')
 _IMAGE = re.compile(r'\[原图([1-9][0-9]{0,2})(?: · 商城表情 [^\]]*)?\]|\[图[A-D]\]')
-_WINDOW = '''SELECT l.seq,l.mid,l.speaker,l.ts,l.body,k.mid AS linked,k.reply_to,k.at
+_WINDOW = '''SELECT l.seq,l.mid,l.speaker,l.ts,l.body,k.mid AS linked,k.reply_to,k.at,l.kind
     FROM lines l LEFT JOIN line_links k USING(room,mid)
     WHERE l.room=? AND l.ts BETWEEN ? AND ? ORDER BY l.ts DESC,l.seq DESC'''
 
@@ -81,7 +84,7 @@ def _short(text, size):
 
 
 def _window(db, room, now, limit, floor, window, withdrawn):
-    fields = ('seq', 'mid', 'speaker', 'ts', 'body', 'linked', 'reply_to', 'at')
+    fields = ('seq', 'mid', 'speaker', 'ts', 'body', 'linked', 'reply_to', 'at', 'kind')
     fresh = []
     if limit <= 0:
         return fresh
@@ -221,8 +224,10 @@ def _texts(rows, image_mids, trigger=''):
 def _render(lines, zone=localtime.DEFAULT):
     output, previous = [], None
     boundary = None
+    away = [i for i, line in enumerate(lines) if line.away]
+    back = away[-1] if away else -1
     if any(not line.new for line in lines):
-        boundary = next((i for i, line in enumerate(lines) if line.new), None)
+        boundary = next((i for i, line in enumerate(lines) if line.new and i > back), None)
     for i, line in enumerate(lines):
         stamp = localtime.local(line.ts, zone)
         if previous is not None:
@@ -230,6 +235,10 @@ def _render(lines, zone=localtime.DEFAULT):
                 output.append(f'（{stamp.month}月{stamp.day}日）')
             if line.ts - previous >= 600:
                 output.append(f'（隔了{int((line.ts-previous)//60)}分钟）')
+        if away and i == away[0]:
+            output.append(_AWAY)
+        elif away and i == back+1:
+            output.append(_BACK)
         if i == boundary:
             output.append(_NEW)
         quote = f'（回#{line.reply}）' if line.reply is not None else ''
@@ -279,7 +288,8 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
                 hint = f"{labels_with_roles[target['speaker']]}：{quoted}"
             lines.append(Line(numbers[mid], row['seq'], mid, who, labels_with_roles[who], row['ts'],
                               texts[mid], tuple(labels_with_roles[code] for code in row['at_codes']),
-                              reply, hint, row['seq'] > seen_seq, reply_to if target else ''))
+                              reply, hint, row['seq'] > seen_seq and row['kind'] != 'history',
+                              reply_to if target else '', row['kind'] == 'history' and who != 'self'))
         text = _render(lines, zone)
         if len(text) <= chars or len(lines) <= 12:
             last_self = next((line for line in reversed(lines) if line.who == 'self'), None)

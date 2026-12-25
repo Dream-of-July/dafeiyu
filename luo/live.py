@@ -688,6 +688,8 @@ class Live:
         mate = getattr(self, 'mate', None) if not job.history and not job.share else None
         if mate and mate.fetch(job):
             return True
+        if job.history and (job.epoch != self._epoch[room] or not self.app.live_allowed(room)):
+            return  # Switched off while it waited. The gap stays open.
         with db:
             if abs(job.received - self._sweep) > 3600:
                 db.execute('DELETE FROM live_turns WHERE ts<?', (job.received - 30*86400,))

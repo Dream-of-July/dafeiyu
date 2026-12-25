@@ -425,7 +425,8 @@ class MateLive:
         """Rooms that wait for a picture before she looks. One picture after another may not hold up an answer."""
         now = time.monotonic()
         self.loading = {room:self.loading.get(room,now) for room in self.live._loading()}
-        return {room for room,since in self.loading.items() if now-since < _LOADING}
+        catchup = getattr(self.app,'catchup',None)
+        return {room for room,since in self.loading.items() if now-since < _LOADING} | (catchup.holding() if catchup else set())
 
     def _turn(self, now, held, calm):
         """The next look or lookup of a group that is neither being answered nor waiting for a picture."""
@@ -704,6 +705,8 @@ class MateLive:
         self._trim(now)
         args = dict(bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=self.seen.get(room,0),zone=cfg.timezone,
                     timeline=getattr(self.app,'timeline',None))
+        if catchup := getattr(self.app,'catchup',None):
+            args.update(catchup.view(room,now))
         view = scene.build(self.db,room,now,**args)
         scope = transcript.channel(room,None)
         if not t.watching and not t.hearing:
@@ -895,7 +898,7 @@ class MateLive:
         if t.relook or t.found or t.mid!=t.look.mid:
             return None, []
         admitted = self.metadata.get((t.room,t.mid),(None,None))[1]
-        messages = [x.mid for x in view.lines if x.seq>t.batch.baseline and x.who==t.peer]
+        messages = [x.mid for x in view.lines if x.seq>t.batch.baseline and x.who==t.peer and not x.away]
         if (not admitted or not 0<=now-admitted[3]<=30 or messages!=[t.mid]
                 or self._line(t.room,t.mid).get('kind') not in ('direct','follow')):
             return None,[]
@@ -1037,6 +1040,8 @@ class MateLive:
             else:
                 return self._finish(t,err)
         target = view.by_n(reply.to)
+        if target and target.away:  # Long over. What she says goes to whoever is talking now.
+            target, reply = None, replace(reply,quote=False,react='',poke=False)
         if reply.need and not t.found:
             target = None
         t.crisis = t.crisis or self._marked(room,t.peer) or any(
@@ -1096,8 +1101,8 @@ class MateLive:
 
     def _ask(self,t,view,images):
         trigger = self.metadata.get((t.room,t.mid))
-        recent = tuple(dict(who=x.who,said=x.text) for x in view.lines[-12:])
-        own = [x for x in view.lines if x.who==t.peer and x.seq>t.batch.baseline]
+        recent = tuple(dict(who=x.who,said=x.text) for x in [x for x in view.lines if not x.away][-12:])
+        own = [x for x in view.lines if x.who==t.peer and x.seq>t.batch.baseline and not x.away]
         if own:
             text = '\n'.join(self.metadata.get((t.room,x.mid),(None,None,voice_text.typed(x.text)))[2] for x in own[-6:])
         else:
@@ -1305,7 +1310,7 @@ class MateLive:
         target = self._line(t.room,mid)
         timeline = getattr(self.app,'timeline',None)
         rows = self.db.execute("""SELECT mid FROM lines WHERE room=? AND seq>? AND side='human'
-            AND speaker!=?""",(t.room,target['seq'],target['speaker']))
+            AND kind<>'history' AND speaker!=?""",(t.room,target['seq'],target['speaker']))
         after = sum(1 for mid, in rows if not timeline or not timeline.withdrawn(t.room,None,mid))
         if (after>=2 or t.look.reason=='missed' or t.found and after
                 or t.look.reason=='addressed' and t.reply.quote and after):

@@ -254,6 +254,8 @@ class Engine:
             return quiet('duplicate')
         if any(memory.withdrawn(db, room, row['id']) for row in flow or (m,)):
             return quiet('interrupted')
+        if backfill and cards.cleared(db,uid,now):
+            return quiet('interrupted')
         history = memory.recent(db,room,now)
         quote = first(db,'SELECT * FROM lines WHERE room=? AND mid=? AND ts<=?',room,m['reply_to'],now)
         timeline=getattr(getattr(self,'studio',None),'timeline',None)
@@ -299,6 +301,8 @@ class Engine:
                 db.execute('INSERT OR REPLACE INTO line_links(room,mid,reply_to,at) VALUES(?,?,?,?)',
                            (room,row['id'],row['reply_to'],json.dumps(row['mentions'])))
         if backfill:
+            if getattr(self,'local_media',False):
+                directory.remember(db,room,mid,stamp,(),uid,raw.get('_display',''))
             return quiet(route)
         if getattr(self,'local_media',False):
             directory.remember(db,room,mid,stamp,m['images'],uid,raw.get('_display',''))

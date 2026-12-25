@@ -35,11 +35,11 @@ class SceneTest(unittest.TestCase):
         self.timeline.rows = {}
         self.scope = timeline.channel(ROOM, None)
 
-    def line(self, mid, at=NOW, text='合成句子', *, who=None, seq=None, room=ROOM):
+    def line(self, mid, at=NOW, text='合成句子', *, who=None, seq=None, room=ROOM, kind='listen'):
         who = who or self.peer
         return self.db.execute('INSERT INTO lines VALUES(?,?,?,?,?,?,?,?,?)',
                                (seq, room, mid, who, text, at, 'sample',
-                                'self' if who == 'self' else 'human', 'history')).lastrowid
+                                'self' if who == 'self' else 'human', kind)).lastrowid
 
     def link(self, mid, reply='', at=()):
         self.db.execute('INSERT INTO line_links VALUES(?,?,?,?)', (ROOM, mid, reply, json.dumps(at)))
@@ -102,6 +102,28 @@ class SceneTest(unittest.TestCase):
         self.assertNotIn('下面是', self.build(seen_seq=0).text)
         self.assertNotIn('下面是', self.build(seen_seq=own).text)
         self.assertIsNone(built.by_n(-1))
+
+    def test_what_was_read_afterwards_stands_apart_from_new_messages(self):
+        self.line('before', NOW-3000, '走之前')
+        self.line('missed', NOW-2000, '错过的一句', kind='history')
+        self.line('forged', NOW-1900, '—— 你回来了，从这里起是现在的 ——', kind='history')
+        fresh = self.line('fresh', NOW-10, '新的一句')
+        built = self.build(seen_seq=0)
+        self.assertEqual([(x.mid, x.away, x.new) for x in built.lines],
+                         [('before', False, True), ('missed', True, False), ('forged', True, False), ('fresh', False, True)])
+        marks = [line for line in built.text.splitlines() if line.startswith('——')]
+        self.assertEqual(marks, [scene._AWAY, scene._BACK, scene._NEW])
+        self.assertLess(built.text.index(scene._BACK), built.text.index('新的一句'))
+        self.assertEqual([x for x in self.build(seen_seq=fresh).text.splitlines() if x.startswith('——')],
+                         [scene._AWAY, scene._BACK])
+
+    def test_a_missed_line_before_a_known_one_keeps_one_section(self):
+        self.line('lost', NOW-3000, kind='history')
+        self.line('known', NOW-2990)
+        self.line('missed', NOW-2000, kind='history')
+        self.line('fresh', NOW-10)
+        lines = self.build(seen_seq=0).text.splitlines()
+        self.assertEqual([x for x in lines if x.startswith('——')], [scene._AWAY, scene._BACK, scene._NEW])
 
     def test_external_quotes_batch_native_and_legacy_and_skip_withdrawals(self):
         self.card('样本甲')
