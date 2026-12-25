@@ -15,6 +15,7 @@ import unicodedata
 from . import memory, storage
 
 _LOG = logging.getLogger(__name__)
+RETRY = 1, 2, 4, 8, 15  # QQ refuses a voice for a moment after it arrives, then takes the same request.
 WAIT = 22  # SnowLuma waits 20 seconds for QQ's own recognition.
 KINDS = frozenset(('record', 'audio', 'voice'))
 PLAIN = '[语音]'
@@ -112,6 +113,7 @@ class Transcripts:
             self._hear(*job)
 
     def _hear(self, owner, entry, room, uid, allowed):
+        from . import onebot
         log = self.timeline
 
         def current():
@@ -119,7 +121,14 @@ class Transcripts:
         try:
             if not current():
                 return
-            text = clean(log.app.transport.voice_text(room, uid, owner[1], current))
+            for pause in (*RETRY, None):
+                try:
+                    text = clean(log.app.transport.voice_text(room, uid, owner[1], current))
+                    break
+                except onebot.Rejected:
+                    # QQ often refuses a short voice that has only just arrived.
+                    if pause is None or entry.done.wait(pause) or not current():
+                        raise
             if text and current() and self._save(room, uid, owner[1], entry.sent, text):
                 with self.lock:
                     if self.items.get(owner) is entry:

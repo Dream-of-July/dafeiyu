@@ -29,9 +29,10 @@ class Ears:
     def hear(self, room, uid, mid, guard):
         self.calls.append((room, uid, mid))
         self.release.wait(3)
-        if isinstance(self.text, Exception):
-            raise self.text
-        return self.text
+        answer = self.text.pop(0) if isinstance(self.text, list) else self.text
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def finish(self):
         self.release.set()
@@ -92,6 +93,33 @@ class Groups(unittest.TestCase):
             g.drain()
             self.assertIn('[语音]', self.body(event['message_id']))
             self.assertIn(voice_text.MISSING, g.calls[-1][1].text)
+
+    def test_a_refusal_is_tried_again(self):
+        no = onebot.Rejected('rejected')
+        self.ears.release.set()
+        with patch.object(voice_text, 'RETRY', (0, 0, 0)):
+            self.ears.text = [no, no, '晚上好']
+            event = self.ingest([VOICE])
+            self.ears.finish()
+            self.assertIn('转成文字：晚上好', self.body(event['message_id']))
+            self.ears.calls.clear()
+            self.ears.text = [no]*9
+            event = self.ingest([VOICE])
+            self.ears.finish()
+            self.assertEqual(len(self.ears.calls), 4)
+            self.assertIn('[语音]', self.body(event['message_id']))
+
+    def test_a_recalled_voice_is_not_tried_again(self):
+        self.ears.release.set()
+        self.ears.text = onebot.Rejected('rejected')
+        with patch.object(voice_text, 'RETRY', (3,)):
+            self.ingest([VOICE])
+            while not self.ears.calls:
+                time.sleep(.01)
+            self.ears.log.voices.drop()
+            time.sleep(.1)
+            self.assertFalse(self.ears.log.voices.workers)
+        self.assertEqual(len(self.ears.calls), 1)
 
     def test_never_waits_longer_than_the_limit(self):
         g = self.g
