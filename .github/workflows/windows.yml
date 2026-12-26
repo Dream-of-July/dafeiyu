@@ -89,10 +89,12 @@ jobs:
             test_file_read = 'Exercises the macOS supervisor and Seatbelt profile that read files'
             test_install_fallback = 'Uses POSIX fcntl and the macOS process supervisor'
             test_links_config = 'Tests macOS links.json, process identity and Unix sockets'
+            test_listeners = 'Listeners are tools she writes in the workshop, which needs POSIX folders'
             test_manager_start = 'Starts the macOS manager under sandbox-exec'
             test_orphan_gateway = 'Uses macOS process inspection, identities and signals'
             test_setup = 'Runs the macOS setup wizard and Setup.command'
             test_studio_workshop = 'Initializes the POSIX workshop for every route fixture'
+            test_workshop_live = 'Runs tools from the POSIX workshop inside chats and reads their run records'
           }
           $failures = @()
           $tests = Get-ChildItem tests,windows/tests -Filter 'test_*.py' | Sort-Object BaseName -Unique
