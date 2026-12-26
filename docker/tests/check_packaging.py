@@ -57,7 +57,7 @@ class TestDockerPackaging(unittest.TestCase):
 
     def test_compose_and_workflow_invariants(self):
         compose = (ROOT / 'docker-compose.yml').read_text(encoding='utf8')
-        self.assertIn('stop_grace_period: 20s', compose)
+        self.assertIn('stop_grace_period: 60s', compose)
         self.assertIn('max-size: "10m"', compose)
         self.assertNotIn('DAFEIYU_PORT:', compose)
         self.assertIn('"127.0.0.1:18765:18765"', compose)
