@@ -600,11 +600,3 @@ def recognize_one(app,pool_factory,cursor=0):
             album.auto_review(room,key,identify,allowed)
             return (pos+1)%len(rooms)
     return cursor
-
-
-def recognize_loop(app,pool_factory):
-    if not isinstance(app.album,Library):return
-    cursor=0
-    while not app.halt.wait(12):
-        try:cursor=recognize_one(app,pool_factory,cursor)
-        except (OSError,ValueError,KeyError,ModelError,sqlite3.Error):continue

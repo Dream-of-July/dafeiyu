@@ -759,7 +759,8 @@ class Turn:
                 people=(person,
                         *([names.CHOOSING] if '也可以叫' in person else []),
                         *self.box._name_notes(self.uid, view.text)),
-                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,mixed,voice_text.hint(view,self.last.mid),
+                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,extensions.poke_hint(
+                    extensions.poke_known(self.app, ''), extensions.mate_poke(self.app, '', self.last.text)),mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
             self.attached = tuple(images)
@@ -770,7 +771,7 @@ class Turn:
             error = ''
             try:
                 system = mate.system('大肥鱼', self.persona, self.tastes, private=True, rules=self.rules,
-                                     poke=extensions.mate_poke(self.app, '', self.last.text),
+                                     poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
                 candidate = self.prior.prepare(view, system, now, zone=self.zone, epoch=self.last.epoch,
                     contact=self.contact, notes=shared['notes'], relation=relation, address=address,

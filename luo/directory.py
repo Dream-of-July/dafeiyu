@@ -122,7 +122,15 @@ class Directory:
 
     def avatar(self,room,who):
         key=hashlib.sha256(who.encode()).hexdigest()
-        return self.link(room,'avatars',key) if (self.base/'avatars'/key).is_file() else ''
+        folder=self.base/'avatars'
+        try:
+            _dir(self.base)
+            with native.directory(folder) as parent:
+                if not native.private_directory(folder,handle=parent):return ''
+                info=native.private_stat(parent,key,mask=0)
+        except (OSError,ValueError):
+            return ''
+        return self.link(room,'avatars',key,(info.st_mtime_ns,info.st_ino,info.st_size))
 
     def group(self,room,fallback):
         return dict(alias=clean(self.roster.get(room,{}).get('name')) or clean(fallback) or '群名未同步',

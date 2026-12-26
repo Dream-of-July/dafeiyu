@@ -608,7 +608,9 @@ class Worker(TestCase):
             actions.clear()
             self.drain()
             self.assertEqual(actions, ['group_poke'] if allowed else [])
-            self.assertEqual('"poke"' in self.calls[-1][0], allowed)
+            # The instructions follow the setting only. The message changes just the end.
+            self.assertEqual('"poke"' in self.calls[-1][0], mode == 'group')
+            self.assertEqual('这次可以加 "poke"' in self.calls[-1][1].parts[-1], mode == 'asked' and allowed)
             self.assertEqual(self.live.mate.attention.snapshot('10')['last_outcome'],'said' if allowed else 'pass')
             if mode=='off':
                 self.assertIn('只演练，没真戳', self.db.execute('SELECT summary FROM lookup_log').fetchone()[0])
@@ -637,7 +639,8 @@ class Worker(TestCase):
         self.add()
         self.script.append(dict(mood='赞同'))
         self.drain()
-        self.assertNotIn('"mood"',self.calls[-1][0])
+        self.assertIn('这次没有表情包可发',self.calls[-1][1].parts[-1])
+        self.assertEqual(self.calls[-1][0],self.calls[0][0])
         self.assertEqual(len(self.sent),2)
         self.now += 86400
         self.plan(dict(mood='赞同'))
@@ -689,7 +692,8 @@ class Worker(TestCase):
                 self.script.append(dict(mood='无语'))
                 self.sent.clear()
                 self.drain()
-                self.assertEqual('"mood"' in self.calls[-1][0],ready)
+                self.assertEqual('"mood"' in self.calls[-1][0],mode!='off')
+                self.assertEqual('这次没有表情包可发' in self.calls[-1][1].parts[-1],mode!='off' and not ready)
                 self.assertEqual('【表情】' in self.calls[-1][1].text,ready)
                 self.assertEqual(bool(self.sent),ready)
 

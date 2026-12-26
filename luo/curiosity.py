@@ -65,13 +65,6 @@ def avoid_join(text):
     return bool(_DECLINE.search(text) or _PRIVATE.search(text))
 
 
-def can_shift(text,state):
-    # This is eligibility only. The model decides if and when the topic is settled.
-    return (state['activity'] in ('休息','闲聊') and state['emotion'] not in
-            ('不悦','生气','收敛','缓和','困倦') and '不追问' not in state['tone']
-            and not _blocked(text) and not _ASK.search(text) and not _CORRECTION.search(text))
-
-
 def _tail_question(s):
     return bool(re.search(r'[?？]|(?:吗|呢|对吧|是不是)[。！!~～]*$',s.strip()))
 

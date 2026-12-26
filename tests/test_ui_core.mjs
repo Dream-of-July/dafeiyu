@@ -1158,9 +1158,22 @@ await check('the only saved time of her day cannot be removed beside a new, empt
   assert.deepEqual([calls, app.ui.rows.map(r => r.id)], [[], [first]]);
 });
 
+await check('the frozen preview uses the same recent turns', async () => {
+  const {previewApi, spoken} = await import(new URL('ui-home.mjs', WEB));
+  const lines = [{mid: 'trigger', side: 'human', body: '你好', ts: 1}, {mid: 'out', side: 'self', body: '回应', cause: 'trigger', ts: 2}];
+  const service = Object.assign(async (route, body) => {
+    if (route === 'state') return {current: {lines}};
+    return body;
+  }, {upload: () => {}});
+  const api = previewApi(service);
+  assert.deepEqual(await api('home-peek', {room: '2'}), {turns: spoken('2', lines)});
+  assert.deepEqual(await api('private', {id: '1'}), {id: '1'});
+  assert.equal(api.upload, service.upload);
+});
+
 await check('the home page reads a group again when its last message changed or a minute has passed', async () => {
   const home = await load('home'), asked = [];
-  const {app} = store((_, {room}) => { asked.push(room); return {current: {lines: []}}; }, {rooms: [{room: '100', latest: 5, sent: 1}, {room: '2', latest: 5, sent: 1, preview: '你好'}], current: {room: '100', lines: []}});
+  const {app} = store((route, {room}) => { assert.equal(route, 'home-peek'); asked.push(room); return {turns: []}; }, {rooms: [{room: '100', latest: 5, sent: 1}, {room: '2', latest: 5, sent: 1, preview: '你好'}], current: {room: '100', lines: []}});
   const peeks = async () => { await home.tick(app); return asked.splice(0); };
   assert.deepEqual([await peeks(), await peeks()], [['2'], []]);
   app.S.rooms[1].preview = '撤回了一条消息';

@@ -19,6 +19,15 @@ export function spoken(room, lines) {
   return turns;
 }
 
+/** The frozen synthetic preview service still supplies full snapshots. */
+export function previewApi(api) {
+  return Object.assign(async (route, body) => {
+    if (route !== 'home-peek') return api(route, body);
+    const state = await api('state', body);
+    return {turns: spoken(body.room, state.current?.lines || []).sort((a, b) => b.ts - a.ts).slice(0, 6)};
+  }, api);
+}
+
 /** Other groups come one by one, and again only when something was said there. */
 async function peek(app) {
   if (!app.S) return;
@@ -26,11 +35,11 @@ async function peek(app) {
   for (const r of app.S.rooms) {
     const version = [r.latest, r.sent, r.preview].join(), had = app.peeks.get(r.room);
     if (r.room === app.S.current?.room || had?.version === version && app.now - had.at < 60) continue;
-    try { app.peeks.set(r.room, {version, at: app.now, lines: (await app.api('state', {room: r.room})).current?.lines || []}); } catch { return; }
+    try { app.peeks.set(r.room, {version, at: app.now, turns: (await app.api('home-peek', {room: r.room})).turns || []}); } catch { return; }
     app.draw();
   }
 }
-const recent = app => app.S.rooms.flatMap(r => spoken(r, r.room === app.S.current?.room ? app.S.current.lines : app.peeks?.get(r.room)?.lines || [])).sort((a, b) => b.ts - a.ts).slice(0, 6);
+const recent = app => app.S.rooms.flatMap(r => r.room === app.S.current?.room ? spoken(r, app.S.current.lines) : (app.peeks?.get(r.room)?.turns || []).map(t => ({...t, room: r}))).sort((a, b) => b.ts - a.ts).slice(0, 6);
 
 const words = l => !l ? '' : l.recalled ? '撤回了一条消息' : spokenWords(l) || (l.images?.length ? '发送了一张图片' : l?.parts?.[0]?.label || '');
 const talk = (app, t) => html`<a class="talk" href="#chat/${t.room.room}/${t.lines[0].mid}" data-key="${t.lines[0].mid}">

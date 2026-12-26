@@ -474,10 +474,6 @@ class Broker:
         self.active_lock = threading.Lock()
         self.thread = threading.Thread(target=self.serve, daemon=True, name='dafeiyu-broker')
 
-    @property
-    def client_fd(self):
-        return self.client.fileno()
-
     def start(self):
         self.thread.start()
 

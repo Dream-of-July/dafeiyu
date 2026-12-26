@@ -1106,8 +1106,16 @@ class MateLive:
                       card=cards.room(self.db,room,now),diary=cards.diary(self.db,room,now,cfg.timezone),
                       temporary=self._diary(t,now),facts=facts,stickers=moods)
         persona = voice.visible_persona(cfg.persona)
+        # What changes from one message to the next is told at the end. The
+        # instructions in front stay the same, or everything after them is paid for again.
+        known = extensions.poke_known(self.app,room)
+        stickers_on = mode != 'off' and (hasattr(e.album,'mate_moods') or hasattr(e.album,'moods'))
+        if poking := extensions.poke_hint(known,self._poke(t)):
+            extra.append(poking)
+        if stickers_on and not moods:
+            extra.append('这次没有表情包可发。')
         system = mate.system(cfg.name,persona,cfg.tastes,rules=t.rules,
-                             poke=self._poke(t),moods=bool(moods),grown=self_voice.current(self.app,persona))
+                             poke=known,moods=stickers_on,grown=self_voice.current(self.app,persona))
         sent = images
         if t.look.optional:
             asked = {*t.opened,t.mid,next((x.quote_mid for x in view.lines if x.mid==t.mid),'')}

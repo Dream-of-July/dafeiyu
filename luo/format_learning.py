@@ -15,7 +15,6 @@ _FIELDS = frozenset("text title summary description desc label content".split())
 _BOXES = frozenset(("card data payload display preview info meta detail details detail_1 "
                     "layout body header panel item items row rows list entries blocks "
                     "elements parts content").split())
-_MODES = ("auto", "frozen", "off")
 _KIND = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,47}")
 _PRIVATE = re.compile(r"password|passwd|passcode|credential|private|secret|token|cookie|auth|"
                       r"api_?key|session|bearer|forward|sender|profile|reply|contact|wallet|"
@@ -183,21 +182,6 @@ def audit(db: sqlite3.Connection, room: str, kind=None, limit=30) -> list[dict]:
                        ORDER BY seq DESC LIMIT ?""",(_digest(str(room)),kind,kind,max(0,min(int(limit),256))))
     keys=[c[0] for c in rows.description]
     return [dict(zip(keys,row)) for row in rows]
-
-
-def set_mode(db: sqlite3.Connection, room: str, kind: str, mode: str) -> dict:
-    """Admin-only. Freezing retains a working reader but disables all promotion."""
-    if not safe_kind(kind) or mode not in _MODES:
-        raise ValueError("invalid reader kind or mode")
-    _schema(db)
-    scope=_digest(str(room))
-    r=_load(db,scope,kind)
-    if r["mode"]!=mode:
-        if mode=="off":
-            r.update(stage="idle",selector="",samples=[])
-        r.update(mode=mode,reason="admin_"+mode)
-        _save(db,scope,kind,r,r["reason"])
-    return _public(kind,r)
 
 
 def observe(db,room,user,mid,kind,data):

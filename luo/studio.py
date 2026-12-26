@@ -670,7 +670,8 @@ class Studio:
         self.live.start()
         if self.native_runtime is None and self.edition is None:
             self._open_dev()
-        for target in (self._listen,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run):
+        from . import avatars
+        for target in (self._listen,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run,lambda:avatars.worker(self)):
             t=threading.Thread(target=target,daemon=True)
             t.start()
             self.threads.append(t)
@@ -1425,6 +1426,39 @@ class Studio:
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
                     enabled=sum(self.modes.get(r)!='mute' for r in self.rooms),**details)
 
+    def _current(self,room):
+        db=self.live.reader
+        current=self.live.snapshot(room)
+        known=self.directory.enrich(db,room,current)
+        if getattr(self,'timeline',None):
+            self.timeline.group(room,current,db,known)
+        return current
+
+    def _home_peek(self,room):
+        if not self.live:return dict(turns=[])
+        lines=self._current(room)['lines']
+        # Match ui-home's spoken(): group consecutive eligible bubbles before
+        # limiting turns, and resolve causes against the entire visible window.
+        fields=('mid','side','kind','ts','cause','trigger','recalled','body','text','images','parts','avatar','name')
+        def project(line):
+            return {k:line[k] for k in fields if k in line}
+        by_id={line['mid']:line for line in lines}
+        turns=[]
+        for line in lines:
+            if (line['side']!='self' or line['kind']=='history' or line.get('recalled')
+                    or not (line.get('body') or line.get('images'))):
+                continue
+            cause=line.get('cause') or line.get('trigger') or ''
+            last=turns[-1] if turns else None
+            if last and cause and last['cause']==cause and line['ts']-last['ts']<120:
+                last['lines'].append(project(line))
+                last['ts']=line['ts']
+                continue
+            turn=dict(cause=cause,ts=line['ts'],lines=[project(line)])
+            if cause in by_id:turn['from']=project(by_id[cause])
+            turns.append(turn)
+        return dict(turns=sorted(turns,key=lambda t:-t['ts'])[:6])
+
     def state(self,room):
         now=int(time.time())
         rooms=[]
@@ -1443,10 +1477,8 @@ class Studio:
                                   latest=last.get('ts',0),side=last.get('side','')))
             rooms.sort(key=lambda x:x['last'] or x['latest'],reverse=True)
             selected=room if room in self.rooms else rooms[0]['room']
-            current=self.live.snapshot(selected)
-            known=self.directory.enrich(db,selected,current)
+            current=self._current(selected)
             if getattr(self,'timeline',None):
-                self.timeline.group(selected,current,db,known)
                 for item in rooms:
                     if item['room']==selected and current['lines']:
                         last=current['lines'][-1]
@@ -1840,6 +1872,9 @@ class Studio:
                 with self.mutex:return self.state(room)
             except Exception:
                 raise Problem('连接暂不可用，请检查模型服务或 SnowLuma。',503) from None
+        if route=='home-peek':
+            check(room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
+            return self._home_peek(room)
         if route=='state':
             check(not room or room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
             return self.state(room)

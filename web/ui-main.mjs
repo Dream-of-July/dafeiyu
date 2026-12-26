@@ -28,7 +28,7 @@ export async function start() {
   // Words that are not saved yet: an open sheet, a message for her, a field someone is typing in.
   const held = () => Boolean(Object.values(app.drafts).some(x => x.trim()) || waitingFiles(app) || page?.unsaved?.(app) || document.querySelector('dialog[open]') || [...document.querySelectorAll('#app input')].some(unsaved));
   const phone = preview ? window.localView.viewer === 'phone' : $('meta[name=viewer]').content === 'phone';
-  const api = preview ? (await import('/ui-preview.mjs')).createApi(window.localView) : transport($('meta[name=token]').content, {held, phone});
+  const api = preview ? (await import('./ui-home.mjs')).previewApi((await import('/ui-preview.mjs')).createApi(window.localView)) : transport($('meta[name=token]').content, {held, phone});
   const app = createApp({api, phone}), pages = new Map(), sheet = sheets(app, $('#sheet'), $('#ask'));
   let page = null, posing, queued = false, fresh = true, missing = '';
   const lenses = glass();

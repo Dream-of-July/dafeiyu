@@ -24,6 +24,7 @@ def init(db: sqlite3.Connection, bot: str):
             seq INTEGER PRIMARY KEY, room TEXT, mid TEXT, speaker TEXT, body TEXT,
             ts INTEGER, strand TEXT, side TEXT, kind TEXT, UNIQUE(room,mid))''',
         'CREATE INDEX IF NOT EXISTS ix_time ON lines(room,ts DESC,seq DESC)',
+        "CREATE INDEX IF NOT EXISTS ix_direct_peer ON lines(room,speaker,seq DESC) WHERE kind IN ('direct','poke')",
         'CREATE INDEX IF NOT EXISTS ix_flow ON lines(room,strand,seq DESC)',
         '''CREATE TABLE IF NOT EXISTS line_links(
             room TEXT,mid TEXT,reply_to TEXT,at TEXT,PRIMARY KEY(room,mid))''',

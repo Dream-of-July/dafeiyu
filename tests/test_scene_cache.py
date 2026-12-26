@@ -179,8 +179,29 @@ class GroupCache(unittest.TestCase):
             view = self.build(now=NOW+i*700)
             self.assertEqual(view.lines[0].seq, 1)
         self.add(at=NOW+6000)
-        view = self.build(now=NOW+6000)
-        self.assertEqual(view.text, self.build(False, now=NOW+6000).text)
+        view = self.build(now=NOW+6000, seen_seq=self.n-1)
+        self.assertEqual(view.text, self.build(False, now=NOW+6000, seen_seq=self.n-1).text)
+
+    def test_first_talk_after_quiet_hours_keeps_its_start(self):
+        # Fifteen older lines hours apart, then the group wakes up.
+        for i in range(15):
+            self.add(at=NOW-(15-i)*4000)
+        self.add(at=NOW)
+        view = self.build(now=NOW, seen_seq=self.n-1)
+        first = view.lines[0].seq
+        for i in range(1, 30):
+            seen = self.n
+            self.add(at=NOW+i*40)
+            following = self.build(now=NOW+i*40, seen_seq=seen)
+            self.assertEqual(following.lines[0].seq, first)
+        # A new pause lets the start move again, once.
+        seen = self.n
+        self.add(at=NOW+20000)
+        moved = self.build(now=NOW+20000, seen_seq=seen).lines[0].seq
+        self.assertGreater(moved, first)
+        seen = self.n
+        self.add(at=NOW+20040)
+        self.assertEqual(self.build(now=NOW+20040, seen_seq=seen).lines[0].seq, moved)
 
     def test_character_cut_does_not_slide_back(self):
         self.add(40, '长'*160)

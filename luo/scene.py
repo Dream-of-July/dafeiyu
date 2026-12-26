@@ -163,8 +163,11 @@ def _live_window(db, room, now, limit, floor, window, withdrawn, windows, seen_s
     first = max(ordinary, len(rows)-limit)
     if anchor:
         held = next((i for i,r in enumerate(rows) if (r['ts'], r['seq']) >= anchor), len(rows))
-        stamps = [r['ts'] for r in rows[held:]] + [now]
-        idle = any(b-a > window for a,b in pairwise(stamps))
+        # Only a pause she has not looked past yet releases the start. The older
+        # lines kept for context after a quiet spell are often hours apart, and
+        # would otherwise move it with every new message.
+        idle = (any(b['ts']-a['ts'] > window and (b['seq'] > seen_seq or b['seq'] in unlisted)
+                    for a,b in pairwise(rows[held:])) or now-rows[-1]['ts'] > window)
         if not idle and held < len(rows):
             # A character cut can leave fewer than 45 lines. Do not refill
             # behind it, except for history newly fetched during catch-up.

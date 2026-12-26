@@ -997,7 +997,18 @@ class Inbox:
     def _mood(self,uid):
         return owner_info.name if uid==str(self.studio.july) else rhythm.closeness_label(self._closeness(uid,_now())) or '初次接触'
 
-    def _contact(self,token,stats):
+    def _closeness_many(self,now):
+        path = getattr(self.studio,'path',None)
+        if path is not None:
+            try:
+                with closing(storage.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+                    db.execute('BEGIN')
+                    return rhythm.closeness_by_person(db,now)[0]
+            except sqlite3.Error:
+                pass
+        return {}
+
+    def _contact(self,token,stats,closeness):
         uid = self.ids[token]
         info = self.contacts[uid]
         july = uid==str(self.studio.july)
@@ -1007,22 +1018,28 @@ class Inbox:
             avatar=info.get('avatar','')
         return dict(id=token,name=owner_info.name if july else _label(info.get('name'),'好友'),
             avatar=avatar if isinstance(avatar,str) and re.fullmatch('/media/[a-f0-9]{64}',avatar) else '',
-            is_july=july,last=stats[0] or 0,received=stats[1],sent=stats[2] or 0,used=stats[3] or 0,mood=self._mood(uid))
+            is_july=july,last=stats[0] or 0,received=stats[1],sent=stats[2] or 0,used=stats[3] or 0,mood=owner_info.name if july else rhythm.closeness_label(closeness) or '初次接触')
 
-    def summary(self):
+    def _contact_stats(self,now,uid=None):
         with self._sql:
-            now = _now()
             zone = self.studio.settings.get('timezone', localtime.DEFAULT)
             today = _day(now, zone)
             tomorrow = localtime.midnight_from(today + 1, zone)
             start, end = self.allowance(now)
+            where, params = ('', ()) if uid is None else (' AND uid=?', (uid,))
             stats = {r[0]:r[1:] for r in self.db.execute("""SELECT uid,max(max(ts,sent_at)),
                      sum(ts>=? AND ts<?),sum(status='sent' AND sent_at>=? AND sent_at<?),
                      sum(status IN ('sent','unknown') AND sent_at>=? AND sent_at<?)
-                     FROM inbox WHERE ts>=? GROUP BY uid""",
-                     (today,tomorrow,today,tomorrow,start,end,now-14*86400))}
-        people = [self._contact(t,stats.get(uid,(0,0,0,0))) for t,uid in self.ids.items()
-                  if uid in stats or self._key(uid) in self._legacy]
+                     FROM inbox WHERE ts>=?""" + where + " GROUP BY uid",
+                     (today,tomorrow,today,tomorrow,start,end,now-14*86400,*params))}
+        return stats, today, tomorrow, start, end
+
+    def summary(self):
+        now = _now()
+        stats, today, tomorrow, start, end = self._contact_stats(now)
+        contacts = [(t,uid) for t,uid in self.ids.items() if uid in stats or self._key(uid) in self._legacy]
+        closeness = self._closeness_many(now) if any(uid!=str(self.studio.july) for _,uid in contacts) else {}
+        people = [self._contact(t,stats.get(uid,(0,0,0,0)),closeness.get(uid)) for t,uid in contacts]
         people.sort(key=lambda c:(-c['last'],not c['is_july'],c['name']))
         ready=getattr(self.studio,'private_ready',None)
         enabled=bool(self._accepting and self._thread.is_alive() and not self._halt() and
@@ -1036,8 +1053,12 @@ class Inbox:
         if not isinstance(id,str) or id not in self.ids:
             raise ValueError('联系人不可用')
         uid = self.ids[id]
-        contact = next((x for x in self.summary()['contacts'] if x['id']==id),None)
-        if not contact:raise ValueError('联系人不可用')
+        now = _now()
+        stats, *_ = self._contact_stats(now,uid)
+        self.choices.summary()  # Preserve the contact-choice validation in summary().
+        if uid not in stats and self._key(uid) not in self._legacy:raise ValueError('联系人不可用')
+        closeness = None if uid==str(self.studio.july) else self._closeness(uid,now)
+        contact = self._contact(id,stats.get(uid,(0,0,0,0)),closeness)
         with self._sql:
             rows = self.db.execute("""SELECT i.ts,i.text,i.status,i.answer,i.sent_at,t.summary,i.mid,i.receipt FROM inbox i
                     LEFT JOIN inbox_tools t ON t.uid=i.uid AND t.mid=i.mid AND i.ts=t.ts

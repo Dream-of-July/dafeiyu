@@ -109,6 +109,10 @@ def set_preferences(db: sqlite3.Connection, room: str, user: str, *,
 def _person(db, room, user, now):
     row = db.execute("""SELECT stamp,familiar,joy,heat,signal,address,style
         FROM rhythm_person WHERE room=? AND member=?""", (room, user)).fetchone()
+    return _person_at(row, now)
+
+
+def _person_at(row, now):
     stamp, familiar, joy, heat, signal, address, style = row or (
         None, 0., 0., 0., "", "", "auto")
     elapsed = max(0, now - stamp) if stamp is not None else 0
@@ -300,12 +304,13 @@ def feeling(db: sqlite3.Connection, rooms, now: int) -> dict:
     """The strongest feeling people in these groups left her with lately. Names nobody."""
     _schema(db)
     best = (0, 0, '')
-    for room, user, stamp in db.execute(
-            "SELECT room,member,stamp FROM rhythm_person WHERE stamp>? AND stamp<=?",
+    for room, *row in db.execute(
+            """SELECT room,stamp,familiar,joy,heat,signal,address,style
+               FROM rhythm_person WHERE stamp>? AND stamp<=?""",
             (now - 10800, now)).fetchall():
         if room not in rooms:
             continue
-        _, _, joy, heat, signal, _, style = _person(db, room, user, now)
+        stamp, _, joy, heat, signal, _, style = _person_at(row, now)
         rank, kind = ((6, 'angry') if heat >= .7 else (5, 'upset') if heat >= .18
                       else (3, 'touched') if signal in ('apology', 'boundary')
                       else (2, 'serious') if signal == 'disagreement'

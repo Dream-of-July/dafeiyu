@@ -387,7 +387,8 @@ class PrivateTurns(unittest.TestCase):
             actions.clear()
             self.feed(mid,text)
             self.assertEqual(actions,['set_msg_emoji_like']+(['friend_poke'] if allowed else []))
-            self.assertEqual('"poke"' in self.calls[-1][0], allowed)
+            self.assertNotIn('"poke"', self.calls[-1][0])
+            self.assertEqual('这次可以加 "poke"' in self.calls[-1][1].parts[-1], allowed)
             if mode=='off':
                 self.assertIn('只演练，没真戳',self.inbox.db.execute('SELECT summary FROM inbox_tools').fetchone()[0])
         rule = '合成规则甲乙丙丁戊己庚辛壬癸'

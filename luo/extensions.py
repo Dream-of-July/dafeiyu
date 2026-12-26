@@ -89,6 +89,18 @@ def _accepts_interaction(question):
     return type(question) is str and not re.search(r'(?:别|停|不|禁止|拒绝|取消|不要|反感|讨厌|免).{0,14}(?:戳|拍)|(?:戳|拍).{0,10}(?:够了|别了|停|不要|不行|烦)',question)
 
 
+def poke_known(app,room):
+    """Whether she may poke here on her own. It does not depend on the message, so her instructions stay the same."""
+    mode=getattr(getattr(app,'forge',None),'data',{}).get('poke','off')
+    return mode=='auto' or (mode=='group' and bool(room) and room in getattr(app,'rooms',()))
+
+
+def poke_hint(known,allowed):
+    """What this message changes, told at the end of the prompt."""
+    if known==allowed:return ''
+    return '这次别戳人。' if known else '这次可以加 "poke"：true 就是戳 to 那个人一下。'
+
+
 def mate_poke(app,room,question,*,same_peer=True,trace=None):
     mode=getattr(getattr(app,'forge',None),'data',{}).get('poke','off')
     if mode=='off' and trace is not None:

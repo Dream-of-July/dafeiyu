@@ -27,7 +27,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 import zipfile
 
-from luo import events, liveconfig, preview_image, public_reader, qq_media, studio, tool_runtime
+from luo import avatars, events, liveconfig, preview_image, public_reader, qq_media, studio, tool_runtime
 from platforms import native
 from windows import desktop, lifecycle, media, package, relay, sandbox, socket_broker, supervisor, worker
 from windows.browser import BrowserServer
@@ -917,7 +917,7 @@ class Certificates(unittest.TestCase):
                     patch('windows.phone.Coordinator'), self.assertRaises((KeyError, OSError)), \
                     supervisor.workbench(Path(root), Mock(root=Path(root), profile='', binding=lambda: binding)):
                 pass
-            self.assertEqual(asked.get(timeout=5), expected + [(host, 443) for host in qq_media._FRIEND])
+            self.assertEqual(asked.get(timeout=5), expected + [(host, 443) for host in (*qq_media._FRIEND, *avatars.HOSTS)])
             self.assertTrue(ended.get(timeout=5))
 
     def test_fixed_hosts_are_prepared_and_a_failure_is_tried_again(self):

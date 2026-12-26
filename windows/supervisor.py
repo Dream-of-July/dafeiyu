@@ -212,9 +212,9 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                     raise OSError(f'读不出已保存的{label}，请运行 Manage-Dafeiyu.cmd setup 重新填写') from error
     media = ()
     if routes:
-        from luo import qq_media
+        from luo import avatars, qq_media
 
-        media = tuple(qq_media._FRIEND)
+        media = (*qq_media._FRIEND, *avatars.HOSTS)
     executable = folder / 'runtime' / 'python.exe'
     profile = installation.profile
     with ExitStack() as services, AppContainer(profile) as container, open_workbench(0 if probe else port) as listener:

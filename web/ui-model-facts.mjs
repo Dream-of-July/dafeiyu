@@ -32,7 +32,6 @@ export function choices(list, key, current) {
   return [...new Set([current, ...known])].filter(Boolean).map(id => [id, known.length && !known.includes(id) ? id + '（不在列表里）' : id]);
 }
 
-export const profileOf = S => (S.apiProfiles || []).find(p => p.id === S.controls.apiProfile);
 export const hostOf = base => { try { return new URL(base).host; } catch { return base; } };
 /** The paid line as it would be with these controls: name, model, who receives the text, whether it has a key. */
 export function paid(S, controls = S.controls) {

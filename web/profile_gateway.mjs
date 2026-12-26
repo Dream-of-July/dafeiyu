@@ -122,9 +122,6 @@ export function imagesUnsupported(issue){
   return ['images_unsupported','image_input_not_supported','unsupported_image_input'].includes(issue?.code)||
     typeof issue?.message==='string'&&/(?:does not support|doesn't support|cannot accept|does not accept|unsupported) (?:input )?(?:images?\b(?! (?:format|type|size|resolution|dimension|encoding|media))|image_url|input_image|vision)|(?:images?|image[_ ]url|input_image|vision)(?: inputs?| content| messages?)? (?:(?:is|are) )?(?:not supported|unsupported|only supported)|text.only model|model (?:only supports|accepts only) text/i.test(issue.message)
 }
-export function contextDetail(detail){
-  try{return contextError(JSON.parse(detail)?.error)}catch{return false}
-}
 export function modelFacts(row){
   const facts={};
   for(const key of ['max_input_tokens','context_window','context_length','inputTokenLimit','max_context_window','context','auto_compact_token_limit','compact_at']){
