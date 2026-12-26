@@ -126,6 +126,13 @@ class ImageRead(unittest.TestCase):
         self.assertEqual(self.misses()['no_reference'], 1)
         self.assertFalse(ctx['missing'])
 
+    def test_first_three_of_four_expired_images_are_refreshed(self):
+        self.fresh = [image(url=ref(name)) for name in ('fresh', 'second', 'third', 'fourth')]
+        _, ctx, images = self.turn(1, *(image() for _ in range(4)))
+        self.assertEqual(self.actions, ['get_msg'])
+        self.assertEqual(images, [uri(), uri(1), uri()])
+        self.assertEqual(self.net.return_value.request.call_count, 3)
+
     def test_successful_paths_do_not_refresh(self):
         self.reply = png(2)
         _, ctx, images = self.turn(1, image(url=ref('fresh')), image(file='abc'))

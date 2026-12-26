@@ -1107,7 +1107,8 @@ class Studio:
                 return dict(id=dev.chats.lookup(p.get('about')))
             if route=='ws-chat-send':
                 return dev.chats.send(p.get('text',''),files=p.get('files',[]),id=p.get('id'),about=p.get('about'),
-                                      line=p.get('line',...),via=viewer,later=p.get('later',False))
+                                      line=p.get('line',...),via=viewer,later=p.get('later',False),
+                                      request_id=p.get('request_id'),question_n=p.get('question_n'))
             if route=='ws-chat-queue':
                 return dev.chats.queue(p.get('id'),p.get('n'),p.get('op'))
             if route=='ws-chat-lines':
@@ -1316,6 +1317,7 @@ class Studio:
         checks=changed=0
         since,patience=time.monotonic(),60
         while not self.halt.wait(1):
+            if getattr(self,'timeline',None):self.timeline.flush_due()
             checks+=1
             if self.links and checks%8==0 and liveconfig.exists_unchanged(self.home,self.plan):
                 now=time.monotonic()
@@ -1621,7 +1623,7 @@ class Studio:
                 try:out,note=tool.history(p['day'],scope=p.get('scope',0))
                 except ValueError:raise Problem('日期或群聊无效')
                 return dict(diary=sum(len(d['记了']) for d in out['日记']),lines=out.get('共有',0),
-                            whole='说明' not in out,asked=note.endswith('翻的'),seconds=round(time.monotonic()-began,1))
+                            whole='共有' in out and '说明' not in out,asked=note.endswith('翻的'),seconds=round(time.monotonic()-began,1))
             result=tool.run([dict(op='recent',scope=0,hours=2)])
             check(tool.allowed(),'连接或授权已改变，请重查',409)
             return dict(verified=len(rooms),enabled=sum(self.live_allowed(r) for r in self.rooms),

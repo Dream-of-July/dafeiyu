@@ -24,6 +24,20 @@ class Media(unittest.TestCase):
                     dict(message=[dict(type='image',data=dict(url='http://127.0.0.1/x'))])):
             self.assertFalse(repair.references(dict(self.data,**bad),'100',self.item))
         self.assertEqual(repair.references(self.data,'100',self.item),[('gchat.qpic.cn','/gchatpic_new/x')])
+    def test_four_missing_images_repair_only_first_three(self):
+        self.db.execute("UPDATE lines SET body=? WHERE mid='2'", (repair.MARK*4,))
+        self.db.commit()
+        item = ('10', '2', '101', self.now, 4)
+        self.data['message'] = [dict(type='image', data=dict(url='https://gchat.qpic.cn/gchatpic_new/'+str(i)))
+                                for i in range(4)]
+        self.assertEqual(repair.pending(self.db, '10', self.now+100), [item])
+        self.assertFalse(repair.references(dict(self.data, message=self.data['message'][:3]), '100', item))
+        with patch('luo.qq_media.load', return_value=png()) as load:
+            self.assertTrue(repair.recover(self.db, '100', item, self.data, lambda: True))
+            self.assertEqual(load.call_count, 3)
+        self.assertEqual(self.db.execute('SELECT idx FROM display_media ORDER BY idx').fetchall(),
+                         [(10,), (11,), (12,)])
+
     def test_scope(self):
         self.assertFalse(repair.pending(self.db,'20',self.now+100))
         self.assertFalse(repair.pending(self.db,'10',self.now+90000))

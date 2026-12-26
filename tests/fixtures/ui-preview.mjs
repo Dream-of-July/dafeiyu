@@ -328,8 +328,8 @@ function talkRoutes(data, w) {
   return {
     'ws-chat': p => { const c = find(p); c.unread = false; return {chat: {...c}, items: structuredClone(logs[c.id]), queued: structuredClone(queued[c.id] || []), more: false}; },
     'ws-chat-queue': p => {
-      const rows = logs[p.id], wait = queued[p.id] ||= [], from = p.op === 'now' ? wait : [wait, rows].find(a => a.some(x => x.n === p.n)), at = from.findIndex(x => x.n === p.n);
-      check(at >= 0, '她已经看到这条了。');
+      const rows = logs[p.id], wait = queued[p.id] ||= [], from = p.op === 'now' ? wait : [wait, rows].find(a => a.some(x => x.n === p.n)), at = from?.findIndex(x => x.n === p.n) ?? -1;
+      if (at < 0) fail('她已经看到这条了。');
       const [x] = from.splice(at, 1);
       if (p.op === 'later') wait.push({n: x.n, at: x.at, text: x.text, via: x.via});
       if (p.op === 'now') rows.splice(-1, 0, you(x.n, 0, x.text, {pending: true}));

@@ -391,7 +391,7 @@ class Attention:
             prior = room.missed.get(ev.peer)
             since = prior.since if prior is not None and ev.at - prior.at <= 30 else ev.at
             room.missed[ev.peer] = _Pending('missed', ev.mid, ev.peer, ev.at, ev.seq, ev.at, since)
-        elif not ev.crisis and (ev.addressed or ('addressed', ev.peer) in room.pending):
+        elif not ev.crisis and (ev.addressed or not ev.other_target and ('addressed', ev.peer) in room.pending):
             wait = 2 if ev.notice == 'poke' else 6 if fragment else 3
             room.arm('addressed', ev, wait)
 

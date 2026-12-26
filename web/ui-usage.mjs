@@ -56,9 +56,10 @@ function history(app) {
 
 /** Learning and diaries have their own share, changed on the skills page. */
 function study(app) {
-  const b = app.ws?.budget;
-  if (!b?.limit) return '';
-  const left = Math.max(0, b.limit - b.used), used = Math.min(100, Math.round(b.used / b.limit * 100));
+  const b = app.ws?.budget, auto = app.ws?.spend?.auto;
+  if (!auto && !b?.limit) return '';
+  const left = Math.max(0, Math.min(1, auto?.left ?? (b.remaining ?? b.limit - b.used) / b.limit));
+  const used = Math.round((1 - left) * 100);
   return group('', link('skills', '学习与日记', left ? `已用 ${used}%` : '已用完', {sub: left ? '使用独立额度，不影响聊天。' : `今日已暂停，${back(app)} 恢复。`}), {key: 'study'});
 }
 

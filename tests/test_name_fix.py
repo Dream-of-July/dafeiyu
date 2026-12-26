@@ -42,6 +42,14 @@ class Fixture(unittest.TestCase):
 
 
 class Corrections(Fixture):
+    def test_longer_peer_name_is_not_rewritten(self):
+        with self.db:
+            names.set_aliases(self.db, '10', '4', ('小阿桃',), '小阿桃')
+            self.db.execute("UPDATE self_diary SET did=?", (json.dumps(['问小阿桃', '问阿桃']),))
+        self.correct('阿桃', '松果')
+        self.assertEqual(json.loads(self.db.execute('SELECT did FROM self_diary').fetchone()[0]),
+                         ['问小阿桃', '问松果'])
+
     def test_only_owner_can_correct_to_a_removed_name(self):
         with self.db:
             self.assertTrue(names.remove(self.db, '2', '松宝'))

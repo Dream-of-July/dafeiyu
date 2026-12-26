@@ -118,9 +118,14 @@ class Queue(unittest.TestCase):
             self.assertNotIn(text, f.context())
             self.assertNotIn(text, str(f.chat(cid)))
             self.assertNotIn(text, str(f.dev.chats.requirements(f.dev.chats.get(cid))))
-        for n in (first["n"], pending, another, 9999):
+        for n in (first["n"], 9999):
             with self.assertRaises(ChatError):
                 f.dev.chats.queue(cid, n, "remove")
+        # Asked again after a lost answer: the same words come back and nothing else changes.
+        before = len(f.dev.chats.records(f.dev.chats.get(cid)))
+        for n, text in ((pending, "撤回的插话"), (another, "撤回的排队")):
+            self.assertEqual(f.dev.chats.queue(cid, n, "remove"), dict(ok=True, text=text))
+        self.assertEqual(len(f.dev.chats.records(f.dev.chats.get(cid))), before)
 
     def test_now_answers_question_preserving_phone(self):
         f = self.f

@@ -57,6 +57,127 @@ class CardsTest(unittest.TestCase):
         row = self.db.execute("SELECT cursor FROM room_cards WHERE room=?", (room,)).fetchone()
         return row[0] if row else 0
 
+    def test_diary_clear_during_compose_only_blocks_old_diary(self):
+        who = self.line("一起画画")
+        self.line("画了旧图", own=True)
+        def ask(*_):
+            cards.clear_diary(self.db, "r-a")
+            return answer({who: {"into": ["画画"], "ev": [1]}},
+                          {"vibe": "活泼", "ev": [1]},
+                          {"did": ["画旧图"], "ev": [2]})
+        from unittest.mock import patch
+        with patch("luo.cards.time.time", return_value=NOW):
+            self.assertEqual(cards.compose(self.db, "r-a", NOW, ask)["status"], "ok")
+        self.assertEqual(cards.diary(self.db, "r-a", NOW), "")
+        self.assertIn("活泼", cards.room(self.db, "r-a", NOW))
+        self.assertIn("画画", cards.people(self.db, "r-a", ["fixture-a"], NOW)[0])
+        self.line("画了新图", own=True, ts=NOW+1)
+        self.run_compose(answer(me={"did": ["画新图"], "ev": [1]}), now=NOW+1)
+        self.assertIn("画新图", cards.diary(self.db, "r-a", NOW+1))
+
+    def test_withdraw_rephrased_items_and_keep_other_evidence(self):
+        self.line("明天坐火车")
+        self.line("再去车站")
+        self.line("我选了蓝色", own=True)
+        self.run_compose(answer(
+            room={"ongoing": [{"topic": "出行计划", "ev": [1]},
+                              {"topic": "交通安排", "ev": [1, 2]}], "ev": [1, 2]},
+            me={"views": [{"text": "偏爱冷色", "ev": [3]}], "ev": [3]}))
+        self.assertIn("出行计划", cards.room(self.db, "r-a", NOW))
+        self.assertIn("偏爱冷色", cards.diary(self.db, "r-a", NOW))
+        memory.withdraw(self.db, "r-a", "m-1", NOW)
+        self.assertNotIn("出行计划", cards.room(self.db, "r-a", NOW))
+        self.assertIn("交通安排", cards.room(self.db, "r-a", NOW))
+        memory.withdraw(self.db, "r-a", "m-2", NOW)
+        memory.withdraw(self.db, "r-a", "m-3", NOW)
+        self.assertNotIn("交通安排", cards.room(self.db, "r-a", NOW))
+        self.assertNotIn("偏爱冷色", cards.diary(self.db, "r-a", NOW))
+
+    def test_automatic_nickname_withdraw_and_manual_confirmation(self):
+        who = self.line("我画画")
+        self.line("松宝和纸宝来了", uid="fixture-b")
+        self.line("松宝真好", uid="fixture-b")
+        self.run_compose(answer({who: {"names": ["松宝", "纸宝"], "ev": [2, 3]}}))
+        names.add(self.db, "fixture-a", "纸宝")
+        memory.withdraw(self.db, "r-a", "m-2", NOW)
+        self.assertIn("松宝", names.known(self.db, "fixture-a"))
+        memory.withdraw(self.db, "r-a", "m-3", NOW)
+        self.assertEqual(names.known(self.db, "fixture-a"), ["纸宝"])
+
+    def test_nickname_evidence_is_specific_to_the_learned_name(self):
+        who = self.line("我画画")
+        self.line("松宝画得好", uid="fixture-b")
+        self.line("松宝是一个词", uid="fixture-c")
+        self.run_compose(answer({who: {"names": [{"text": "松宝", "ev": [2]}]}}))
+        self.assertIn("松宝", names.known(self.db, "fixture-a"))
+        memory.withdraw(self.db, "r-a", "m-2", NOW)
+        self.assertNotIn("松宝", names.known(self.db, "fixture-a"))
+
+    def test_name_changed_while_composing_retries_without_cursor(self):
+        who = self.line("我画画")
+        names.set_aliases(self.db, "r-a", "fixture-a", ["阿桃"], "阿桃")
+        def ask(*_):
+            names.correct(self.db, ["r-a"], "阿桃", "松果")
+            return answer(room={"ongoing": [{"topic": "阿桃做画"}], "ev": [1]})
+        result = cards.compose(self.db, "r-a", NOW, ask)
+        self.assertEqual(result["status"], "stale")
+        self.assertEqual(self.cursor(), 0)
+        self.assertNotIn("阿桃", cards.room(self.db, "r-a", NOW))
+
+    def test_diary_entries_use_own_evidence_date(self):
+        self.line("昨天画画", own=True, ts=NOW-DAY)
+        self.line("今天跑步", own=True)
+        self.run_compose(answer(me={"did": [{"text": "画画", "ev": [1]},
+                                            {"text": "跑步", "ev": [2]}], "ev": [1, 2]}))
+        self.assertEqual(dict(self.db.execute("SELECT day,did FROM self_diary")),
+                         {"2026-12-21": '["画画"]', "2026-12-22": '["跑步"]'})
+
+    def test_repeated_diary_item_on_two_days_keeps_both_pages(self):
+        self.line("今天画画", own=True, ts=NOW-DAY)
+        self.line("继续画画", own=True)
+        self.run_compose(answer(me={"did": [{"text": "画画", "ev": [1]},
+                                            {"text": "画画", "ev": [2]}]}))
+        self.assertEqual(dict(self.db.execute("SELECT day,did FROM self_diary")),
+                         {"2026-12-21": '["画画"]', "2026-12-22": '["画画"]'})
+        memory.withdraw(self.db, "r-a", "m-1", NOW)
+        self.assertEqual(dict(self.db.execute("SELECT day,did FROM self_diary")),
+                         {"2026-12-21": '[]', "2026-12-22": '["画画"]'})
+
+    def test_forget_removes_sourced_room_item_and_alias(self):
+        from luo import person
+        who = self.line("我画画")
+        self.line("松宝去车站", uid="fixture-b")
+        self.run_compose(answer({who: {"names": ["松宝"], "ev": [2]}},
+                                {"ongoing": [{"topic": "出行计划", "ev": [2]}], "ev": [2]}))
+        person.forget(self.db, "fixture-b", "bot-fixture", "", int(NOW))
+        self.assertNotIn("出行计划", cards.room(self.db, "r-a", NOW))
+        self.assertNotIn("松宝", names.known(self.db, "fixture-a"))
+
+    def test_recalled_old_room_card_cannot_be_written_back_by_running_compose(self):
+        self.line("明天出发")
+        self.run_compose(answer(room={"ongoing": [{"topic": "出行计划", "ev": [1]}]}))
+        self.line("今天画画")
+        def ask(*_):
+            memory.withdraw(self.db, "r-a", "m-1", NOW)
+            return answer(room={"ongoing": [{"topic": "出行计划", "ev": [1]}]})
+        self.assertIn(cards.compose(self.db, "r-a", NOW, ask)["status"], ("stale", "unavailable"))
+        self.assertEqual(self.cursor(), 1)
+        self.assertNotIn("出行计划", cards.room(self.db, "r-a", NOW))
+
+    def test_diary_legacy_reply_without_item_dates_does_not_misdate(self):
+        self.line("昨天画画", own=True, ts=NOW-DAY)
+        self.line("今天跑步", own=True)
+        self.run_compose(answer(me={"did": ["画画", "跑步"], "ev": [1, 2]}))
+        self.assertNotIn("画画", self.db.execute(
+            "SELECT did FROM self_diary WHERE day='2026-12-22'").fetchone()[0])
+
+    def test_unmentioned_legacy_room_items_are_kept(self):
+        topics = [{"topic": f"话题{n}", "last_seen": NOW} for n in range(5)]
+        self.db.execute("INSERT INTO room_cards(room,ongoing) VALUES(?,?)", ("r-a", json.dumps(topics)))
+        self.line("新的一句")
+        self.run_compose(answer())
+        self.assertEqual(json.loads(self.db.execute("SELECT ongoing FROM room_cards").fetchone()[0]), topics)
+
     def test_seed_limits_render_notes_and_expiry(self):
         cards.seed(self.db, "r-a", "fixture-a", {
             "into": ["纸" * 30, "拼图", "雕塑", "剪纸"],

@@ -45,6 +45,14 @@ class AttentionTests(unittest.TestCase):
                                  modes={'r': 'off' if block == 'off' else 'direct'})
                 self.assertEqual([(x.reason, x.optional) for x in looks], [] if block else [('talk', False)])
 
+    def test_other_target_cannot_replace_addressed_message(self):
+        for also_addressed in (False, True):
+            policy = self.policy()
+            self.line(policy, 0, '大肥鱼，问个问题', addressed=True)
+            self.line(policy, 1, '问另一位群友', other_target=True, addressed=also_addressed)
+            look, = self.due(policy, 8)
+            self.assertEqual(look.mid, '1' if also_addressed else '0')
+
     def test_called_window_renews_with_each_reply(self):
         policy = self.policy()
         for i in range(6):

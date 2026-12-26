@@ -311,6 +311,22 @@ class Evaluate(Base):
 
 
 class Workflow(Base):
+    def test_missing_result_and_marker_does_not_block_another_update(self):
+        updater = self.updater()
+        updater._set('orphan', state='restarting', release='old-target', from_release='old-source', asked=True)
+        updater.collect_result()
+        self.assertEqual(updater.status('orphan')['state'], 'aborted')
+        self.patch('p2', {'luo/pacing.py': 'VALUE = 2\n'})
+        self.assertEqual(updater.request('p2')['state'], 'ready')
+        self.assertEqual(updater.advance(), 'p2')
+
+    def test_pending_marker_prevents_missing_result_recovery(self):
+        updater = self.updater()
+        updater._set('p1', state='restarting', release='target', from_release='source', asked=True)
+        updater._write(self.root / 'pending_update.json', dict(patch_id='p1', to_release='target'))
+        updater.collect_result()
+        self.assertEqual(updater.status('p1')['state'], 'restarting')
+
     def test_prepare_applies_patch_to_a_copy(self):
         self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n',
                           'luo/extra/new.py': 'Y = 1\n'})
@@ -666,6 +682,49 @@ class Watch(unittest.TestCase):
         return self.manager.watch(self.child, 1, '1.0', trial, stopping, self.notes.append,
                                   probe=lambda port: self.script(self.t),
                                   clock=lambda: self.t, pause=pause, asked=asked)
+
+    def test_failed_result_write_keeps_marker_and_retries(self):
+        manager = self.manager
+        manager.write(manager.PENDING, self.trial)
+        manager.write(manager.UNHEALTHY, {'patch_id': 'other'})
+        with patch.object(manager, 'write', side_effect=OSError('disk full')):
+            self.assertFalse(manager.settle(self.trial, 'kept', ''))
+        self.assertTrue(manager.PENDING.exists())
+        self.assertTrue(manager.UNHEALTHY.exists())
+        self.assertTrue(manager.settle(self.trial, 'kept', ''))
+        self.assertFalse(manager.PENDING.exists())
+        self.assertFalse(manager.UNHEALTHY.exists())
+        self.assertEqual(json.loads(manager.RESULT.read_text())['outcome'], 'kept')
+
+    def test_watch_retries_kept_notification_after_failed_write(self):
+        self.script = lambda t: self.good
+        self.trial['probation_seconds'] = 1
+        attempts = []
+        def note(event):
+            if event == 'kept':
+                attempts.append(event)
+                return len(attempts) > 1
+        def pause(seconds):
+            self.t += seconds
+        self.manager.watch(self.child, 1, '1.0', self.trial, lambda: self.t > 5, note,
+                           probe=lambda _: self.good, clock=lambda: self.t, pause=pause,
+                           asked=lambda: False)
+        self.assertEqual(attempts, ['kept', 'kept'])
+
+    def test_finished_probation_is_not_reopened_while_saving_its_result(self):
+        self.trial.update(probation_seconds=.5, health_seconds=.1)
+        attempts = []
+        def note(event):
+            if event == 'kept':
+                attempts.append(event)
+                return len(attempts) > 1
+        def pause(seconds):
+            self.t += seconds
+        result = self.manager.watch(self.child, 1, '1.0', self.trial, lambda: self.t > 5, note,
+                                    probe=lambda _: self.good if self.t <= .75 else None,
+                                    clock=lambda: self.t, pause=pause, asked=lambda: False)
+        self.assertEqual(result, ('stop', ''))
+        self.assertEqual(attempts, ['kept', 'kept'])
 
     def test_healthy_release_is_kept_after_probation(self):
         self.script = lambda t: self.good if t > 3 else None

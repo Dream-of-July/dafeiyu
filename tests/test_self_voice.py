@@ -7,6 +7,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest import mock
 
 from luo import card_worker, cards, mate, mate_text, memory, self_voice, voice
 
@@ -43,6 +44,45 @@ class SelfVoice(unittest.TestCase):
 
     def renew(self, now=NOW, **options):
         return self.app and self_voice.renew(self.app, self.db, PERSONA, self.ask, now, **options)
+
+    def test_withdrawn_example_is_removed_from_current_and_undo(self):
+        self.app.path = self.path
+        self.talk()
+        self.answers = [dict(add=[dict(turn=1, when='有人问好')], drop=[], note=''),
+                        dict(add=[0], drop=[], note='')]
+        self.assertEqual(self.renew(), 'ok')
+        self.talk(at=NOW+3600)
+        self.answers = [dict(add=[], drop=[], note='多笑'), dict(add=[], drop=[], note='多笑')]
+        self.assertEqual(self.renew(NOW+86400), 'ok')
+        with self.db:
+            memory.withdraw(self.db, '1', f'合成回答{{}}{NOW-3600}15', NOW+86400)
+        self.assertNotIn('有人问好 → 合成回答1', self_voice.current(self.app, PERSONA)[1])
+        self.assertNotIn('合成回答1', (self.home/self_voice.FILE).read_text())
+        self.assertTrue(self_voice.change(self.app, PERSONA, 'undo'))
+        self.assertNotIn('有人问好 → 合成回答1', self_voice.shown(self_voice.load(self.home)))
+
+    def test_an_unreadable_store_does_not_erase_what_she_learned(self):
+        self.app.path = self.path
+        self.talk()
+        self.answers = [dict(add=[dict(turn=1, when='有人问好')], drop=[], note=''),
+                        dict(add=[0], drop=[], note='')]
+        self.assertEqual(self.renew(), 'ok')
+        self_voice._save(self.home, dict(self_voice.load(self.home), note='多笑'))
+        with mock.patch.object(self_voice.sqlite3, 'connect', side_effect=self_voice.sqlite3.OperationalError):
+            self.assertTrue(self_voice.change(self.app, PERSONA, 'note'))
+        self.assertIn('合成回答1', (self.home/self_voice.FILE).read_text())
+
+    def test_forget_clears_examples_learned_with_the_person(self):
+        from luo import person
+        self.app.path = self.path
+        self.talk()
+        self.answers = [dict(add=[dict(turn=1, when='有人问好')], drop=[], note=''),
+                        dict(add=[0], drop=[], note='')]
+        self.assertEqual(self.renew(), 'ok')
+        with self.db:
+            person.forget(self.db, 'u-1', 'bot', '', NOW)
+        self.assertIsNone(self_voice.current(self.app, PERSONA))
+        self.assertNotIn('合成回答1', (self.home/self_voice.FILE).read_text())
 
     def test_her_words_are_copied_and_the_reviewer_decides(self):
         self.talk()

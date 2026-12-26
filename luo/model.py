@@ -26,6 +26,7 @@ class ModelError(Exception):
         super().__init__(code)
         self.code = code
         self.unsent = unsent  # certain that no model was asked
+        self.meter = None  # sanitized provider counts, even when the reply was rejected
 
 
 class _Place:
@@ -550,6 +551,10 @@ class Model:
             return answer
         except ModelError as error:
             code = error.code
+            if error.meter is not None:
+                total, prompt, cached, _, output = error.meter
+                if cached:
+                    self.db.execute('UPDATE luo_model_usage SET cached_tokens=cached_tokens+? WHERE day=?', (cached, day))
             if error.unsent:
                 estimate = 0
             raise

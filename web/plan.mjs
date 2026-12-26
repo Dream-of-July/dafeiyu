@@ -377,6 +377,12 @@ async function tend(){
     if(p?.refresh_token&&p.expires<now()-idleLogin)await active(true)
   }catch{} // No network or a full disk. The next round tries again.
 }
+async function rejectLogin(p){
+  const held=stored();
+  if(held?.access_token===p.access_token&&held.refresh_token===p.refresh_token&&held.expires===p.expires){
+    await keep({...held,expires:0})
+  }
+}
 async function activeOnce(idle){
   let p=stored();
   if(!ready(idle&&p?{...p,blockedUntil:0}:p))return null;
@@ -543,7 +549,7 @@ async function parseStream(stream,diag={},dev=false){
   return {choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:{prompt_tokens:u.input_tokens,completion_tokens:u.output_tokens,total_tokens:u.total_tokens,...cachedCount(u.input_tokens_details?.cached_tokens)}}
 }
 const notSent=[503,null,true]; // refused here, before any provider was asked
-async function dispatch(body,signal){
+async function dispatch(body,signal,renewed=null){
   const multi=Object.hasOwn(body,'development'),dev=body.max_tokens===devOutput;
   let planBody;
   if(multi){try{planBody=develop(body)}catch{return [400,null]}}
@@ -553,7 +559,13 @@ async function dispatch(body,signal){
   let c;
   try{c=pinned(controls(),line)}catch{return multi?unavailable:notSent}
   let p=null;
-  if(c.route!=='api'){
+  if(renewed){
+    // Settings or the login may have changed while the refresh was in flight.
+    // This retry cannot cross into the paid lane without a new host reservation.
+    p=stored();
+    if(c.route==='api'||!ready(p)||p.access_token!==renewed.access_token||p.refresh_token!==renewed.refresh_token)
+      return [401,null]
+  }else if(c.route!=='api'){
     try{p=await patient()}catch{}
     if(!p&&c.route==='subscription')return multi?unavailable:notSent
   }
@@ -606,6 +618,16 @@ async function dispatch(body,signal){
           if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
         }catch{}
         if(!p)return [result.status===424?503:result.status,null];
+        if(result.status===401){
+          await rejectLogin(p);
+          let fresh=null;
+          if(!renewed){try{fresh=await patient()}catch{}}
+          // The rejected request generated nothing. Only retry once on a renewed subscription.
+          if(fresh&&ready(fresh))return dispatch(body,signal,fresh);
+          // A paid retry is still reserved and metered by the host, never here.
+          if(backoff())return [424,null];
+          return [401,null]
+        }
         const quota=result.status===429&&(!diag.category||diag.category==='subscription_sharing_usage_limit_exceeded');
         if((quota||(result.status===503&&allowBackup(diag)))&&backoff())return [424,null];
       }
@@ -739,7 +761,12 @@ function serve(){
   setTimeout(tend,60000).unref();
   setInterval(tend,1800000).unref();
   // Stopping in the middle of a renewal would lose the new login after the old one is spent.
-  process.once('SIGTERM',()=>{Promise.resolve(activating).catch(()=>{}).finally(()=>process.exit(0))});
+  let stopping=false;
+  process.on('SIGTERM',()=>{
+    if(stopping)return;
+    stopping=true;
+    Promise.resolve(activating).catch(()=>{}).finally(()=>process.exit(0))
+  });
   const http=createRequire(import.meta.url)('node:http');
   const server=http.createServer(handler());
   server.requestTimeout=12000;

@@ -15,7 +15,7 @@ def pending(db,room,now):
         AND l.side='human' AND instr(l.body,?)>0
         AND NOT EXISTS(SELECT 1 FROM display_media m WHERE m.room=l.room AND m.mid=l.mid)
         ORDER BY l.ts DESC LIMIT 12""",(room,now-3600,now-8,MARK))
-    return [(r,m,u,t,s.count(MARK)) for r,m,u,t,s in rows if 1<=s.count(MARK)<=3]
+    return [(r,m,u,t,s.count(MARK)) for r,m,u,t,s in rows if 1<=s.count(MARK)<=qq._MAX_SEGMENTS]
 
 def pending_clips(db,room,now):
     rows=db.execute("""SELECT l.room,l.mid,h.user,l.ts FROM lines l
@@ -50,7 +50,7 @@ def references(data,bot,item):
     if type(sender) is not dict or str(sender.get('user_id',data.get('user_id')))!=uid:return []
     if (str(data.get('group_id'))!=room or str(data.get('message_id'))!=mid
             or str(data.get('user_id',uid))!=uid or str(data.get('self_id',bot))!=bot
-            or uid==bot or not 1<=n<=3):return []
+            or uid==bot or not 1<=n<=qq._MAX_SEGMENTS):return []
     sent=data.get('time')
     if type(sent) is not int or abs((sent//1000 if sent>10**12 else sent)-stamp)>60:return []
     body=data.get('message')
@@ -58,7 +58,8 @@ def references(data,bot,item):
     if type(body) is not list or len(body)>128:return []
     refs=[qq_media.reference(p['data']) for p in body if type(p) is dict and
             p.get('type') in ('image','mface','market_face','sticker') and type(p.get('data')) is dict]
-    return refs if len(refs)==n and all(refs) else []
+    first = refs[:qq._MAX_IMAGES]
+    return first if len(refs)==n and all(first) else []
 
 def recover(db,bot,item,data,guard):
     room,mid,uid,stamp,n=item

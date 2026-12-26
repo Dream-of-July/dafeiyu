@@ -9,7 +9,9 @@ release can still change them. A new description from the owner sets all of it a
 import hashlib
 import json
 import re
+import sqlite3
 import threading
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
@@ -90,6 +92,58 @@ def _save(home, state):
     atomic_write(native, Path(home) / FILE, json.dumps(dict(state, v=1), ensure_ascii=False, indent=1).encode())
 
 
+def _example_key(line):
+    return hashlib.sha256(line.encode()).hexdigest()
+
+
+def _without_revoked(state, db):
+    revoked = {key for key, in db.execute('SELECT example FROM self_voice_revoked')}
+    for entry in [state, *state['past']]:
+        entry['add'] = [line for line in entry['add'] if _example_key(line) not in revoked]
+    return state
+
+
+def _load_app(app, saving=False):
+    state = load(app.home)
+    path = getattr(app, 'path', None)
+    if path is not None and Path(path).is_file():
+        try:
+            with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='self_voice_revoked'").fetchone():
+                    return _without_revoked(state, db)
+        except sqlite3.Error:
+            # No examples can be checked against a temporarily unreadable store. What gets saved keeps them.
+            for entry in () if saving else [state, *state['past']]:
+                entry['add'] = []
+    return state
+
+
+def revoke(db, room, mid=None):
+    if mid is None:
+        predicate = """EXISTS(SELECT 1 FROM person_cutoff c WHERE c.uid=s.uid AND s.ts<=c.ts)"""
+        args = ()
+    else:
+        predicate, args = 's.room=? AND s.mid=? AND s.said', (room, mid)
+    db.execute(f"INSERT OR IGNORE INTO self_voice_revoked SELECT example FROM self_voice_sources s WHERE {predicate}", args)
+    db.execute("DELETE FROM self_voice_sources WHERE example IN (SELECT example FROM self_voice_revoked)")
+    if not db.execute("SELECT 1 FROM self_voice_revoked LIMIT 1").fetchone():
+        return
+    # The file lives alongside the account's chat database. Remove the text from
+    # both current and undo entries; the durable revocation also covers a failed file write.
+    path = next((Path(file) for _, schema, file in db.execute("PRAGMA database_list")
+                 if schema == "main" and file), None)
+    if path:
+        with _LOCK:
+            state = load(path.parent)
+            original = json.dumps(state)
+            _without_revoked(state, db)
+            if json.dumps(state) != original:
+                try:
+                    _save(path.parent, state)
+                except OSError:
+                    pass
+
+
 def shown(state):
     return [line for line in mate_text.examples() if line not in state['drop']] + state['add']
 
@@ -99,7 +153,7 @@ def current(app, persona):
     home = getattr(app, 'home', None)
     if not isinstance(home, (str, Path)):
         return None
-    state = load(home)
+    state = _load_app(app)
     if state['persona'] != key(persona) or not (state['note'] or state['drop'] or state['add']):
         return None
     return state['note'], shown(state)
@@ -107,7 +161,7 @@ def current(app, persona):
 
 def view(app, persona):
     """What the page shows."""
-    state = load(app.home)
+    state = _load_app(app)
     live = state['persona'] == key(persona)
     return dict(at=state['at'] if live else 0, note=state['note'] if live else '',
                 add=state['add'] if live else [], dropped=len(state['drop']) if live else 0,
@@ -121,7 +175,7 @@ def change(app, persona, op, text=''):
 
 
 def _change(app, persona, op, text):
-    state = load(app.home)
+    state = _load_app(app, saving=True)
     if state['persona'] != key(persona):
         return False
     if op == 'remove' and text in state['add']:
@@ -140,7 +194,7 @@ def _change(app, persona, op, text):
 
 
 def due(app, persona, now, zone=localtime.DEFAULT):
-    state = load(app.home)
+    state = _load_app(app)
     if state['persona'] != key(persona):
         return True
     morning = localtime.local(now, zone).replace(hour=5, minute=0, second=0, microsecond=0, fold=0)
@@ -156,10 +210,14 @@ def _clean(text):
 def turns(db, rooms, since, now, withdrawn=None):
     """Her recent moments with what came before and after, newest last; and the names in them."""
     found, labels = [], set()
+    cut = cards.cutoffs(db)
     for room in rooms:
-        rows = memory.rows(db, """SELECT mid,speaker,body,ts,side FROM lines WHERE room=? AND ts>? AND ts<=?
-                                  ORDER BY seq""", room, since-600, now)
-        rows = [row for row in rows if not (withdrawn and withdrawn(room, row['mid']))]
+        rows = memory.rows(db, """SELECT l.mid,l.speaker,l.body,l.ts,l.side,h.user AS uid FROM lines l
+                                  LEFT JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
+                                  WHERE l.room=? AND l.ts>? AND l.ts<=? ORDER BY l.seq""", room, since-600, now)
+        rows = [row for row in rows if row['ts'] > cut.get(row['uid'], -1)
+                and not memory.withdrawn(db, room, row['mid'])
+                and not (withdrawn and withdrawn(room, row['mid']))]
         labels.update(names.table(db, room, sorted({r['speaker'] for r in rows if r['side'] == 'human'})).values())
         i = 0
         while i < len(rows):
@@ -174,6 +232,7 @@ def turns(db, rooms, since, now, withdrawn=None):
                 before = [r for r in rows[max(0, i-4):i] if rows[i]['ts']-r['ts'] <= 600]
                 after = [r for r in rows[end+1:end+4] if r['side'] == 'human' and r['ts']-rows[end]['ts'] <= 180]
                 found.append(dict(ts=rows[i]['ts'], say=say, room=room, mids=[r['mid'] for r in rows[i:end+1]],
+                                  sources=[*before, *rows[i:end+1], *after],
                                   before=[('她：' if r['side'] == 'self' else '') + _clean(r['body']) for r in before],
                                   after=[_clean(r['body']) for r in after]))
             i = end+1
@@ -194,9 +253,14 @@ def _plain(text, limit, labels):
     return text
 
 
+class _StaleVoice(Exception):
+    pass
+
+
 def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
     """One daily pass. Returns its status; nothing changes unless both calls succeed."""
-    state, before_all = load(app.home), load(app.home)
+    state, before_all = _without_revoked(load(app.home), db), load(app.home)
+    before_cutoffs = cards.cutoffs(db)
     if state['persona'] != key(persona):
         state = dict(at=0, note='', drop=[], add=[], persona=key(persona), past=[])
     rooms = [room for room in app.rooms if app.live_allowed(room)]
@@ -230,7 +294,8 @@ def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
         return 'stale'
     # What was recalled while the model was thinking is not learned from.
     kept = [line for line in (add[n] for n in _numbers(verdict.get('add'), len(add)))
-            if not (withdrawn and any(withdrawn(source[line]['room'], mid) for mid in source[line]['mids']))]
+            if not any(memory.withdrawn(db, source[line]['room'], mid) or
+                       (withdrawn and withdrawn(source[line]['room'], mid)) for mid in source[line]['mids'])]
     gone = [examples[n] for n in _numbers(verdict.get('drop'), len(examples)) if n in drop]
     gone = gone[:max(0, len(examples)+len(kept)-MIN_SHOWN)]
     before = _entry(state)
@@ -242,8 +307,34 @@ def renew(app, db, persona, ask, now, *, enabled=lambda: True, withdrawn=None):
     if before['at']:
         state['past'] = [*state['past'], before][-KEPT:]
     state['at'] = int(now)
-    with _LOCK:
-        if load(app.home) != before_all:
-            return 'stale'  # The owner changed it meanwhile. Theirs stays.
-        _save(app.home, state)
+    try:
+        with cards._write(db):
+            # Synchronize with withdrawal and person erasure before saving learned examples.
+            db.execute("UPDATE self_voice_revoked SET example=example WHERE 0")
+            if cards.cutoffs(db) != before_cutoffs or not enabled():
+                return 'stale'
+            for line in kept:
+                turn = source[line]
+                if any(memory.withdrawn(db, turn['room'], mid) or
+                       (withdrawn and withdrawn(turn['room'], mid)) for mid in turn['mids']):
+                    if line in state['add']:
+                        state['add'].remove(line)
+                    continue
+                digest = _example_key(line)
+                db.execute('DELETE FROM self_voice_revoked WHERE example=?', (digest,))
+                db.executemany('INSERT OR REPLACE INTO self_voice_sources VALUES(?,?,?,?,?,?)',
+                               [(digest, turn['room'], row['mid'], row['uid'], row['ts'], int(row['mid'] in turn['mids']))
+                                for row in turn['sources']])
+            _without_revoked(state, db)
+            retained = {_example_key(line) for entry in [state, *state['past']] for line in entry['add']}
+            for digest, in db.execute('SELECT DISTINCT example FROM self_voice_sources').fetchall():
+                if digest not in retained:
+                    db.execute('DELETE FROM self_voice_sources WHERE example=?', (digest,))
+            with _LOCK:
+                if load(app.home) != before_all:
+                    # Roll back the source records as well as keeping the owner's file.
+                    raise _StaleVoice()
+                _save(app.home, state)
+    except _StaleVoice:
+        return 'stale'
     return 'ok'

@@ -29,8 +29,8 @@ def day(ts, zone=DEFAULT):
     return local(ts, zone).date()
 
 
-def day_start(date, zone=DEFAULT):
-    return int(datetime.combine(date, time(), ZoneInfo(zone)).timestamp())
+def day_start(date, zone=DEFAULT, hour=0):
+    return int(datetime.combine(date, time(hour), ZoneInfo(zone)).timestamp())
 
 
 def midnight_from(ts, zone=DEFAULT):

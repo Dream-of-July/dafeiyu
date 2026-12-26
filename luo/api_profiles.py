@@ -542,5 +542,9 @@ class PaidModel(client.Model):
                 choice['message']['content'] = re.sub(
                     r'^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$', r'\1', text, flags=re.I)
             return reply
+        except client.ModelError as error:
+            if not long:
+                error.meter = client._dev_usage(result, style)
+            raise
         except (AttributeError, KeyError, IndexError, TypeError):
             raise client.ModelError('invalid_output') from None

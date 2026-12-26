@@ -8,6 +8,8 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
+from contextlib import closing
 
 from . import dev_files
 from .dev_ledger import atomic_write, read_json
@@ -59,6 +61,7 @@ class Chats:
         if self.root.is_symlink():
             raise OSError("invalid chat directory")
         self.uploads = dev_files.Uploads(agent)
+        self.receipts = agent.dir / "chat-sends.sqlite"
         self.vision_path = agent.dir / "text-only.json"
         self.blind_lines = set(read_json(self.vision_path, []))
         self.all = {}
@@ -326,7 +329,29 @@ class Chats:
                     through=0, external_read=False, seen={}, links={about_key(about): order} if about else {},
                     approvals={}, prompt=0, updated_at=at, order=order)
 
-    def send(self, text, *, id=None, about=None, via="mac", line=..., files=(), later=False):
+    def _receipt(self, request_id, result=None, done=False):
+        # The log and the receipt share the agent lock. A reserved receipt lets
+        # us find an append that survived a crash before the final receipt.
+        with closing(sqlite3.connect(self.receipts)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS chat_sends "
+                       "(request_id TEXT PRIMARY KEY, cid TEXT, n INTEGER, done INTEGER)")
+            if result is not None:
+                db.execute("INSERT OR REPLACE INTO chat_sends VALUES (?, ?, ?, ?)",
+                           (request_id, result["id"], result["n"], done))
+                return
+            row = db.execute("SELECT cid, n, done FROM chat_sends WHERE request_id=?",
+                             (request_id,)).fetchone()
+            if row:
+                cid, n, saved = row
+                if saved or cid in self.all and any(
+                        r["n"] == n and r.get("request_id") == request_id
+                        for r in self.records(self.all[cid])):
+                    if not saved:
+                        db.execute("UPDATE chat_sends SET done=1 WHERE request_id=?", (request_id,))
+                    return dict(id=cid, n=n)
+
+    def send(self, text, *, id=None, about=None, via="mac", line=..., files=(), later=False,
+             request_id=None, question_n=None):
         if type(later) is not bool:
             raise ChatError("请选择现在发送还是排队")
         if id is not None and not isinstance(id, str):
@@ -334,11 +359,23 @@ class Chats:
         if not isinstance(text, str) or (not text.strip() and not files) or len(text) > 20000 or "\x00" in text:
             raise ChatError("请写一句话，最多两万字")
         text = text.encode("utf-8", "replace").decode()
-        if line is not ...:
-            self.validate_line(line)
         if about is not None:
             about = check_about(about)
         with self.agent._lock, self.uploads.lock:
+            if request_id is not None:
+                if not isinstance(request_id, str) or not request_id:
+                    raise ChatError("请重新打开对话")
+                prior = self._receipt(request_id)
+                if prior is not None:
+                    return prior
+            if line is not ...:
+                self.validate_line(line)
+            if question_n is not None:
+                m = self.get(id)
+                last = next((r for r in reversed(self.records(m)) if r["type"] == "her"), None)
+                if (type(question_n) is not int or m["state"] != "waiting" or
+                        not last or last["n"] != question_n or not last.get("questions")):
+                    raise ChatError("这个问题已经回答过了")
             uploads = self.uploads.ready(files) if files != () else []
             if not id and about:
                 id = self.lookup(about)
@@ -350,12 +387,16 @@ class Chats:
                     self._line(m, line)
             else:
                 cid = secrets.token_hex(12)
-                (self.root / cid).mkdir(mode=0o700)
                 selected = None if line is ... else line
                 m = self._new(cid, text.strip() or uploads[0]["name"], about, selected,
                               self.agent._now(), self.serial + 1)
             kind = "queued" if later and m["state"] in ("working", "waiting_grant") else "you"
             fields = dict(text=text, via=via)
+            if request_id:
+                self._receipt(request_id, dict(id=m["id"], n=m["n"] + 1))
+                fields["request_id"] = request_id
+            if not id:
+                (self.root / cid).mkdir(mode=0o700)
             if uploads:
                 fields["files"] = [{k: f[k] for k in ("id", "name", "kind", "size", "summary")} for f in uploads]
                 if any(f["via"] == "phone" for f in uploads):
@@ -450,12 +491,16 @@ class Chats:
     def queue(self, cid, n, op):
         with self.agent._lock:
             m = self.get(cid)
-            if "sending" in m:
-                raise ChatError("上一次文件发送还未完成，请重启后继续")
             if type(n) is not int or op not in ("now", "later", "remove"):
                 raise ChatError("请选择要处理的消息")
             queued = n in m["queued"]
             pending = n in m["pending"]
+            if op == "remove" and not queued and not pending:
+                rows = self.records(m)
+                if any(r["type"] == "removed" and r.get("source") == n for r in rows):
+                    return dict(ok=True, text=next(r["text"] for r in rows if r["n"] == n))
+            if "sending" in m:
+                raise ChatError("上一次文件发送还未完成，请重启后继续")
             if not queued and not pending:
                 raise ChatError("她已经看到这条了")
             if (pending and m["state"] == "working" and not m["turn"]["origin"]
@@ -485,8 +530,11 @@ class Chats:
     def _sent(self, m, n, kind, fields):
         self._apply_message(m, dict(n=n, type=kind, **fields))
         self.save(m)
+        result = dict(id=m["id"], n=n)
         self.agent._wake.set()
-        return dict(id=m["id"], n=n)
+        if fields.get("request_id"):
+            self._receipt(fields["request_id"], result, done=True)
+        return result
 
     def change(self, cid, op, value=None):
         with self.agent._lock:

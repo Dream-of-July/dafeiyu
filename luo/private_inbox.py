@@ -445,11 +445,13 @@ class Inbox:
                 queued=time.monotonic(),stop=bool(boundary))
             if not self._allowed(job):
                 return False
-            with self._lock:
+            with self._sql, self._lock:
                 key = uid,mid
                 if not self._accepting or ts<self._since or key in self._pending or self._epoch[uid]!=job.epoch:
                     return False
                 if job.stop:
+                    if self.db.execute('SELECT 1 FROM inbox WHERE uid=? AND mid=?', key).fetchone():
+                        return False
                     self.revoke(uid)
                     job.epoch = self._epoch[uid]
                 if (self._q.full() or (not (member and job.stop) and

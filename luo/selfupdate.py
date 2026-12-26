@@ -890,6 +890,9 @@ class SelfUpdate:
             if source.is_symlink():
                 return None
             result = json.loads(source.read_text(encoding='utf8'))
+        except FileNotFoundError:
+            self._recover_missing_result()
+            return None
         except (OSError, ValueError):
             return None
         if not isinstance(result, dict) or result.get('outcome') not in ('kept', 'rolled_back', 'aborted'):
@@ -908,6 +911,36 @@ class SelfUpdate:
             self._write(self.path, data)
             source.unlink()
         return entry
+
+    def _recover_missing_result(self):
+        """A previous supervisor may have removed the marker without saving a verdict."""
+        with self.lock:
+            data = self._load()
+            stranded = [(patch_id, record) for patch_id, record in data['patches'].items()
+                        if record.get('state') == 'restarting']
+            if not stranded:
+                return
+            if outside.enabled():
+                # A failed broker request is not evidence that the marker is absent.
+                if outside.call('state')['marker'] is not None:
+                    return
+            else:
+                try:
+                    (Path(self.manager.ROOT) / 'pending_update.json').lstat()
+                    return
+                except FileNotFoundError:
+                    pass
+            # The supervisor publishes the result before removing its marker.
+            if (self.home / 'selfupdate-result.json').exists():
+                return
+            for patch_id, record in stranded:
+                reason = '更新结果缺失'
+                record.update(state='aborted', reason=reason, updated=self.now())
+                data['history'].append(dict(patch_id=patch_id, outcome='aborted', reason=reason,
+                                            at=self.now(), from_release=record.get('from_release'),
+                                            to_release=record.get('release')))
+            del data['history'][:-200]
+            self._write(self.path, data)
 
     def history(self):
         """Applied, rolled back, aborted and review-rejected updates, oldest first."""

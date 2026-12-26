@@ -870,6 +870,22 @@ class Worker(TestCase):
                          [('silent','seen'),('silent','expired'),('silent','seen')])
         self.assertEqual(self.db.execute('SELECT count(*) FROM line_links').fetchone()[0],3)
 
+    def test_normalized_bot_markers_survive_second_admission(self):
+        for fields in (dict(is_robot=True), dict(sender=dict(user_id='101', is_bot=1)),
+                       dict(sender=dict(user_id='101', role='bot'))):
+            raw = dict(post_type='message', message_type='group', self_id='999', group_id='10',
+                       user_id='101', message_id=str(len(self.live._pending)+1),
+                       message='大肥鱼，测试一下', time=int(self.now), **fields)
+            from luo import bridge
+            event = bridge.normalize(raw, '999', ['10'])
+            self.assertIs(event.get('_bot'), True)
+            self.assertFalse(set(event).intersection(('sender', 'is_bot', 'is_robot')))
+            self.assertTrue(self.live.submit(event))
+        self.drain()
+        self.assertFalse(self.calls)
+        self.assertEqual(self.db.execute("SELECT status,reason FROM live_turns ORDER BY rowid").fetchall(),
+                         [('silent','seen')]*3)
+
     def test_worker_outlives_a_failed_write(self):
         self.add()
         self.script.append(dict(say=['还在']))

@@ -80,6 +80,10 @@ def normalize(raw, bot, rooms):
             return None
         out = dict(post_type=raw['post_type'], message_type='group', self_id=own,
                    group_id=room, user_id=uid, message_id=str(mid), message=body)
+        out['_bot'] = raw.get('_bot') is True or any(
+            any(source.get(k) not in (None, False, 0, '0') for k in ('is_bot', 'is_robot'))
+            or any(source.get(k) in ('bot', 'robot') for k in ('role', 'type', 'user_type', 'sender_type'))
+            for source in (raw, sender))
         display = sender.get('card') or sender.get('nickname')
         if isinstance(display, str) and display.strip():
             out['_display'] = display[:80]

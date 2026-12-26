@@ -119,6 +119,12 @@ class Timeline:
         with self.lock:
             if self._dirty:self._save()
 
+    def flush_due(self):
+        with self.lock:
+            if self._dirty and time.monotonic()-self._saved>=5:
+                try:self._save()
+                except (OSError,ValueError):pass  # Retry on the next maintenance tick.
+
     def _save(self):
         with self.lock:
             if len(self.rows)>1000 or len(self.rows)%32==0:

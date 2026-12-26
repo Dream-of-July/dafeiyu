@@ -32,7 +32,8 @@ class Offline(unittest.TestCase):
         self.live = live.Live.__new__(live.Live)
         vars(self.live).update(bot=BOT, rooms={ROOM}, _cv=threading.Condition(), _running=True,
             _stopped=False, _queues=OrderedDict(), _pending={}, _controls=deque(), _epoch={ROOM:0},
-            _idle={}, _errors={}, _sweep=0, _dropped=0, transport=wire, app=app)
+            _idle={}, _errors={}, _sweep=0, _dropped=0, transport=wire, app=app,
+            _stop_reader=self.db)
 
     def generate(self, system, ctx, images, now):
         self.calls.append(ctx)
@@ -117,6 +118,14 @@ class Offline(unittest.TestCase):
         self.during = lambda: self.add(3,'别回了')
         self.run_all()
         self.assertEqual((len(self.calls),len(self.out)),(1,0))
+
+    def test_replayed_stop_does_not_cancel_new_reply(self):
+        self.add(1, '别回了')
+        self.run_all()
+        self.add(2, '大肥鱼，新的问题')
+        self.during = lambda: self.add(1, '别回了')
+        self.run_all()
+        self.assertEqual(len(self.out), 1)
 
     def test_model_failure_preserves_grouped_input(self):
         self.add(1,'大肥鱼',1)

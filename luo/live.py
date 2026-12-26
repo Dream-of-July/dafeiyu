@@ -146,7 +146,7 @@ class _TurnImages:
             count = sum(isinstance(p, dict) and p.get('type') in ('image','sticker','mface','market_face')
                         and isinstance(p.get('data', {}), dict) for p in body)
             read = getattr(job.wire, 'thumbnail_message', None)
-            if not read or not 1 <= count <= qq._MAX_IMAGES:
+            if not read or not count:
                 return b''
             item = (room, mid, job.event['user_id'], job.event.get('time', job.received), count)
             self.refresh_until = min(self.until, time.monotonic() + _REFRESH_BUDGET)
@@ -171,7 +171,7 @@ def _recent_previews(db, room, timeline, slots, now):
         AND EXISTS(SELECT 1 FROM display_media d WHERE d.room=l.room AND d.mid=l.mid AND d.idx>=10)
         ORDER BY l.ts DESC,l.seq DESC""", (room, now-_PREVIEW_WINDOW, now, media_repair.MARK))
     for mid, speaker, ts, body in rows:
-        count = body.count(media_repair.MARK)
+        count = min(body.count(media_repair.MARK), qq._MAX_IMAGES)
         if count > min(slots, qq._MAX_IMAGES) or timeline and timeline.withdrawn(room, None, mid):
             continue
         blobs = db.execute("""SELECT idx,body FROM display_media
@@ -291,6 +291,10 @@ class Live:
         self.reader = storage.connect(db_path, check_same_thread=False, isolation_level=None,
                                       cached_statements=0)
         self.reader.execute('PRAGMA query_only=ON')
+        # Admission must not use the dashboard's potentially pinned snapshot.
+        self._stop_reader = storage.connect(db_path, check_same_thread=False, isolation_level=None,
+                                           cached_statements=0)
+        self._stop_reader.execute('PRAGMA query_only=ON')
 
     def busy(self):
         with self._cv:
@@ -320,6 +324,7 @@ class Live:
             if getattr(self, 'mate', None):
                 self.mate.close()
             self._cv.notify_all()
+            self._stop_reader.close()
         self.reader.close()
 
     def join(self, timeout=None):
@@ -381,11 +386,9 @@ class Live:
             if self._member() and not history:
                 if not job.cancel and self.mate:
                     self.mate.submitted(job)
-                for source in (event, event.get('sender', {})):
-                    if (any(source.get(k) not in (None,False,0,'0') for k in ('is_bot','is_robot'))
-                            or any(source.get(k) in ('bot','robot') for k in ('role','type','user_type','sender_type'))):
-                        raw['_bot'] = True
-            elif stop:
+            elif stop and not self._stop_reader.execute(
+                    'SELECT 1 FROM live_turns WHERE room=? AND mid=? UNION ALL '
+                    'SELECT 1 FROM lines WHERE room=? AND mid=?', (*job.key, *job.key)).fetchone():
                 for other in self._pending.values():
                     if other.key[0] == room and other.event['user_id'] == uid and not other.history:
                         other.cancel = 'stop'

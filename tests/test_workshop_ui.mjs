@@ -359,7 +359,9 @@ await check('a first message keeps the draft through failure, opens the chat and
   assert.equal(field.value, '');
   omits(chat(app), '草稿 &lt;b&gt;');
   assert.deepEqual(gone, ['skills/chat/' + CHAT]);
-  assert.deepEqual(calls.filter(([route]) => route === 'ws-chat-send'), [['ws-chat-send', {text: goal, line: null}], ['ws-chat-send', {text: goal, line: null}]]);
+  const both = calls.filter(([route]) => route === 'ws-chat-send').map(([, body]) => body);
+  assert.deepEqual(both.map(({request_id, ...rest}) => rest), [{text: goal, line: null}, {text: goal, line: null}]);
+  assert(both.every(x => /^[0-9a-f]{32}$/.test(x.request_id)) && both[0].request_id === both[1].request_id, 'trying again is the same message');
 });
 
 await check('overlong and unanswered messages', async () => {
@@ -549,7 +551,9 @@ await check('files wait beside the message, show how far they are and go with it
   skills.actions['talk-file-off'](app, el(bad.key));
   assert.deepEqual(calls.at(-1), ['ws-upload-drop', {id: 'u2'}]);
   await skills.actions.talk(app, null);
-  assert.deepEqual(calls.find(([r]) => r === 'ws-chat-send'), ['ws-chat-send', {text: '', line: null, files: ['u1']}]);
+  const {request_id, ...rest} = calls.find(([r]) => r === 'ws-chat-send')[1];
+  assert.deepEqual(rest, {text: '', line: null, files: ['u1']});
+  assert.match(request_id, /^[0-9a-f]{32}$/);
   assert.deepEqual(gone, ['skills/chat/' + CHAT]);
   omits(chat(app), 'file-chip');
 });
@@ -785,6 +789,14 @@ await check('spending: talking is not limited, working by herself is, and more i
   contains(chat(app), '订阅内，今天约合 $1.22');
   app.ws.spend = {...spend, talk: {usd: 0, tokens: 30000, unpriced: 30000}, auto: {...spend.auto, usd: 0}};
   contains(chat(app), '今天用了 3 万 token');
+});
+
+await check('mixed spending only says the paid portion was spent', () => {
+  const {app} = setup();
+  app.ws.spend = {...spend, talk: {...spend.talk, paid_usd: .12, subscription_usd: .3},
+    auto: {...spend.auto, paid_usd: .3, subscription_usd: .5}};
+  contains(chat(app), '今天花了 $0.42');
+  omits(chat(app), '今天花了 $1.22');
 });
 
 await check('unavailable round limits say why the settings are absent', () => {

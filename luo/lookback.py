@@ -7,6 +7,9 @@ from platforms import native
 from . import cards, localtime, memory, storage
 
 
+RECORDED = 200  # from this many messages on, one day counts as recorded on this Mac
+
+
 def parse_day(value, now, zone):
     """'2026-11-03', '11-03' or '2026-11' as a stretch of time. Without a year it is the latest one that has been."""
     found = re.fullmatch(r'(?:(\d{4})-)?(\d{1,2})(?:-(\d{1,2}))?', value.strip()) if type(value) is str else None
