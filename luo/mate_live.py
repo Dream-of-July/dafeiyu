@@ -465,6 +465,8 @@ class MateLive:
         resolver = self.app.engine(room,self.db).resolve_image
         if not resolver:
             return False
+        listener = getattr(self.app, 'listeners', None)
+        track_images = bool(listener and listener.shop.listener_groups.get(room))
         job.loading, until = True, time.monotonic()+_LOADING
         def run():
             slot = self.loads.acquire(timeout=_LOADING)
@@ -472,7 +474,7 @@ class MateLive:
                 with closing(storage.connect(self.live.path)) as db, db:
                     images = live._TurnImages(job,resolver,self.live._blocked,db.commit)
                     images.until = images.refresh_until = until
-                    job.parsed = qq.parse(job.event,self.live.bot,db,resolve_image=images)
+                    job.parsed = qq.parse(job.event,self.live.bot,db,resolve_image=images,track_images=track_images)
                     if time.monotonic() >= until:
                         self.images_after[room] = time.monotonic()+60  # a dead server may not hold up every picture
             except Exception:
@@ -519,7 +521,9 @@ class MateLive:
         member = state.people.get(peer)
         talking = bool(member and attention._conversation(member,now))
         engine.resolve_image = None  # never download here, one worker serves every group
-        result = engine.ingest(raw,now,parsed=job.parsed,active=self._active(room,peer,now), talking=talking,
+        listeners = getattr(self.app, 'listeners', None)
+        track_images = bool(listeners and listeners.shop.listener_groups.get(room))
+        result = engine.ingest(raw,now,parsed=job.parsed,track_images=track_images,active=self._active(room,peer,now), talking=talking,
                                recent=bool(member and member.turns and now-member.turns[-1]<=600),
                                marked=self._marked(room,peer),accepted=raw.get('_accepted_stop',False),
                                bot=raw.get('_bot',False), passive=bool(blocked))
@@ -539,6 +543,8 @@ class MateLive:
         self._trim(now)
         if blocked or self.live._blocked(job):
             return
+        if track_images:
+            listeners.submit(self.live, job, engine, result)
         if self.films and set(message['missing']).intersection(('video','short_video')):
             epoch, connection = job.epoch, self.connection
             self.films.submit(transcript.channel(room,None),mid,

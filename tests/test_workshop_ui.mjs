@@ -386,7 +386,7 @@ await check('a conversation shows every kind of line, stays safe and keeps what 
   skills.enter(app);
   await new Promise(done => setTimeout(done, 20));
   const page = chat(app, CHAT);
-  contains(page, '<b>重点</b>', '<code>代码</code>', '<pre>&lt;b&gt;x&lt;/b&gt;', '经过，1 步', '已可使用', '已整理较早的对话', '做完这一步就会看到', '正在看代码', 'data-do="talk-stop"', '显示更早的内容');
+  contains(page, '<b>重点</b>', '<code>代码</code>', '<pre>&lt;b&gt;x&lt;/b&gt;', '用时 1 秒', '运行了测试', '已可使用', '已整理较早的对话', '做完这一步就会看到', '正在看代码', 'data-do="talk-stop"', '显示更早的内容');
   noInjection(page);
   await Promise.all([skills.actions['talk-older'](app), skills.actions['talk-older'](app)]);
   assert.equal(chat(app, CHAT).split('很早的话').length, 2, 'two presses load it once');
@@ -402,6 +402,46 @@ await check('a conversation shows every kind of line, stays safe and keeps what 
   assert.deepEqual(calls[0], ['ws-chat-stop', {id: CHAT}]);
 });
 
+await check('her questions are answered with one press, or together when there are several', async () => {
+  const {app, calls} = setup(), sent = () => calls.filter(([r]) => r === 'ws-chat-send').map(([, body]) => body.text);
+  const one = [{question: '哪个群 ' + injection, options: [{label: '甲 ' + injection, detail: '说明 ' + injection}, {label: '乙'}]}];
+  let state = 'waiting', questions = one;
+  app.reply = route => route === 'ws-chat' ? {chat: {...about, state}, items: [said(1, 'you', '做一个'), said(2, 'her', '', {ask: true, questions}), ...state === 'waiting' ? [] : [said(3, 'you', '乙')]], queued: [], more: false} : app.ws;
+  chat(app, CHAT); skills.enter(app); await new Promise(done => setTimeout(done, 20));
+  contains(chat(app, CHAT), 'data-arg="0.1"', '选一个，或直接说', '说明 '); noInjection(chat(app, CHAT));
+  await skills.actions['talk-pick'](app, el('0.7')); assert.deepEqual(sent(), []);
+  state = 'ready';
+  await skills.actions['talk-pick'](app, el('0.1')); assert.deepEqual(sent(), ['乙']);
+  omits(chat(app, CHAT), 'data-do="talk-pick"'); contains(chat(app, CHAT), '哪个群'); // answered: the question stays, the buttons go
+  await skills.actions['talk-pick'](app, el('0.0')); assert.equal(sent().length, 1);
+  state = 'waiting'; questions = [{question: '哪里？', options: [{label: 'A'}, {label: 'B'}]}, {question: '怎么做？', multiple: true, options: [{label: 'C'}, {label: 'D'}, {label: 'E'}]}];
+  await skills.actions['talk-again'](app); await new Promise(done => setTimeout(done, 20));
+  await skills.actions['talk-pick'](app, el('0.0')); await skills.actions['talk-pick'](app, el('0.1'));
+  await skills.actions['talk-answer'](app); assert.equal(sent().length, 1, 'nothing goes out half answered');
+  for (const x of ['1.2', '1.0', '1.1', '1.1']) await skills.actions['talk-pick'](app, el(x));
+  assert.equal(chat(app, CHAT).split('aria-pressed="true"').length, 4);
+  await skills.actions['talk-answer'](app); assert.equal(sent()[1], '哪里？\nB\n\n怎么做？\nC、E');
+});
+await check('a message she has not seen can wait, go first, be edited or be taken back', async () => {
+  const {app, calls} = setup();
+  let fails = false;
+  app.reply = (route, body) => { if (route === 'ws-chat-queue') { if (fails) throw new Error('她已经看到这条了。'); return {ok: true, text: '原话 ' + injection}; }
+    return route === 'ws-chat' ? {chat: {...about, state: 'working'}, items: [said(1, 'you', '做一个'), said(5, 'you', '改一下', {pending: true})], queued: [{n: 7, at: now, text: '以后 ' + injection, via: 'mac'}, {n: 8, at: now, text: '', via: 'mac', files: [{id: 'x', name: '表.csv'}]}], more: false} : app.ws; };
+  chat(app, CHAT); skills.enter(app); await new Promise(done => setTimeout(done, 20));
+  const page = chat(app, CHAT); contains(page, '排队中', '以后 ', '表.csv', '等做完再看', '现在就看'); noInjection(page);
+  assert.equal(page.split('data-do="talk-edit"').length, 3, 'a message with files is taken back, not edited');
+  for (const [act, n] of [['now', 7], ['later', 5], ['undo', 8]]) await skills.actions['talk-' + act](app, el(String(n)));
+  assert.deepEqual(calls.filter(([r]) => r === 'ws-chat-queue').map(([, b]) => [b.id, b.n, b.op]), [[CHAT, 7, 'now'], [CHAT, 5, 'later'], [CHAT, 8, 'remove']]);
+  app.drafts[CHAT] = '正在写'; await skills.actions['talk-edit'](app, el('7')); assert.equal(app.drafts[CHAT], '原话 ' + injection + '\n正在写');
+  fails = true; await skills.actions['talk-edit'](app, el('7')); contains(chat(app, CHAT), '她已经看到这条了');
+  clearTimeout(app.ui.timer);
+});
+await check('steps are told in plain words, counted once, and a failure is not hidden', async () => {
+  const {deeds, span} = await import('../web/ui-talk-steps.mjs'), step = (n, tool, args, ok = true) => ({n, at: now, tool, args, ok});
+  assert.deepEqual(deeds([step(1, 'read_file', {path: 'a'}), step(2, 'read_file', {path: 'a'}), step(3, 'read_file', {path: 'b'}), step(4, 'read_harness', {}), step(5, 'map_harness', {}), step(6, 'run_tests', {}, false), step(7, 'run_tests', {}), step(8, 'made_up', {}), step(9, 'reply', {})]).map(d => d.text),
+    ['读了 2 个文件', '看了自己的代码', '运行了测试，没成功', '运行了测试', '处理了一步']);
+  assert.deepEqual([0, 59, 60, 80, 3600, 3840].map(span), ['1 秒', '59 秒', '1 分', '1 分 20 秒', '1 小时', '1 小时 4 分']);
+});
 await check('deleting a chat asks first, and a tool leads to the chat it was made in', async () => {
   const {app, calls} = setup(), gone = [];
   app.go = hash => gone.push(hash);

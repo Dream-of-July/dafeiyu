@@ -496,6 +496,13 @@ class Workbench(unittest.TestCase):
         for path in ('/app.js', '/style.css', '/ui-private.mjs'):
             self.request(path, 200, **auth)
 
+    def test_chat_queue_is_available_from_phone(self):
+        auth = self.login()
+        self.app.mutex = threading.RLock()
+        data = {'id': 'abc', 'n': 2, 'op': 'now'}
+        self.request('/api/ws-chat-queue', 200, data, **auth)
+        self.app.action.assert_called_with('ws-chat-queue', data)
+
     def test_chat_and_retry_always_mark_a_phone(self):
         auth = self.login()
         self.app.mutex = threading.RLock()

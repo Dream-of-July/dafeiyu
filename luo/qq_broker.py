@@ -153,7 +153,7 @@ class Broker:
 
     # ------------------------------------------------------------ 执行
 
-    def execute(self, action, params=None, ctx=None, *, guard=None, external_read=None, _session=None):
+    def execute(self, action, params=None, ctx=None, *, guard=None, external_read=None, _session=None, room_only=False):
         """宿主代码和 qq_action 共用的入口。返回带 status 的字典，从不抛出策略类异常。
 
         ctx 是 qq_policy.Context 或同名键的字典/对象；可另带 guard（可调用）和 external_read。
@@ -166,13 +166,27 @@ class Broker:
             ctx = policy.context(ctx or {})
         except (ValueError, TypeError, AttributeError):
             return dict(status='refused', message='会话无效')
-        access = qq_scope.ReadAccess(ctx, self.lab.app, guard)
+        if room_only:
+            from .listeners import RoomAccess, group_action
+            if not guard():
+                return dict(status='not_sent', message='会话已变化')
+            access = RoomAccess(ctx, self.lab.app, guard)
+            if action in policy.snow_catalog.ACTIONS and policy.tier(action) != policy.SEALED:
+                try:
+                    if not group_action(action, params, ctx, access):
+                        return dict(status='refused', message='只能在当前群操作')
+                except (ValueError, TypeError, AttributeError):
+                    return dict(status='refused', message='目标无法核实')
+        else:
+            access = qq_scope.ReadAccess(ctx, self.lab.app, guard)
         if _session is not None:
             verified = vars(_session).pop('_verified_qq_read', None)
             if verified and verified[:2] == (action, ctx.peer):
                 access.checked.add(verified[2])
         verdict, detail = policy.decide_call(action, params, ctx, self.grants,
                                              external_read=external_read, read_access=access)
+        if room_only and not guard():
+            return dict(status='not_sent', message='会话已变化')
         if verdict in ('sealed', 'refused', 'unavailable'):
             return dict(status=verdict, message=detail)
         if verdict == 'needs_grant':

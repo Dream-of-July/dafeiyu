@@ -1,12 +1,15 @@
 // 对话: talking with her about what she should be able to do.
 import {html, attr} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {button, empty, glass, group, row, said, sideBar, text, waiting} from './ui-kit.mjs';
+import {button, empty, glass, said, text, waiting} from './ui-kit.mjs';
 import {face} from './ui-sea.mjs';
 import {barred, list, titleOf} from './ui-skill-logic.mjs';
 import {chats, id, message, side} from './ui-talk-log.mjs';
 import {menu, same} from './ui-talk-models.mjs';
-import {costs, money} from './ui-skill-budget.mjs';
+import {money} from './ui-skill-budget.mjs';
+import {costSide, details} from './ui-talk-side.mjs';
+import {read} from './ui-talk-read.mjs';
+import {asked, queue, turnActions} from './ui-talk-turn.mjs';
 import {heard, mic, voiceActions} from './ui-talk-voice.mjs';
 import {add, adder, clear, files, follow, ids, notice, reading, refused, remove, tell, tray} from './ui-talk-files.mjs';
 
@@ -15,37 +18,6 @@ const IDEAS = ['下雨的时候，提醒群里的人带伞', '帮大家记住谁
 /** What is typed for each conversation. It stays while other pages are looked at. */
 const draft = app => app.drafts[id(app)] || '';
 
-/** One read at a time for the open conversation. What was loaded above the newest part stays. */
-async function read(app, before) {
-  const ui = app.ui, cid = id(app);
-  if (!cid || before && ui.older) return;
-  if (!before && ui.reading) { ui.again = true; return; }
-  ui[before ? 'older' : 'reading'] = true;
-  try {
-    do {
-      ui.again = false;
-      const out = await app.api('ws-chat', before ? {id: cid, before} : {id: cid}), had = ui.items || [];
-      if (app.ui !== ui) return;
-      const first = out.items[0]?.n ?? Infinity;
-      if (before) Object.assign(ui, {items: [...out.items.filter(x => x.n < before), ...had], more: out.more});
-      else {
-        const older = had.filter(x => x.n < first);
-        Object.assign(ui, {items: [...older, ...out.items], more: older.length ? ui.more : out.more, chat: out.chat, error: ''});
-        const known = chats(app).find(c => c.id === cid);
-        if (known) Object.assign(known, out.chat);
-      }
-    } while (ui.again && !before);
-  } catch (e) { if (app.ui === ui) { ui.error = e.message; ui.gone = /找不到/.test(e.message); } } finally { ui[before ? 'older' : 'reading'] = false; }
-  if (app.ui !== ui) return;
-  app.draw();
-  if (!before) pace(app, ui);
-}
-/** While she works the page follows more closely than the usual poll. */
-function pace(app, ui) {
-  clearTimeout(ui.timer);
-  if (ui.chat?.state !== 'working' || typeof document === 'undefined') return;
-  ui.timer = setTimeout(() => { if (app.ui === ui) document.hidden ? pace(app, ui) : read(app); }, 1500);
-}
 async function lines(app, refresh) {
   try { app.lines = (await app.api('ws-chat-lines', refresh ? {refresh: true} : {})).lines; app.draw(); } catch { /* the choice stays as it is */ }
 }
@@ -62,25 +34,16 @@ function composer(app, off) {
   const cid = id(app), busy = app.note('talk').busy, working = app.ui.chat?.state === 'working' && cid, words = draft(app), about = !cid && app.about, can = app.ws?.files?.available, some = files(app, cid);
   const line = list(app.lines).find(l => same(l.line, chosen(app))), blind = (app.ui.chat?.blind || line?.images === false) && [...some, ...list(app.ui.items).flatMap(x => list(x.files))].some(f => f.kind === 'image');
   return html`<form class="composer" data-submit="talk" data-key="composer-${cid || 'new'}">
+    ${cid ? queue(app) : ''}
     ${about ? html`<p class="about-chip"><span class="cut">关于“${about.title}”</span>${glass('close', '移除', 'talk-about-off')}</p>` : ''}
     ${tray(app, cid)}${notice(app, cid, line?.provider)}
-    <div class="composer-box">${can ? adder(off) : ''}<textarea class="area" data-input="talk-draft" data-enter rows="1" maxlength="${MOST}" aria-label="给她的消息" placeholder="${cid ? '接着说' : '说说你想让她会什么'}"${attr('disabled', off)}>${words}</textarea>${mic(app, off)}
+    <div class="composer-box">${can ? adder(off) : ''}<textarea class="area" data-input="talk-draft" data-enter rows="1" maxlength="${MOST}" aria-label="给她的消息" placeholder="${!cid ? '说说你想让她会什么' : asked(app).length ? '选一个，或直接说' : '接着说'}"${attr('disabled', off)}>${words}</textarea>${mic(app, off)}
       ${working ? html`<button type="button" class="round stop" data-do="talk-stop" aria-label="停止" title="停止"${attr('disabled', app.note('talk-stop').busy)}><i></i></button>` : ''}
       <button class="round send" aria-label="发送" title="发送"${attr('disabled', off || busy || reading(app, cid) || refused(app, cid) || !words.trim() && !some.length)}>${busy ? html`<i class="spin"></i>` : icon('up')}</button></div>
     ${heard(app)}${blind ? html`<p class="sub file-note">这个模型看不了图片。</p>` : ''}
     ${said(app, 'talk')}${said(app, 'talk-file')}${said(app, 'talk-stop')}${said(app, 'talk-line')}
     <div class="composer-foot">${menu(list(app.lines), chosen(app))}<span class="gap"></span>${app.ws?.spend ? text(money(app.ws.spend), 'talk-side', 'cost') : ''}</div></form>`;
 }
-
-function details(app, chat) {
-  const {about} = chat, made = about && list(app.ws?.[about.kind + 's']).some(t => t.name === about.name);
-  return html`${sideBar('对话详情')}
-    ${group('', html`${row('名称', html`<input class="input short" data-change="talk-name" value="${chat.title}" maxlength="40" aria-label="对话名称" autocomplete="off">`)}
-      ${made ? row('相关能力', button(about.title, 'ability', `${about.kind}-${about.name}`)) : ''}${chat.model ? row('模型', html`<span class="value">${chat.model}</span>`) : ''}`)}
-    ${said(app, 'talk-more')}
-    <div class="card" style="margin-top:20px"><div class="pad">${button('删除对话', 'talk-delete', '', {cls: 'bad', disabled: chat.state === 'working'})}<p class="sub" style="margin-top:8px">${chat.state === 'working' ? '停止后才能删除。' : '已完成的能力不受影响。'}</p></div></div>`;
-}
-const costSide = app => html`${sideBar('今天的花费')}${costs(app)}`;
 
 export function talk(app) {
   const {ui} = app, cid = id(app), chat = ui.chat, w = app.ws, stop = barred(w), part = ui.side === 'cost' && w?.spend ? costSide(app) : ui.side === 'chat' && chat ? details(app, chat) : '';
@@ -115,7 +78,7 @@ export async function talkAbout(app, about) {
 }
 
 const type = (app, words) => { const had = Boolean(draft(app).trim()); app.drafts[id(app)] = words; if (had !== Boolean(words.trim())) app.draw(); };
-export const talkActions = {...voiceActions,
+export const talkActions = {...voiceActions, ...turnActions,
   'talk-draft'(app, el) {
     // Older Safari does not grow a field with its text.
     if (el.style && !globalThis.CSS?.supports?.('field-sizing', 'content')) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }

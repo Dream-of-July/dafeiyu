@@ -11,6 +11,7 @@ INDEX = '''\
 - attachment：读本对话的附件。
 - tool：做一个新工具，或者改现有的工具。在工作区里做，检查通过就能用。能做成工具的，就别改自己的代码。
 - hook：每次说话之前或之后自动做一件事，也在工作区里。
+- listen：在指定的群里，每来一条消息就检查一遍，可以看图，再提醒、撤回或禁言。也在工作区里。
 - talk：改你怎么说话、什么时候说话。
 - memory：改你记住什么、怎么翻旧事。
 - qq：改收消息、看图听语音、调 QQ 接口。
@@ -39,6 +40,15 @@ as 留空用原名，或填安全的单层文件名；用 drop_file(name, kind, 
 2. before_turn 在说话前运行，返回的内容会进这次的提示；after_reply 在说完后运行。每句话都会跑一次，要快。
 3. 写好，run_tests，再 publish_hook，用 try 给接近真实的 payload 试用。
 资料用 kind="hook" 保留，测试用 FakeHost(name="名字", kind="hook")，代码同样使用 host.file。''',
+    'listen': '''\
+文件：hooks/<名字>.py 和 tests/test_hook_<名字>.py，名字自己起，不能叫 before_turn、after_reply。
+1. 文件开头写 LISTEN = {"title": "图片提醒", "groups": ["群号"]}，只在这些群生效。群号看系统提示里的名单。
+2. def run(payload, host)：payload 有 room、room_name、sender、sender_name、text、message_id、at、images（图片张数）。返回值不用管。
+3. 看图用 host.look(1, "只回答是或否：……")，第一张是 1，每张用一次模型额度。先用 images、sender、text 筛掉不用看的。
+4. 提醒、撤回、禁言用 host.qq。禁言单位是秒，次数和时长有上限，超了会被拒绝，要看返回的 status，别当成已经成功。
+5. 要跨消息记次数，就存成 state/hooks/<名字>/counts.json，先写同目录的临时文件再 os.replace，用当地日期分开，只留需要的几天。
+6. 测试用 FakeHost(look=..., qq=...)，至少写：该处理的、不该处理的、看图失败时不处罚。publish_hook 的 try 里看图和 QQ 写入都不会真的发生。
+处罚别人前，把判断标准、第几次怎么处理、每天是否清零定清楚；看不准的一律不罚。''',
     'talk': '''\
 先判断是哪一种：
 - 说话的感觉、语气、例子：luo/mate_text.py，全是提示词，没有逻辑。GROUP 是群聊，PRIVATE 是私聊，两边都有的句子要一起改。性格由主人在工作台写，示例每天自己更新（luo/self_voice.py），别动。
@@ -98,7 +108,7 @@ def recipe(topic):
     text = RECIPES.get(topic)
     if text is None:
         raise ValueError('topic')
-    return text if topic in ('tool', 'hook', 'attachment') else text+'\n'+STEPS
+    return text if topic in ('tool', 'hook', 'listen', 'attachment') else text+'\n'+STEPS
 
 
 def about(text, path):

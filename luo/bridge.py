@@ -80,6 +80,12 @@ def normalize(raw, bot, rooms):
             return None
         out = dict(post_type=raw['post_type'], message_type='group', self_id=own,
                    group_id=room, user_id=uid, message_id=str(mid), message=body)
+        display = sender.get('card') or sender.get('nickname')
+        if isinstance(display, str) and display.strip():
+            out['_display'] = display[:80]
+        role = sender.get('role') or raw.get('_role')
+        if role in ('owner', 'admin', 'member'):
+            out['_role'] = role
         if type(raw.get('time')) is int and 0 < raw['time'] <= 2**40:
             out['time'] = raw['time']
         return out if len(_encode(out)) <= LIMIT else None
