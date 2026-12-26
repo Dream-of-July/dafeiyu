@@ -546,6 +546,17 @@ class CardsTest(unittest.TestCase):
 
 
 @unittest.skipUnless((Path(__file__).resolve().parents[1] / 'scripts').is_dir(), 'scripts/ is not shipped')
+class ImpressionTest(unittest.TestCase):
+    def test_long_introduction_leaves_whole_items_out(self):
+        jokes = "、".join(["群里先怀疑他藏了零食", "排队给他起新外号", "老夸她聪明还要她作证"])
+        said = cards.impression(["围棋", "爵士乐", "老电影"], (), jokes, "周末要搬家，正在挑新书架")
+        self.assertLessEqual(len(said), 60)
+        kept = said.split("和你的梗：")[1].split("；")[0].split("、")
+        self.assertTrue(kept)
+        self.assertLess(len(kept), 3)
+        self.assertTrue(set(kept) <= set(jokes.split("、")))
+
+
 class ImportTest(unittest.TestCase):
     def test_preview_is_read_only_and_apply_preserves_owner_values(self):
         with tempfile.TemporaryDirectory() as tmp:

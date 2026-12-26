@@ -257,7 +257,11 @@ def _pack(parts, limit):
     shortest_first = sorted(enumerate(parts), key=lambda indexed: len(indexed[1]))
     for offset, (index, part) in enumerate(shortest_first):
         width = min(len(part), budget // (len(parts) - offset))
-        clipped[index] = part[:width].rstrip("；、 ：")
+        short = part[:width]
+        if width < len(part) and part[width] not in "、；":
+            # A half item reads like a broken sentence, so leave the whole item out.
+            short = short[:max(short.rfind("、"), short.rfind("；"))] if "、" in short or "；" in short else short
+        clipped[index] = short.rstrip("；、 ：")
         budget -= width
     return "；".join(part for part in clipped if part)
 
