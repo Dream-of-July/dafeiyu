@@ -847,12 +847,16 @@ class Studio:
         broker=self._broker()
         check(broker is not None,'QQ 连接尚未启动',409)
         check(type(request_id) is str and type(allow) is bool and scope in (None,'all'))
-        row=next((r for r in broker.snapshot().get('requests',[]) if r.get('id')==request_id),None)
+        pending=broker.snapshot().get('requests',[])
+        row=next((r for r in pending if r.get('id')==request_id),None)
         check(row and broker.confirm(request_id,allow,scope),'此请求已处理或已失效',409)
-        if self.dev and allow:
-            self.dev.notify_grant(row['action'])
-        elif self.dev and not any(r.get('action')==row['action'] for r in broker.snapshot().get('requests',[])):
-            self.dev.deny_grant(row['action'])
+        if self.dev:
+            action=row['action']
+            ids={request_id}
+            if allow and (scope or row.get('scope_id'))=='all':
+                ids.update(r['id'] for r in pending if r['action']==action)
+            remaining=any(r.get('action')==action for r in broker.snapshot().get('requests',[]))
+            self.dev.grant_decided(action,ids,allow,remaining)
 
     def _ws_revoke(self,action,scope):
         broker=self._broker()
@@ -1184,7 +1188,7 @@ class Studio:
                 else:
                     result=(ws.revert if kind=='tool' else ws.revert_hook)(name,version)
                 check(result.get('ok'),str(result.get('output') or '未恢复')[:200],409)
-                message=('已启用' if route=='ws-enable' else '已下架' if result.get('version')==0
+                message=('已暂停' if result.get('paused') else '已启用' if route=='ws-enable' else '已下架' if result.get('version')==0
                          else '已回退到 v'+str(result['version']))
             elif route=='ws-overlay':
                 text=p.get('text')

@@ -51,6 +51,18 @@ class Published(unittest.TestCase):
         self.assertTrue(self.publish('def run(payload, host): pass\n')['ok'])
         self.assertFalse(self.shop.listener_groups)
 
+    def test_enable_reports_paused_until_republished(self):
+        self.assertTrue(self.publish()['ok'])
+        entry = self.shop.listener_entries['watch']
+        for _ in range(5):
+            self.shop._listener_result('watch', entry, False)
+        self.shop.revert_hook('watch', 0)
+        self.assertTrue(self.shop.enable('hook', 'watch')['paused'])
+        self.assertTrue(self.shop.enable('hook', 'watch')['paused'])
+        self.assertNotIn('watch', self.shop.listener_entries)
+        self.assertTrue(self.publish()['ok'])
+        self.assertIn('watch', self.shop.listener_entries)
+
     def test_failure_pause_persists_republication_recovers(self):
         self.assertTrue(self.publish()['ok'])
         entry = self.shop.listener_entries['watch']

@@ -4,6 +4,8 @@ import hashlib,json,re,sqlite3,threading,time
 from itertools import islice
 from . import storage, commands,qq,qq_faces,emoji_library,memory
 
+VIDEO_MARKER = re.compile(r'\[视频(?: · [^\]]*)?\]')
+
 def safe(x,n=64):
     if not isinstance(x,str) or re.search(r'(?i)https?:|file:|base64|sk-|cookie|token|[\\/]|[\x00-\x1f]|\[cq:',x):return ''
     return re.sub(r'\d{5,}','…',x.strip())[:n]
@@ -173,7 +175,8 @@ class Timeline:
                     if uri:self.media[h,len(items)]=uri
                 items.append(dict(kind=kind,label=LABEL[t],detail=safe(d.get('name'))))
                 if kind=='video':
-                    typed_videos+=''.join(text_parts).count('[视频]')
+                    from . import scene
+                    typed_videos+=len(VIDEO_MARKER.findall(scene._clean(''.join(text_parts))))
                     text_parts.clear()
                     if typed_videos:items[-1]['typed_before']=typed_videos
             elif t in ('share','json','xml'):

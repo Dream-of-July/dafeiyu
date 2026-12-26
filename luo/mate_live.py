@@ -86,11 +86,28 @@ def quiet(usage):
             usage['charged_tokens'] > .92*usage['daily_tokens'])
 
 
+def _prompt(system, view, images, zone, *, trigger='', whole=(), **inputs):
+    # Model._request measures UTF-8 text including the note added to image turns.
+    available = 65536 - len(system.encode()) - len(model._with_note(b'',images))
+    payload = mate.user(view,as_payload=True,**inputs)
+    if not view.deferred and len(payload.text.encode()) <= available:
+        return view,payload
+    # Only oversized turns lose their cache partition. Measure the other
+    # sections again with the single transcript heading used in that case.
+    plain = mate.user(replace(view,settled=()),**inputs)
+    budget = available - len(plain.encode()) + len(view.text.encode())
+    view = scene.fit(view,budget,zone,trigger,whole)
+    payload = mate.user(view,as_payload=True,**inputs)
+    if len(payload.text.encode()) > available:
+        raise model.ModelError('input_too_large',unsent=True)
+    return view,payload
+
+
 def share(engine, room, event, now):
     """One public item she came across, said the way she says everything else."""
     cfg, db = engine.cfg, engine.db
     last = db.execute('SELECT max(seq) FROM lines WHERE room=?',(room,)).fetchone()[0] or 0
-    view = scene.build(db,room,now,bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=last,zone=cfg.timezone,
+    source = scene.build(db,room,now,bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=last,zone=cfg.timezone,
                        timeline=getattr(getattr(engine,'studio',None),'timeline',None))
     facts = '\n'.join(label+'：'+' '.join(str(event[key]).split())[:size] for label,key,size in
                       (('标题','title',120),('简介','summary',400),('来源','source',60)) if event.get(key))
@@ -103,9 +120,9 @@ def share(engine, room, event, now):
                          grown=self_voice.current(getattr(engine,'studio',None),persona))
     extra = ''
     for attempt in range(2):
-        prompt = mate.user(view,extra=extra,**inputs)
+        view,prompt = _prompt(system,source,[],cfg.timezone,extra=extra,**inputs)
         try:
-            raw = engine.model.generate(system,model.TextPayload(prompt,task='群聊'),[],now)
+            raw = engine.model.generate(system,prompt,[],now)
         except model.ModelError as error:
             if error.code not in ('invalid_output','bad_response'):
                 raise
@@ -205,6 +222,7 @@ class MateLive:
         # The reply being sent in each room. Incoming messages still take priority.
         self.outbox, self.current = {}, None
         self.windows = {}
+        self.unlisted = {}
         self.seen, self.called, self.crisis, self.last_tool = {}, {}, {}, {}
         self.peers, self.metadata, self.pictures = {}, OrderedDict(), OrderedDict()
         self.names, self.direct = {}, set()
@@ -217,7 +235,7 @@ class MateLive:
             cards.init(db)
             directory.init(db)
             evolution.init(db)
-        self.seen.update(db.execute("SELECT room,max(seq) FROM lines WHERE side='self' GROUP BY room"))
+        self.seen.update(db.execute("SELECT room,max(seq) FROM lines WHERE side='self' AND kind<>'history' GROUP BY room"))
         self._overnight()
 
     def _overnight(self):
@@ -238,7 +256,7 @@ class MateLive:
                     AND NOT EXISTS(SELECT 1 FROM lookup_log g JOIN lines x USING(room,mid)
                                    WHERE g.room=l.room AND x.speaker=l.speaker AND g.ts>=l.ts)
                     AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room AND p.peer=l.speaker AND p.until_ts>?)
-                    ORDER BY l.seq""",(room,start,now)).fetchall():
+                    """ + scene._VISIBLE + ' ORDER BY l.seq',(room,start,now)).fetchall():
                 if not self._awake(ts) and not withdrawn(room,None,mid):
                     self.attention._rooms[room].missed[peer] = attention._Pending('missed',mid,peer,ts,seq,ts,ts)
                     waiting = True
@@ -612,6 +630,9 @@ class MateLive:
         timeline = getattr(self.app,'timeline',None)
         if timeline and any(timeline.withdrawn(t.room,None,m) for m in (t.mid,t.target)):
             return False
+        if t.look.reason == 'missed' and not self.reader.execute(
+                'SELECT 1 FROM lines l WHERE room=? AND mid=?' + scene._VISIBLE,(t.room,t.mid)).fetchone():
+            return False
         alone = t.look.peers[0] if len(t.look.peers)==1 else ''
         with self.live._cv:
             if t.cancel or self.live._stopped or self.live.mate is not self:
@@ -717,7 +738,7 @@ class MateLive:
         room = t.room
         self._trim(now)
         args = dict(bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=self.seen.get(room,0),zone=cfg.timezone,
-                    windows=self.windows,trigger=t.mid,
+                    windows=self.windows,trigger=t.mid,unlisted=self.unlisted.get(room,()),
                     timeline=getattr(self.app,'timeline',None))
         if catchup := getattr(self.app,'catchup',None):
             args.update(catchup.view(room,now))
@@ -877,8 +898,13 @@ class MateLive:
 
     def _why(self,t,cfg,view,now):
         reason = t.look.reason
-        row = self._line(t.room,t.mid)
         line = next((x for x in view.lines if x.mid==t.mid),None)
+        if reason=='missed' or not line:
+            row = memory.first(self.db,'SELECT * FROM lines l WHERE room=? AND mid=?' + scene._VISIBLE,t.room,t.mid)
+            if not row or getattr(self.app,'timeline',None) and self.app.timeline.withdrawn(t.room,None,t.mid):
+                return ''
+        else:
+            row = self._line(t.room,t.mid)
         who = view.names.get(t.peer) or names.table(self.db,t.room,[t.peer],owner=cfg.july,
                                                      bot_name=cfg.name).get(t.peer,'群友')
         n = line.n if line else ''
@@ -1014,7 +1040,6 @@ class MateLive:
             """SELECT json_extract(payload,'$.text') FROM drafts
                WHERE room=? AND stage='uncertain' AND ts BETWEEN ? AND ?""",(room,now-7200,now)) if text}
         own.extend(uncertain)
-        t.new_mids = tuple(x.mid for x in view.lines if x.who==t.peer and (x.new or x.mid in t.new_mids))
         mode = e.controls['stickers']
         moods = ()
         if hasattr(e.album,'mate_moods'):
@@ -1048,25 +1073,37 @@ class MateLive:
             asked = {*t.opened,t.mid,next((x.quote_mid for x in view.lines if x.mid==t.mid),'')}
             passing = {ord(tag)-65 for tag,mid,_ in view.images if mid not in asked}
             sent = [preview_image.glimpse(uri) if i in passing else uri for i,uri in enumerate(images)]
+        # The pool prepares grids before adding their text note. Keep the
+        # original image arguments intact for the normal generation path.
+        note_images = [preview_image.model_image(uri) for uri in sent]
+        source = view
         for attempt in range(2):
             if not self._guard(t):
                 return self._finish(t,t.cancel or 'blocked')
-            payload = mate.user(view,extra='\n'.join(extra),as_payload=True,**inputs)
-            t.seen = max((x.seq for x in view.lines if x.who!='self'),default=0)
-            self.seen[room] = max(t.seen,self.seen.get(room,0))
-            t.batch.seen = t.seen
-            t.shown = len(view.lines)
+            view,payload = _prompt(system,source,note_images,cfg.timezone,trigger=t.mid,whole=t.opened,
+                                   extra='\n'.join(extra),**inputs)
             start = time.monotonic()
             try:
                 raw = e.model.generate(system,payload,sent,live._now())
             except model.ModelError as error:
-                if error.code not in ('invalid_output','bad_response'):
+                if error.unsent or error.code not in ('invalid_output','bad_response'):
                     raise
                 raw = None
             finally:
                 t.elapsed += round((time.monotonic()-start)*1000)
             if not self._guard(t):
                 return self._finish(t,t.cancel or 'blocked')
+            t.new_mids = tuple(x.mid for x in view.lines if x.who==t.peer and (x.new or x.mid in t.new_mids))
+            t.shown = len(view.lines)
+            t.seen = max((x.seq for x in view.lines if x.who!='self' and not x.away),default=0)
+            self.seen[room] = max(t.seen,self.seen.get(room,0))
+            # A single high-water mark cannot represent holes in a large burst.
+            pending = set(source.deferred)
+            if view is not source:
+                pending.update(x.seq for x in source.lines if x.new and x.who!='self')
+                pending.difference_update(x.seq for x in view.lines)
+            self.unlisted[room] = pending
+            t.batch.seen = min(t.seen,min(pending)-1) if pending else t.seen
             if mid := voice_text.wanted(raw,view,self.voices,scope,t.opened):
                 return self._open(t,scope,mid)
             reply,err = self._parse(raw,view,own,moods,allow,t,images,missing,uncertain)

@@ -8,9 +8,9 @@ import os
 import re
 import secrets
 import shutil
-from contextlib import closing
+from contextlib import closing, nullcontext
 
-from . import dev_files, storage
+from . import dev_files, selfupdate, storage
 from .dev_ledger import atomic_write, read_json
 from .workshop import WorkshopError
 
@@ -34,22 +34,6 @@ def encode(obj):
 
 def about_key(about):
     return about["kind"] + ":" + about["name"]
-
-
-def _corrects_patch(text):
-    # Only direct corrections or an explicit withdrawal. A new request,
-    # a question about the patch or an ambiguous follow-up leaves it alone.
-    text = text.strip()
-    if text.endswith(("？", "?", "吗", "呢")):
-        return False
-    target = r"(?:(?:刚才|之前|上面|上一轮|前面)的?)?(?:那个|那份|这个|这份|上一个)?(?:补丁|改动|要求|方案|版本)?"
-    start = r"^(?:(?:不对|不是这个意思|等等|等一下|我改主意了)[，,。\s]*)?"
-    end = r"(?=$|[，,。！!\s])"
-    subject = start + target + r"[，,。\s]*"
-    return bool(re.match(subject + r"(?:不要了[，,。\s]+)?(?:改成|改为|换成|改一下要求)", text)
-                or re.match(subject + r"(?:先|暂时)?(?:别|不要|不用|不)(?:再)?"
-                            r"(?:安装|装|上线|发布|改了|做了)" + target + r"了?" + end, text)
-                or re.match(start + r"(?:取消|撤回|撤掉)(?:安装|刚才的|这份补丁|这个改动|补丁)" + end, text))
 
 
 def check_about(value):
@@ -120,8 +104,17 @@ class Chats:
                 self._consume_origin(m, row["messages"], rows)
                 m["pending"] = [n for n in m["pending"] if n not in row["messages"]]
                 m["question"] = ""
+            elif row["type"] == "context" and row.get("redo"):
+                m.get("redos", {}).pop(row["redo"], None)
+                m["turn"].pop("redo_id", None)
             elif row["type"] == "step":
                 m["turn"]["step"] = row["step"]["n"]
+                if row.get("proposal"):
+                    pid = row["proposal"]
+                    m.setdefault("proposals", {})[pid] = row["n"]
+                    self.touched(m, row["step"], {"id": pid})
+                    if row.get("deferred"):
+                        m["turn"]["pending_patch"] = pid
                 if row.get("external") or row["step"]["tool"] in ("web_search", "web_fetch", "people", "keep_file", *dev_files.TOOLS):
                     m["turn"]["external_read"] = m["external_read"] = True
                 ending = row.get("ending")
@@ -135,6 +128,8 @@ class Chats:
                     m["turn"]["grant_action"] = ""
             elif row["type"] == "note" and row["text"] == "已停止":
                 ending = None
+                m.pop("redos", None)
+                self.agent.cancel_chat_patches(m)
                 m.update(state="stopped", activity="", stop=False, resume=False)
         m["log_bytes"] = path.stat().st_size
         # A terminal step can be durable while its reply has not been appended.
@@ -168,6 +163,7 @@ class Chats:
             self.serial += 1
             m.update(updated_at=self.agent._now(), order=self.serial)
         atomic_write(self.root / m["id"] / "chat.json", encode(m))
+        self.sync_patches(m)
 
     def records(self, m):
         cid = m["id"]
@@ -365,6 +361,10 @@ class Chats:
                         db.execute("UPDATE chat_sends SET done=1 WHERE request_id=?", (request_id,))
                     return dict(id=cid, n=n)
 
+    def _update_lock(self):
+        updates = self.agent.updates
+        return updates.lock if isinstance(updates, selfupdate.SelfUpdate) else nullcontext()
+
     def send(self, text, *, id=None, about=None, via="mac", line=..., files=(), later=False,
              request_id=None, question_n=None):
         if type(later) is not bool:
@@ -376,7 +376,8 @@ class Chats:
         text = text.encode("utf-8", "replace").decode()
         if about is not None:
             about = check_about(about)
-        with self.agent._lock, self.uploads.lock:
+        # Serialize the durable message and its hold with deploy's final state check.
+        with self.agent._lock, self.uploads.lock, self._update_lock():
             if request_id is not None:
                 if not isinstance(request_id, str) or not request_id:
                     raise ChatError("请重新打开对话")
@@ -485,17 +486,27 @@ class Chats:
         for key in ("pending", "queued"):
             if source in m[key]:
                 m[key].remove(source)
+        if row["type"] in ("you", "queued"):
+            ids = set(m.get("proposals", {}))
+            if m.get("inflight_patch"):
+                ids.add(m["inflight_patch"])
+            if m.get("turn", {}).get("pending_patch"):
+                ids.add(m["turn"]["pending_patch"])
+            updates = self.agent.updates
+            for pid in ids:
+                # During startup the updater is attached after log replay.
+                if updates is None or updates.hold(pid, True):
+                    m.setdefault("held", {})[pid] = row["n"]
         if row["type"] == "queued":
             m["queued"].append(row["n"])
         elif row["type"] == "you":
-            if "turn" in m and _corrects_patch(row["text"]):
-                m["turn"]["corrected_at"] = row["n"]
-                self.agent.cancel_turn_patches(m)
             if row.get("files"):
                 m["external_read"] = True
                 if "turn" in m:
                     m["turn"]["external_read"] = True
             self._queue(m, row["n"])
+        elif row["type"] == "removed":
+            self.settle_patches(m)
 
     def _advance(self, m):
         if not m["queued"]:
@@ -555,18 +566,23 @@ class Chats:
         return result
 
     def change(self, cid, op, value=None):
-        with self.agent._lock:
+        with self.agent._lock, self._update_lock():
             m = self.get(cid)
             if "sending" in m:
                 raise ChatError("上一次文件发送还未完成，请重启后继续")
             if op == "delete":
                 if m["state"] == "working" or cid in self.live:
                     raise ChatError("请先停止这段对话")
+                self.agent.cancel_chat_patches(m)
+                self.save(m, touch=False)
+                if m.get("withdraw"):
+                    self.deleted_patches(m["withdraw"])
                 shutil.rmtree(self.root / cid)
                 del self.all[cid]
                 return
             if op == "stop":
-                self.agent.cancel_turn_patches(m)
+                m.pop("redos", None)
+                self.agent.cancel_chat_patches(m)
                 if cid in self.live and m["state"] == "working":
                     m["stop"] = True
                 elif m["state"] in ("working", "waiting", "waiting_grant"):
@@ -587,6 +603,15 @@ class Chats:
         if last and last["type"] == "step":
             self.append(m, "her", text="", stopped=True)
         self.append(m, "note", text="已停止")
+
+    def start_redo(self, m):
+        if not m.get("redos") or m["state"] not in ("ready", "waiting"):
+            return
+        pid, redo = next(iter(m["redos"].items()))
+        if redo["turn"] != m["turn"]["id"]:
+            self._begin(m)
+        m["turn"].update(redo_id=pid, origin=redo["origin"].copy(), redo_turn=redo["redo_turn"])
+        m.update(state="working", activity="正在继续", not_before=0)
 
     def next(self):
         now = self.agent._now()
@@ -622,11 +647,28 @@ class Chats:
         m["activity"] = "正在想"
         self.save(m)
 
-    def grant(self, action, answer):
+    def grant_decision(self, action, request_id, answer=None):
+        with closing(storage.connect(self.receipts)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS grant_decisions "
+                       "(request_id TEXT PRIMARY KEY, action TEXT, answer TEXT)")
+            if answer is not None:
+                db.execute("INSERT OR REPLACE INTO grant_decisions VALUES (?, ?, ?)",
+                           (request_id, action, answer))
+            else:
+                row = db.execute("SELECT answer FROM grant_decisions WHERE request_id=? AND action=?",
+                                 (request_id, action)).fetchone()
+                return row[0] if row else None
+
+    def grant(self, action, answer, requests=None):
         count = 0
         for m in self.all.values():
             job = m["turn"]
             if action not in job["grants_seen"] or m["state"] not in ("working", "waiting_grant"):
+                continue
+            request_id = job.get("grant_requests", {}).get(action)
+            if requests is not None and request_id not in requests:
+                continue
+            if job.get("grant_answers", {}).get(action) == answer:
                 continue
             job.setdefault("grant_answers", {})[action] = answer
             text = "主人已经授权，可以继续" if answer == "granted" else "主人拒绝了授权，请据此收尾"
@@ -711,7 +753,8 @@ class Chats:
         key = f"{kind}:{name}"
         info = m["seen"][key] = self._version(key)
         if kind == "patch":
-            m.setdefault("proposals", {})[name] = m["n"] + 1
+            m.pop("inflight_patch", None)
+            m.setdefault("proposals", {}).setdefault(name, m["n"] + 1)
         if result.get("ok") and tool.startswith("publish_"):
             info["version"] = result.get("version", info["version"])
             m["about"] = dict(kind=kind, name=name, title=info["title"])
@@ -798,9 +841,10 @@ class Chats:
         if m["seen"]:
             versions = {k: v["version"] for k, v in m["seen"].items()}
             add("user", "versions", "涉及的能力和当前版本：" + json.dumps(versions, ensure_ascii=False))
-        if m.get("proposals") and self.agent.updates:
+        proposals = set(m.get("proposals", {})) | set(m.get("held", {}))
+        if proposals and self.agent.updates:
             records = self.agent.updates.all_records()
-            for pid in m["proposals"]:
+            for pid in sorted(proposals):
                 state = records.get(pid, {}).get("state")
                 if state in ("ready", "waiting_owner"):
                     add("user", "context", f"还有一份等着装的补丁 {pid}（{state}）。")
@@ -837,6 +881,9 @@ class Chats:
                     add("user", kind, row["text"], n)
                 elif kind == "her" and row.get("generated"):
                     add("assistant", kind, row["text"], n)
+        redo = m.get("redos", {}).get(m["turn"].get("redo_id"))
+        if redo:
+            add("user", "context", redo["text"])
         return entries
 
     def organize(self, m, run, *, force=False):
@@ -915,14 +962,55 @@ class Chats:
                 return False
             self.consume(m)
             run.entries = self.entries(m)
+            run.redo_id = run.job.get("redo_id")
             run.line = m["line"]
             run.meter_at = m["n"]
             return True
 
+    def settle_patches(self, m, *, failed=False):
+        # A late reply cannot release a hold for words not yet read.
+        if not m.get("held"):
+            return
+        if not failed and (m["state"] == "working" or m["pending"] or m["queued"]):
+            return
+        if failed:
+            m.setdefault("withdraw", []).extend(m["held"])
+        else:
+            m.setdefault("release", []).extend(m["held"])
+        del m["held"]
+
+    def deleted_patches(self, ids=()):
+        # Without an updater the deletion must outlive the chat directory.
+        if not ids and not self.receipts.exists():
+            return
+        with closing(storage.connect(self.receipts)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS deleted_patches (id TEXT PRIMARY KEY)")
+            if ids:
+                db.executemany("INSERT OR IGNORE INTO deleted_patches VALUES (?)", [(pid,) for pid in ids])
+            else:
+                for pid, in db.execute("SELECT id FROM deleted_patches"):
+                    self.agent.updates.cancel(pid)
+                db.execute("DELETE FROM deleted_patches")
+
+    def sync_patches(self, m):
+        updates = self.agent.updates
+        if updates is None:
+            return
+        for pid in m.get("withdraw", ()):
+            updates.cancel(pid)
+        for pid in m.get("release", ()):
+            updates.hold(pid, False)
+        m.pop("withdraw", None)
+        m.pop("release", None)
+
     def _apply_end(self, m, row):
         job = m["turn"]
         ask, grant, resume = row.get("ask", False), row.get("grant", ""), row.get("resume", False)
+        if row.get("generated"):
+            self.settle_patches(m, failed=True)
         if row.get("stopped"):
+            m.pop("redos", None)
+            self.agent.cancel_chat_patches(m)
             m.update(state="stopped", activity="", stop=False, resume=False)
             return
         if row.get("generated") and not ask and not grant:
@@ -943,6 +1031,10 @@ class Chats:
                 m.update(state="working", not_before=0)
             else:
                 self._begin(m)
+
+        self.settle_patches(m)
+        if not row.get("generated"):
+            self.start_redo(m)
 
     def end(self, m, text, *, ask=False, grant="", generated=False, resume=False, questions=None):
         fields = dict(text=text, ask=ask, grant=grant, generated=generated, resume=resume)
@@ -989,6 +1081,12 @@ class Chats:
             m.update(external_read=job["external_read"], activity="正在继续")
             if run.line == m["line"]:
                 m.update(model=run.model, prompt=run.prompt, meter_at=run.meter_at)
+            # Only the model call that included this notice can acknowledge it.
+            pid = getattr(run, "redo_id", None)
+            if pid in m.get("redos", {}) and tool != "invalid":
+                self.append(m, "context", text=m["redos"][pid]["text"], redo=pid)
+                del m["redos"][pid]
+                job.pop("redo_id", None)
             published = self.touched(m, call, result if isinstance(result, dict) else {})
             step = dict(n=job["step"], at=self.agent._now(), tool=tool, thought=call["thought"],
                         args=args, result=shown, ok=ok)
@@ -1015,6 +1113,8 @@ class Chats:
             elif max(job["repeats"], job["failures"]) >= 8 or job["step"] >= 200:
                 ending = dict(text="这一步卡住了，能再说说你希望怎么做吗？", ask=True, generated=True)
             self.append(m, "step", step=step, raw=run.raw, published=published,
+                        **({"proposal": result["id"], "deferred": bool(run.deferred)}
+                           if tool == "propose_patch" and result.get("id") else {}),
                         **({"ending": ending} if ending else {}),
                         **({"pictures": pictures} if pictures else {}),
                         **({"external": True} if getattr(run, "external_result", False) else {}))

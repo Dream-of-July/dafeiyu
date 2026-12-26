@@ -97,6 +97,23 @@ def _message_ids(value, ctx, depth=0):
             yield from _message_ids(value.get(key), ctx, depth + 1)
 
 
+class _CallGrants:
+    """Remember every successful policy lookup, including legacy private scopes."""
+    def __init__(self, grants):
+        self.grants = grants
+        self.required = set()
+
+    def allowed(self, action, scope):
+        if not self.grants.allowed(action, scope):
+            return False
+        self.required.add((action, scope))
+        return True
+
+    def valid(self):
+        with self.grants.lock:
+            return all(self.grants.allowed(*item) for item in self.required)
+
+
 class Broker:
     def __init__(self, lab, *, grants=None, limits=None):
         global _active
@@ -190,7 +207,8 @@ class Broker:
             verified = vars(_session).pop('_verified_qq_read', None)
             if verified and verified[:2] == (action, ctx.peer):
                 access.checked.add(verified[2])
-        verdict, detail = policy.decide_call(action, params, ctx, self.grants,
+        grants = _CallGrants(self.grants)
+        verdict, detail = policy.decide_call(action, params, ctx, grants,
                                              external_read=external_read, read_access=access)
         if room_only and not guard():
             return dict(status='not_sent', message='会话已变化')
@@ -200,7 +218,8 @@ class Broker:
             requested = self._request(action, detail['scope'], detail['reason'], detail['params'])
             if requested['status'] != 'approved':
                 return requested
-            verdict, detail = policy.decide_call(action, params, ctx, self.grants,
+            grants = _CallGrants(self.grants)
+            verdict, detail = policy.decide_call(action, params, ctx, grants,
                                                  external_read=external_read, read_access=access)
             if verdict == 'needs_grant':
                 requested = self._request(action, detail['scope'], detail['reason'], detail['params'])
@@ -225,7 +244,9 @@ class Broker:
             if result['status'] in ('ok', 'unknown'):
                 self._receipt(action, 'confirmed' if result['status'] == 'ok' else 'unknown', result['message'])
             return result
-        result = self._run(action, detail, ctx, guard, access, external_read)
+        def before_send():
+            return guard() and grants.valid()
+        result = self._run(action, detail, ctx, before_send if grants.required else guard, access, external_read)
         if (_session is not None and policy.FREE_WRITES.get(action) == 'send'
                 and result['status'] in ('ok', 'unknown')):
             # Keep the receipt before control returns to sandbox code or a timed model call.

@@ -53,6 +53,29 @@ class SceneTest(unittest.TestCase):
     def metadata(self, mid, *parts, deleted=False):
         self.timeline.rows[timeline.key(self.scope, mid)] = dict(parts=parts, deleted=deleted)
 
+    def test_offline_filters_cleared_and_withdrawn_lines_and_quotes(self):
+        self.line('old', NOW-5, '旧原话')
+        self.line('gone', NOW-4, '已撤回')
+        self.line('a', NOW-1)
+        self.line('b')
+        self.link('a', 'old')
+        self.link('b', 'gone')
+        self.db.execute('INSERT INTO person_cutoff VALUES(?,?)', (UID, NOW-5))
+        memory.withdraw(self.db, ROOM, 'gone', NOW)
+        for limit in (2, 45):
+            view = self.build(limit=limit)
+            self.assertEqual([x.mid for x in view.lines], ['a','b'])
+            self.assertNotIn('旧原话', view.text)
+            self.assertNotIn('已撤回', view.text)
+        self.assertEqual([x.mid for x in self.build(windows={}, trigger='old').lines], ['old','a','b'])
+
+    def test_late_history_does_not_end_the_unread_scan(self):
+        for i in range(1,132):
+            self.line(str(i), NOW-132+i)
+        self.line('late', NOW-120, kind='history')
+        view = self.build(windows={}, trigger='131', window=7200, limit=120, chars=7500)
+        self.assertEqual([x.seq for x in view.lines if x.new], list(range(1,132)))
+
     def test_window_limit_floor_and_withdrawn(self):
         self.line('expired', NOW-DAY-1)
         self.line('spare', NOW-5000)

@@ -67,6 +67,34 @@ test('same message retry has same id, new intentional send gets another', async 
   assert.notEqual(b.request_id, c.request_id);
 });
 
+test('implicit first line stays with the retry until edited or explicitly selected', async () => {
+  const {app, calls} = setup('');
+  app.drafts[''] = '改定时';
+  app.reply = () => { throw Error('断网'); };
+  await act.talk(app);
+  app.ws.chats = [{...chat, line}];
+  await act.talk(app);
+  await act['talk-line'](app, {value: JSON.stringify(line)});
+  await act.talk(app);
+  app.drafts[''] = '改时间';
+  await act.talk(app);
+  const [a, b, c, d] = sent(calls);
+  assert.deepEqual(b, a);
+  assert.deepEqual(c.line, line);
+  assert.notEqual(c.request_id, a.request_id);
+  assert.notEqual(d.request_id, c.request_id);
+});
+
+test('reselecting the original line keeps the first request', async () => {
+  const {app, calls} = setup('');
+  app.drafts[''] = '原话';
+  app.reply = () => { throw Error('断网'); };
+  await act.talk(app);
+  await act['talk-line'](app, {value: ''});
+  await act.talk(app);
+  assert.deepEqual(sent(calls)[1], sent(calls)[0]);
+});
+
 test('model change blocks typing submission and option selection until confirmed', async () => {
   const {app, calls} = setup();
   app.ui.chat.state = 'waiting'; app.ui.items = [question]; app.drafts[cid] = '原话';

@@ -128,6 +128,22 @@ function setup(state = fixture) {
 // The advanced page renders the local workbench address, but does not contact it.
 globalThis.location = {origin: 'http://127.0.0.1:18765'};
 
+await check('paused listener is resting and only details explain republication', async () => {
+  const hook = {name: 'watch', title: '图片提醒', version: 1, active: true, paused: true, history: [{version: 1, active: true}]};
+  const {app} = setup({available: true, hooks: [hook]});
+  const page = render(app);
+  contains(page, '已暂停');
+  omits(page, '正在使用', '重新发布', ' checked');
+  skills.actions.ability(app, el('hook-watch'));
+  contains(String(app.sheet()), '重新发布');
+  omits(String(app.sheet()), '使用中');
+  app.ws.hooks[0].active = false;
+  app.reply = () => ({hooks: [hook], message: '已暂停'});
+  await skills.actions['ability-switch'](app, {...el('hook-watch'), checked: true});
+  contains(render(app), '已暂停');
+  omits(render(app), '已启用');
+});
+
 await check('which jobs are open, their states, and their collapsed summaries', () => {
   const {app} = setup();
   const active = render(app), past = render(app, 'more');

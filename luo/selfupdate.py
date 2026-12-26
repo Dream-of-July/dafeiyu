@@ -499,6 +499,16 @@ class SelfUpdate:
 
     # ---- the workflow ----------------------------------------------------
 
+    def hold(self, patch_id, paused):
+        """Share the final install lock, never the lock held during tests or review."""
+        with self.lock:
+            record = self._record(patch_id)
+            if record.get('state') not in ('ready', 'waiting_owner'):
+                return False
+            if bool(record.get('chat_hold')) != paused:
+                self._set(patch_id, chat_hold=paused)
+            return True
+
     def cancel(self, patch_id):
         # deploy checks the same record under this lock. Never wait for a model
         # or a test run holding work, and never undo an installation.
@@ -508,8 +518,9 @@ class SelfUpdate:
                 return
             if record.get('state') == 'ready' and (self._marker() or {}).get('patch_id') == patch_id:
                 return
-            self._set(patch_id, state='cancelled', staging_dir=None, check_retry=0, check_error='')
+            self._set(patch_id, state='cancelled', staging_dir=None, check_retry=0, check_error='', chat_hold=False)
             self._drop_staging(record)
+            return True
 
     def request(self, patch_id, ask=False):
         with self.work:
@@ -637,6 +648,8 @@ class SelfUpdate:
         if any(r.get('state') == 'restarting' for r in patches.values()):
             return None
         for patch_id, record in sorted(patches.items()):
+            if record.get('chat_hold'):
+                continue
             state = record.get('state')
             if state == 'waiting_owner':
                 try:
@@ -711,6 +724,8 @@ class SelfUpdate:
             record = self._record(patch_id)
             if record.get('state') != 'ready':
                 return record or dict(id=patch_id, state='unknown')
+            if record.get('chat_hold'):
+                return dict(record, busy='等待本轮对话结束')
             if self.check is not None and not self._checked(record):
                 return self._set(patch_id, reason=record.get('reason') or '这份补丁还没通过检查，暂不安装')
             if self._busy():

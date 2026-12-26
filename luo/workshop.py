@@ -1370,13 +1370,13 @@ class Workshop:
     # publish / revert / history
     # ------------------------------------------------------------------
 
-    def publish(self, name: str, check=None, *, guard=None) -> dict:
-        return self._publish("tools", name, check, guard)
+    def publish(self, name: str, check=None, *, guard=None, expected=None) -> dict:
+        return self._publish("tools", name, check, guard, expected)
 
-    def publish_hook(self, name: str, check=None, *, guard=None) -> dict:
-        return self._publish("hooks", name, check, guard)
+    def publish_hook(self, name: str, check=None, *, guard=None, expected=None) -> dict:
+        return self._publish("hooks", name, check, guard, expected)
 
-    def _publish(self, kind: str, name: str, check=None, guard=None) -> dict:
+    def _publish(self, kind: str, name: str, check=None, guard=None, expected=None) -> dict:
         label = "tool" if kind == "tools" else "hook"
 
         def refuse(reason: str, output: str = "") -> dict:
@@ -1400,11 +1400,13 @@ class Workshop:
                 return refuse(f"refused: {test_file} does not exist; write a test first")
             if check is not None:
                 test_source = self._read_bytes(test_file)
+                current = self._load_active()[kind].get(name)
+                if expected is not None and (current or {}).get("version", 0) != expected:
+                    return refuse("refused: active version changed before tests")
             tests = self.run_tests([test_file.split("/")[-1][:-3]])
             if not tests["ok"]:
                 return refuse(f"refused: {test_file} does not pass", tests["output"])
             if check is not None:
-                current = self._load_active()[kind].get(name)
                 old = self._snapshot_source(kind, name, current)[1] if current else None
                 if current:
                     self._snapshot_data(current)
@@ -1454,13 +1456,13 @@ class Workshop:
             return refuse(f"refused: {error}")
         return {"ok": True, "version": version, "output": (tests["output"] + "\n" + note).strip()}
 
-    def revert(self, name: str, version: int | None = None) -> dict:
+    def revert(self, name: str, version: int | None = None, *, expected=None) -> dict:
         """Go back to the previous snapshot (or to ``version``).  With no older
         snapshot the tool is taken down.  The working file is left alone."""
-        return self._revert("tools", name, version)
+        return self._revert("tools", name, version, expected)
 
-    def revert_hook(self, name: str, version: int | None = None) -> dict:
-        return self._revert("hooks", name, version)
+    def revert_hook(self, name: str, version: int | None = None, *, expected=None) -> dict:
+        return self._revert("hooks", name, version, expected)
 
     def unpublish(self, name: str) -> dict:
         return self._revert("tools", name, 0)
@@ -1474,7 +1476,8 @@ class Workshop:
             active = self._load_active()
             current = active[folder].get(name)
             if current:
-                return {"ok": True, "version": current["version"], "output": "already published"}
+                return {"ok": True, "version": current["version"], "output": "already published",
+                        **(self._listener_fields(active, name, current) if current.get("listen") else {})}
             saved = active.get("disabled", {}).get(folder, {}).get(name)
             if saved:
                 return self._revert(folder, name, saved)
@@ -1487,13 +1490,15 @@ class Workshop:
                 return self._revert(folder, name, entry["version"])
             return {"ok": False, "version": 0, "output": f"{name} has no intact version"}
 
-    def _revert(self, kind: str, name: str, version: int | None) -> dict:
+    def _revert(self, kind: str, name: str, version: int | None, expected=None) -> dict:
         label = "tool" if kind == "tools" else "hook"
         try:
             self._check_name(name)
             with self._lock:
                 active = self._load_active()
                 current = active[kind].get(name)
+                if expected is not None and (current or {}).get("version") != expected:
+                    return {"ok": False, "version": 0, "output": "active version changed"}
                 index = {int(item.get("version") or 0): item for item in self._load_index(kind, name)}
                 if version is None:
                     if not current:
@@ -1520,7 +1525,8 @@ class Workshop:
                 note = self._commit(f"revert {label} {name} to v{version}")
         except WorkshopError as error:
             return {"ok": False, "version": 0, "output": str(error)}
-        return {"ok": True, "version": version, "output": f"{name} now runs v{version}\n{note}"}
+        return {"ok": True, "version": version, "output": f"{name} now runs v{version}\n{note}",
+                **(self._listener_fields(active, name, entry) if entry.get("listen") else {})}
 
     def history(self, name: str) -> list[dict]:
         return self._history("tools", name)

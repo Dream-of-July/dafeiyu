@@ -19,8 +19,8 @@ export function abilities(app) {
   const shop = (kind, t) => {
     const key = kind === 'hook' ? 'hook:' + t.name : t.name;
     if (kind === 'hook' && !latest(t) && !t.active) return; // Only a file so far, nothing that ever ran.
-    rows.push({id: `${kind}-${t.name}`, kind, name: t.name, key, title: titleOf(app, key), about: (kind === 'hook' ? t.about || HOOKS[t.name] : t.description) || '', on: !!t.active && !t.error, at: time(t.at || list(t.history).at(-1)?.at), t,
-      bad: t.active ? trouble(app, key) : '', off: t.error ? '出了故障，暂不可用' : t.active ? '' : latest(t) ? '已停用' : '还没做好'});
+    rows.push({id: `${kind}-${t.name}`, kind, name: t.name, key, title: titleOf(app, key), about: (kind === 'hook' ? t.about || HOOKS[t.name] : t.description) || '', on: !!t.active && !t.error && !t.paused, at: time(t.at || list(t.history).at(-1)?.at), t,
+      bad: t.active && !t.paused ? trouble(app, key) : '', off: t.paused ? '已暂停' : t.error ? '出了故障，暂不可用' : t.active ? '' : latest(t) ? '已停用' : '还没做好'});
   };
   for (const t of list(w.tools)) shop('tool', t);
   for (const t of list(w.hooks)) shop('hook', t);

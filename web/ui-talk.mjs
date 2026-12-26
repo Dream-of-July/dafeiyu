@@ -30,6 +30,10 @@ function chosen(app) {
   const {ui} = app;
   if (ui.line !== undefined) return ui.line;
   if (id(app)) return ui.chat?.line ?? null;
+  // Polls change the suggestion, never the line of an unacknowledged draft.
+  const sent = app.talkSends?.get('draft:')?.body;
+  if (sent && sent.text === draft(app).trim() && same(sent.about ?? null, app.about ?? null)
+      && same(sent.files || [], ids(app, ''))) return sent.line;
   const last = chats(app)[0]?.line ?? null;
   return !app.lines || app.lines.some(l => same(l.line, last)) ? last : null;
 }

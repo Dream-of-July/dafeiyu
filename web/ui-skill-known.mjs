@@ -9,11 +9,12 @@ import {doing} from './ui-skill-jobs.mjs';
 
 const version = v => `第 ${v} 版`;
 
+const feedback = (app, x) => x.t.paused && app.note(x.id).done ? '' : said(app, x.id);
 function line(app, x) {
   const can = x.kind !== 'forge' && (x.t.active || latest(x.t)), next = x.next && x.next !== x.t ? '有新版本等你批准' : '';
   const [bad, tone] = x.bad || [], facts = bad || x.off || next || (x.at ? `${when(x.at, app.now, app.zone)}完成`.replace(/(\d)完/, '$1 完') : '');
   return html`<div class="ability ${x.on ? '' : 'resting'}" data-key="${x.id}"><button type="button" class="ability-open" data-do="ability" data-arg="${x.id}"><b>${x.title}</b><span>${x.about}</span><small class="${tone || (x.off && x.off !== '已停用' && x.off !== '还没做好' || next ? 'warn' : '')}">${facts}</small></button>
-    ${said(app, x.id)}${can ? html`<input class="switch" type="checkbox" role="switch" data-change="ability-switch" data-arg="${x.id}" aria-label="启用“${x.title}”"${attr('checked', x.t.active)}>` : ''}</div>`;
+    ${feedback(app, x)}${can ? html`<input class="switch" type="checkbox" role="switch" data-change="ability-switch" data-arg="${x.id}" aria-label="启用“${x.title}”"${attr('checked', x.t.active && !x.t.paused)}>` : ''}</div>`;
 }
 const shelf = (title, tiles, key) => html`<section class="group" data-key="${key}"><header><h2>${title}</h2><small>${tiles.length} 项</small></header><div class="shelf">${tiles}</div></section>`;
 
@@ -33,11 +34,11 @@ export function known(app) {
 const find = (app, id) => abilities(app).find(x => x.id === id);
 
 /** Every version of a workshop tool, newest first. */
-const versions = (app, x) => html`<div class="versions">${[...list(x.t.history)].reverse().map(h => html`<div class="row" data-key="v${h.version}"><span class="main">${version(h.version)}<small>${when(time(h.at), app.now, app.zone)}</small></span>${h.active && x.t.active ? html`<span class="value">使用中</span>` : button('使用此版本', 'version', `${x.id}|${h.version}`, {disabled: app.note(x.id).busy})}</div>`)}</div>`;
+const versions = (app, x) => html`<div class="versions">${[...list(x.t.history)].reverse().map(h => html`<div class="row" data-key="v${h.version}"><span class="main">${version(h.version)}<small>${when(time(h.at), app.now, app.zone)}</small></span>${h.active && x.t.active ? html`<span class="value">${h.paused || x.t.paused ? '已暂停' : '使用中'}</span>` : button('使用此版本', 'version', `${x.id}|${h.version}`, {disabled: app.note(x.id).busy})}</div>`)}</div>`;
 
 function made(app, x) {
   const {t} = x, code = app.ui['code-' + t.path], old = t.active ? before(t) : 0;
-  return html`${x.bad ? html`<p class="sub">${x.bad[0]}。</p>` : t.dirty && t.active ? html`<p class="sub">正在更新。完成前仍使用当前版本。</p>` : ''}
+  return html`${t.paused ? html`<p class="sub">重新发布新版本后即可恢复。</p>` : x.bad ? html`<p class="sub">${x.bad[0]}。</p>` : t.dirty && t.active ? html`<p class="sub">正在更新。完成前仍使用当前版本。</p>` : ''}
     ${old ? html`<div class="work-acts">${button('换回上一版', 'version', `${x.id}|${old}`, {disabled: app.note(x.id).busy})}</div>` : ''}
     ${tech([['名称', x.name], ['文件', t.path], ['错误', t.error], ['参数', list(t.params).map(p => p.name || p).join('、')]], html`${list(t.history).length ? versions(app, x) : ''}${t.path ? code === undefined ? html`${text('查看代码', 'code', t.path)}${said(app, 'code')}` : html`<pre>${code}</pre>` : ''}`)}`;
 }
@@ -52,7 +53,7 @@ function built(app, x) {
 }
 export const openAbility = (app, id) => app.open(() => {
   const x = find(app, id), close = html`<button type="button" class="btn" data-do="sheet-no">关闭</button>`;
-  return x ? html`<h2>${x.title}</h2><p class="lead">${x.about || '暂无说明。'}</p>${x.kind === 'forge' ? built(app, x) : html`${said(app, x.id)}${made(app, x)}`}<div class="foot">${x.kind === 'forge' ? button('跟她聊', 'talk-remake', x.id) : html`${said(app, 'talk-open')}${button('跟她聊', 'talk-about', x.key)}`}${close}</div>`
+  return x ? html`<h2>${x.title}</h2><p class="lead">${x.about || '暂无说明。'}</p>${x.kind === 'forge' ? built(app, x) : html`${feedback(app, x)}${made(app, x)}`}<div class="foot">${x.kind === 'forge' ? button('跟她聊', 'talk-remake', x.id) : html`${said(app, 'talk-open')}${button('跟她聊', 'talk-about', x.key)}`}${close}</div>`
     : html`<h2>找不到这项能力</h2><p class="lead">可能已被替换或移除。</p><div class="foot">${close}</div>`;
 }, {size: 'wide'});
 
@@ -62,6 +63,7 @@ export const knownActions = {
   async 'ability-switch'(app, el) {
     const x = find(app, el.dataset.arg), on = el.checked;
     if (!x) return app.draw();
+    if (on && x.t.paused && x.t.active) { app.draw(); return openAbility(app, x.id); }
     if (on) return ws(app, x.id, 'ws-enable', {kind: x.kind, name: x.name}, '已启用');
     if (!await app.confirm({title: `要停用“${x.title}”吗？`, text: '将在所有群聊和私聊中停用。重新启用时会恢复现在这一版。', yes: '停用', bad: true})) return app.draw();
     return ws(app, x.id, 'ws-revert', {kind: x.kind, name: x.name, version: 0}, '已停用');
