@@ -409,6 +409,9 @@ def _cached(result):
     return value if type(value) is int and 0 <= value <= 10**10 else 0
 
 
+_ops_lock = threading.Lock()
+
+
 def init_ops(db):
     db.execute("""CREATE TABLE IF NOT EXISTS ops(
         ts INTEGER,lane TEXT,task TEXT,outcome TEXT,prompt INTEGER,completion INTEGER,charged INTEGER)""")
@@ -421,12 +424,13 @@ def _init_cached(db):
 
 
 def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0):
-    # Not lastrowid: another thread may write to the same connection in between.
-    (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
-                        (ts, lane, task, outcome, prompt, output, charged)).fetchall()
-    if cached:
-        _init_cached(db)
-        db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
+    # Threads share this connection. Not lastrowid: an insert into another table can change it.
+    with _ops_lock:
+        (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
+                            (ts, lane, task, outcome, prompt, output, charged)).fetchall()
+        if cached:
+            _init_cached(db)
+            db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
 
 
 def _answer(result):
