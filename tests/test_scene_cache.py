@@ -4,6 +4,7 @@ import os
 import random
 import sqlite3
 import statistics
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -305,6 +306,27 @@ class Transport(unittest.TestCase):
                         self.assertEqual(req['system'][0]['cache_control']['ttl'], '1h')
                         self.assertEqual(req['messages'][0]['content'][2]['cache_control'], dict(type='ephemeral'))
                         self.assertEqual(str(req).count('cache_control'), 2)
+
+    def test_receipts_from_two_threads_stay_apart(self):
+        db = sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None)
+        model.init_ops(db)
+
+        def write(first):
+            for n in range(first, first+500):
+                model.record_op(db, n, 'a', 'b', 'ok', n, 1, n+1, n)
+        threads = [threading.Thread(target=write, args=(n,)) for n in (1, 501)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(db.execute('SELECT count(*),count(cached),sum(prompt!=cached) FROM ops '
+                                    'LEFT JOIN ops_cached ON op=ops.rowid').fetchone(), (1000, 1000, 0))
+
+    def test_an_explicit_single_block_wins_over_the_address(self):
+        m = model.Model(self.db, env=dict(LUO_MODEL='m', LUO_BASE_URL='http://127.0.0.1:18766/v1'))
+        parted, plain = (model.TextPayload('ab', parts=p) for p in (('a', 'b'), None))
+        self.assertEqual(m._request('s', parted, [], split=False)[1], m._request('s', plain, [])[1])
+        self.assertNotEqual(m._request('s', parted, [])[1], m._request('s', plain, [])[1])
 
     def test_ops_receipts_beside_the_old_ledger(self):
         self.db.execute("CREATE TABLE ops(ts,lane,task,outcome,prompt,completion,charged)")

@@ -18,7 +18,7 @@ from pathlib import Path
 from platforms import native
 from platforms.base import atomic_write
 
-from . import cards, localtime, mate_text, memory, names, owner as owner_info
+from . import cards, localtime, mate_text, memory, names, owner as owner_info, storage
 
 _LOCK = threading.Lock()
 TASK = '说话心得'
@@ -108,7 +108,7 @@ def _load_app(app, saving=False):
     path = getattr(app, 'path', None)
     if path is not None and Path(path).is_file():
         try:
-            with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+            with closing(storage.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='self_voice_revoked'").fetchone():
                     return _without_revoked(state, db)
         except sqlite3.Error:

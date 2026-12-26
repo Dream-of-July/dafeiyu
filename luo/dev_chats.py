@@ -8,10 +8,9 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 from contextlib import closing
 
-from . import dev_files
+from . import dev_files, storage
 from .dev_ledger import atomic_write, read_json
 from .workshop import WorkshopError
 
@@ -348,7 +347,7 @@ class Chats:
     def _receipt(self, request_id, result=None, done=False):
         # The log and the receipt share the agent lock. A reserved receipt lets
         # us find an append that survived a crash before the final receipt.
-        with closing(sqlite3.connect(self.receipts)) as db, db:
+        with closing(storage.connect(self.receipts)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS chat_sends "
                        "(request_id TEXT PRIMARY KEY, cid TEXT, n INTEGER, done INTEGER)")
             if result is not None:

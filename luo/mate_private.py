@@ -151,7 +151,7 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
             quote = box._quoted(j)
             if quote:
                 j.used_quote = links[j.mid] = j.quoted
-                hints[j.mid] = ('你' if quote['side']=='self' else name) + '：' + _clean(quote['text'])[:24]
+                hints[j.mid] = ('你' if quote['side']=='self' else name) + '：' + scene.quote_start(_clean(quote['text']))
     lines = [line for line in lines[:-30] if line.new] + lines[-30:]
     while len(lines) > 30:
         lines.pop(next(i for i, line in enumerate(lines) if not line.new))
@@ -164,7 +164,7 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
             hint = ''
             if target and target not in numbers:
                 old = targets.get(target)
-                hint = f'{old.name}：{old.text[:24]}' if old else hints.get(line.mid, '')
+                hint = f'{old.name}：{scene.quote_start(old.text)}' if old else hints.get(line.mid, '')
             most = 1600 if line.mid in opened and len(opened) < 2 else 1100 if line.mid in opened else 600 if i >= len(lines)-3 else 160
             rendered.append(replace(line, n=numbers[line.mid], reply=numbers.get(target),
                                     reply_hint=hint, quote_mid=target or '',

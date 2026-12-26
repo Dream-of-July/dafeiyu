@@ -8,6 +8,8 @@ import threading
 import time
 import weakref
 
+from . import storage
+
 
 AGE = 3 * 86400
 LIMIT = 20
@@ -57,7 +59,7 @@ class Runs:
                 os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-        with closing(sqlite3.connect(self.path, timeout=.15)) as db, db:
+        with closing(storage.connect(self.path, timeout=.15)) as db, db:
             db.execute('PRAGMA secure_delete=ON')
             db.execute('''CREATE TABLE IF NOT EXISTS runs (
                 id INTEGER PRIMARY KEY, name TEXT, at REAL, bad INTEGER,

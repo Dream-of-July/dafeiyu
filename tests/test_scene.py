@@ -374,5 +374,11 @@ class AliasImportTest(unittest.TestCase):
                     self.assertEqual(web_lookup.safe_query('STRASSENPROBE 合成主题', session.personal_names), '合成主题')
 
 
+class QuoteStart(unittest.TestCase):
+    def test_a_video_behind_a_long_caption_is_still_there(self):
+        self.assertEqual(scene.quote_start('短句[视频]'), '短句[视频]')
+        self.assertEqual(scene.quote_start('字'*30+'[视频]'), '字'*24+'[视频]')
+
+
 if __name__ == '__main__':
     unittest.main()

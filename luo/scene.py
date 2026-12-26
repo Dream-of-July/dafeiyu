@@ -95,6 +95,12 @@ def _short(text, size):
     return text if len(text) <= size else text[:size-1] + '…'
 
 
+def quote_start(text):
+    """The start of a quoted message. A video cut off by the length still shows that it is there."""
+    left = text.count('[视频]') - text[:24].count('[视频]')
+    return text[:24] + '[视频]' * left
+
+
 def _window(db, room, now, limit, floor, window, withdrawn, query=_WINDOW, through=None):
     fields = ('seq', 'mid', 'speaker', 'ts', 'body', 'linked', 'reply_to', 'at', 'kind')
     fresh = []
@@ -163,13 +169,17 @@ def _live_window(db, room, now, limit, floor, window, withdrawn, windows, seen_s
     return rows[min(first, unread):]
 
 
-def _include(db, room, rows, now, mids, withdrawn):
-    # A delayed turn can still need a message outside the held window.
+def _include(db, room, rows, now, mids, withdrawn, trigger=''):
+    # A delayed turn can still need a message outside the held window. The one she is about to
+    # answer stays even when its sender was cleared while it waited.
     missing = mids - {r['mid'] for r in rows}
     if missing:
-        slots = ','.join('?' for _ in missing)
-        sql = _LIVE.replace('l.ts BETWEEN ? AND ?', f'l.ts<=? AND l.mid IN ({slots})')
-        rows.extend(r for r in memory.rows(db, sql, room, now, *missing) if not withdrawn(r['mid']))
+        for query, wanted in ((_LIVE, missing-{trigger}), (_WINDOW, missing&{trigger})):
+            if wanted:
+                slots = ','.join('?' for _ in wanted)
+                sql = query.replace('l.ts BETWEEN ? AND ?', f'l.ts<=? AND l.mid IN ({slots})')
+                rows.extend(r for r in memory.rows(db, sql, room, now, *wanted)
+                            if not memory.withdrawn(db, room, r['mid']) and not withdrawn(r['mid']))
         rows.sort(key=lambda r: (r['ts'], r['seq']))
 
 
@@ -364,7 +374,7 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
     protected = image_mids.union(whole)
     if live:
         ordinary = {r['seq'] for r in rows}
-        _include(db, room, rows, now, protected | ({trigger} if trigger else set()), withdrawn)
+        _include(db, room, rows, now, protected | ({trigger} if trigger else set()), withdrawn, trigger)
     if not rows:
         return Scene(room, (), '', {}, (), None)
     targets = _links(db, room, rows, bot, timeline, now, withdrawn, live)
@@ -404,7 +414,7 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
             reply = numbers[reply_to] if reply_to in visible else None
             hint = ''
             if target and reply is None:
-                quoted = _IMAGE.sub('[图]', _clean(target['body']))[:24]
+                quoted = quote_start(_IMAGE.sub('[图]', _clean(target['body'])))
                 hint = f"{labels_with_roles[target['speaker']]}：{quoted}"
             lines.append(Line(numbers[mid], row['seq'], mid, who, labels_with_roles[who], row['ts'],
                               texts[mid], tuple(labels_with_roles[code] for code in row['at_codes']),

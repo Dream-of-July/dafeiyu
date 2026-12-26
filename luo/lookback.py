@@ -52,7 +52,7 @@ def stored(db, old, room, start, end, bot):
     rows.update((mid, dict(mid=mid, uid=uid, ts=ts, body=body or '')) for mid, uid, ts, body in db.execute(
         """SELECT l.mid,CASE WHEN l.side='self' THEN ? ELSE h.user END,l.ts,l.body FROM lines l
            LEFT JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
-           WHERE l.room=? AND l.ts>=? AND l.ts<?""", (bot, room, start, end)))
+           WHERE l.room=? AND l.ts>=? AND l.ts<? ORDER BY l.ts,l.seq""", (bot, room, start, end)))
     return sorted((r for r in rows.values() if r['uid']), key=lambda r: r['ts'])
 
 

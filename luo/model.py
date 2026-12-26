@@ -421,8 +421,9 @@ def _init_cached(db):
 
 
 def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0):
-    op = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
-                    (ts, lane, task, outcome, prompt, output, charged)).lastrowid
+    # Not lastrowid: another thread may write to the same connection in between.
+    (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
+                        (ts, lane, task, outcome, prompt, output, charged)).fetchall()
     if cached:
         _init_cached(db)
         db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
@@ -492,7 +493,7 @@ class Model:
         values.update(day=day, daily_calls=self.daily_calls, daily_tokens=self.daily_tokens)
         return values
 
-    def _request(self, system, payload, images, *, split=False):
+    def _request(self, system, payload, images, *, split=None):
         if not self.base or not self.model:
             raise ModelError('not_configured')
         if self.key and not re.fullmatch(r'[!-~]{1,4096}', self.key):
@@ -509,7 +510,7 @@ class Model:
             if size > 65536:
                 raise ModelError('input_too_large')
             content = text.decode()
-            if split or self.base == 'http://127.0.0.1:18766/v1':
+            if split or split is None and self.base == 'http://127.0.0.1:18766/v1':
                 blocks = _text_blocks(payload, content)
             else:
                 blocks = [dict(type='text', text=content)]
