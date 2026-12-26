@@ -1,7 +1,8 @@
 """One private mate turn, on the inbox's existing single-consumer thread."""
 from concurrent.futures import Future
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 import json
 import queue
 import random
@@ -10,7 +11,7 @@ import threading
 from types import SimpleNamespace
 
 from . import storage, owner as owner_info
-from . import bili_card, cards, extensions, limits, localtime, mate, model, names, onebot, pacing, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
+from . import bili_card, cards, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
 from .quote import request_quote
 
@@ -53,11 +54,17 @@ def _receipts(box, uid, mid, db=None):
 
 
 def _bubbles(box, uid, mid, receipt, answer, db=None):
+    return [bubble for _, *bubble in _placed(box, uid, mid, receipt, answer, db)]
+
+
+def _placed(box, uid, mid, receipt, answer, db=None):
+    # Each keeps its place in the reply when an earlier one is withdrawn.
     if not receipt or not answer:
         return []
     ids = _receipts(box, uid, mid, db)
     parts = answer.split('\n') if ids else [answer]
-    return [(rid, text) for rid, text in zip(ids or [receipt], parts) if not box._recalled(uid, rid)]
+    return [(i, rid, text) for i, (rid, text) in enumerate(zip(ids or [receipt], parts), 1)
+            if not box._recalled(uid, rid)]
 
 
 def visible(box, uid, mid, receipt, answer, *, db=None):
@@ -106,16 +113,54 @@ def _links(box, uid, lines):
                 if part.get('kind') == 'reply' and part.get('ref') in refs}
 
 
-def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
+@dataclass(frozen=True)
+class _Stamp:
+    line: scene.Line
+    source: bytes
+    shown: int = field(compare=False)
+    clipped: bool = field(compare=False)
+
+
+@dataclass(frozen=True)
+class _View(scene.Scene):
+    stamps: dict = field(default_factory=dict)
+    high: int = 0
+    held: bool = False
+
+
+def _numbers(lines, previous):
+    numbers = scene._numbers([vars(line) for line in lines])
+    if previous:
+        # A later row can have the same seq % 1000. Only the newcomer moves.
+        fixed = {x.mid: previous[x.mid].line.n for x in lines
+                 if x.mid in previous and previous[x.mid].line.seq == x.seq}
+        used = set(fixed.values())
+        reserved = used | set(numbers.values())
+        free = (n for n in range(1000) if n not in reserved)
+        for mid, n in numbers.items():
+            if mid in fixed:
+                numbers[mid] = fixed[mid]
+            elif n in used:
+                numbers[mid] = next(free)
+    return numbers
+
+
+def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=(), start=None, *, prior=None):
     uid = burst[-1].uid
     current = {j.mid: j for j in burst}
     with box._sql:
         cutoff = box._cutoff(uid)
+        since = now-86400
+        if start is not None:
+            # A held window may straddle the ordinary 24-hour scan boundary.
+            row = box.db.execute('SELECT ts FROM inbox WHERE uid=? AND rowid=?', (uid, start//8)).fetchone()
+            if row:
+                since = min(since, row[0])
         rows = box.db.execute("""SELECT rowid,mid,ts,text,answer,sent_at,receipt,status
             FROM inbox WHERE uid=? AND ts BETWEEN ? AND ? ORDER BY ts,rowid""",
-            (uid, now-86400, now+15)).fetchall()
-        times = dict(box.db.execute('SELECT receipt,ts FROM inbox_receipt_times WHERE uid=? AND ts>=?', (uid, now-86400)))
-    lines, own, photos = [], [], []
+            (uid, since, now+15)).fetchall()
+        times = dict(box.db.execute('SELECT receipt,ts FROM inbox_receipt_times WHERE uid=? AND ts>=?', (uid, since)))
+    lines, own, photos, sources = [], [], [], {}
     for seq, mid, ts, text, answer, sent, receipt, status in rows:
         job = current.get(mid)
         if ts <= cutoff and (not job or job.video or getattr(job,'voice',False) or getattr(job,'chat','')):
@@ -136,15 +181,28 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
                         body += f'[图{label}]'
                     else:
                         body += '[图]'
+            sources[seq*8] = text
             lines.append(scene.Line(0, seq*8, mid, 'p1', name, ts, body, (), None, '', bool(job)))
-        for i, (rid, bubble) in enumerate(_bubbles(box, uid, mid, receipt, answer), 1):
+        for i, rid, bubble in _placed(box, uid, mid, receipt, answer):
+            sources[seq*8+i] = bubble
             lines.append(scene.Line(0, seq*8+i, rid, 'self', '你', times.get(rid, sent), _clean(bubble), (), None, '', False))
             if sent >= now-7200 and len(bubble) > 4 and not re.fullmatch(r'[哈啊呵嘿嘻笑]+', turns.norm(bubble)):
                 own.append(bubble)
 
     lines.sort(key=lambda line: (line.ts, line.seq))
     targets = {line.mid: line for line in lines}
-    links = _links(box, uid, lines[-30:])
+    anchor = next((i for i, x in enumerate(lines) if x.seq == start), None)
+    if anchor is None and prior:
+        # The first line was withdrawn. The window still opens where it did.
+        first = next((s.line for s in (*prior.stamps.values(), *prior.gone.values()) if s.line.seq == start), None)
+        if first and box._recalled(uid, first.mid):
+            anchor = next((i for i, x in enumerate(lines) if (x.ts, x.seq) > (first.ts, first.seq)), None)
+    if anchor is not None and (len(lines)-anchor > 60 or any(
+            x.new or prior and x.seq > prior.high for x in lines[:anchor])):
+        anchor = None
+    if anchor is None and since < now-86400:
+        return _scene(box, burst, name, pictures, now, zone, opened, prior=prior)
+    links = _links(box, uid, lines[-30:] if anchor is None else lines[anchor:])
     hints = {}
     for j in burst:
         if j.quoted:
@@ -152,23 +210,64 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
             if quote:
                 j.used_quote = links[j.mid] = j.quoted
                 hints[j.mid] = ('你' if quote['side']=='self' else name) + '：' + scene.quote_start(_clean(quote['text']))
+    previous = prior.stamps if prior and anchor is not None else {}
+    if anchor is not None:
+        held = lines[anchor:]
+        numbers = _numbers(held, previous)
+        rendered = _render(held, numbers, links, targets, hints, opened, 3000, previous)
+        text = scene._render(rendered, zone)
+        if len(text) > 7000:
+            return _scene(box, burst, name, pictures, now, zone, opened, prior=prior)
+    else:
+        rendered, text = _recent(lines, links, targets, hints, opened, zone)
+    photos = tuple((tag, mid, idx) for tag, mid, idx in photos
+                   if any(line.mid == mid and f'[图{tag}]' in line.text for line in rendered))
+    last = next((line for line in reversed(rendered) if line.who=='self'), None)
+    args = ('', tuple(rendered), text, {'p1': name}, photos, last)
+    if prior is None:
+        return scene.Scene(*args), own
+    stamps = {}
+    for x in rendered:
+        # The stored body includes even the suffix beyond a display limit. Labels
+        # and shortening are presentation details, not edits to that body.
+        source = scene._IMAGE.sub('[图]', sources[x.seq]).replace('[图片]', '[图]')
+        identity = replace(x, new=False, text='', reply_hint=mate_thread._plain(x.reply_hint))
+        stamps[x.mid] = _Stamp(identity, sha256(source.encode()).digest(), len(x.text),
+                               x.text != targets[x.mid].text)
+    return _View(*args, stamps=stamps, high=max(sources, default=0), held=anchor is not None), own
+
+
+def _render(lines, numbers, links, targets, hints, opened, size, previous=None):
+    answering = {links.get(x.mid) for x in lines if x.new}
+    rendered = []
+    for i, line in enumerate(lines):
+        target = links.get(line.mid)
+        hint = ''
+        if target and target not in numbers:
+            old = targets.get(target)
+            hint = f'{old.name}：{scene.quote_start(old.text)}' if old else hints.get(line.mid, '')
+        most = 1600 if line.mid in opened and len(opened) < 2 else 1100 if line.mid in opened else 600 if i >= len(lines)-3 else 160
+        if previous:
+            old = previous.get(line.mid)
+            if old:
+                most = max(most, old.shown)
+            if line.mid in opened or mate_thread._MEDIA.search(line.text) or (
+                    old and old.clipped and line.mid in answering):
+                most = len(line.text)
+        rendered.append(replace(line, n=numbers[line.mid], reply=numbers.get(target),
+                                reply_hint=hint, quote_mid=target or '',
+                                text=_middle(line.text, size) if line.new else scene._short(line.text, most)))
+    return rendered
+
+
+def _recent(lines, links, targets, hints, opened, zone):
     lines = [line for line in lines[:-30] if line.new] + lines[-30:]
     while len(lines) > 30:
         lines.pop(next(i for i, line in enumerate(lines) if not line.new))
     numbers = scene._numbers([vars(line) for line in lines])
     size = 3000
     while True:
-        rendered = []
-        for i, line in enumerate(lines):
-            target = links.get(line.mid)
-            hint = ''
-            if target and target not in numbers:
-                old = targets.get(target)
-                hint = f'{old.name}：{scene.quote_start(old.text)}' if old else hints.get(line.mid, '')
-            most = 1600 if line.mid in opened and len(opened) < 2 else 1100 if line.mid in opened else 600 if i >= len(lines)-3 else 160
-            rendered.append(replace(line, n=numbers[line.mid], reply=numbers.get(target),
-                                    reply_hint=hint, quote_mid=target or '',
-                                    text=_middle(line.text, size) if line.new else scene._short(line.text, most)))
+        rendered = _render(lines, numbers, links, targets, hints, opened, size)
         text = scene._render(rendered, zone)
         if len(text) <= 3500:
             break
@@ -186,14 +285,16 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
                 if length > size:
                     break
                 budget -= length
-    photos = tuple((tag, mid, idx) for tag, mid, idx in photos
-                   if any(line.mid == mid and f'[图{tag}]' in line.text for line in rendered))
-    last = next((line for line in reversed(rendered) if line.who=='self'), None)
-    return scene.Scene('', tuple(rendered), text, {'p1': name}, photos, last), own
+    return rendered, text
 
 
 def _person(box, uid, name, relationship, now, shared=None):
-    if uid == str(box.studio.july):
+    return _card(box, uid, name, relationship, now, shared)[0]
+
+
+def _card(box, uid, name, relationship, now, shared):
+    owner = uid == str(box.studio.july)
+    if owner:
         relation = owner_info.verified() + relationship
     else:
         familiar = box._closeness(uid, now) or 0
@@ -206,7 +307,83 @@ def _person(box, uid, name, relationship, now, shared=None):
     details = '，'.join(filter(None, (relation, address, style)))
     if shared:
         details = '；'.join(filter(None, (details, cards.impression(shared['into'], shared['notes']))))
-    return name+'：'+details if details else name
+    return (name+'：'+details if details else name,
+            bool(relationship if owner else relation), address)
+
+
+@dataclass(frozen=True)
+class _Thread:
+    start: int | None = None
+    high: int = 0
+    stamps: dict = field(default_factory=dict)
+    gone: dict = field(default_factory=dict)  # sent, then withdrawn; stays where it was
+    parts: tuple = ()
+    system: str = ''
+    zone: str = ''
+    used: int = 0
+    epoch: int = 0
+    contact: object = None
+    people: tuple = ()
+    relation: bool = False
+    address: str = ''
+    notes: tuple = ()
+
+    @property
+    def payload(self):
+        return model.TextPayload(''.join(self.parts), parts=self.parts, task='私聊')
+
+    def _delta(self, view, people, opened, fresh=(), extra='', **tail):
+        repeat = set(opened) | {mid for _, mid, _ in view.images}
+        for x in view.lines:
+            if mate_thread._MEDIA.search(x.text + x.reply_hint):
+                repeat.add(x.mid)
+            if x.new:
+                for mid in (x.mid, x.quote_mid):
+                    if mid in self.stamps and self.stamps[mid].clipped:
+                        repeat.add(mid)
+        rows = scene._render_rows(view.lines, self.zone)
+        chat = '\n'.join(row for x, row in zip(view.lines, rows)
+                         if x.mid not in self.stamps or x.mid in repeat)
+        head = mate._sections(('你们的聊天', '（接着上面，这些是新的）\n'+chat if chat else ''),
+                              ('', mate_thread.withdrawn_note(fresh)))
+        end = mate.user(replace(view, text=''), private=True,
+                        people=people if people != self.people else (),
+                        extra=mate._sections(('', extra), ('', mate_thread._REMINDER)), **tail)
+        return '\n\n'+mate._sections(('', head), ('', end))
+
+    def prepare(self, view, system, now, *, zone, epoch, contact, people, notes=(), relation=False,
+                address='', opened=(), images=(), recalled=lambda mid: False, cutoff=-1, **tail):
+        gone = {**self.gone, **{mid: s for mid, s in self.stamps.items()
+                                if mid not in view.stamps and recalled(mid)}}
+        fresh = [s for mid, s in gone.items() if mid not in self.gone]
+        # Withdrawing the first line leaves the window open at the same place.
+        start = self.start if view.held else view.lines[0].seq if view.lines else None
+        last = max(((s.line.ts, s.line.seq) for s in self.stamps.values()), default=None)
+        restart = (not self.parts or not view.held
+                   or any(s.line.ts <= cutoff for s in gone.values())
+                   or self.system != system or self.zone != zone
+                   or self.epoch != epoch or contact is None or self.contact is not contact
+                   or now-self.used > 3300 or len(self.parts) >= 30
+                   or self.relation and not relation or self.address and self.address != address
+                   or not set(self.notes).issubset(notes)
+                   or len(view.stamps) != len(view.lines)
+                   or any(view.stamps.get(mid) != mate_thread._unlinked(old, gone)
+                          for mid, old in self.stamps.items() if mid not in gone)
+                   or last is not None and any(x.mid not in self.stamps and (x.ts, x.seq) < last
+                                               for x in view.lines))
+        if not restart:
+            part = self._delta(view, people, opened, fresh, **tail)
+            text = ''.join(self.parts)+part
+            restart = len(text) > 11000 or len(system.encode())+len(model._with_note(text.encode(), images)) > 65536
+        if restart:
+            part = mate.user(view, private=True, people=people, **tail)
+        parts = () if restart else self.parts
+        retained = () if restart else self.notes
+        return _Thread(start=start, high=view.high, stamps=view.stamps, gone={} if restart else gone,
+                       parts=parts+(part,),
+                       system=system, zone=zone, used=now, epoch=epoch, contact=contact,
+                       people=people, relation=relation, address=address,
+                       notes=tuple(dict.fromkeys((*retained, *notes))))
 
 
 def _jobs(dev, uid, now, cutoff=-1):
@@ -303,8 +480,6 @@ class Turn:
         self.zone = self.app.settings.get('timezone', localtime.DEFAULT)
         self.jobs, self.waiting = jobs, waiting
         self.uid = jobs[0].uid
-        self.name = (owner_info.name if self.uid == str(self.app.july) else
-                     names.clean(box.contacts[self.uid].get('name')) or '对方')
         self.burst, self.sent, self.trace = [], [], []
         self.pictures = {}
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
@@ -487,7 +662,47 @@ class Turn:
                 return reply
         return mate.Reply(('没查成',), None, False, '', '', False, '', '', '')
 
+    def _name(self):
+        return (owner_info.name if self.uid == str(self.app.july) else
+                names.clean((self.contact or {}).get('name')) or '对方')
+
+    def _same_thread(self):
+        return (self.box._private_threads.get(self.uid) is self.prior
+                and self.box.contacts.get(self.uid) is self.contact and self.name == self._name()
+                and self.box._epoch.get(self.uid) == self.last.epoch)
+
+    def _scene(self, now):
+        # An empty reservation also lets forget/withdraw invalidate a first
+        # request while the model is running. Never store a pending prompt.
+        with self.box._lock:
+            self.prior = self.box._private_threads.setdefault(self.uid, _Thread())
+            self.contact = self.box.contacts.get(self.uid)
+            self.name = self._name()
+        return _scene(self.box, self.burst, self.name, self.pictures, now, self.zone,
+                      self.opened, self.prior.start, prior=self.prior)
+
+    def _publish(self, candidate, view):
+        # IDs shared by both sides cannot be validated unambiguously next time.
+        if not self.guard():
+            return
+        with self.box._sql, self.box._lock:
+            if not self._same_thread():
+                return
+            if len(candidate.stamps) != len(view.lines) or self.last.ts <= self.box._cutoff(self.uid):
+                self.box._private_threads.pop(self.uid, None)
+            else:
+                self.box._private_threads[self.uid] = candidate
+
     def _generate(self, facts='', sources=''):
+        try:
+            return (yield from self._attempts(facts, sources))
+        finally:
+            with self.box._lock:
+                threads = self.box._private_threads
+                if self.uid not in self.box.contacts or (self.uid in threads and not threads[self.uid].parts):
+                    threads.pop(self.uid, None)
+
+    def _attempts(self, facts, sources):
         extra = ''
         failures = 0
         while self.guard():
@@ -495,7 +710,7 @@ class Turn:
             self._images()
             self.pictures.update(self.earlier)
             now = base._now()
-            view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone, self.opened)
+            view, own = self._scene(now)
             watched = self.films and video.pending(self.films,self.scope,video.relevant(view,self.last.mid)) or {}
             hearing = self.voices and video.pending(self.voices,self.scope,voice_text.unheard(view,self.last.mid)|self.opened) or {}
             if not watched and not hearing and self._hear():
@@ -523,7 +738,7 @@ class Turn:
                 if self._hear():
                     continue  # Its pictures take their slots first.
                 now = base._now()
-                view, own = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone, self.opened)
+                view, own = self._scene(now)
             photos = [self.pictures[mid][idx-1] for _,mid,idx in view.images]
             view,images,used,unseen = video.attach(view,photos,self.films,self.scope,self.last.mid,self.zone,self.opened)
             self.used_films.update(used)
@@ -538,13 +753,12 @@ class Turn:
             mixed = (names.hint('\n'.join(j.text for j in self.burst))
                      if allow and self.uid == str(self.app.july) else '')
             shared = self.box._shared(self.uid, now)
-            self.shared_notes = shared['notes']
-            person = _person(self.box, self.uid, self.name, self.relationship, now, shared)
-            prompt = mate.user(view, private=True, clock=localtime.now_line(now, self.zone),
+            person, relation, address = _card(self.box, self.uid, self.name, self.relationship, now, shared)
+            inputs = dict(clock=localtime.now_line(now, self.zone),
                 why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
-                people=[person,
+                people=(person,
                         *([names.CHOOSING] if '也可以叫' in person else []),
-                        *self.box._name_notes(self.uid, view.text)],
+                        *self.box._name_notes(self.uid, view.text)),
                 diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
@@ -558,7 +772,15 @@ class Turn:
                 system = mate.system('大肥鱼', self.persona, self.tastes, private=True, rules=self.rules,
                                      poke=extensions.mate_poke(self.app, '', self.last.text),
                                      grown=self_voice.current(self.app, self.persona))
-                raw = self.pool.generate(system, model.TextPayload(prompt, task='私聊'), images, now)
+                candidate = self.prior.prepare(view, system, now, zone=self.zone, epoch=self.last.epoch,
+                    contact=self.contact, notes=shared['notes'], relation=relation, address=address,
+                    opened=self.opened, images=images, cutoff=self.box._cutoff(self.uid),
+                    recalled=lambda mid: self.box._recalled(self.uid, mid), **inputs)
+                self.shared_notes = candidate.notes
+                with self.box._lock:
+                    if not self._same_thread():
+                        continue
+                raw = self.pool.generate(system, candidate.payload, images, now)
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -585,6 +807,10 @@ class Turn:
                     if required and not reply.say and not reply.need:
                         reason = 'empty'
                     else:
+                        # Tool requests, opening a forward and retries all replace
+                        # this tentative suffix with the final answer's request.
+                        if not reply.need:
+                            self._publish(candidate, view)
                         return reply
             failures += 1
             self.trace.append(('模型失败：' if error else '回复无效：') + reason)

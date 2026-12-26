@@ -308,6 +308,20 @@ class Private(unittest.TestCase):
         self.asked = Asked(self.ears, self.p.studio)
         self.ears.release.set()
 
+    def test_private_open_replaces_the_attempted_part(self):
+        p = self.p
+        p.script = [dict(say=[]), dict(say=[], open=16), dict(say=['去啊']), dict(say=[])]
+        p.feed(1, '看看周末的安排')
+        p.feed(2, [CHAT])
+        p.feed(3, '还有别的安排吗')
+        first, folded, opened, later = (call[1] for call in p.calls)
+        self.assertEqual(folded.parts[:-1], first.parts)
+        self.assertEqual(opened.parts[:-1], first.parts)
+        self.assertNotIn('周六', folded.text)
+        self.assertIn('周六去不去', opened.parts[-1])
+        self.assertEqual(later.parts[:-1], opened.parts)
+        self.assertEqual(later.text.count('周六去不去'), 1)
+
     def test_she_opens_it_and_sees_its_picture(self):
         p = self.p
         self.asked.answer = [*NODES, said('甲', dict(type='image', data=dict(url='x')))]

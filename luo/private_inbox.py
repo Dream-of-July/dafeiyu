@@ -1,5 +1,6 @@
 """One verified incoming direct message, at most one response, never a history replay."""
 from contextlib import closing
+from dataclasses import replace
 import hashlib
 import os
 import json
@@ -144,6 +145,7 @@ class Inbox:
         self._q = queue.Queue(64)
         self._pending = set()
         self._visual = {}
+        self._private_threads = {}
         self._reply=None
         self._thread = threading.Thread(target=self._loop, name='friend-inbox', daemon=True)
         self._since = None
@@ -218,6 +220,7 @@ class Inbox:
         label=_label(name,'')
         if label=='私聊用户' or uid!=str(self.studio.july) and names.resembles_owner(label):label=''
         self._epoch.setdefault(uid,0)
+        self._private_threads.pop(uid,None)
         # Other workers may be enumerating a prior snapshot.
         self.contacts={**self.contacts,uid:dict(name=label)}
         self.ids={**self.ids,secrets.token_hex(16):uid}
@@ -276,7 +279,11 @@ class Inbox:
 
     def revoke(self, uid=None):
         with self._lock:
-            if uid is None:self._admission+=1
+            if uid is None:
+                self._admission+=1
+                self._private_threads.clear()
+            else:
+                self._private_threads.pop(str(uid),None)
             for key in (str(uid),) if uid is not None else self.contacts:
                 if key in self._epoch:
                     self._epoch[key] += 1
@@ -312,11 +319,16 @@ class Inbox:
             self.db.execute('DELETE FROM inbox_pacing WHERE peer=? AND ts<=?',(self._key(uid),cutoff))
         with self._lock:
             self._visual.pop(uid,None)
+            self._private_threads.pop(uid,None)
         log=getattr(self.studio,'timeline',None)
         if log is not None:log.forget(uid,cutoff)
 
     def withdraw(self,uid,mid):
         with self._lock:
+            # What was sent stays. A new object makes a turn that is still being
+            # put together read the chat again, without this message.
+            thread=self._private_threads.get(uid)
+            if thread is not None:self._private_threads[uid]=replace(thread)
             last=self._visual.get(uid)
             if last and (len(last)<5 or last[4]==mid):self._visual.pop(uid,None)
         with self._sql,self.db:

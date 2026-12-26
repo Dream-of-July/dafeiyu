@@ -1,4 +1,5 @@
 """Scripted, offline turns through the normal private queue and receipt gate."""
+import re
 import sys
 import threading
 import time
@@ -174,7 +175,8 @@ class PrivateTurns(unittest.TestCase):
         self.assertRegex(self.prompt(), r'#(\d+) \d\d:\d\d 你：乙段[\s\S]*（回#\1）：请看引用')
         self.removed.add((A,'8002'))
         self.feed(3, quote)
-        self.assertNotIn('乙段', self.prompt())
+        self.assertNotIn('乙段', self.calls[-1][1].parts[-1])
+        self.assertIn('撤回了', self.calls[-1][1].parts[-1])
         self.assertNotIn('乙段', str(self.view()['items']))
         self.assertIn('甲段', self.prompt())
         self.assertIn('丙段', self.prompt())
@@ -213,7 +215,9 @@ class PrivateTurns(unittest.TestCase):
                 self.familiarity(('10',A,.104), ('20',A,value))
                 self.feed(mid)
                 for label in ('很熟，随便闹','常聊'):
-                    self.assertEqual(f'样例：{label}' in self.prompt(), label == expected)
+                    self.assertEqual(f'样例：{label}' in self.calls[-1][1].parts[-1], label == expected)
+                if mid > 1:
+                    self.assertEqual(self.calls[-1][1].parts[:-1], self.calls[-2][1].parts)
                 for field in (A, str(value), 'score', '不太对付，少惹'):
                     self.assertNotIn(field, self.prompt())
 
@@ -231,7 +235,8 @@ class PrivateTurns(unittest.TestCase):
         self.assertNotIn('过期任务', self.prompt())
         self.studio.dev = None
         self.feed(2)
-        self.assertNotIn('【你自己】', self.prompt())
+        self.assertNotIn('【你自己】', self.calls[-1][1].parts[-1])
+        self.assertEqual(self.calls[-1][1].parts[:-1], self.calls[0][1].parts)
 
     def test_never_leak_and_retry_empty_question(self):
         self.script = [dict(say=['p1']), dict(say=['#12 安全内容']), dict(say=[]),
@@ -321,6 +326,8 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual(len(self.calls[0][2]), 3)
         self.feed(2, '再看这张图')
         self.assertEqual(self.calls[0][2], self.calls[1][2])
+        self.assertEqual(self.calls[1][1].parts[:-1], self.calls[0][1].parts)
+        self.assertIn('再看这张图[图A][图B][图C]', self.calls[1][1].parts[-1])
         self.assertIn('沿用', str(self.view()))
 
     def test_other_peer_not_blocked_by_long_typing_or_error_wait(self):
@@ -420,7 +427,8 @@ class PrivateTurns(unittest.TestCase):
         self.removed.add((A,'1'))
         self.feed(2, '这张图什么情况')
         self.assertFalse(self.calls[-1][2])
-        self.assertNotIn('[图A]', self.prompt())
+        self.assertNotIn('[图A]', self.calls[-1][1].parts[-1])
+        self.assertIn('撤回了', self.prompt())
         with patch.object(inbox, '_image', side_effect=ValueError):
             self.feed(3, [dict(type='image',data={})])
         self.assertIn('[图]', self.prompt())
@@ -599,7 +607,8 @@ class PrivateTurns(unittest.TestCase):
         with patch.object(mate, 'pause_seconds', return_value=7):
             self.feed(1, '将被撤回的内容')
         self.assertEqual(self.out, [(A,'重新回答')])
-        self.assertNotIn('将被撤回的内容', self.prompt())
+        self.assertNotIn('将被撤回的内容', self.calls[-1][1].parts[-1])
+        self.assertIn('撤回了', self.calls[-1][1].parts[-1])
         self.assertIn('保留这句话', self.prompt())
 
     def test_burst_recall_after_first_bubble(self):
@@ -807,3 +816,350 @@ class PrivateTurns(unittest.TestCase):
                        dict(say=['查到第一条','查到第二条'])]
         self.feed(1)
         self.assertEqual(self.out, [(A,'查到第一条'), (A,'查到第二条')])
+
+    def test_three_turns_preserve_parts_and_numbers(self):
+        self.script = [dict(say=['第一泡内容', '第二泡内容', '第三泡内容']), dict(say=[]), dict(say=[])]
+        previous = ()
+        numbers = []
+        for mid, body in enumerate(('第一条' + '长' * 410, '第二条消息', '第三条消息'), 1):
+            self.feed(mid, body)
+            payload = self.calls[-1][1]
+            self.assertIsNotNone(payload.parts)
+            self.assertEqual(len(payload.parts), mid)
+            self.assertEqual(payload.parts[:-1], previous)
+            self.assertEqual(''.join(payload.parts), payload.text)
+            current = re.findall(r'^#(\d+) ', payload.text, re.M)
+            self.assertEqual(current[:len(numbers)], numbers)
+            self.assertEqual(len(current), len(set(current)))
+            previous, numbers = payload.parts, current
+        self.assertEqual(len(numbers), 6)
+        for text in ('第一泡内容', '第二泡内容', '第三泡内容', '长' * 410):
+            self.assertEqual(payload.text.count(text), 1)
+
+    def _ask(self, mid, text='风铃响了', uid=A, answer=None):
+        self.script.append(answer or dict(say=[]))
+        before = len(self.calls)
+        self.feed(mid, text, uid)
+        self.assertEqual(len(self.calls), before+1)
+        return self.calls[-1][1]
+
+    def _fresh(self, mid, *absent, uid=A):
+        payload = self._ask(mid, uid=uid)
+        self.assertEqual(payload.parts, (payload.text,))
+        for word in absent:
+            self.assertNotIn(word, payload.text)
+        return payload.text
+
+    def _history(self, start, count, text='纸船', offset=0):
+        with self.inbox.db:
+            self.inbox.db.executemany("""INSERT INTO inbox(uid,mid,ts,text,status)
+                VALUES(?,?,?,?,'silent')""", [(A, str(i), self.now+offset, text+str(i))
+                                               for i in range(start, start+count)])
+
+    def test_thread_peers_and_collision(self):
+        first = self._ask(1, '海鸥起飞了')
+        other = self._ask(2, '湖边的花', B)
+        self.assertNotIn('海鸥', other.text)
+        with self.inbox.db:
+            self.inbox.db.execute("UPDATE inbox SET rowid=125 WHERE uid=?", (B,))
+        last = self._ask(3, '小船回来了')
+        self.assertEqual(last.parts[:-1], first.parts)
+        self.assertNotIn('湖边', last.text)
+        self.assertRegex(last.text, r'#8 .*海鸥')
+        self.assertEqual(len(set(re.findall(r'^#(\d+) ', last.text, re.M))), 2)
+        self.assertNotIn('【在场的人】', last.parts[-1])
+        self.assertIn('只看这一次', last.parts[-1])
+        self.assertEqual(self.inbox._private_threads[A].stamps['1'].line.n, 8)
+
+    def test_thread_incoming_recalled_without_event(self):
+        # Also the first line of the window. The sent text stays; it is noted once.
+        previous = self._ask(1, '隐去的纸船')
+        for mid in range(2, 8):
+            self.removed.add((A, str(mid-1)))
+            payload = self._ask(mid)
+            self.assertEqual(payload.parts[:-1], previous.parts)
+            self.assertEqual(re.findall(r'(#\d+) 撤回了', payload.parts[-1]), [f'#{(mid-1)*8}'])
+            self.assertNotIn('隐去的纸船', payload.parts[-1])
+            previous = payload
+        self.assertNotIn('撤回了', self._ask(8).parts[-1])
+
+    def test_thread_recalled_then_cutoff(self):
+        self._ask(1, '隐去的纸船')
+        self.removed.add((A, '1'))
+        self.assertEqual(len(self._ask(2).parts), 2)
+        with self.inbox.db:
+            self.inbox.db.execute('INSERT INTO inbox_forgotten VALUES(?,?)', (A, self.now-1))
+        self._fresh(3, '隐去的纸船')
+
+    def test_thread_answered_line_recalled(self):
+        links = {'2': '1'}
+        with patch.object(mate_private, '_links', side_effect=lambda box, uid, lines: {
+                a: b for a, b in links.items() if {a, b} <= {x.mid for x in lines}}):
+            self._ask(1, '隐去的纸船')
+            previous = self._ask(2)
+            self.removed.add((A, '1'))
+            for mid in (3, 4):
+                payload = self._ask(mid)
+                self.assertEqual(payload.parts[:-1], previous.parts)
+                previous = payload
+
+    def test_thread_bubble_recalled_without_event(self):
+        self._ask(1, answer=dict(say=['藏好风筝', '橙色小鱼', '留下风车']))
+        previous = self._ask(2)
+        self.assertIn('橙色小鱼', previous.parts[-1])
+        self.removed.add((A, '8002'))
+        payload = self._ask(3)
+        self.assertEqual(payload.parts[:-1], previous.parts)
+        self.assertIn('#10 撤回了', payload.parts[-1])
+        for text in ('藏好风筝', '橙色小鱼', '留下风车'):
+            self.assertEqual(payload.text.count(text), 1)
+
+    def test_thread_cutoff_without_event(self):
+        self._ask(1, '雾里的灯', answer=dict(say=['白色的帆']))
+        self._ask(2)
+        with self.inbox.db:
+            self.inbox.db.execute('INSERT INTO inbox_forgotten VALUES(?,?)', (A, self.now-1))
+        self._fresh(3, '雾里的灯', '白色的帆')
+
+    def test_thread_missing_row(self):
+        self._ask(1)
+        self._ask(2, '旧的木桨')
+        with self.inbox.db:
+            self.inbox.db.execute("DELETE FROM inbox WHERE mid='2'")
+        self._fresh(3, '旧的木桨')
+
+    def test_thread_renumbered(self):
+        self._ask(1)
+        self._ask(2)
+        with self.inbox.db:
+            self.inbox.db.execute("UPDATE inbox SET rowid=20 WHERE mid='2'")
+        self.assertIn('#160 ', self._fresh(3, '#16 '))
+
+    def test_thread_changed_quote(self):
+        self._ask(1, '第一只风筝')
+        self._ask(2, '另外一只')
+        with patch.object(mate_private, '_links', return_value={'3': '1'}) as links:
+            self.assertIn('回#8', self._ask(3).text)
+            links.return_value = {'3': '2'}
+            self.assertIn('回#16', self._fresh(4, '回#8'))
+
+    def test_thread_edit_beyond_clip(self):
+        self._history(1, 1, '长' * 800)
+        self.assertIn('…', self._ask(2).text)
+        with self.inbox.db:
+            self.inbox.db.execute("UPDATE inbox SET text=text||'修改' WHERE mid='1'")
+        self._fresh(3)
+
+    def test_thread_clipped_quoted_line_returns_whole(self):
+        self._history(1, 1, '长' * 800 + '尾声')
+        first = self._ask(2)
+        self.assertNotIn('尾声', first.text)
+        last = self._ask(3, [dict(type='reply', data=dict(id='1')),
+                             dict(type='text', data=dict(text='再看看这句'))])
+        self.assertEqual(last.parts[:-1], first.parts)
+        self.assertIn('长' * 800 + '尾声1', last.parts[-1])
+        self.assertIn('回#8', last.parts[-1])
+
+    def test_thread_late_voice(self):
+        self._ask(1, '听听[语音]')
+        self.assertTrue(self.inbox.heard(A, '1', '山下有片花田'))
+        self.assertIn('山下有片花田', self._fresh(2, '[语音]'))
+
+    def test_thread_earlier_unseen_row(self):
+        self._ask(1, '第一片云')
+        self._ask(2, '第三片云')
+        self._history(8, 1, '第二片云', -4)
+        text = self._fresh(3)
+        self.assertLess(text.index('第一片云'), text.index('第二片云'))
+        self.assertLess(text.index('第二片云'), text.index('第三片云'))
+
+    def test_thread_card_and_note_removed(self):
+        shared = dict(notes=('星光下的银色飞鸟',), ways='可以叫小舟', into=[])
+        with patch.object(self.inbox, '_shared', return_value=shared):
+            first = self._ask(1)
+            shared['into'] = ['种花']
+            second = self._ask(2)
+            self.assertEqual(second.parts[:-1], first.parts)
+            self.assertIn('可以叫小舟', second.parts[-1])
+            self.assertIn('爱好：种花', second.parts[-1])
+            self.script = [dict(say=['星光下的银色飞鸟']), dict(say=['换个话题'])]
+            self.feed(3)
+            self.assertIn('说了不该说的', self.calls[-1][1].parts[-1])
+            self.assertEqual(self.out, [(A, '换个话题')])
+            shared['notes'] = ()
+            self._fresh(4, '星光下的银色飞鸟')
+            self.assertFalse(self.inbox._private_threads[A].notes)
+
+    def test_thread_relationship_cleared(self):
+        self.studio.settings['relationship'] = '一起做木船的伙伴'
+        self.assertIn('一起做木船的伙伴', self._ask(1, uid=OWNER).text)
+        self.studio.settings['relationship'] = ''
+        self._fresh(2, '一起做木船的伙伴', uid=OWNER)
+
+    def test_thread_address_cleared(self):
+        self.assertIn('要你叫他阿舟', self._ask(1, '以后叫我阿舟').text)
+        last = self._ask(2, '忘掉我的称呼')
+        self.assertEqual(last.parts, (last.text,))
+        self.assertNotIn('要你叫他阿舟', last.text)
+
+    def test_thread_renamed_and_removed_contact(self):
+        self._ask(1)
+        self.inbox.contacts[A]['name'] = '小禾'
+        self.assertIn('小禾', self._fresh(2, '样例'))
+        self.inbox.contacts[A] = dict(self.inbox.contacts.pop(A))
+        self._fresh(3)
+
+    def test_thread_epoch_without_event(self):
+        self._ask(1)
+        self.inbox._epoch[A] += 1
+        self._fresh(2)
+
+    def test_thread_discard_events(self):
+        self.studio.timeline.forget = lambda *args: None
+        self._ask(1, '蓝色帽子')
+        other = self._ask(2, uid=B)
+        self.removed.add((A, '1'))
+        self.inbox.withdraw(A, '1')
+        self.assertEqual(len(self._ask(3).parts), 2)
+        self.inbox.forget(A, self.now-1)
+        self.assertNotIn(A, self.inbox._private_threads)
+        self.assertEqual(self._fresh(4, '蓝色帽子').count('风铃响了'), 1)
+        self.inbox.revoke(A)
+        self.assertNotIn(A, self.inbox._private_threads)
+        self.assertEqual(self._ask(5, uid=B).parts[:-1], other.parts)
+        self.inbox.revoke()
+        self.assertFalse(self.inbox._private_threads)
+
+    def test_thread_system_and_zone(self):
+        self._ask(1)
+        self.studio.settings['persona'] = '爱看小鸟的朋友'
+        self._fresh(2)
+        self.studio.settings['timezone'] = 'Europe/London'
+        self._fresh(3)
+
+    def test_thread_idle(self):
+        first = self._ask(1)
+        self.advance(3297)
+        self.assertEqual(self._ask(2).parts[:-1], first.parts)
+        self.advance(3298)
+        self._fresh(3)
+
+    def test_thread_thirty_parts(self):
+        for mid in range(1, 31):
+            self.assertEqual(len(self._ask(mid).parts), mid)
+        self._fresh(31)
+
+    def test_thread_character_limit(self):
+        with patch.object(mate_private, '_diary', return_value=('云' * 5500, False)):
+            first = self._ask(1)
+            self.assertLess(len(first.text), 11000)
+            self._fresh(2)
+
+    def test_thread_byte_limit_including_image_note(self):
+        with patch.object(mate, 'system', return_value='s' * 64500):
+            self._ask(1)
+            self.assertEqual(len(self._ask(2).parts), 2)
+            with patch.object(model.preview_image, 'explain', return_value='图' * 300):
+                self._fresh(3)
+
+    def test_thread_window_slides_after_sixty(self):
+        self._history(1, 29)
+        first = self._ask(30)
+        self._history(31, 29)
+        second = self._ask(60)
+        self.assertEqual(second.parts[:-1], first.parts)
+        self.assertEqual(len(re.findall(r'^#\d+ ', second.text, re.M)), 60)
+        text = self._fresh(61, '纸船29')
+        self.assertEqual(len(re.findall(r'^#\d+ ', text, re.M)), 30)
+        self.assertIn('纸船32', text)
+
+    def test_thread_window_slides_after_seven_thousand(self):
+        first = self._ask(1, '蓝桅杆'+'甲'*2500)
+        second = self._ask(2, '乙'*2500)
+        self.assertEqual(second.parts[:-1], first.parts)
+        third = self._ask(3, '丙'*2500)
+        self.assertEqual(third.parts, (third.text,))
+        self.assertLessEqual(len(third.text.split('【你们的聊天】\n')[1].split('\n\n')[0]), 3500)
+        self.assertIn('丙'*2500, third.text)
+
+    def test_thread_unsent_and_cancelled(self):
+        first = self._ask(1)
+        self.script = [model.ModelError('bad_response', unsent=True)] * 2
+        self.feed(2)
+        self.assertEqual(self.inbox._private_threads[A].parts, first.parts)
+        self._ask(3, answer=lambda: self.removed.add((A, '3')) or dict(say=[]))
+        self.assertEqual(self.inbox._private_threads[A].parts, first.parts)
+        self._ask(4, answer=lambda: self.inbox.withdraw(A, '1') or dict(say=[]))
+        self.assertEqual(self.inbox._private_threads[A].parts, first.parts)
+
+    def test_thread_refresh_then_retry(self):
+        first = self._ask(1)
+        self.script = [lambda: self.submit(3, '又有一条') or dict(say=[]), dict(say=42), dict(say=['明白了'])]
+        self.feed(2, '新来的话')
+        self.assertEqual(len(self.calls), 4)
+        for _, payload, _ in self.calls[1:]:
+            self.assertEqual(payload.parts[:-1], first.parts)
+            self.assertEqual(payload.text.count('新来的话'), 1)
+        last = self.calls[-1][1]
+        self.assertIn('又有一条', last.parts[-1])
+        self.assertIn('请用约定的格式', last.parts[-1])
+        self.assertEqual(self._ask(4).parts[:-1], last.parts)
+
+    def test_thread_lookup_replaces_request(self):
+        self.stub()
+        first = self._ask(1)
+        self.script = [dict(need='查花期', say=['我去查一下']), dict(say=['下个周末'])]
+        self.feed(2, '花期是哪天')
+        self.assertEqual(len(self.calls), 3)
+        last = self.calls[-1][1]
+        self.assertEqual(self.calls[1][1].parts[:-1], first.parts)
+        self.assertEqual(last.parts[:-1], first.parts)
+        for text in ('花期是哪天', '我去查一下', '核对结果'):
+            self.assertEqual(last.text.count(text), 1)
+        self.assertEqual(self._ask(3).parts[:-1], last.parts)
+
+    def test_thread_anchor_outlives_day_boundary(self):
+        self._history(1, 1, '昨天的风', -86390)
+        first = self._ask(2)
+        self.assertIn('昨天的风', first.text)
+        self.advance(40)
+        self.assertEqual(self._ask(3).parts[:-1], first.parts)
+
+    def test_thread_withdraw_during_assembly(self):
+        # Never sent, so it must not go out now.
+        first = self._ask(1)
+        self._history(5, 1, '旧的雪人')
+        def read(uid, now):
+            if (uid, '5') not in self.removed:
+                self.removed.add((uid, '5'))
+                self.inbox.withdraw(uid, '5')
+            return dict(notes=(), into=[], ways='')
+        with patch.object(self.inbox, '_shared', side_effect=read):
+            payload = self._ask(2)
+        self.assertEqual(payload.parts[:-1], first.parts)
+        self.assertNotIn('旧的雪人', payload.text)
+
+    def test_thread_rename_during_retry(self):
+        self._ask(1)
+        self.script = [lambda: self.inbox._rename(A, '青禾') or dict(say=42), dict(say=[])]
+        self.feed(2)
+        self.assertEqual(len(self.calls), 3)
+        self.assertNotIn('样例', self.prompt())
+        self.assertIn('青禾', self.prompt())
+
+    def test_thread_ambiguous_receipt_not_reused(self):
+        self._ask(1, answer=dict(say=['只有气泡含有这句话']))
+        self.assertIn('只有气泡含有这句话', self._ask(8001).text)
+        with self.inbox.db:
+            self.inbox.db.execute("UPDATE inbox SET answer='' WHERE mid='1'")
+        self._fresh(3, '只有气泡含有这句话')
+
+    def test_thread_retrim_can_keep_same_first_number(self):
+        # Four full messages no longer fit, but the ordinary 160/600 clips
+        # still fit all four. The old full prefix must not be carried across.
+        for mid in range(1, 4):
+            self.assertEqual(len(self._ask(mid, '风'*1800).parts), mid)
+        fourth = self._ask(4, '雨'*1800)
+        self.assertEqual(len(fourth.parts), 1)
+        self.assertIn('#8 ', fourth.text)
+        self.assertLess(len(fourth.text), 3500)

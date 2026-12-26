@@ -1296,7 +1296,10 @@ class Worker(TestCase):
         self.now += 10
         self.step()
         self.step()
-        self.assertNotIn('第一段', self.calls[-1][1].text)
+        # Sent once already, so it stays in its old place and is noted as withdrawn.
+        self.assertNotIn('第一段', self.calls[-1][1].parts[-1])
+        self.assertIn('撤回了', self.calls[-1][1].parts[-1])
+        self.assertEqual(self.calls[-1][1].text.count('第一段'), 1)
         self.withdrawn.add(('10','3'))
         self.drain()
         self.assertFalse(self.sent)

@@ -246,6 +246,52 @@ def _synthetic_calls(gaps, *, interleaved=False, seed=15, threaded=True):
             yield json.loads(raw), now
 
 
+def _private_calls(gaps, *, threaded=True):
+    """Alternate two synthetic correspondents through the private window and wire encoder."""
+    import sqlite3
+    import threading
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from luo import anthropic, localtime, mate, mate_private, model, private_inbox
+
+    peers = {'peer-a': '青芽', 'peer-b': '木棉'}
+    threads = {}
+    now = 1780290000
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute("""CREATE TABLE inbox(uid TEXT,mid TEXT,ts INTEGER,text TEXT,status TEXT,
+                    answer TEXT DEFAULT '',sent_at INTEGER DEFAULT 0,receipt TEXT)""")
+        db.execute('CREATE TABLE inbox_forgotten(uid TEXT,ts INTEGER)')
+        box = private_inbox.Inbox.__new__(private_inbox.Inbox)
+        box.db, box._sql, box.studio = db, threading.RLock(), SimpleNamespace()
+        mate_private.init(box)
+        client = anthropic.ClaudeModel(db, env={'LUO_ALLOW_REMOTE': '1', 'ANTHROPIC_API_KEY': 'synthetic'})
+        system = mate.system('小鱼', '喜欢和朋友聊日常。', [], private=True)
+        for index, gap in enumerate(gaps):
+            now += gap
+            uid = tuple(peers)[index % 2]
+            name = peers[uid]
+            mid = str(index+1)
+            body = f'第{index//2+1}次散步，今天在公园看见了一只小鸟。'
+            job = SimpleNamespace(uid=uid, mid=mid, text=body, images=[], quoted='')
+            db.execute("INSERT INTO inbox(uid,mid,ts,text,status) VALUES(?,?,?,?,'thinking')",
+                       (uid, mid, now, body))
+            prior = threads.get(uid, mate_private._Thread())
+            view, _ = mate_private._scene(box, [job], name, {}, now, start=prior.start,
+                                          prior=prior if threaded else None)
+            args = dict(clock=localtime.now_line(now), why='对方刚发来最后几条。', people=(name,))
+            if threaded:
+                threads[uid] = prior.prepare(view, system, now, zone=localtime.DEFAULT, epoch=0,
+                                             contact=name, **args)
+                payload = threads[uid].payload
+            else:
+                payload = model.TextPayload(mate.user(view, private=True, **args), task='私聊')
+            raw, _ = client._request(system, payload, [])
+            yield json.loads(raw), now
+            db.execute("""UPDATE inbox SET status='sent',answer=?,sent_at=?,receipt=? WHERE uid=? AND mid=?""",
+                       (f'第{index//2+1}次了，今天它在做什么呀？', now+2, 'reply-'+mid, uid, mid))
+
+
 def _hot_gaps(rng):
     hot = [20] * 120
     hot[:40] = [rng.randint(5, 19) for _ in range(40)]
@@ -278,6 +324,14 @@ def main():
             breakdown = '，'.join(f'{name} {size} ({size / report["plain"]:.1%})'
                                   for name, size in sorted(report['plain_parts'].items()))
             print(f'  plain 共 {report["plain"]} token：{breakdown or "无"}')
+
+    gaps = [40] * 120
+    for threaded in (False, True):
+        mode = '连续对话' if threaded else '原排法'
+        report = replay(_private_calls(gaps, threaded=threaded), Cache())
+        print(f'两人私聊交错 · {mode}（各 60 次，间隔中位数 {statistics.median(gaps):g} 秒，无图）'
+              f'：命中率 {report["hit_without_images"]:.2%}，费用 {report["cost"]:.2f}，'
+              f'无缓存的 {report["multiplier"]:.3f} 倍')
 
 
 if __name__ == '__main__':

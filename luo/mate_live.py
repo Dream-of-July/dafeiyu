@@ -1060,6 +1060,10 @@ class MateLive:
         if retry:
             self._attempt(t,e,base,unread,retry)
 
+    def _withdrawn(self,room):
+        timeline = getattr(self.app,'timeline',None)
+        return lambda mid: bool(timeline and timeline.withdrawn(room,None,mid))
+
     def _attempt(self,t,e,base,unread,retry=''):
         now,room,cfg = live._now(),t.room,e.cfg
         result = self._scene(t,cfg,now,unread=unread)
@@ -1125,7 +1129,8 @@ class MateLive:
         inputs['people'] = dict(zip(self.people_codes[room],people))
         candidate = base.prepare(self.db,view,system,now,start=self.windows.get(room),zone=cfg.timezone,
                                  trigger=t.mid,whole=t.opened,images=note_images,speaker_code=t.peer,
-                                 notes=t.shared_notes + t.retained_notes, first=full.text, **inputs)
+                                 notes=t.shared_notes + t.retained_notes, first=full.text,
+                                 withdrawn=self._withdrawn(room), **inputs)
         payload = candidate.payload
         start = time.monotonic()
         try:

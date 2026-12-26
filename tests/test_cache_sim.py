@@ -3,7 +3,7 @@
 import random
 import unittest
 
-from cache_sim import Cache, _hot_gaps, _synthetic_calls, replay, tokens
+from cache_sim import Cache, _hot_gaps, _private_calls, _synthetic_calls, replay, tokens
 
 
 def text(value, ttl=None):
@@ -20,6 +20,13 @@ def request(*blocks, system=(), model='synthetic-model'):
 
 
 class CacheSimulation(unittest.TestCase):
+    def test_private_threads(self):
+        gaps = [40] * 120
+        baseline = replay(_private_calls(gaps, threaded=False), Cache())
+        live = replay(_private_calls(gaps), Cache())
+        self.assertGreaterEqual(live['hit_without_images'], .88)
+        self.assertGreater(live['hit_without_images'], baseline['hit_without_images'])
+
     def test_threaded_hot_room(self):
         hot = _hot_gaps(random.Random(15))
         baseline = replay(_synthetic_calls(hot, threaded=False), Cache())

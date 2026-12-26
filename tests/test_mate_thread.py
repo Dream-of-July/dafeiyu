@@ -72,7 +72,23 @@ class LiveThread(unittest.TestCase):
         self.ask('金色桅杆')
         with self.w.db:
             memory.withdraw(self.w.db,'10','1',self.w.now)
-        self.fresh_without('金色桅杆')
+        # What was sent stays, so a withdrawal does not cost the cache. It is noted once.
+        first = self.w.calls[-1][1]
+        second = self.ask('小灯塔')
+        self.assertEqual(second.parts[:-1], first.parts)
+        self.assertIn('（#1 撤回了，别把内容说出来）', second.parts[-1])
+        self.assertNotIn('金色桅杆', second.parts[-1])
+        third = self.ask('白浪花')
+        self.assertEqual(third.parts[:-1], second.parts)
+        self.assertNotIn('撤回了', third.parts[-1])
+
+    def test_withdrawn_then_cleared(self):
+        self.ask('金色桅杆')
+        with self.w.db:
+            memory.withdraw(self.w.db,'10','1',self.w.now)
+        self.assertEqual(len(self.ask('小灯塔').parts), 2)
+        person.forget(self.w.db,'102','999','101',int(self.w.now))
+        self.fresh_without('金色桅杆', '小灯塔')
 
     def test_cleared(self):
         self.ask('金色桅杆')
@@ -121,8 +137,12 @@ class LiveThread(unittest.TestCase):
                 memory.withdraw(self.w.db,'10','1',self.w.now)
             return dict(say=42)
         self.w.script.append(change)
-        self.fresh_without('云朵岛')
+        first = self.w.calls[-1][1]
+        again = self.ask('小灯塔')
         self.assertEqual(len(self.w.calls), 3)
+        self.assertEqual(again.parts[:-1], first.parts)
+        self.assertEqual(again.text.count('小灯塔'), 1)
+        self.assertIn('撤回了', again.parts[-1])
 
     def test_cancelled(self):
         first = self.ask()
@@ -201,7 +221,8 @@ class ThreadTests(unittest.TestCase):
 
     def send(self, base=None, *, system='固定', trigger='', whole=(), pictures=(), **options):
         self.view = scene.build(self.db, '10', self.now, bot='999', windows=self.windows,
-                                seen_seq=10000, trigger=trigger, whole=whole, image_mids=pictures)
+                                seen_seq=10000, trigger=trigger, whole=whole, image_mids=pictures,
+                                timeline=getattr(self, 'timeline', None))
         args = dict(people={}, clock='下午', why='问候')
         args.update(options)
         return (base or self.base).prepare(self.db,self.view,system,self.now,start=self.windows['10'],
@@ -213,6 +234,27 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(len(fresh.parts), 1)
         self.assertNotIn('上轮标记', fresh.payload.text)
         return fresh.payload.text
+
+    def test_many_withdrawals(self):
+        # Including the first line of the window, one she answered, and her own.
+        self.add('雨停了')
+        self.add('晚霞')
+        self.db.execute("INSERT INTO lines VALUES(NULL,'10','8001','self','好看',?,'x','bot','sent')", (self.now,))
+        answer = self.add('我也觉得')
+        self.db.execute('INSERT INTO line_links(room,mid,reply_to,at) VALUES(?,?,?,?)', ('10', answer, '3', '[]'))
+        a = self.send(extra='上轮标记')
+        self.assertTrue(self.view.lines[-1].reply)
+        gone = {'1','3','8001'}
+        self.timeline = SimpleNamespace(withdrawn=lambda room,uid,mid: mid in gone)
+        b = self.send(a, withdrawn=gone.__contains__)
+        self.assertEqual([x.text for x in self.view.lines], ['雨停了','我也觉得'])
+        self.assertEqual(b.parts[:-1], a.parts)
+        self.assertRegex(b.parts[-1], r'（#\d+、#\d+、#\d+ 撤回了')
+        self.add('月亮出来了')
+        c = self.send(b, withdrawn=gone.__contains__)
+        self.assertEqual(c.parts[:-1], b.parts)
+        self.assertIn('月亮出来了', c.parts[-1])
+        self.assertNotIn('撤回了', c.parts[-1])
 
     def test_numbers(self):
         a = self.send(extra='上轮标记')
