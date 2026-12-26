@@ -68,29 +68,48 @@ def _neutralise(text):
     return ''.join(re.sub(r'^(\s*)【', r'\1〔', line) for line in text.splitlines(keepends=True))
 
 
+def _sections(*sections):
+    return '\n\n'.join(f'【{heading}】\n{body}' if heading else body
+                       for heading, body in sections if body.strip())
+
+
+def _people_lines(people):
+    return '\n'.join(' '.join(_neutralise(person).splitlines()) for person in people)
+
+
 def user(scene, *, clock, why, card='', people=(), diary='', facts='', stickers=(), extra='',
-         private=False, as_payload=False) -> str | model.TextPayload:
+         private=False, as_payload=False, live=False, speaker='', hints=(), temporary='') -> str | model.TextPayload:
     settled = () if private else getattr(scene, 'settled', ())
-    people_lines = '\n'.join(' '.join(_neutralise(person).splitlines()) for person in people)
-    sections = (
-        ('这个群', _neutralise(card)),
-        ('在场的人', people_lines),
-        ('你自己', _neutralise(diary)),
-        ('你们的聊天' if private else '群聊', scene.recent if settled else scene.text),
+    group = '这个群', _neutralise(card)
+    present = '在场的人', _people_lines(people)
+    journal = '你自己', _neutralise(diary)
+    chat = ('你们的聊天' if private else '群聊', scene.recent if settled else scene.text)
+    end = (
         ('刚查到的', _neutralise(facts)),
         ('表情', '、'.join(stickers)),
         ('', extra),
         ('现在', clock),
         ('这次', why),
     )
-    tail = '\n\n'.join(f'【{heading}】\n{body}' if heading else body
-                       for heading, body in sections if body.strip())
-    parts = None
+    # Separators belong to the following part, including the first history block.
+    live = live and not private
+    head = _sections(group, journal) if live else ''
+    parts = [head] if head else []
     if settled:
-        # The separator belongs to the next part: appending a block never
-        # changes even the final bytes of the preceding one.
-        parts = ('【前面的聊天】\n'+settled[0], *('\n'+part for part in settled[1:]), '\n\n'+tail)
-    text = ''.join(parts) if parts else tail
+        parts.append(('\n\n' if head else '')+'【前面的聊天】\n'+settled[0])
+        parts.extend('\n'+part for part in settled[1:])
+    if live:
+        tail = _sections(chat, ('说话的这位', _people_lines([speaker])), ('', _people_lines(hints)),
+                         ('你自己', _neutralise(temporary)), *end)
+        for body in (_sections(present), tail):
+            if body:
+                parts.append(('\n\n' if parts else '')+body)
+    else:
+        parts.append(('\n\n' if settled else '')+_sections(group, present, journal, chat, *end))
+    text = ''.join(parts)
+    # A catch-up window can hold fourteen history blocks just before it slides.
+    if len(parts) <= 1 or live and len(parts) > model.MAX_TEXT_PARTS:
+        parts = None
     return model.TextPayload(text, parts=parts, task='群聊') if as_payload else text
 
 

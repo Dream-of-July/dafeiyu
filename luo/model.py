@@ -3,6 +3,7 @@
 import base64
 import binascii
 import copy
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -132,6 +133,9 @@ def _encode(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
 
 
+MAX_TEXT_PARTS = 32  # web/plan.mjs convert also allows four images after these.
+
+
 class TextPayload(dict):
     """A user message sent word for word. The mapping only carries host labels such as `task`."""
 
@@ -139,7 +143,7 @@ class TextPayload(dict):
         super().__init__(labels)
         self.text = text
         self.parts = tuple(parts) if parts else None
-        if self.parts and (len(self.parts) > 16 or not all(isinstance(p, str) and p for p in self.parts)
+        if self.parts and (len(self.parts) > MAX_TEXT_PARTS or not all(isinstance(p, str) and p for p in self.parts)
                            or ''.join(self.parts) != text):
             raise ModelError('bad_input')
 
@@ -151,6 +155,22 @@ def _text_blocks(payload, text):
         return [dict(type='text', text=text)]
     return [dict(type='text', text=p) for p in parts[:-1]] + [
         dict(type='text', text=parts[-1]+text[len(payload.text):])]
+
+
+def _cache_key(name, system):
+    return 'luo-' + hashlib.sha256((name+system).encode()).hexdigest()[:32]
+
+
+def _openai_chat(request, *, multi=False):
+    system, *turns = request['messages']
+    request['prompt_cache_key'] = _cache_key(request['model'], system['content'])
+    if not multi and isinstance(turns[0]['content'], list):
+        parts = turns[0]['content']
+        messages = [dict(role='user', content=p['text']) for p in parts if p['type'] == 'text']
+        images = [p for p in parts if p['type'] == 'image_url']
+        if images:
+            messages.append(dict(role='user', content=images))
+        request['messages'] = [system, *messages]
 
 
 def _content(payload):
@@ -514,19 +534,24 @@ class Model:
             if size > 65536:
                 raise ModelError('input_too_large')
             content = text.decode()
-            if split or split is None and self.base == 'http://127.0.0.1:18766/v1':
+            official = split is None and self.base == 'https://api.openai.com/v1'
+            if official or split or split is None and self.base == 'http://127.0.0.1:18766/v1':
                 blocks = _text_blocks(payload, content)
+                thread = bool(getattr(payload, 'parts', None))
             else:
-                blocks = [dict(type='text', text=content)]
-            if images or len(blocks) > 1:
+                blocks, thread = [dict(type='text', text=content)], False
+            if images or thread:
                 content = blocks + [{'type': 'image_url', 'image_url': {'url': uri}} for uri in images]
-            body = _encode({
+            request = {
                 'model': self.vision if images else self.model,
                 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
                 'response_format': {'type': 'json_object'},
                 'max_tokens': self.max_output,
                 'stream': False,
-            })
+            }
+            if official:
+                _openai_chat(request)
+            body = _encode(request)
         except (ValueError, TypeError, RecursionError):
             raise ModelError('bad_input') from None
         # A planning estimate, never labelled as provider usage.
@@ -651,6 +676,8 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
     try:
         if len(prepared) == 3:
             fields['messages'] = [dict(role='system', content=system), *messages]
+            if 'prompt_cache_key' in fields:
+                fields['prompt_cache_key'] = _cache_key(fields['model'], system)
             if gateway:
                 fields['development'] = dict(line=line, max_output_tokens=max_output)
             if isinstance(clone, api_profiles.PaidModel):

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import http from 'node:http';
 import {Readable} from 'node:stream';
 import {EventEmitter} from 'node:events';
@@ -74,34 +75,45 @@ try {
    ...Array.from({length:count},(_,i)=>({type:'text',text:String(i)})),...Array(pictures).fill(image)]}]});
  const note='请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。';
  const textPart=text=>({type:'input_text',text});
+ const cacheKey=name=>'luo-'+createHash('sha256').update(name+'format').digest('hex').slice(0,32);
  const splitInput=[
    {role:'developer',content:[textPart('format')]},
    {role:'user',content:[textPart(note),textPart('0')]},
    {role:'user',content:[textPart('1')]},
-   {role:'user',content:[textPart('2'),{type:'input_image',image_url:image.image_url.url}]}
+   {role:'user',content:[textPart('2')]},
+   {role:'user',content:[{type:'input_image',image_url:image.image_url.url}]}
  ];
  assert.equal(await call(segmented()),200);
  assert.deepEqual(seen.at(-1).request,{
    model:claude,system:[{type:'text',text:'format',cache_control:{type:'ephemeral',ttl:'1h'}}],
    messages:[{role:'user',content:[{type:'text',text:note},{type:'text',text:'0'},
-     {type:'text',text:'1',cache_control:{type:'ephemeral'}},{type:'text',text:'2'},
+     {type:'text',text:'1',cache_control:{type:'ephemeral',ttl:'1h'}},{type:'text',text:'2',cache_control:{type:'ephemeral',ttl:'1h'}},
      {type:'image',source:{type:'base64',media_type:'image/png',data:'QQ=='}}]}],
    max_tokens:1536,stream:false,output_config:{effort:'medium'}
  });
  assert.equal(await call(segmented(16,4)),200);
+ assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text),['14','15']);
+ for(const count of [1,2]){
+   assert.equal(await call(segmented(count)),200);
+   assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text),count===1?['0']:['0','1']);
+ }
+ assert.equal(await call(segmented(32,4)),200);
+ assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text),['30','31']);
  const sent=seen.length;
- for(const invalid of [segmented(17,0),segmented(2,5)])assert.notEqual(await call(invalid),200);
+ for(const invalid of [segmented(33,0),segmented(2,5)])assert.notEqual(await call(invalid),200);
  assert.equal(seen.length,sent);
  for(const route of ['api','subscription']){
    config(route,{apiStyle:'responses',apiModel:'o3'});
    assert.equal(await call(segmented()),200);
    assert.deepEqual(seen.at(-1).request,{model:route==='api'?'o3':'gpt-5.1',input:splitInput,store:false,
+     prompt_cache_key:cacheKey(route==='api'?'o3':'gpt-5.1'),
      stream:route==='subscription',...(route==='api'?{max_output_tokens:1536,text:{format:{type:'json_object'}}}:{})});
  }
  config('api');
  assert.equal(await call(segmented()),200);
  assert.deepEqual(seen.at(-1).request,{model:'gpt-5-mini',messages:[body.messages[0],
-   {role:'user',content:[{type:'text',text:'012'},image]}],response_format:{type:'json_object'},
+   ...['0','1','2'].map(content=>({role:'user',content})),{role:'user',content:[image]}],
+   prompt_cache_key:cacheKey('gpt-5-mini'),response_format:{type:'json_object'},
    max_completion_tokens:1536,stream:false,store:false});
  config('api',only);
  assert.equal((await health()).activeModel,claude);

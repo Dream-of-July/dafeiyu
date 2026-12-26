@@ -309,9 +309,18 @@ def _profile_connection(url, timeout):
 def _paid_request(request, route, *, long=False, multi=False):
     style, name = route['style'], route['model']
     cap = request['max_tokens']
+    if not multi:
+        request_user = request['messages'][1]['content']
+        parts = [dict(type='text', text=request_user)] if isinstance(request_user, str) else request_user
+        texts = sum(p['type'] == 'text' for p in parts)
+        if (not 1 <= texts <= client.MAX_TEXT_PARTS or len(parts)-texts > 4
+                or any(p['type'] != 'text' for p in parts[:texts])
+                or any(p['type'] != 'image_url' for p in parts[texts:])):
+            raise client.ModelError('bad_input', unsent=True)
     if style == 'chat':
         request['model'] = name
         if 'id' not in route:
+            client._openai_chat(request, multi=multi)
             request['max_completion_tokens'] = request.pop('max_tokens')
             request['store'] = False
             if name == 'gpt-6.1-terra':
@@ -325,15 +334,17 @@ def _paid_request(request, route, *, long=False, multi=False):
                                          else dict(type='input_image', image_url=p['image_url']['url'])
                                          for p in m['content']]) if isinstance(m['content'], list) else m
                         for m in messages]
-            return dict(model=name, instructions=system, input=messages, store=False, stream=False,
+            body = dict(model=name, instructions=system, input=messages, store=False, stream=False,
                         max_output_tokens=cap, text=dict(format=dict(type='json_object')))
+            if 'id' not in route:
+                body['prompt_cache_key'] = client._cache_key(name, system)
+            return body
         body = dict(model=name, system=anthropic.reusable(system), messages=anthropic.development(messages),
                     max_tokens=cap, stream=False)
         if 'id' not in route and not anthropic._NO_EFFORT.match(name):
             body['output_config'] = dict(effort='medium')
         return body
-    system, user = (m['content'] for m in request['messages'])
-    parts = [dict(type='text', text=user)] if isinstance(user, str) else user
+    system = request['messages'][0]['content']
     content = [dict(type='text', text='请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。'), *parts]
     converted = []
     for part in content:
@@ -345,24 +356,27 @@ def _paid_request(request, route, *, long=False, multi=False):
             meta, data = part['image_url']['url'].split(',', 1)
             converted.append(dict(type='image', source=dict(type='base64', media_type=meta[5:].split(';')[0], data=data)))
     messages = [dict(role='user', content=converted)]
-    texts = sum(part['type'] == 'text' for part in parts)
     if style == 'responses':
         body = dict(model=name, instructions=system, input=messages, store=False, stream=False,
                     max_output_tokens=cap, text=dict(format=dict(type='json_object')))
-        if texts > 1 and 'id' not in route:
+        if 'id' not in route:
+            body['prompt_cache_key'] = client._cache_key(name, system)
             del body['instructions']
             leading = [dict(role='developer', content=[dict(type='input_text', text=system)])] if system else []
             body['input'] = leading + [dict(role='user', content=converted[:2])]
-            body['input'].extend(dict(role='user', content=[p]) for p in converted[2:texts])
-            body['input'].append(dict(role='user', content=converted[texts:]))
+            body['input'].extend(dict(role='user', content=[p]) for p in converted[2:texts+1])
+            if len(converted) > texts+1:
+                body['input'].append(dict(role='user', content=converted[texts+1:]))
         return body
     request = dict(model=name, system=system, messages=messages, max_tokens=cap, stream=False)
     if 'id' not in route:  # other services may refuse these fields
         from . import anthropic
-        if texts > 1:
+        if not long:
             request['system'] = anthropic.reusable(system, ttl='1h')
-            converted[texts-1]['cache_control'] = dict(type='ephemeral')
-        elif long:
+            if isinstance(request_user, list):  # a group thread, see anthropic.py
+                for block in converted[max(1, texts-1):texts+1]:
+                    block['cache_control'] = dict(type='ephemeral', ttl='1h')
+        else:
             request['system'] = anthropic.reusable(system)
         if not anthropic._NO_EFFORT.match(name):
             request['output_config'] = dict(effort='medium')
@@ -517,7 +531,7 @@ class PaidModel(client.Model):
         if not selected:
             raise client.ModelError('not_configured')
         route, _ = selected
-        split = 'id' not in route and route['style'] in ('responses', 'messages')
+        split = 'id' not in route
         _, body, reserve = super()._request(system, payload, images, split=split)
         return selected, body, reserve
 

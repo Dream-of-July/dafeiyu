@@ -4,6 +4,7 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import * as profiles from './profile_gateway.mjs';
+import {sockets} from './plan_socket.mjs';
 
 const windows=process.platform==='win32';
 if(!windows)process.umask(0o077);
@@ -14,6 +15,7 @@ const now=()=>Math.floor(Date.now()/1000);
 function requireOK(value){if(!value) throw Error('unavailable')}
 function same(a,b){return typeof a==='string'&&typeof b==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b))}
 let transport=null;
+let openLines=null; // Subscription replies share connections that stay open. Set once this process is serving.
 const exists=file=>transport?transport.exists(file):fs.existsSync(path.join(data,file));
 const fetchProvider=(url,opts)=>transport?transport.fetch(url,opts):fetch(url,opts);
 function read(file) {
@@ -147,7 +149,7 @@ async function claudeCatalog(key,facts){
 const chatOutput=1536,devOutput=8000;
 // These answer 400 to an effort setting. Keep in sync with _NO_EFFORT in luo/anthropic.py.
 const noEffort=/^claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))/;
-function claudeRequest(plan,model,cap=chatOutput,official=true){
+function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
   const content=plan.input.flatMap(m=>m.content).map(p=>{
     if(p.type==='input_text')return {type:'text',text:p.text};
     const [,media_type,data]=/^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(p.image_url)||[];
@@ -157,7 +159,10 @@ function claudeRequest(plan,model,cap=chatOutput,official=true){
   const body={model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false};
   if(!official)return body; // Other services may refuse the fields below.
   // The first block is convert's JSON instruction, followed by one block per part.
-  if(plan.input.length>1)content[plan.input.length-1].cache_control={type:'ephemeral'};
+  // Only a group thread is sent again with more after it. Its new parts are short,
+  // so an hour costs little and outlasts a quiet spell.
+  if(thread&&cap!==devOutput)for(const block of content.slice(1).filter(p=>p.type==='text').slice(-2))
+    block.cache_control={type:'ephemeral',ttl:'1h'};
   if(!noEffort.test(model))body.output_config={effort:'medium'};
   // The instructions stay the same from call to call. Claude caches nothing that is not marked.
   // Chats can pause for longer than the default five minutes.
@@ -453,11 +458,11 @@ function convert(body){
   const [sys,user]=body.messages;
   requireOK(sys.role==='system'&&typeof sys.content==='string'&&user.role==='user');
   const parts=typeof user.content==='string'?[{type:'text',text:user.content}]:user.content;
-  requireOK(Array.isArray(parts)&&parts.length>=1&&parts.length<=20);
+  requireOK(Array.isArray(parts)&&parts.length>=1&&parts.length<=36);
   let texts=0,images=0;
   const content=parts.map(p=>{
     if(p.type==='text'&&typeof p.text==='string'){
-      requireOK(!images&&++texts<=16);
+      requireOK(!images&&++texts<=32);
       return {type:'input_text',text:p.text}
     }
     requireOK(p.type==='image_url'&&++images<=4&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
@@ -467,10 +472,19 @@ function convert(body){
   requireOK(texts>0);
   const input=[];
   for(let i=1;i<=texts;i++){
-    // Keep the JSON instruction in the first message and images in the last.
-    input.push({role:'user',content:content.slice(i===1?0:i,i===texts?undefined:i+1)})
+    // Keep the JSON instruction in the first message.
+    input.push({role:'user',content:content.slice(i===1?0:i,i+1)})
   }
+  if(images)input.push({role:'user',content:content.slice(texts+1)});
   return {model,instructions:sys.content,input,store:false,stream:true}
+}
+function chatMessages(body){
+  const [system,user]=body.messages;
+  if(typeof user.content==='string')return body.messages;
+  const turns=user.content.filter(p=>p.type==='text').map(p=>({role:'user',content:p.text}));
+  const images=user.content.filter(p=>p.type==='image_url');
+  if(images.length)turns.push({role:'user',content:images});
+  return [system,...turns]
 }
 function joined(body){
   const [system,user]=body.messages;
@@ -594,17 +608,19 @@ async function dispatch(body,signal,renewed=null){
   const provider=claude?'anthropic':'openai';
   const token=p?p.access_token:apiKey(c);
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
-  if(!multi&&planBody.input.length>1&&!p&&(custom||!claude&&!responses)){
+  if(!multi&&custom&&Array.isArray(body.messages[1].content)){
     body=joined(body);
-    planBody=convert(body)
+    planBody=convert(body);
+    planBody.input=[{role:'user',content:planBody.input.flatMap(m=>m.content)}]
   }
   // The subscription route is never sent an output cap.
-  const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom):
+  const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom,Array.isArray(body.messages?.[1]?.content)):
     responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
       ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{})}:
-    {model:upstream,messages:body.messages,response_format:{type:'json_object'},max_completion_tokens:cap,
+    {model:upstream,messages:multi?body.messages:chatMessages(body),response_format:{type:'json_object'},max_completion_tokens:cap,
       ...(upstream===model?{reasoning_effort:'medium'}:{}),stream:false,store:false};
+  if(!custom&&!claude)requestBody.prompt_cache_key='luo-'+createHash('sha256').update(upstream+planBody.instructions).digest('hex').slice(0,32);
   const headers={'Content-Type':'application/json',...(claude?claudeHeaders(token):{Authorization:'Bearer '+token})};
   function backoff(){
     // 424 is internal. Only the host may reserve another metered generation.
@@ -617,7 +633,8 @@ async function dispatch(body,signal,renewed=null){
   signal.throwIfAborted();
   let result;
   try{
-    result=custom?await profiles.generate(custom,token,requestBody,signal,multi):await fetchProvider(claude?anthropic+'/messages':api+(p||responses?'/responses':'/chat/completions'),{method:'POST',body:JSON.stringify(requestBody),headers,signal,redirect:'error',...(transport&&{long:dev})});
+    if(p&&openLines)result=await openLines.send(token,requestBody,signal,dev?'dev':'chat');
+    result??=custom?await profiles.generate(custom,token,requestBody,signal,multi):await fetchProvider(claude?anthropic+'/messages':api+(p||responses?'/responses':'/chat/completions'),{method:'POST',body:JSON.stringify(requestBody),headers,signal,redirect:'error',...(transport&&{long:dev})});
   }catch(err){
     const summary={at:now(),route:selected,provider,custom:Boolean(custom),model:upstream,http:0,parsed:false,reason:'transport'};
     try{save('route-status.json',summary);if(p)save('plan-issue.json',summary)}catch{}
@@ -794,7 +811,7 @@ function serve(){
   const server=http.createServer(handler());
   server.requestTimeout=12000;
   server.headersTimeout=8000;
-  server.listen(18766,'127.0.0.1')
+  server.listen(18766,'127.0.0.1',()=>{openLines=sockets(api.replace('https:','wss:')+'/responses')})
 }
 async function main(){
   if(windows){

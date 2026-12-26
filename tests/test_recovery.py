@@ -658,7 +658,9 @@ class Provider(TestCase):
             client.generate('固定', {}, [], 1)
             model.complete(client, '固定', 'text')
             (_, chat), (_, step) = self.asked[-2:]
-            self.assertEqual((chat['system'], chat.get('output_config'), step.get('output_config')), ('固定', effort, effort))
+            system = [dict(type='text', text='固定', cache_control=dict(type='ephemeral', ttl='1h'))] if effort else '固定'
+            self.assertEqual((chat['system'], chat.get('output_config'), step.get('output_config')), (system, effort, effort))
+            self.assertNotIn('cache_control', str(chat['messages']))  # used once, only a group thread is stored
             self.assertEqual(step['system'], [dict(type='text', text='固定', cache_control=dict(type='ephemeral'))] if effort else '固定')
             self.assertNotIn('cache_control', str(step['messages']))
 

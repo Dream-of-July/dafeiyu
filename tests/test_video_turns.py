@@ -114,7 +114,10 @@ class Groups(Gated):
         g.add(room=self.room)
         g.drain()
         self.assertIn('[视频：图A图B图C]',g.calls[-1][1].text)
-        self.assertNotIn('别猜视频',g.calls[-1][1].text)
+        self.assertEqual(g.calls[-1][1].parts[:-1], g.calls[0][1].parts)
+        self.assertIn('[视频：图A图B图C]',g.calls[-1][1].parts[-1])
+        self.assertNotIn('别猜视频',g.calls[-1][1].parts[-1])
+        self.assertEqual(g.calls[-1][1].text.count('别猜视频'), 1)
 
     def test_only_addressed_new_or_quoted_waits(self):
         g = self.g

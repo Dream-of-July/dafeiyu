@@ -660,7 +660,7 @@ function run([from, folder, number]) {
 """
 
 
-def pdf(source, out, number):
+def pdf(source, out, number, nested=False):
     result = javascript(_PDF, source, out.folder, number)
     if result == b'encrypted':
         raise Problem('encrypted', '这个 PDF 有密码，去掉密码再传。')
@@ -671,14 +671,22 @@ def pdf(source, out, number):
         name = f'{number:04d}-1.jpg'
         (out.folder / 'page.jpg').rename(out.folder / name)
         return dict(ok=True, images=[name])
-    scanned = 0
+    scanned = shown = 0
     for n in range(1, count+1):
         file = out.folder / f'{n}.page'
         text = file.read_text(encoding='utf8') if file.exists() else ''
         scanned += not text
-        out.part(f'第 {n} 页' + ('' if text else '（无文字）'), text, True)
+        part = out.part(f'第 {n} 页' + ('' if text else '（无文字）'), text, True)
+        if nested and not text and shown < 4:
+            # Pages of a file inside an archive cannot be asked for later, so the first ones come along.
+            javascript(_PDF, source, out.folder, n)
+            name = f'{n:04d}-1.jpg'
+            (out.folder / 'page.jpg').rename(out.folder / name)
+            part['images'].append(name)
+            shown += 1
     if scanned:
-        out.notes.append(f'有 {scanned} 页没有文字，可能是扫描件。')
+        out.notes.append(f'有 {scanned} 页没有文字，可能是扫描件。'
+                         + (f'这里附了前 {shown} 页的画面，其余的要把这份 PDF 单独传来看。' if 0 < shown < scanned else ''))
     return out.finish('pdf', f'共 {count} 页')
 
 
@@ -772,7 +780,7 @@ def decode(source, out, name, action, index, nested=False):
         raise Problem('damaged', '文件是空的，请检查后再传。')
     if sample.lstrip().startswith(b'%PDF-'):
         check(action != 'member')
-        return pdf(source, out, index if action == 'render' else 0)
+        return pdf(source, out, index if action == 'render' else 0, nested)
     check(action != 'render')
     if sample.startswith((b'PK\x03\x04', b'PK\x05\x06')):
         return zipped(source, out, action, index, nested)

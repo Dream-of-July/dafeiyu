@@ -278,7 +278,7 @@ class Evaluate(Base):
         for path in ('mac/manager.py', 'mac/run.sh', 'Install.command', 'luo/selfupdate.py',
                      'luo/qq_policy.py', 'luo/workshop.py', 'luo/workshop_stub.py',
                      'luo/liveconfig.py', 'luo/api_profiles.py', 'luo/controls.py',
-                     'luo/macos_link.py', 'web/profile_gateway.mjs', 'tests/test_tiny.py',
+                     'luo/macos_link.py', 'web/profile_gateway.mjs', 'web/plan_socket.mjs', 'tests/test_tiny.py',
                      'refresh_specs.py', 'luo/SelfUpdate.py', 'MAC/manager.py', 'web/x.command'):
             self.assertTrue(selfupdate.is_protected(path), path)
         for path in ('luo/pacing.py', 'luo/engine.py', 'web/app.js', 'README.md', 'luo/sub/x.py'):

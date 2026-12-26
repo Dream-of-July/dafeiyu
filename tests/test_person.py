@@ -917,7 +917,9 @@ class PromptBoundary(unittest.TestCase):
         f.add()
         f.drain()
         text = f.calls[-1][1].text
-        self.assertIn(owner.verified()+owner.name+'的备注（别说出来）：轻声一点；爱好：折纸', text)
+        self.assertIn('群友2：'+owner.verified()+'爱好：折纸', f.calls[-1][1].parts[-1])
+        self.assertIn('【说话的这位】\n群友2：'+owner.name+'的备注（别说出来）：轻声一点', f.calls[-1][1].parts[-1])
+        self.assertEqual(text.count('轻声一点'), 1)
         self.assertNotIn('平时叫TA', text)
 
 
@@ -1585,6 +1587,7 @@ try:
         w.script.append(dict(say=[]))
         w.add(uid=uid)
         w.drain()
+        getattr(w.live.mate, 'threads', {}).clear()
     assert len(w.calls) == 2
     assert '很熟，随便' in w.calls[0][1].text and '减肥餐' in w.calls[0][1].text
     assert '账号核实过' in w.calls[1][1].text
@@ -1603,7 +1606,16 @@ finally:
             self.assertIn('很熟，随便损', expected)
             for old, new in [('很熟，随便损', '很熟，随便闹'), *MANNER]:
                 expected = expected.replace(*(json.dumps(part, ensure_ascii=False)[1:-1] for part in (old, new)))
-            self.assertEqual(render(ROOT).decode(), expected)
+            # For the prompt cache people keep a fixed order, and the note about the
+            # one speaking has its own section after the chat. Nothing else moved.
+            (first, one), (second, two) = json.loads(expected)
+            note = one[one.index('机主的备注'):one.index('；爱好')]
+            one = one.replace(note+'；', '', 1).replace('\n\n【现在】', '\n\n【说话的这位】\n小石：'+note+'\n\n【现在】', 1)
+            head, owner, friend, rest = two.split('\n', 3)
+            self.assertTrue(owner.startswith('白果：') and friend.startswith('小石：'))
+            two = '\n'.join([head, friend, owner.replace(note+'；', '', 1), rest])
+            two = two.replace('\n\n【现在】', '\n\n【说话的这位】\n白果：'+note+'\n\n【现在】', 1)
+            self.assertEqual(json.loads(render(ROOT)), [[first, one], [second, two]])
 
     def test_step_two_release_round_trip(self):
         with TemporaryDirectory() as tmp:

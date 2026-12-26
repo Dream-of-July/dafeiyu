@@ -126,16 +126,18 @@ class ClaudeModel(Model):
             size = len(system.encode()) + len(text)
             if size > 65536:
                 raise ModelError('input_too_large')
-            content=text.decode()
-            blocks = model._text_blocks(payload, content)
-            if images or len(blocks) > 1:
-                content = blocks
-                if len(blocks) > 1:
-                    blocks[-2]['cache_control'] = dict(type='ephemeral')
-                for image in images:
-                    meta,encoded=image.split(',',1)
-                    content.append(dict(type='image',source=dict(
-                         type='base64',media_type=meta[5:].split(';')[0],data=encoded)))
+            content = model._text_blocks(payload, text.decode())
+            # Only a group thread is sent again with more after it. Its new parts
+            # are short, so an hour costs little and outlasts a quiet spell.
+            if getattr(payload, 'parts', None):
+                for block in content[-2:]:
+                    block['cache_control'] = dict(type='ephemeral', ttl='1h')
+            elif not images:
+                content = content[0]['text']
+            for image in images:
+                meta,encoded=image.split(',',1)
+                content.append(dict(type='image',source=dict(
+                     type='base64',media_type=meta[5:].split(';')[0],data=encoded)))
             body = _encode({
                 'model': self.model, 'max_tokens': self.max_output, 'stream': False,
                 **({} if _NO_EFFORT.match(self.model) else {'output_config': {'effort': 'medium'}}),

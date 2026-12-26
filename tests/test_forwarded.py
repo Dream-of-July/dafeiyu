@@ -226,12 +226,17 @@ class Groups(unittest.TestCase):
         for text in ('一', '二', '三', '四'):
             self.ingest([dict(type='text', data=dict(text=text))])
         ask = [self.call, dict(type='text', data=dict(text='上面转发讲了啥'))]
+        previous = ()
         for _ in range(2):  # The second time its words are already in the transcript, only shortened.
             self.g.calls.clear()
             self.ingest(ask)
             self.assertIn('最后一句]', self.turn(dict(say=[], open=1), dict(say=[])))
             self.assertIn('"open"', self.g.calls[0][1].text)
-            self.assertNotIn('最后一句', self.g.calls[0][1].text)
+            self.assertEqual(self.g.calls[0][1].parts[:-1], previous)
+            self.assertNotIn('最后一句', self.g.calls[0][1].parts[-1])
+            self.assertEqual(self.g.calls[0][1].text.count('最后一句'), int(bool(previous)))
+            self.assertIn('最后一句]', self.g.calls[-1][1].parts[-1])
+            previous = self.g.calls[-1][1].parts
         self.assertEqual(len(self.asked.calls), 1)
 
     def test_reading_again_much_later_asks_qq_nothing(self):

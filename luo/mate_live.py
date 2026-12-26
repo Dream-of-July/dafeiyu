@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
-               mate, memory, model, names, person, preview_image, public_feed, qq, qq_faces, qq_policy,
+               mate, mate_thread, memory, model, names, person, preview_image, public_feed, qq, qq_faces, qq_policy,
                recall, rhythm, scene, self_voice, selfupdate, stickers, timeline as transcript, tone, turns, video, voice, voice_text)
 from .engine import Config, initiative_level
 
@@ -97,7 +97,7 @@ def _prompt(system, view, images, zone, *, trigger='', whole=(), **inputs):
     plain = mate.user(replace(view,settled=()),**inputs)
     budget = available - len(plain.encode()) + len(view.text.encode())
     view = scene.fit(view,budget,zone,trigger,whole)
-    payload = mate.user(view,as_payload=True,**inputs)
+    payload = model.TextPayload(mate.user(view,**inputs),task='群聊')
     if len(payload.text.encode()) > available:
         raise model.ModelError('input_too_large',unsent=True)
     return view,payload
@@ -180,6 +180,9 @@ class _Turn:
     spoke: bool = False
     rules: str = ''
     shared_notes: tuple = ()
+    retained_notes: tuple = ()
+    speaker_info: str = ''
+    name_hints: tuple = ()
     controls: dict | None = None
     cfg: Config | None = None
     join: int = 12
@@ -222,6 +225,8 @@ class MateLive:
         # The reply being sent in each room. Incoming messages still take priority.
         self.outbox, self.current = {}, None
         self.windows = {}
+        self.threads = {}
+        self.people_codes = {}
         self.unlisted = {}
         self.seen, self.called, self.crisis, self.last_tool = {}, {}, {}, {}
         self.peers, self.metadata, self.pictures = {}, OrderedDict(), OrderedDict()
@@ -734,12 +739,14 @@ class MateLive:
                 break
         return tuple(stored)
 
-    def _scene(self,t,cfg,now):
+    def _scene(self,t,cfg,now,*,unread=None):
         room = t.room
         self._trim(now)
         args = dict(bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=self.seen.get(room,0),zone=cfg.timezone,
                     windows=self.windows,trigger=t.mid,unlisted=self.unlisted.get(room,()),
                     timeline=getattr(self.app,'timeline',None))
+        if unread is not None:
+            args['seen_seq'],args['unlisted'] = unread
         if catchup := getattr(self.app,'catchup',None):
             args.update(catchup.view(room,now))
         if t.opened:  # The same view again, now with the chat she wanted to read.
@@ -823,17 +830,25 @@ class MateLive:
                 owner = 'p'+str(row['id'])
         if not any(x.who==owner for x in view.lines):
             owner = ''
-        people,several = [],False
-        for code in dict.fromkeys([t.peer,owner,*recent]):
-            if not code or code not in view.names or code not in recent and code != owner:
+        people, several = {}, False
+        speaker, retained = [], []
+        candidates = [code for code in dict.fromkeys([t.peer,owner,*recent])
+                      if code in view.names and (code in recent or code == owner)]
+        previous = self.people_codes.get(room, ())
+        # Fill spare places from the most recent speakers still in this view.
+        returning = (x.who for x in reversed(view.lines) if x.who in previous)
+        selected = 0
+        for code in dict.fromkeys([*candidates, *returning]):
+            extra = selected >= 5 or code not in candidates
+            if extra and code not in previous:
                 continue
             uid = peer if code == t.peer else self._uid(room,code)
             parts = []
             if code == owner:
                 parts.append(owner_info.verified())
-                if (cfg.relationship and set(t.look.peers)<={owner} and
+                if (code == t.peer and cfg.relationship and set(t.look.peers)<={owner} and
                         self._line(room,t.look.mid).get('speaker') == owner):
-                    parts.append(cfg.relationship)
+                    speaker.append(cfg.relationship)
             else:
                 familiar = rhythm.closeness(self.db,uid,now) or 0
                 if familiar >= rhythm.CLOSE:
@@ -845,17 +860,27 @@ class MateLive:
                 parts.append(ways)
                 several = several or '也可以叫' in ways
             layer = answered if code == t.peer else person.group(self.db,room,uid,rooms,labels,index)
-            parts.extend(cards.people(self.db,room,[uid],now,noted=(uid,) if code==t.peer else (),
-                                      shared={uid:layer}))
+            parts.extend(cards.people(self.db,room,[uid],now,noted=(),shared={uid:layer}))
+            if code == t.peer and t.shared_notes:
+                speaker.append(cards.impression((), t.shared_notes))
+            # A speaker with only a note used a place before the split, too.
+            if not extra and (parts or code == t.peer and speaker):
+                selected += 1
             if parts:
-                people.append(view.names[code]+'：'+'；'.join(parts).replace('。；','。'))
-            if len(people)==5:
+                people[code] = view.names[code]+'：'+'；'.join(parts).replace('。；','。')
+                if extra:
+                    retained.extend(layer['notes'])
+            if len(people)==8:
                 break
-        if several:
-            people.append(names.CHOOSING)
-        return people+names.also(self.db,room,view.text,view.names)+names.notes(self.db,view.text,room)
+        codes = tuple(sorted(people, key=lambda code: int(code[1:])))
+        self.people_codes[room] = codes
+        t.retained_notes = tuple(retained)
+        t.speaker_info = view.names[t.peer]+'：'+'；'.join(speaker) if speaker else ''
+        hints = [names.CHOOSING] if several else []
+        t.name_hints = tuple(hints + names.also(self.db,room,view.text,view.names) + names.notes(self.db,view.text,room))
+        return [people[code] for code in codes]
 
-    def _diary(self,t,now,zone=localtime.DEFAULT):
+    def _diary(self,t,now):
         room = t.room
         facts = []
         stamp,what = self.last_tool.get(room,(0,''))
@@ -894,7 +919,7 @@ class MateLive:
                          state=='done' and selfupdate.label(patched.get(ident)) or labels.get(state))
                 if label:
                     facts.append(' '.join(goal.split())[:32]+'：'+label)
-        return '\n'.join(filter(None,[cards.diary(self.db,room,now,zone),*facts[:4]]))
+        return '\n'.join(facts[:4])
 
     def _why(self,t,cfg,view,now):
         reason = t.look.reason
@@ -960,7 +985,7 @@ class MateLive:
     def _parse(self,raw,view,own,moods,allow,t,images,missing,uncertain):
         sources = ' '.join([*(t.found.urls if t.found else ()),t.rules]) # a link the owner wrote into the rules may be passed on
         reply,err = mate.parse(raw,view,own=own,moods=moods,sources=sources,allow_need=allow,allow_echo=True)
-        if reply and mate.leaks(reply,cards.notes(self.db,t.room) + t.shared_notes,t.rules):
+        if reply and mate.leaks(reply,cards.notes(self.db,t.room) + t.shared_notes + t.retained_notes,t.rules):
             return None,'note'
         if isinstance(raw,dict) and isinstance(raw.get('need'),str) and raw['need'].strip():
             if not allow or reply and reply.to is None and len(t.look.peers)>1:
@@ -1027,8 +1052,17 @@ class MateLive:
             self.waiting.append(t)
 
     def _look(self,t,e):
+        # A correction replaces the attempted part. Rebuild the scene and cards
+        # in case something was withdrawn, renamed or cleared during generation.
+        base = self.threads.get(t.room, mate_thread.Thread())
+        unread = self.seen.get(t.room,0), self.unlisted.get(t.room,())
+        retry = self._attempt(t,e,base,unread)
+        if retry:
+            self._attempt(t,e,base,unread,retry)
+
+    def _attempt(self,t,e,base,unread,retry=''):
         now,room,cfg = live._now(),t.room,e.cfg
-        result = self._scene(t,cfg,now)
+        result = self._scene(t,cfg,now,unread=unread)
         self.db.commit()
         if result is None:
             return
@@ -1062,9 +1096,11 @@ class MateLive:
         if choices:
             extra.append('只判断这条消息。可选 moderation（'+'、'.join(choices)+'）、category（abuse、spam、harassment）、signal、evidence（原文连续片段）。')
         facts = (t.found.text or '没查成：'+t.found.error) if t.found else ''
+        people = self._people(t,e,view,now)
         inputs = dict(clock=localtime.now_line(now, cfg.timezone),
-                      why=self._why(t,cfg,view,now),people=self._people(t,e,view,now),
-                      card=cards.room(self.db,room,now),diary=self._diary(t,now,cfg.timezone),facts=facts,stickers=moods)
+                      why=self._why(t,cfg,view,now),speaker=t.speaker_info,hints=t.name_hints,
+                      card=cards.room(self.db,room,now),diary=cards.diary(self.db,room,now,cfg.timezone),
+                      temporary=self._diary(t,now),facts=facts,stickers=moods)
         persona = voice.visible_persona(cfg.persona)
         system = mate.system(cfg.name,persona,cfg.tastes,rules=t.rules,
                              poke=self._poke(t),moods=bool(moods),grown=self_voice.current(self.app,persona))
@@ -1077,41 +1113,52 @@ class MateLive:
         # original image arguments intact for the normal generation path.
         note_images = [preview_image.model_image(uri) for uri in sent]
         source = view
-        for attempt in range(2):
-            if not self._guard(t):
-                return self._finish(t,t.cancel or 'blocked')
-            view,payload = _prompt(system,source,note_images,cfg.timezone,trigger=t.mid,whole=t.opened,
-                                   extra='\n'.join(extra),**inputs)
-            start = time.monotonic()
-            try:
-                raw = e.model.generate(system,payload,sent,live._now())
-            except model.ModelError as error:
-                if error.unsent or error.code not in ('invalid_output','bad_response'):
-                    raise
-                raw = None
-            finally:
-                t.elapsed += round((time.monotonic()-start)*1000)
-            if not self._guard(t):
-                return self._finish(t,t.cancel or 'blocked')
-            t.new_mids = tuple(x.mid for x in view.lines if x.who==t.peer and (x.new or x.mid in t.new_mids))
-            t.shown = len(view.lines)
-            t.seen = max((x.seq for x in view.lines if x.who!='self' and not x.away),default=0)
-            self.seen[room] = max(t.seen,self.seen.get(room,0))
-            # A single high-water mark cannot represent holes in a large burst.
-            pending = set(source.deferred)
-            if view is not source:
-                pending.update(x.seq for x in source.lines if x.new and x.who!='self')
-                pending.difference_update(x.seq for x in view.lines)
-            self.unlisted[room] = pending
-            t.batch.seen = min(t.seen,min(pending)-1) if pending else t.seen
-            if mid := voice_text.wanted(raw,view,self.voices,scope,t.opened):
-                return self._open(t,scope,mid)
-            reply,err = self._parse(raw,view,own,moods,allow,t,images,missing,uncertain)
-            if reply or t.look.optional and not t.found and err!='note':
-                break
-            if err=='need':
+        if not self._guard(t):
+            return self._finish(t,t.cancel or 'blocked')
+        if retry:
+            extra.append(_ERRORS[retry])
+            if retry == 'need':
                 allow = False
-            extra.append(_ERRORS[err])
+        inputs['extra'] = '\n'.join(extra)
+        view,full = _prompt(system,source,note_images,cfg.timezone,trigger=t.mid,whole=t.opened,
+                            live=True,people=people,**inputs)
+        inputs['people'] = dict(zip(self.people_codes[room],people))
+        candidate = base.prepare(self.db,view,system,now,start=self.windows.get(room),zone=cfg.timezone,
+                                 trigger=t.mid,whole=t.opened,images=note_images,speaker_code=t.peer,
+                                 notes=t.shared_notes + t.retained_notes, first=full.text, **inputs)
+        payload = candidate.payload
+        start = time.monotonic()
+        try:
+            raw = e.model.generate(system,payload,sent,live._now())
+        except model.ModelError as error:
+            if error.unsent or error.code not in ('invalid_output','bad_response'):
+                raise
+            raw = None
+        finally:
+            t.elapsed += round((time.monotonic()-start)*1000)
+        if not self._guard(t):
+            return self._finish(t,t.cancel or 'blocked')
+        if len(candidate.stamps) == len(view.lines):
+            self.threads[room] = candidate
+        else:
+            self.threads.pop(room,None)
+        t.retained_notes = candidate.notes
+        t.new_mids = tuple(x.mid for x in view.lines if x.who==t.peer and (x.new or x.mid in t.new_mids))
+        t.shown = len(view.lines)
+        t.seen = max((x.seq for x in view.lines if x.who!='self' and not x.away),default=0)
+        self.seen[room] = max(t.seen,self.seen.get(room,0))
+        # A single high-water mark cannot represent holes in a large burst.
+        pending = set(source.deferred)
+        if view is not source:
+            pending.update(x.seq for x in source.lines if x.new and x.who!='self')
+            pending.difference_update(x.seq for x in view.lines)
+        self.unlisted[room] = pending
+        t.batch.seen = min(t.seen,min(pending)-1) if pending else t.seen
+        if mid := voice_text.wanted(raw,view,self.voices,scope,t.opened):
+            return self._open(t,scope,mid)
+        reply,err = self._parse(raw,view,own,moods,allow,t,images,missing,uncertain)
+        if not retry and not reply and (not t.look.optional or t.found or err=='note'):
+            return err
         if not reply:
             if t.found and t.sent and err!='note':
                 reply = mate.Reply(('没查成',),None,False,'','',False,'','','')

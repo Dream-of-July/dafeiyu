@@ -6,10 +6,11 @@ import sqlite3
 import statistics
 import threading
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from luo import anthropic, api_profiles, directory, mate, memory, model, person, scene, studio, video
+from luo import anthropic, api_profiles, cards, directory, mate, mate_live, memory, model, names, owner, person, scene, studio, video
 
 NOW = 1780290000
 
@@ -82,6 +83,41 @@ class GroupCache(unittest.TestCase):
         self.assertTrue(payload.text.startswith('【前面的聊天】\n'))
         self.assertIn('【这个群】\n群卡第38次\n\n【在场的人】\n甲\n\n【你自己】\n记录\n\n【群聊】\n'+second.recent, payload.text)
         self.assertNotIn('【前面的聊天】', self.prompt(self.build(False)).text)
+
+    def test_live_sections_and_single_block_fallback(self):
+        self.add(30, body='长句'*70)
+        self.add(body='保留图片[原图1]')
+        view = self.build(image_mids=['31'])
+        inputs = dict(live=True, card='群名片', diary='写日记', people=['青芽：画船'],
+                      speaker='青芽：慢慢说', temporary='刚办完', facts='找到啦', stickers=['赞'],
+                      extra='附加内容', clock='周一', why='合成测试')
+        images = ['data:image/gif;base64,R0lGODlh']
+        _, full = mate_live._prompt('', view, images, 'UTC', trigger='31', **inputs)
+        self.assertEqual(full.parts[1:-2], ('\n\n【前面的聊天】\n'+view.settled[0], '\n'+view.settled[1]))
+        self.assertEqual(full.parts[-1], '\n\n【群聊】\n'+view.recent+
+            '\n\n【说话的这位】\n青芽：慢慢说\n\n【你自己】\n刚办完\n\n【刚查到的】\n找到啦'
+            '\n\n【表情】\n赞\n\n附加内容\n\n【现在】\n周一\n\n【这次】\n合成测试')
+        system = 's'*62000
+        fitted, short = mate_live._prompt(system, view, images, 'UTC', trigger='31', **inputs)
+        self.assertIsNone(short.parts)
+        self.assertFalse(fitted.settled)
+        self.assertIn('保留图片[图A]', fitted.text)
+        self.assertEqual(short.text, full.parts[0]+full.parts[-2]+full.parts[-1].replace(view.recent, fitted.text))
+        self.assertLessEqual(len(system.encode())+len(model._with_note(short.text.encode(), images)), 65536)
+
+    def test_catchup_part_limit_keeps_all_text(self):
+        self.add(120)
+        inputs = dict(live=True, as_payload=True, card='群卡', people=['青芽'], clock='周一', why='合成测试')
+        first = mate.user(self.build(limit=120, chars=7500), **inputs)
+        self.assertEqual(len(first.parts), 16)
+        self.add(4)
+        view = self.build(limit=120, chars=7500)
+        self.assertEqual(len(view.settled), 14)
+        payload = mate.user(view, **inputs)
+        self.assertEqual(len(payload.parts), 17)
+        self.assertEqual(''.join(payload.parts), payload.text)
+        self.assertEqual(payload.text, '【这个群】\n群卡\n\n【前面的聊天】\n'+'\n'.join(view.settled)
+                         +'\n\n【在场的人】\n青芽\n\n【群聊】\n'+view.recent+'\n\n【现在】\n周一\n\n【这次】\n合成测试')
 
     def test_rebuild_from_store(self):
         self.db.execute("INSERT INTO display_names VALUES ('201','301','旧名字')")
@@ -234,6 +270,144 @@ class GroupCache(unittest.TestCase):
 
 
 class LiveTurn(unittest.TestCase):
+    def worker(self):
+        from test_mate_live import Worker
+        w = Worker()
+        w.setUp()
+        self.addCleanup(w.doCleanups)
+        with w.db:
+            directory.init(w.db)
+            w.db.execute("INSERT INTO room_cards(room,vibe) VALUES('10','合成茶会')")
+            cards._write_diary(w.db, '10', dict(did=['搭纸桥']), [dict(ts=w.now)], w.now)
+            for uid, name, hobby in [('102','青芽','画船'), ('103','橙果','拼图')]:
+                memory.handle(w.db, '10', uid)
+                w.db.execute("INSERT INTO display_names VALUES('10',?,?)", (uid, name))
+                cards.edit(w.db, '10', uid, dict(into=[hobby], note=name+'慢慢说'))
+        return w
+
+    def ask(self, w, uid):
+        w.now += 60
+        w.script.append(dict(say=[]))
+        w.add(uid=uid)
+        w.drain()
+        return w.calls[-1][1]
+
+    def test_alternating_speakers_keep_prefix_through_people(self):
+        w = self.worker()
+        for i in range(20):
+            w.add(f'合成场景第{i}句', uid='102')
+        self.ask(w, '103')
+        a = self.ask(w, '102')
+        b = self.ask(w, '103')
+        self.assertEqual(a.text.split('【群聊】')[0].encode(), b.text.split('【群聊】')[0].encode())
+        self.assertEqual(a.parts, b.parts[:-1])
+        client = anthropic.ClaudeModel(w.db, env={'LUO_ALLOW_REMOTE':'1', 'ANTHROPIC_API_KEY':'test'})
+        requests = [client._request(*args)[0] for args in w.calls[-2:]]
+        self.assertEqual(requests[0].split('【群聊】'.encode())[0], requests[1].split('【群聊】'.encode())[0])
+        self.assertEqual(a.parts[0].split('【群聊】')[0],
+                         '【这个群】\n合成茶会\n\n【你自己】\n今天：做了：搭纸桥\n\n【在场的人】\n青芽：爱好：画船\n橙果：爱好：拼图\n\n')
+        self.assertTrue(a.parts[1].startswith('\n\n【群聊】\n（接着上面，这些是新的）\n'))
+        for payload, name, other in [(a,'青芽','橙果'), (b,'橙果','青芽')]:
+            self.assertEqual(payload.text, ''.join(payload.parts))
+            self.assertIn('【说话的这位】\n'+name+'：', payload.parts[-1])
+            self.assertIn(name+'慢慢说', payload.parts[-1])
+            self.assertNotIn(other+'慢慢说', payload.parts[-1])
+            self.assertEqual(payload.text.count(other+'慢慢说'), 1)
+            self.assertNotIn('爱好：', payload.parts[-1])
+
+    def test_new_speaker_then_rename_hide_withdraw_and_clear(self):
+        w = self.worker()
+        first = self.ask(w, '102')
+        second = self.ask(w, '103')
+        self.assertEqual(first.parts, (first.text,))
+        self.assertEqual(first.parts[0], second.parts[0])
+        self.assertEqual(second.parts[1].split('【在场的人】\n')[1].split('\n\n')[0], '橙果：爱好：拼图')
+        self.assertEqual(second.text.count('青芽：爱好：画船'), 1)
+        with w.db:
+            w.db.execute("UPDATE display_names SET name='春苗' WHERE uid='102'")
+        renamed = self.ask(w, '103')
+        self.assertNotIn('青芽', renamed.text)
+        self.assertIn('春苗：爱好：画船', renamed.parts[-1])
+        with w.db:
+            cards.hide(w.db, '20', '102')
+        self.assertNotIn('画船', self.ask(w, '103').text)
+        with w.db:
+            cards.hide(w.db, '20', '102', False)
+        self.assertIn('画船', self.ask(w, '103').parts[-1])
+        with w.db:
+            memory.withdraw(w.db, '10', '1', w.now)
+        withdrawn = self.ask(w, '103')
+        self.assertNotIn('春苗', withdrawn.text)
+        self.assertNotIn('画船', withdrawn.text)
+        self.assertIn('画船', self.ask(w, '102').text)
+        with w.db:
+            person.forget(w.db, '102', '999', '101', int(w.now))
+        cleared = self.ask(w, '103')
+        self.assertNotIn('春苗', cleared.text)
+        self.assertNotIn('画船', cleared.text)
+
+    def test_owner_relationship_and_name_hints_only_in_tail(self):
+        w = self.worker()
+        def engine(room, db):
+            e = w.engine(room, db)
+            e.cfg = replace(e.cfg, relationship='一起搭过纸桥')
+            return e
+        w.app.engine = engine
+        with w.db:
+            names.set_aliases(w.db, '10', '102', ['青叶'])
+            cards.edit(w.db, '10', '101', dict(note='合成备注'))
+        self.ask(w, '102')
+        w.live.mate.last_tool['10'] = (w.now, '刚看完纸船')
+        with patch.object(names, 'also', return_value=['合成别名']), patch.object(names, 'notes', return_value=['合成更正']):
+            a = self.ask(w, '101')
+        b = self.ask(w, '102')
+        self.assertEqual(a.parts, b.parts[:-1])
+        self.assertIn(owner.verified(), a.parts[-1])
+        self.assertIn('【说话的这位】\n群友3：一起搭过纸桥；'+owner.name+'的备注（别说出来）：合成备注', a.parts[-1])
+        for word in (names.CHOOSING, '合成别名', '合成更正', '刚看完纸船', '一起搭过纸桥', '合成备注'):
+            self.assertIn(word, a.parts[-1])
+            self.assertEqual(a.parts[-1].count(word), 1)
+        self.assertNotIn('一起搭过纸桥', b.parts[-1])
+        self.assertNotIn('合成备注', b.parts[-1])
+
+    def test_eight_cards_by_number_and_retained_note_guard(self):
+        w = self.worker()
+        with w.db:
+            for i in range(3, 11):
+                cards.edit(w.db, '10', str(101+i), dict(into=[f'手工{i}号']))
+            cards.edit(w.db, '20', '104', dict(note='月光下的纸风车'))
+        for i in range(1, 11):
+            payload = self.ask(w, str(101+i))
+        self.assertEqual(w.live.mate.people_codes['10'], tuple(f'p{i}' for i in range(3,11)))
+        self.assertEqual([part.split('【在场的人】\n')[1].split('\n\n')[0] for part in payload.parts[2:]],
+                         [f'群友{i}：爱好：手工{i}号' for i in range(3,11)])
+        self.assertNotIn('【说话的这位】', payload.parts[-1])
+        self.assertNotIn('月光下的纸风车', payload.parts[-1])
+        self.assertIn('月光下的纸风车', payload.parts[2])
+        self.assertEqual(payload.text.count('月光下的纸风车'), 1)
+        w.script.append(dict(say=['月光下的纸风车']))
+        corrected = self.ask(w, '111')
+        self.assertIn(mate_live._ERRORS['note'], corrected.parts[-1])
+        self.assertFalse(w.sent)
+        with w.db:
+            cards.edit(w.db, '10', '104', dict(into=['搭积木']))
+        self.assertIn('群友3：爱好：搭积木', self.ask(w, '111').parts[-1])
+
+    def test_note_only_speaker_still_uses_one_of_the_five_places(self):
+        w = self.worker()
+        with w.db:
+            for i in range(5):
+                uid = str(110+i)
+                code = memory.handle(w.db, '10', uid)
+                cards.edit(w.db, '10', uid, dict(into=[f'合成手工{i}号']))
+                w.db.execute("INSERT INTO lines VALUES(NULL,'10',?,?,'合成旧消息',?,'x','human','listen')",
+                             ('old'+uid, code, w.now+i))
+            cards.edit(w.db, '10', '120', dict(note='先听他说完'))
+        payload = self.ask(w, '120')
+        self.assertIn('先听他说完', payload.parts[-1])
+        self.assertEqual(payload.parts[-1].count('爱好：'), 4)
+        self.assertNotIn('合成手工0号', payload.text)
+
     def test_real_worker_sends_parts_on_next_turn(self):
         from test_mate_live import Worker
         worker = Worker()
@@ -249,10 +423,13 @@ class LiveTurn(unittest.TestCase):
         worker.script.append(dict(say=[]))
         worker.drain()
         first, second = (call[1] for call in worker.calls)
-        self.assertIsNone(first.parts)
-        self.assertTrue(second.parts[0].startswith('【前面的聊天】'))
+        self.assertEqual(first.parts, (first.text,))
+        self.assertTrue(first.parts[0].startswith('【在场的人】\n群友1：'+owner.verified()+'\n\n【群聊】\n'))
+        self.assertEqual(first.text, ''.join(first.parts))
+        self.assertEqual(second.parts[:-1], first.parts)
         self.assertEqual(second.text, ''.join(second.parts))
-        self.assertIn('合成补充第22句', second.parts[-1])
+        self.assertIn('合成补充第22句', second.parts[0])
+        self.assertNotIn('合成补充第22句', second.parts[-1])
 
 
 class Transport(unittest.TestCase):
@@ -272,8 +449,9 @@ class Transport(unittest.TestCase):
         req = json.loads(data)
         self.assertEqual(req['system'], [dict(type='text', text='固定', cache_control=dict(type='ephemeral', ttl='1h'))])
         self.assertEqual(req['messages'], [dict(role='user', content=[
-            dict(type='text', text='前段一'), dict(type='text', text='前段二', cache_control=dict(type='ephemeral')),
-            dict(type='text', text='末段'), dict(type='image', source=dict(type='base64', media_type='image/gif', data='R0lGODlh'))])])
+            dict(type='text', text='前段一'),
+            dict(type='text', text='前段二', cache_control=dict(type='ephemeral', ttl='1h')),
+            dict(type='text', text='末段', cache_control=dict(type='ephemeral', ttl='1h')), dict(type='image', source=dict(type='base64', media_type='image/gif', data='R0lGODlh'))])])
         gateway = model.Model(self.db, env=dict(self.env, LUO_BASE_URL='http://127.0.0.1:18766/v1'))
         parts = json.loads(gateway._request('固定', self.payload, [self.photo])[1])['messages'][1]['content']
         self.assertEqual([p['text'] for p in parts[:-1]], list(self.parts))
@@ -295,17 +473,28 @@ class Transport(unittest.TestCase):
                     return api_profiles._paid_request(json.loads(raw), route)
                 for images in ([], [self.photo]):
                     req = body(self.payload, images)
-                    if custom or style == 'chat':
+                    if custom:
                         self.assertEqual(model._encode(req), model._encode(body(self.plain, images)))
+                    elif style == 'chat':
+                        self.assertEqual(req['messages'][1:], [dict(role='user', content=p) for p in self.parts]
+                                         + ([dict(role='user', content=[dict(type='image_url', image_url=dict(url=self.photo))])] if images else []))
+                        self.assertEqual(req['prompt_cache_key'], model._cache_key('m','固定'))
                     elif style == 'responses':
-                        self.assertEqual([m['role'] for m in req['input']], ['developer','user','user','user'])
+                        self.assertEqual([m['role'] for m in req['input']], ['developer','user','user','user']+['user']*len(images))
                         self.assertEqual([m['content'][-1]['text'] for m in req['input'][1:3]], list(self.parts[:2]))
-                        self.assertEqual(req['input'][-1]['content'][0]['text'], '末段')
-                        self.assertEqual(len(req['input'][-1]['content']), 1+len(images))
+                        self.assertEqual(req['input'][3]['content'][0]['text'], '末段')
+                        self.assertEqual(len(req['input'][3]['content']), 1)
+                        self.assertEqual(req['input'][4:], [dict(role='user', content=[dict(type='input_image', image_url=i)]) for i in images])
                     else:
                         self.assertEqual(req['system'][0]['cache_control']['ttl'], '1h')
-                        self.assertEqual(req['messages'][0]['content'][2]['cache_control'], dict(type='ephemeral'))
-                        self.assertEqual(str(req).count('cache_control'), 2)
+                        self.assertEqual(req['messages'][0]['content'][2]['cache_control'], dict(type='ephemeral', ttl='1h'))
+                        self.assertEqual(str(req).count('cache_control'), 3)
+                        content = req['messages'][0]['content']
+                        self.assertEqual(content[1:4], [
+                            dict(type='text', text='前段一'),
+                            dict(type='text', text='前段二', cache_control=dict(type='ephemeral', ttl='1h')),
+                            dict(type='text', text='末段', cache_control=dict(type='ephemeral', ttl='1h'))])
+                        self.assertEqual([part['type'] for part in content[4:]], ['image'] * len(images))
 
     def test_receipts_from_two_threads_stay_apart(self):
         db = sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None)

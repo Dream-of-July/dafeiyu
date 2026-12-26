@@ -584,12 +584,16 @@ class Worker(TestCase):
         self.script.extend([more,dict(say=['第二次'])])
         self.drain()
         self.assertIn('moderation',self.calls[0][1].text)
-        self.assertNotIn('moderation',self.calls[1][1].text)
+        self.assertEqual(self.calls[1][1].parts[:-1], self.calls[0][1].parts)
+        self.assertNotIn('moderation',self.calls[1][1].parts[-1])
+        self.assertEqual(self.calls[1][1].text.count('moderation'), 1)
         self.add(uid='102')
         self.add(uid='102')
         self.script.append(dict(say=[]))
         self.drain()
-        self.assertNotIn('moderation',self.calls[-1][1].text)
+        self.assertEqual(self.calls[-1][1].parts[:-1], self.calls[1][1].parts)
+        self.assertNotIn('moderation',self.calls[-1][1].parts[-1])
+        self.assertEqual(self.calls[-1][1].text.count('moderation'), 1)
 
     def test_poke_permission_and_trigger(self):
         actions = []

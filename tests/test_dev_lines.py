@@ -209,7 +209,7 @@ class Lines(unittest.TestCase):
         self.assertEqual(plain, rb'{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"{\"x\":\"y\"}"}],"response_format":{"type":"json_object"},"max_tokens":768,"stream":false}')
         self.assertEqual(claude, rb'{"model":"claude-sonnet-5-5","max_tokens":768,"stream":false,"output_config":{"effort":"medium"},"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"{\"x\":\"y\"}"}]}')
         converted = api_profiles._paid_request(json.loads(plain), dict(model='m', style='responses'))
-        self.assertEqual(model._encode(converted), r'{"model":"m","instructions":"s","input":[{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"{\"x\":\"y\"}"}]}],"store":false,"stream":false,"max_output_tokens":768,"text":{"format":{"type":"json_object"}}}'.encode())
+        self.assertEqual(model._encode(converted), r'{"model":"m","input":[{"role":"developer","content":[{"type":"input_text","text":"s"}]},{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"{\"x\":\"y\"}"}]}],"store":false,"stream":false,"max_output_tokens":768,"text":{"format":{"type":"json_object"}},"prompt_cache_key":"luo-f785c3ce1d580c8f22c1db8a14cf1268"}'.encode())
 
     def test_gateway_selection_and_backup(self):
         line = dict(route='openai', model='gpt-5-mini')

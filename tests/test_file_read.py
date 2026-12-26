@@ -245,6 +245,18 @@ class Native(unittest.TestCase):
         self.assertTrue((self.out / '0002-1.jpg').read_bytes().startswith(b'\xff\xd8\xff'))
         self.assertFalse(self.read(b'%PDF-1.4 broken')['ok'])
 
+    def test_scanned_pdf_in_an_archive_comes_with_its_first_pages(self):
+        blank = pdf_data(6).replace(b' Tj', b'   ')
+        self.assertIn('（无文字）', self.read(blank)['parts'][0]['label'])
+        doc = self.read(package({'a.pdf': blank}), action='member', index=0)
+        self.assertEqual([p['images'] for p in doc['parts']],
+                         [['0001-1.jpg'], ['0002-1.jpg'], ['0003-1.jpg'], ['0004-1.jpg'], [], []])
+        self.assertTrue((self.out / '0004-1.jpg').read_bytes().startswith(b'\xff\xd8\xff'))
+        self.assertIn('单独传', ''.join(doc['notes']))
+        # Only the first page of this one is blank.
+        words = self.read(package({'a.pdf': pdf_data(6)}), action='member', index=0)
+        self.assertEqual([len(p['images']) for p in words['parts']], [1, 0, 0, 0, 0, 0])
+
     def test_locked_pdf(self):
         self.source.write_bytes(pdf_data(2))
         dest = self.root / 'locked.pdf'

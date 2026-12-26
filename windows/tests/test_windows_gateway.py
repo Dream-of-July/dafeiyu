@@ -327,7 +327,8 @@ class Gateway(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='subscription-') as temporary, ExitStack() as stack:
             base = Path(temporary).absolute()
             release = base / 'release'
-            for filename in ('web/plan.mjs', 'web/profile_gateway.mjs', 'windows/plan-worker.mjs'):
+            for filename in ('web/plan.mjs', 'web/profile_gateway.mjs', 'web/plan_socket.mjs',
+                             'windows/plan-worker.mjs'):
                 file = release / filename
                 file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / filename, file)

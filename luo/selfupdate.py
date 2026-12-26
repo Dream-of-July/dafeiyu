@@ -38,7 +38,7 @@ _INSTALL_FILES = {'luo/tool_runtime.py'}
 PROTECTED = ('mac/**', 'platforms/**', 'windows/**', 'docker/**', 'luo/tool_runtime.py', '*.command', 'luo/selfupdate.py', 'luo/qq_policy.py',
              'luo/workshop.py', 'luo/workshop_stub.py', 'luo/liveconfig.py', 'luo/owner.py',
              'luo/api_profiles.py', 'luo/controls.py', 'luo/macos_link.py',
-             'luo/phones.py', 'web/profile_gateway.mjs')
+             'luo/phones.py', 'web/profile_gateway.mjs', 'web/plan_socket.mjs')
 # Everything outside these is protected as well (tests, launchers, new top-level files).
 OPEN = ('luo/', 'web/', 'README.md')
 STALE = '补丁基于旧版本'      # start of the reason; the job then makes the patch again

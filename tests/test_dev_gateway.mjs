@@ -1,6 +1,7 @@
 // Offline gateway contract. Replace fetch before loading the real listener.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,7 +48,7 @@ try{
   process.argv=[process.execPath,'plan.mjs','serve',data];
   await import('../web/plan.mjs');
   assert.equal((await call(chat))[0],200);
-  const frozen='{"model":"gpt-6.1-terra","input":[{"role":"developer","content":[{"type":"input_text","text":"sys"}]},{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"one"}]}],"store":false,"stream":true}';
+  const frozen='{"model":"gpt-6.1-terra","input":[{"role":"developer","content":[{"type":"input_text","text":"sys"}]},{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"one"}]}],"store":false,"stream":true,"prompt_cache_key":"luo-cf0a4fe13e71b017ec00522ac175af2d"}';
   assert.equal(seen.at(-1).raw,frozen);
   const sub={route:'subscription',model:terra},open={route:'openai',model:'gpt-5-mini'},anth={route:'anthropic',model:claude};
   for(const [line,field,key,suffix] of [[sub,'input','Bearer fixture-sub','responses'],[open,'messages','Bearer fixture-open','chat/completions'],[anth,'messages','fixture-claude','messages']]){
@@ -61,6 +62,7 @@ try{
     assert.equal(last.url,'https://api.'+(line===anth?'anthropic':'openai')+'.com/v1/'+suffix);
     assert.equal(last.key,key);
     assert.equal(body.model,line.model);
+    if(line!==anth)assert.equal(body.prompt_cache_key,'luo-'+createHash('sha256').update(line.model+'sys').digest('hex').slice(0,32));
     assert.equal(body.max_tokens??body.max_output_tokens??body.max_completion_tokens,line===sub?undefined:222);
     assert.equal(JSON.stringify(body[field].slice(0,first.length)),JSON.stringify(first));
     assert.equal(body.development,undefined);
