@@ -86,10 +86,11 @@ me 是大肥鱼自己：did 今天跟谁闹了什么、做了什么；views 说�
 people 的键一定用 p 加数字的编号，别用名字。写在内容里的字反过来，不许有编号，要提到谁就用 people 里的 name。
 
 只输出一个 JSON，长这样，没有的项直接省掉：
-{"people":{"p3":{"into":["怪猎","击剑"],"jokes":["总被问工作做完没"],"with_her":"管她叫笨鱼","now":"在等 offer","now_days":7,"names":["松宝"],"ev":[12,18]}},
-"room":{"vibe":"嘴很损，聊着聊着就跑题","memes":[{"name":"今日猪猪","gloss":"每天抽一个人当猪"}],"ongoing":[{"topic":"圣诞去哪玩"}],"ev":[5,40]},
-"me":{"did":["跟人争烤鸭好不好吃"],"views":["烤鸭比鸡好吃"],"promises":["查那个展的时间"],"mood":"挺乐","ev":[7]}}
+{"people":{"p3":{"into":["怪猎","击剑"],"jokes":["总被问工作做完没"],"with_her":"管她叫笨鱼","now":"在等 offer","now_days":7,"names":[{"text":"松宝","ev":[18]}],"ev":[12,18]}},
+"room":{"vibe":"嘴很损，聊着聊着就跑题","vibe_ev":[5,40],"memes":[{"name":"今日猪猪","gloss":"每天抽一个人当猪","ev":[5]}],"ongoing":[{"topic":"圣诞去哪玩","ev":[40]}],"ev":[5,40]},
+"me":{"did":[{"text":"跟人争烤鸭好不好吃","ev":[7]}],"views":[{"text":"烤鸭比鸡好吃","ev":[7]}],"promises":[{"text":"查那个展的时间","ev":[7]}],"mood":"挺乐","mood_ev":[7],"ev":[7]}}
 ev 填这批 lines 里的 n。人的 ev 至少有一条是他自己说的，me 的 ev 必须全是 self 说的。
+names、did、views、promises 每项用 {"text":"内容","ev":[编号]}；memes、ongoing 每项加 ev；vibe_ev 和 mood_ev 分别是 vibe 和 mood 的证据编号。各项的 ev 填支持这一项的消息编号。
 字数上限：into 每个 10 字最多 3 个，jokes 每个 16 字最多 2 个，with_her 24 字，now 20 字，names 每个 2 到 10 字最多 2 个，vibe 30 字，memes 最多 4 个名字 10 字解释 24 字，ongoing 最多 4 个每个 16 字，did 最多 4 条每条 24 字，views 最多 3 条每条 24 字，promises 最多 3 条每条 30 字，mood 6 字。"""
 
 
@@ -126,6 +127,15 @@ def init(db):
         # A table of its own, because an older version writes the diary with exactly its columns.
         """CREATE TABLE IF NOT EXISTS diary_marks(room TEXT NOT NULL, day TEXT NOT NULL,
             mid TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(room,day))""",
+        """CREATE TABLE IF NOT EXISTS diary_cleared(room TEXT PRIMARY KEY, ts REAL NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS card_item_sources(
+            room TEXT NOT NULL, day TEXT NOT NULL, field TEXT NOT NULL, item TEXT NOT NULL,
+            mid TEXT NOT NULL, uid TEXT, ts REAL NOT NULL,
+            PRIMARY KEY(room,day,field,item,mid))""",
+        """CREATE TABLE IF NOT EXISTS self_voice_sources(
+            example TEXT NOT NULL, room TEXT NOT NULL, mid TEXT NOT NULL, uid TEXT, ts REAL NOT NULL,
+            said INTEGER NOT NULL, PRIMARY KEY(example,room,mid))""",
+        """CREATE TABLE IF NOT EXISTS self_voice_revoked(example TEXT PRIMARY KEY)""",
         """CREATE TABLE IF NOT EXISTS card_tombstones(
             room TEXT NOT NULL, uid TEXT NOT NULL, field TEXT NOT NULL,
             digest TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(room,uid,field,digest))""",
@@ -247,7 +257,11 @@ def _pack(parts, limit):
     shortest_first = sorted(enumerate(parts), key=lambda indexed: len(indexed[1]))
     for offset, (index, part) in enumerate(shortest_first):
         width = min(len(part), budget // (len(parts) - offset))
-        clipped[index] = part[:width].rstrip("；、 ：")
+        short = part[:width]
+        if width < len(part) and part[width] not in "、；":
+            # A half item reads like a broken sentence, so leave the whole item out.
+            short = short[:max(short.rfind("、"), short.rfind("；"))] if "、" in short or "；" in short else short
+        clipped[index] = short.rstrip("；、 ：")
         budget -= width
     return "；".join(part for part in clipped if part)
 
@@ -515,6 +529,9 @@ def clear_diary(db, room):
     with _write(db):
         db.execute("DELETE FROM self_diary WHERE room=?", (_id(room),))
         db.execute("DELETE FROM diary_marks WHERE room=?", (room,))
+        db.execute("DELETE FROM card_item_sources WHERE room=? AND day<>''", (room,))
+        db.execute("""INSERT INTO diary_cleared VALUES(?,?)
+                      ON CONFLICT(room) DO UPDATE SET ts=max(ts,excluded.ts)""", (room, time.time()))
 
 
 def _cursor(db, room):
@@ -635,10 +652,10 @@ def _diary_patch(value):
 
 def _tolerant(answer):
     """Drop malformed parts of a model answer so that one bad item cannot waste the batch."""
-    def part(value, lists, texts):
+    def part(value, lists, texts, *, diary=False):
         value = value if type(value) is dict else {}
-        clean = {field: [item for item in ([value[field]] if type(value[field]) is str else value[field])
-                         if type(item) is str]
+        clean = {field: [item if type(item) is str else item["text"] for item in ([value[field]] if type(value[field]) is str else value[field])
+                         if type(item) is str or diary and type(item) is dict and type(item.get("text")) is str]
                  for field in lists if type(value.get(field)) in (str, list)}
         clean.update({field: value[field] for field in texts if type(value.get(field)) is str})
         numbers = value.get("ev")
@@ -663,18 +680,92 @@ def _tolerant(answer):
                      for item in source[field]]
             group[field] = [{key: item[key] for key in widths} for item in items if type(item) is dict
                             and all(type(item.get(key)) is str for key in widths)]
-    return {"people": found, "room": group, "me": part(answer.get("me"), _DIARY_LISTS, ("mood",))}
+    return {"people": found, "room": group, "me": part(answer.get("me"), _DIARY_LISTS, ("mood",), diary=True)}
 
 
 def _nicknames(answer, lines):
-    """What people call each other: [(uid, name)]. Somebody must have said the name in these lines."""
+    """What people call each other, with the messages that actually contain the name."""
     uids = {line["speaker"]: line["uid"] for line in lines if line["uid"] is not None}
-    said = [norm(line["text"]) for line in lines if line["text"] and not line["instruction"]]
+    said = [(line, norm(line["text"])) for line in lines if line["text"] and not line["instruction"]]
     entries = answer.get("people") if type(answer) is dict else None
-    return [(uids[who], name) for who, entry in (entries.items() if type(entries) is dict else ())
-            if who in uids and type(entry) is dict and type(entry.get("names")) is list
-            for name in entry["names"][:2] if type(name) is str and norm(name)
-            and any(norm(name) in text for text in said) and _text(name, 10)]
+    found = []
+    for who, entry in (entries.items() if type(entries) is dict else ()):
+        if who not in uids or type(entry) is not dict or type(entry.get("names")) is not list:
+            continue
+        for item in entry["names"][:2]:
+            name = item.get("text") if isinstance(item, dict) else item
+            if type(name) is str and norm(name) and _text(name, 10):
+                candidates = ([(line, norm(line["text"])) for line in _item_receipts(item.get("ev"), lines)]
+                              if isinstance(item, dict) else said)
+                cited = [line for line, text in candidates if norm(name) in text]
+                if cited:
+                    found.append((uids[who], name, cited))
+    return found
+
+
+def _item_key(item):
+    if isinstance(item, dict):
+        return _dump({k: v for k, v in item.items() if k != "last_seen"})
+    return item
+
+
+def _item_receipts(numbers, lines):
+    return _evidence({"ev": [n for n in numbers if type(n) is int] if isinstance(numbers, list) else []}, lines)
+
+
+def _item_sources(raw, patch, fallback, lines, *, diary=False, zone=localtime.DEFAULT):
+    """Per-item receipts in the new answer format; old replies have field-wide receipts."""
+    raw = raw if type(raw) is dict else {}
+    result = {}
+    for field, value in patch.items():
+        entries = value if isinstance(value, list) else [value]
+        original = raw.get(field)
+        original = original if isinstance(original, list) else [original]
+        for item in entries:
+            cited = fallback
+            specific = False
+            if isinstance(value, list):
+                for candidate in original:
+                    if type(candidate) is not dict:
+                        continue
+                    if diary:
+                        matches = isinstance(candidate.get("text"), str) and _text(candidate["text"], _DIARY_LISTS[field][1]) == item
+                    else:
+                        widths = _ROOM_LISTS[field][0]
+                        matches = all(isinstance(candidate.get(k), str) and _text(candidate[k], width) == item[k]
+                                      for k, width in widths.items())
+                    if matches and "ev" in candidate:
+                        if not specific:
+                            cited = []
+                            specific = True
+                        cited = [*cited, *_item_receipts(candidate["ev"], lines)]
+            elif field+"_ev" in raw:
+                specific = True
+                cited = _item_receipts(raw[field+"_ev"], lines)
+            if diary and any(line["speaker"] != "self" for line in cited):
+                cited = []
+            if diary and not specific and len({_date(line["ts"], zone) for line in cited}) > 1:
+                # Old replies had a single receipt list. Only a uniquely dated literal match can
+                # identify which day's evidence supports an item in a mixed-day reply.
+                matches = [line for line in cited if norm(item) and norm(item) in norm(line["text"])]
+                cited = matches if len({_date(line["ts"], zone) for line in matches}) == 1 else []
+            result[field, _item_key(item)] = list({line["mid"]: line for line in cited}.values())
+    return result
+
+
+def _remember_item(db, room, day, field, item, cited):
+    db.executemany("INSERT OR IGNORE INTO card_item_sources VALUES(?,?,?,?,?,?,?)",
+                   [(room, day, field, _item_key(item), line["mid"], line.get("uid"), line["ts"])
+                    for line in cited if line.get("mid")])
+
+
+def _prune_items(db, room, day, field, items):
+    kept = {_item_key(item) for item in items}
+    for item, in db.execute("SELECT DISTINCT item FROM card_item_sources WHERE room=? AND day=? AND field=?",
+                            (room, day, field)).fetchall():
+        if item not in kept:
+            db.execute("DELETE FROM card_item_sources WHERE room=? AND day=? AND field=? AND item=?",
+                       (room, day, field, item))
 
 
 def _validated(value, lines, now):
@@ -742,57 +833,88 @@ def _write_composed_person(db, room, uid, patch, cited, receipts, spoken, now):
     return True
 
 
-def _write_room(db, room, patch, cited, now, cursor):
+def _write_room(db, room, patch, cited, now, cursor, sources=None):
     card = _room_card(db, room, now)
+    sources = sources or {(field, _item_key(item)): cited for field, value in patch.items()
+                          for item in (value if isinstance(value, list) else [value])}
     for field, (widths, days) in _ROOM_LISTS.items():
-        if not cited or field not in patch:
-            continue
-        seen = max(line["ts"] for line in cited)
-        if seen <= now - days * _DAY:
-            continue
-        key = next(iter(widths))
-        fresh = [dict(item, last_seen=seen) for item in patch[field]]
-        by_name = {}
-        for item in [*fresh, *card[field]]:
-            if item[key] not in by_name or by_name[item[key]]["last_seen"] < item["last_seen"]:
-                by_name[item[key]] = item
-        card[field] = list(by_name.values())[:4]
+        fresh = []
+        for item in patch.get(field, []):
+            ev = sources.get((field, _item_key(item)), [])
+            if ev and (seen := max(line["ts"] for line in ev)) > now - days * _DAY:
+                fresh.append(dict(item, last_seen=seen))
+                _remember_item(db, room, "", field, item, ev)
+        if fresh:
+            key = next(iter(widths))
+            by_name = {}
+            for item in [*fresh, *card[field]]:
+                if item[key] not in by_name or by_name[item[key]]["last_seen"] < item["last_seen"]:
+                    by_name[item[key]] = item
+            card[field] = list(by_name.values())[:4]
+        _prune_items(db, room, "", field, card[field])
+    vibe = patch.get("vibe", card["vibe"])
+    vibe_ev = sources.get(("vibe", vibe), [])
+    if vibe_ev:
+        card["vibe"] = vibe
+        _remember_item(db, room, "", "vibe", vibe, vibe_ev)
+        _prune_items(db, room, "", "vibe", [vibe])
     record = memory.first(db, "SELECT evidence FROM room_cards WHERE room=?", room)
-    evidence = _dump([line["mid"] for line in cited[:8]]) if patch and cited else record.get("evidence", "[]")
+    all_cited = {line["mid"]: line for ev in sources.values() for line in ev}
+    evidence = _dump(list(all_cited)[:8]) if all_cited else record.get("evidence", "[]")
     db.execute("""INSERT INTO room_cards(room,vibe,memes,ongoing,evidence,updated,cursor)
                   VALUES(?,?,?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET
                   vibe=excluded.vibe,memes=excluded.memes,ongoing=excluded.ongoing,
                   evidence=excluded.evidence,updated=excluded.updated,cursor=excluded.cursor""",
-               (room, patch.get("vibe", card["vibe"]) if cited else card["vibe"],
-                _dump(card["memes"]), _dump(card["ongoing"]), evidence, now, cursor))
+               (room, card["vibe"], _dump(card["memes"]), _dump(card["ongoing"]), evidence, now, cursor))
 
 
-def _write_diary(db, room, patch, cited, now, zone=localtime.DEFAULT):
+def _write_diary(db, room, patch, cited, now, zone=localtime.DEFAULT, sources=None):
     today = _date(now, zone)
     oldest = (today - timedelta(days=13)).isoformat()
-    if not patch or not cited:
-        return
-    stamp = max(line["ts"] for line in cited)
-    day = _date(stamp, zone).isoformat()
-    # Continue an open page after moving west, without redirecting older, late evidence.
-    later, = db.execute("""SELECT max(day) FROM self_diary WHERE room=? AND day>? AND day<=?
-                           AND (day>? OR updated<=?)""",
-                        (room, day, (today + timedelta(days=2)).isoformat(), today.isoformat(), stamp)).fetchone()
-    day = later or day
-    if day < oldest:
-        return
-    prior = memory.first(db, "SELECT * FROM self_diary WHERE room=? AND day=?", room, day)
-    lists = []
-    for field, (limit, _) in _DIARY_LISTS.items():
-        previous = json.loads(prior.get(field, "[]"))
-        lists.append(_dump(list(dict.fromkeys([*patch.get(field, []), *previous]))[:limit]))
-    mark = max((line for line in cited if line.get("mid")), key=lambda line: line["ts"], default=None)
-    db.execute("""INSERT INTO self_diary VALUES(?,?,?,?,?,?,?) ON CONFLICT(room,day) DO UPDATE SET
-                  did=excluded.did,views=excluded.views,promises=excluded.promises,
-                  mood=excluded.mood,updated=excluded.updated""",
-               (room, day, *lists, patch.get("mood", prior.get("mood", "")), now))
-    if mark:
-        db.execute("INSERT OR REPLACE INTO diary_marks VALUES(?,?,?,?)", (room, day, mark["mid"], mark["ts"]))
+    cutoff = memory.first(db, "SELECT ts FROM diary_cleared WHERE room=?", room).get("ts", -1)
+    sources = sources or {(field, _item_key(item)): cited for field, value in patch.items()
+                          for item in (value if isinstance(value, list) else [value])}
+    pages = {}
+    # Assign before updating any page, so a newer page in this same batch cannot redirect older evidence.
+    for field, value in patch.items():
+        for item in value if isinstance(value, list) else [value]:
+            by_date = {}
+            for line in sources.get((field, _item_key(item)), []):
+                if line["ts"] > cutoff:
+                    by_date.setdefault(_date(line["ts"], zone).isoformat(), []).append(line)
+            for day, ev in by_date.items():
+                stamp = max(line["ts"] for line in ev)
+                # Continue an open page after moving west, without redirecting older, late evidence.
+                later, = db.execute("""SELECT max(day) FROM self_diary WHERE room=? AND day>? AND day<=?
+                                       AND (day>? OR updated<=?)""",
+                                    (room, day, (today + timedelta(days=2)).isoformat(), today.isoformat(), stamp)).fetchone()
+                if (later or day) >= oldest:
+                    pages.setdefault(later or day, []).append((field, item, ev))
+    for day, entries in pages.items():
+        prior = memory.first(db, "SELECT * FROM self_diary WHERE room=? AND day=?", room, day)
+        update = {}
+        for field, item, ev in entries:
+            if field in _DIARY_LISTS:
+                update.setdefault(field, []).append(item)
+            else:
+                update[field] = item
+            _remember_item(db, room, day, field, item, ev)
+        lists = []
+        for field, (limit, _) in _DIARY_LISTS.items():
+            previous = json.loads(prior.get(field, "[]"))
+            items = list(dict.fromkeys([*update.get(field, []), *previous]))[:limit]
+            lists.append(_dump(items))
+            _prune_items(db, room, day, field, items)
+        mood = update.get("mood", prior.get("mood", ""))
+        _prune_items(db, room, day, "mood", [mood])
+        db.execute("""INSERT INTO self_diary VALUES(?,?,?,?,?,?,?) ON CONFLICT(room,day) DO UPDATE SET
+                      did=excluded.did,views=excluded.views,promises=excluded.promises,
+                      mood=excluded.mood,updated=excluded.updated""",
+                   (room, day, *lists, mood, now))
+        mark = max((line for _, _, ev in entries for line in ev if line.get("mid")),
+                   key=lambda line: line["ts"], default=None)
+        if mark:
+            db.execute("INSERT OR REPLACE INTO diary_marks VALUES(?,?,?,?)", (room, day, mark["mid"], mark["ts"]))
 
 
 def _finish_run(db, room, now):
@@ -812,7 +934,8 @@ def _failed(db, room, now, cursor, batch_end, recheck):
             current = _lock_cursor(db, room)
             if current != cursor:
                 return {"status": "stale", "cursor": current}
-            recheck()
+            if recheck():
+                return {"status": "stale", "cursor": cursor}
             db.execute("""INSERT INTO card_compose_state(room,failures) VALUES(?,1)
                           ON CONFLICT(room) DO UPDATE SET failures=failures+1""", (room,))
             failures, = db.execute("SELECT failures FROM card_compose_state WHERE room=?", (room,)).fetchone()
@@ -845,18 +968,28 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
     before = cutoffs(db)
     lines = [line for line in lines
              if (line["uid"] not in before or line["ts"] > before[line["uid"]])
+             and not memory.withdrawn(db, room, line["mid"])
              and not (withdrawn and withdrawn(line["mid"]))]
     if not lines:
         with _write(db):
             db.execute("UPDATE room_cards SET cursor=max(cursor,?) WHERE room=?", (batch_end, room))
         return {"status": "ok", "cursor": batch_end, "people": 0}
 
+    roster = [uid for uid, in db.execute("SELECT user FROM handles WHERE room=?", (room,))]
+    def roster_names():
+        return {uid: (names.call(db, room, uid, owner=owner), names.known(db, uid)) for uid in roster}
+
+    before_names = roster_names()
+    before_room = _room_card(db, room, now)
+
     def recheck():
         # The payload also contained the old room card. Don't write it back
         # after an erasure, even if the member didn't speak in this batch.
         if ((enabled and not enabled()) or cutoffs(db) != before or
-                (withdrawn and any(withdrawn(line["mid"]) for line in lines))):
+                any(memory.withdrawn(db, room, line["mid"]) or (withdrawn and withdrawn(line["mid"]))
+                    for line in lines)):
             raise Unavailable()
+        return roster_names() != before_names or _room_card(db, room, now) != before_room
 
     try:
         from . import voice_text
@@ -868,6 +1001,8 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
         payload = _payload(db, room, lines, now, owner, zone)
         answer = ask(SYSTEM, payload)
         updates, room_update, diary_update = _validated(_tolerant(answer), lines, now)
+        room_sources = _item_sources(answer.get("room"), *room_update, lines)
+        diary_sources = _item_sources(answer.get("me"), *diary_update, lines, diary=True, zone=zone)
         nicknames = _nicknames(answer, lines)
     except Unavailable:
         return {"status": "unavailable", "cursor": cursor}
@@ -878,13 +1013,14 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
             current = _lock_cursor(db, room)
             if current != cursor:
                 return {"status": "stale", "cursor": current}
-            recheck()
+            if recheck():
+                return {"status": "stale", "cursor": cursor}
             count = sum(_write_composed_person(db, room, *update, now) for update in updates)
-            for uid, name in nicknames:
-                if uid != owner and not hidden(db, uid) and len(names.known(db, uid)) < 8:
-                    names.add(db, uid, name, source="card", use=False)
-            _write_room(db, room, *room_update, now, batch_end)
-            _write_diary(db, room, *diary_update, now, zone)
+            for uid, name, cited in nicknames:
+                if uid != owner and not hidden(db, uid) and (name in names.known(db, uid) or len(names.known(db, uid)) < 8):
+                    names.learn(db, room, uid, name, cited)
+            _write_room(db, room, *room_update, now, batch_end, sources=room_sources)
+            _write_diary(db, room, *diary_update, now, zone, sources=diary_sources)
             _finish_run(db, room, now)
     except Unavailable:
         return {"status": "unavailable", "cursor": cursor}
@@ -932,20 +1068,51 @@ def withdraw(db, room, mid, body):
 
 
 def _redact_room(db, room, quoted, mid=None):
+    # For a person's erasure, the caller has already recorded their cutoff.
+    sources = memory.rows(db, "SELECT * FROM card_item_sources WHERE room=?", room)
+    cut = cutoffs(db) if mid is None else {}
+    lost, lost_mids = set(), set()
+    for row in sources:
+        lost_receipt = row["mid"] == mid if mid is not None else row["ts"] <= cut.get(row["uid"], -1)
+        if lost_receipt:
+            key = (row["day"], row["field"], row["item"])
+            lost.add(key)
+            lost_mids.add(row["mid"])
+            db.execute("DELETE FROM card_item_sources WHERE room=? AND day=? AND field=? AND item=? AND mid=?",
+                       (room, *key, row["mid"]))
+    tracked = {(r["day"], r["field"], r["item"]) for r in sources}
+    remaining = set(db.execute("SELECT day,field,item FROM card_item_sources WHERE room=?", (room,)))
     for table, fields, text in (('room_cards', _ROOM_LISTS, 'vibe'), ('self_diary', _DIARY_LISTS, 'mood')):
         for row in memory.rows(db, f'SELECT rowid,* FROM {table} WHERE room=?', room):
+            day = row.get("day", "")
+            def remove(field, item):
+                key = (day, field, _item_key(item))
+                return key in lost and key not in remaining or (mid is None or key not in tracked) and quoted(item)
             patch = {}
             for field in fields:
                 items = json.loads(row[field])
-                kept = [v for v in items if not quoted(v)]
+                kept = [v for v in items if not remove(field, v)]
                 if items != kept:
                     patch[field] = _dump(kept)
-            if quoted(row[text]):
+                _prune_items(db, room, day, field, kept)
+            if remove(text, row[text]):
                 patch[text] = ''
-            if mid is not None and table == 'room_cards':
+                _prune_items(db, room, day, text, [])
+            if table == 'room_cards':
                 evidence = json.loads(row['evidence'])
-                if mid in evidence:
-                    patch['evidence'] = _dump([m for m in evidence if m != mid])
+                removed = {mid} if mid is not None else lost_mids
+                if removed.intersection(evidence):
+                    patch['evidence'] = _dump([m for m in evidence if m not in removed])
             if patch:
                 assignments = ','.join(f'{field}=?' for field in patch)
                 db.execute(f'UPDATE {table} SET {assignments} WHERE rowid=?', (*patch.values(), row['rowid']))
+    for recalled in ({mid} if mid is not None else lost_mids):
+        for day, in db.execute("SELECT day FROM diary_marks WHERE room=? AND mid=?", (room, recalled)).fetchall():
+            db.execute("DELETE FROM diary_marks WHERE room=? AND day=?", (room, day))
+            mark = db.execute("""SELECT mid,ts FROM card_item_sources WHERE room=? AND day=?
+                                 ORDER BY ts DESC LIMIT 1""", (room, day)).fetchone()
+            if mark:
+                db.execute("INSERT INTO diary_marks VALUES(?,?,?,?)", (room, day, *mark))
+    names.prune_sources(db, room, mid)
+    from . import self_voice
+    self_voice.revoke(db, room, mid)

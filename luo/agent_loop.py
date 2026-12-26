@@ -206,6 +206,8 @@ class _Turn:
                 body['recent']=self.compat['recent']=self.body['recent']
                 session.trace.append('上文取舍 · 核对资料时恢复完整上文')
             body['tool_results']=list(session.events)
+            if getattr(session,'send_receipts',None):
+                body['qq_sent']=list(session.send_receipts)
             body['remaining_steps']=0 if self.closed else self.calls-1-i
             if self.chain:
                 body['remaining_steps']=min(body['remaining_steps'],max(0,session.step_cap-session.steps))

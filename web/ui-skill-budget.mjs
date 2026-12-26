@@ -9,7 +9,9 @@ const usd = n => n > 0 && n < .01 ? '不到 $0.01' : '$' + n.toFixed(2);
 const tokens = n => n >= 10000 ? `${num(Math.round(n / 10000))} 万 token` : `${num(n)} token`;
 /** One line under the message field. */
 export function money(s) {
-  const sum = s.talk.usd + s.auto.usd, loose = s.talk.unpriced + s.auto.unpriced;
+  const sum = s.subscription ? s.talk.usd + s.auto.usd :
+    (s.talk.paid_usd ?? s.talk.usd) + (s.auto.paid_usd ?? s.auto.usd);
+  const loose = s.talk.unpriced + s.auto.unpriced;
   return s.subscription ? `订阅内，今天约合 ${usd(sum)}` : !sum && loose ? `今天用了 ${tokens(loose)}` : `今天花了 ${usd(sum)}`;
 }
 const CAPS = [0, 1, 2, 5, 10, 20, 50, 100];

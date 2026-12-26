@@ -47,7 +47,7 @@ try{
   process.argv=[process.execPath,'plan.mjs','serve',data];
   await import('../web/plan.mjs');
   assert.equal((await call(chat))[0],200);
-  const frozen='{"model":"gpt-6.1-terra","instructions":"sys","input":[{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"one"}]}],"store":false,"stream":true}';
+  const frozen='{"model":"gpt-6.1-terra","input":[{"role":"developer","content":[{"type":"input_text","text":"sys"}]},{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"one"}]}],"store":false,"stream":true}';
   assert.equal(seen.at(-1).raw,frozen);
   const sub={route:'subscription',model:terra},open={route:'openai',model:'gpt-5-mini'},anth={route:'anthropic',model:claude};
   for(const [line,field,key,suffix] of [[sub,'input','Bearer fixture-sub','responses'],[open,'messages','Bearer fixture-open','chat/completions'],[anth,'messages','fixture-claude','messages']]){
@@ -73,7 +73,11 @@ try{
       assert.equal(merged.length,7);
       assert.deepEqual(merged.flatMap(m=>m.content.map(b=>b.text)),[...turns,...turns,...turns].map(m=>m.content));
       assert.equal(seen.at(-1).raw.match(/cache_control/g).length,3);
-    }else assert.deepEqual(body[field].slice(-3),turns)
+    }else assert.deepEqual(body[field].slice(-3),turns);
+    if(line===sub){ // OpenAI never caches top-level instructions, so they open the input.
+      assert.equal(body.instructions,undefined);
+      assert.deepEqual([body.input.length,body.input[0].role,body.input[0].content[0].type],[4,'developer','input_text'])
+    }
   }
   await call(dev(anth,[turns[0],turns[2]]));
   assert.equal(seen.at(-1).body.messages.length,1);

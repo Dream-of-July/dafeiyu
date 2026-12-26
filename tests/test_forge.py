@@ -229,6 +229,38 @@ class Lifecycle(unittest.TestCase):
             job=self.f.snapshot()['jobs'][0]
             self.assertEqual((bad,job['status'],job['attempts']),(bad,'live',1))
             self.assertEqual(self.f.invoke(KEY,1,'abc'),'cba')
+    def test_publish_save_failure_restores_previous_live_version(self):
+        self.build()
+        old = self.f._live(KEY)
+        ident = self.f.request(**BASE, examples=cases('ab',''))
+        row = self.f._get(ident)
+        row['status'] = 'testing'
+        with patch.object(self.f, '_verify', return_value=3), patch.object(
+                forge.emoji_library, '_write', side_effect=OSError(28, 'full')):
+            with self.assertRaises(forge.Refused):
+                self.f._publish(row, old, old['code'], old['tests'])
+        self.assertIs(self.f._live(KEY), old)
+        self.assertEqual(old['status'], 'live')
+        self.assertEqual(row['status'], 'testing')
+        self.f._save()
+        self.reload()
+        self.assertEqual(self.f._live(KEY)['id'], old['id'])
+
+    def test_local_build_unaccepted_at_publication_stays_offline(self):
+        real = forge.emoji_library._write
+        def write(path, raw):
+            if path == self.f.path and json.loads(raw)['active']:
+                raise OSError(28, 'full')
+            return real(path, raw)
+        with patch.object(forge.emoji_library, '_write', side_effect=write):
+            with self.assertRaises(forge.Refused):
+                self.f.extend('adapter', action='group_poke', local=True)
+        self.assertFalse(self.f.data['active'])
+        self.assertEqual(self.f.data['jobs'][0]['status'], 'failed')
+        self.f._save()
+        self.reload()
+        self.assertFalse(self.f.data['active'])
+
     def test_failed_writes_never_end_the_worker(self):
         self.build()
         self.app.meter_gate=threading.Lock()

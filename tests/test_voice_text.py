@@ -146,6 +146,16 @@ class Groups(unittest.TestCase):
             self.assertIn('转成文字：我在', self.body(event['message_id']))
             self.assertEqual(len(heard), 1, 'QQ knew it, so nothing is sent out')
 
+    def test_the_chosen_service_hears_what_qq_calls_silent(self):
+        self.ears.release.set()
+        self.ears.text = ''
+        with patch.object(voice_text.hearing, 'ready', lambda _: ('x', {}, 'k')), \
+                patch.object(voice_text.hearing, 'transcribe', return_value='晚上好') as out:
+            event = self.ingest([dict(type='record', data=dict(file='abc.amr'))])
+            self.ears.finish()
+        self.assertEqual(out.call_count, 1)
+        self.assertIn('转成文字：晚上好', self.body(event['message_id']))
+
     def test_qq_is_asked_on_when_the_service_fails(self):
         self.ears.release.set()
         with patch.object(voice_text, 'HELP', 0), patch.object(voice_text.hearing, 'ready', lambda _: ('x', {}, 'k')), \

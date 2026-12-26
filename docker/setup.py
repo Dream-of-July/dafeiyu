@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 from pathlib import Path
@@ -153,6 +154,30 @@ def binding(*, bot, owner, rooms, lane, key='', access='', model='', owner_name=
     return files
 
 
+def subscription_files(home, files):
+    """Keep the paid profiles but require subscription when setup selects it."""
+    from luo import controls
+    path = home / 'controls.json'
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        options = dict(controls.DEFAULTS)
+    else:
+        # The setup command is also run by root, while the saved settings belong to UID 10001.
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            owner = 10001 if os.geteuid() == 0 else os.getuid()
+            if not (stat.S_ISREG(info.st_mode) and info.st_uid == owner and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 8388608):
+                raise ValueError('控制文件异常')
+            options = controls.validate(json.loads(stream.read(8388609)))
+    if options['route'] != 'subscription':
+        options = {k: v for k, v in options.items() if k not in controls.APART}
+        options['route'] = 'subscription'
+        files = {'controls.json': json.dumps(options, ensure_ascii=False).encode(), **files}
+    return files
+
+
 def cmd_setup():
     old, old_key, old_access = _saved()
     provider = old.get('provider', {})
@@ -176,7 +201,9 @@ def cmd_setup():
         answers.update({k: old[k] for k in ('owner_name', 'owner_pronoun') if k in old})
     try:
         files = binding(aliases=old.get('aliases'), **answers)
-    except ValueError as error:
+        if answers['lane'] == 'subscription':
+            files = subscription_files(HOME, files)
+    except (ValueError, OSError) as error:
         print(f'{error} 没有写入任何内容，请重新运行。')
         return 2
     HOME.mkdir(parents=True, mode=0o700, exist_ok=True)

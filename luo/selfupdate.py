@@ -499,6 +499,16 @@ class SelfUpdate:
 
     # ---- the workflow ----------------------------------------------------
 
+    def hold(self, patch_id, paused):
+        """Share the final install lock, never the lock held during tests or review."""
+        with self.lock:
+            record = self._record(patch_id)
+            if record.get('state') not in ('ready', 'waiting_owner'):
+                return False
+            if bool(record.get('chat_hold')) != paused:
+                self._set(patch_id, chat_hold=paused)
+            return True
+
     def cancel(self, patch_id):
         # deploy checks the same record under this lock. Never wait for a model
         # or a test run holding work, and never undo an installation.
@@ -508,8 +518,9 @@ class SelfUpdate:
                 return
             if record.get('state') == 'ready' and (self._marker() or {}).get('patch_id') == patch_id:
                 return
-            self._set(patch_id, state='cancelled', staging_dir=None, check_retry=0, check_error='')
+            self._set(patch_id, state='cancelled', staging_dir=None, check_retry=0, check_error='', chat_hold=False)
             self._drop_staging(record)
+            return True
 
     def request(self, patch_id, ask=False):
         with self.work:
@@ -532,7 +543,12 @@ class SelfUpdate:
         base = dict(files=verdict['files'], needs_owner=verdict['needs_owner'],
                     digest=verdict['digest'], reason='', test=None, staging_dir=None)
         if verdict['refused']:
-            return self._set(patch_id, state='refused', **dict(base, reason=verdict['refused']))
+            with self.lock:
+                current = self._record(patch_id)
+                if current.get('state') == 'cancelled':
+                    return current
+                self._drop_staging(current)
+                return self._set(patch_id, state='refused', **dict(base, reason=verdict['refused']))
         if self.check is not None:
             base['ask'] = bool(ask)
             if old.get('digest') != verdict['digest']:
@@ -632,6 +648,8 @@ class SelfUpdate:
         if any(r.get('state') == 'restarting' for r in patches.values()):
             return None
         for patch_id, record in sorted(patches.items()):
+            if record.get('chat_hold'):
+                continue
             state = record.get('state')
             if state == 'waiting_owner':
                 try:
@@ -706,6 +724,8 @@ class SelfUpdate:
             record = self._record(patch_id)
             if record.get('state') != 'ready':
                 return record or dict(id=patch_id, state='unknown')
+            if record.get('chat_hold'):
+                return dict(record, busy='等待本轮对话结束')
             if self.check is not None and not self._checked(record):
                 return self._set(patch_id, reason=record.get('reason') or '这份补丁还没通过检查，暂不安装')
             if self._busy():
@@ -890,6 +910,9 @@ class SelfUpdate:
             if source.is_symlink():
                 return None
             result = json.loads(source.read_text(encoding='utf8'))
+        except FileNotFoundError:
+            self._recover_missing_result()
+            return None
         except (OSError, ValueError):
             return None
         if not isinstance(result, dict) or result.get('outcome') not in ('kept', 'rolled_back', 'aborted'):
@@ -908,6 +931,36 @@ class SelfUpdate:
             self._write(self.path, data)
             source.unlink()
         return entry
+
+    def _recover_missing_result(self):
+        """A previous supervisor may have removed the marker without saving a verdict."""
+        with self.lock:
+            data = self._load()
+            stranded = [(patch_id, record) for patch_id, record in data['patches'].items()
+                        if record.get('state') == 'restarting']
+            if not stranded:
+                return
+            if outside.enabled():
+                # A failed broker request is not evidence that the marker is absent.
+                if outside.call('state')['marker'] is not None:
+                    return
+            else:
+                try:
+                    (Path(self.manager.ROOT) / 'pending_update.json').lstat()
+                    return
+                except FileNotFoundError:
+                    pass
+            # The supervisor publishes the result before removing its marker.
+            if (self.home / 'selfupdate-result.json').exists():
+                return
+            for patch_id, record in stranded:
+                reason = '更新结果缺失'
+                record.update(state='aborted', reason=reason, updated=self.now())
+                data['history'].append(dict(patch_id=patch_id, outcome='aborted', reason=reason,
+                                            at=self.now(), from_release=record.get('from_release'),
+                                            to_release=record.get('release')))
+            del data['history'][:-200]
+            self._write(self.path, data)
 
     def history(self):
         """Applied, rolled back, aborted and review-rejected updates, oldest first."""

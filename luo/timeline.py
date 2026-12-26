@@ -4,6 +4,8 @@ import hashlib,json,re,sqlite3,threading,time
 from itertools import islice
 from . import storage, commands,qq,qq_faces,emoji_library,memory
 
+VIDEO_MARKER = re.compile(r'\[视频(?: · [^\]]*)?\]')
+
 def safe(x,n=64):
     if not isinstance(x,str) or re.search(r'(?i)https?:|file:|base64|sk-|cookie|token|[\\/]|[\x00-\x1f]|\[cq:',x):return ''
     return re.sub(r'\d{5,}','…',x.strip())[:n]
@@ -119,6 +121,12 @@ class Timeline:
         with self.lock:
             if self._dirty:self._save()
 
+    def flush_due(self):
+        with self.lock:
+            if self._dirty and time.monotonic()-self._saved>=5:
+                try:self._save()
+                except (OSError,ValueError):pass  # Retry on the next maintenance tick.
+
     def _save(self):
         with self.lock:
             if len(self.rows)>1000 or len(self.rows)%32==0:
@@ -167,7 +175,8 @@ class Timeline:
                     if uri:self.media[h,len(items)]=uri
                 items.append(dict(kind=kind,label=LABEL[t],detail=safe(d.get('name'))))
                 if kind=='video':
-                    typed_videos+=''.join(text_parts).count('[视频]')
+                    from . import scene
+                    typed_videos+=len(VIDEO_MARKER.findall(scene._clean(''.join(text_parts))))
                     text_parts.clear()
                     if typed_videos:items[-1]['typed_before']=typed_videos
             elif t in ('share','json','xml'):
@@ -242,6 +251,10 @@ class Timeline:
             else:self._save()  # Not shown, but the mark has to outlive a restart.
         finally:
             # Never wait for SQLite while holding the timeline lock.
+            if t in ('group_recall','friend_recall'):
+                from . import workshop_runs
+                if t=='group_recall':workshop_runs.erase(self.app,room=group,mid=mid)
+                else:workshop_runs.erase(self.app,sender=uid,mid=mid)
             if t=='group_recall':
                 try:self._redact(group,mid,ts)
                 except sqlite3.OperationalError:

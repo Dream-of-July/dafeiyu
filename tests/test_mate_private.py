@@ -116,6 +116,17 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual(self.out, [(A, '第一段'), (A, '恢复了')])
         self.assertEqual([round(t) for t in self.at], [3, 9])
 
+    def test_replayed_stop_during_model_preserves_new_reply(self):
+        self.feed(1, '别回了')
+        admitted = []
+        def replay():
+            admitted.append(self.inbox.submit(self.packet(A, '1', '别回了'), 1))
+            return dict(say=['新的回答'])
+        self.script = [replay]
+        self.feed(2, '新的问题')
+        self.assertEqual(admitted, [False])
+        self.assertEqual(self.out, [(A, '新的回答')])
+
     def test_stop_during_model(self):
         self.script = [lambda: self.submit(2,'别回了') or dict(say=['未发送'])]
         self.feed(1)

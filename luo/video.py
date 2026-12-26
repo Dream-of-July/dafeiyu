@@ -9,13 +9,12 @@ import threading
 import time
 
 from . import preview_image, scene
-from .timeline import key
+from .timeline import VIDEO_MARKER, key
 
 _LOG = logging.getLogger(__name__)
 _WAIT = 15
 _MISSING = '有段视频没加载出来，别猜视频里是什么。'
 _MISSING_PHOTO = '有张图没加载出来，别猜图里是什么。'
-_VIDEO = re.compile(r'\[视频(?: · [^\]]*)?\]')
 _PHOTO = re.compile(r'\[图([A-D])\]')
 
 
@@ -150,7 +149,7 @@ def relevant(view, trigger):
     mids = set()
     for line in view.lines:
         if line.who != 'self' and (line.new or line.mid == trigger):
-            if _VIDEO.search(line.text):
+            if VIDEO_MARKER.search(line.text):
                 mids.add(line.mid)
             if line.quote_mid:
                 mids.add(line.quote_mid)
@@ -188,7 +187,7 @@ def attach(view, photos, store, scope, trigger, zone, first=()):
                 images.append(pic)
                 pictures.append((tag,mid,index))
                 labels[mid,old] = f'[图{tag}]'
-        markers = len(_VIDEO.findall(text))
+        markers = len(VIDEO_MARKER.findall(text))
         if not markers:
             continue
         entry = store.get(scope,mid) if store else None
@@ -211,9 +210,14 @@ def attach(view, photos, store, scope, trigger, zone, first=()):
     def render(mid, text):
         text = _PHOTO.sub(lambda m: labels.get((mid,m[1]),'[图]'),text)
         slots = count()
-        return _VIDEO.sub(lambda _: labels.get((mid,next(slots)),'[视频]'),text)
+        return VIDEO_MARKER.sub(lambda _: labels.get((mid,next(slots)),'[视频]'),text)
 
     lines = tuple(replace(line,text=render(line.mid,line.text),
                           reply_hint=render(line.quote_mid,line.reply_hint)) for line in view.lines)
-    view = replace(view,lines=lines,images=tuple(pictures),text=scene._render(lines,zone))
+    stop = len(view.settled)*scene._BLOCK
+    if used and stop:
+        stop = next((i for i,line in enumerate(lines[:stop])
+                     if line.mid in used or line.quote_mid in used), stop)
+    view = replace(view,lines=lines,images=tuple(pictures),
+                   **scene._partition(list(scene._render_rows(lines,zone)), stop))
     return view, images, used, missing

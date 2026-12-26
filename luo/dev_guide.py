@@ -11,6 +11,7 @@ INDEX = '''\
 - attachment：读本对话的附件。
 - tool：做一个新工具，或者改现有的工具。在工作区里做，检查通过就能用。能做成工具的，就别改自己的代码。
 - hook：每次说话之前或之后自动做一件事，也在工作区里。
+- listen：在指定的群里，每来一条消息就检查一遍，可以看图，再提醒、撤回或禁言。也在工作区里。
 - talk：改你怎么说话、什么时候说话。
 - memory：改你记住什么、怎么翻旧事。
 - qq：改收消息、看图听语音、调 QQ 接口。
@@ -31,17 +32,30 @@ as 留空用原名，或填安全的单层文件名；用 drop_file(name, kind, 
 2. 要用 QQ 接口就先 snow_docs 查名字和参数，要用网站就先 web_fetch 看一眼真实返回。
 3. write_file 写工具和测试，run_tests 只跑这一个测试。
 4. publish_tool 用 try 给接近真实的参数试用，检查没过就按指出的改，不要绕开。
+host.context 的字段：kind（group 或 private）、room（群名）、sender（名字）、text、segments、images（张数）、quote（被引用那条的文字）、message_id、sender_id、room_id（群聊才有）、quote_id（引用了消息才有）。没有的字段不会出现，用 .get 取。
+聊天时的你看不到任何编号，所以别把消息编号、群号、QQ 号设成必填参数：当前这条用 message_id，被引用的用 quote_id，其余在代码里用 host.qq 查。
+发到当前会话可以直接发，发到别处要主人授权。每次都看返回的 status，不是 ok 就把原因原样返回，不要说成做好了。
+要用 QQ 接口的工具，try 至少给一组能走到最后那个动作的：{"参数": "…", "_context": {"kind": "group", "quote_id": "1001"}, "_qq": {"get_msg": {…}}}。
 资料随版本发布和回退。代码用 open(host.file("题库.csv"), encoding="utf-8") 读取，测试用 FakeHost(name="名字") 读工作副本。
 一般 6 到 10 步就够。不用读 luo/ 的源码。''',
     'hook': '''\
 文件：hooks/<名字>.py 和 tests/test_hook_<名字>.py
 1. list_files 看有没有现成的 hook。
 2. before_turn 在说话前运行，返回的内容会进这次的提示；after_reply 在说完后运行。每句话都会跑一次，要快。
-3. 写好，run_tests，再 publish_hook，用 try 给接近真实的 payload 试用。
+3. 写好，run_tests，再 publish_hook，用 try 给接近真实的 payload 试用。host.context 的字段见 guide tool。
 资料用 kind="hook" 保留，测试用 FakeHost(name="名字", kind="hook")，代码同样使用 host.file。''',
+    'listen': '''\
+文件：hooks/<名字>.py 和 tests/test_hook_<名字>.py，名字自己起，不能叫 before_turn、after_reply。
+1. 文件开头写 LISTEN = {"title": "图片提醒", "groups": ["群号"]}，只在这些群生效。群号看系统提示里的名单。
+2. def run(payload, host)：payload 有 room、room_name、sender、sender_name、text、message_id、at、images（图片张数）。返回值不用管。
+3. 看图用 host.look(1, "只回答是或否：……")，第一张是 1，每张用一次模型额度。先用 images、sender、text 筛掉不用看的。
+4. 提醒、撤回、禁言用 host.qq。禁言单位是秒，次数和时长有上限，超了会被拒绝，要看返回的 status，别当成已经成功。
+5. 要跨消息记次数，就存成 state/hooks/<名字>/counts.json，先写同目录的临时文件再 os.replace，用当地日期分开，只留需要的几天。
+6. 测试用 FakeHost(look=..., qq=...)，至少写：该处理的、不该处理的、看图失败时不处罚。publish_hook 的 try 里看图和 QQ 写入都不会真的发生。
+处罚别人前，把判断标准、第几次怎么处理、每天是否清零定清楚；看不准的一律不罚。''',
     'talk': '''\
 先判断是哪一种：
-- 说话的感觉、语气、例子：luo/mate_text.py，全是提示词，没有逻辑。GROUP 是群聊，PRIVATE 是私聊，两边都有的句子要一起改。性格由主人在工作台写，示例每天自己更新（luo/self_voice.py），别动。
+- 说话的感觉、语气、例子：luo/mate_text.py，全是提示词，没有逻辑。GROUP_TEMPLATE 是群聊，PRIVATE_TEMPLATE 是私聊，两边都有的句子要一起改。性格由主人在工作台写，示例每天自己更新（luo/self_voice.py），别动。
 - 提示词里带哪些资料、怎么排：luo/mate.py 的 user()。
 - 群里什么时候开口：luo/attention.py。一轮怎么走：luo/mate_live.py。私聊：luo/mate_private.py。
 - 打字快慢：luo/pacing.py。作息和心情：luo/rhythm.py。
@@ -98,7 +112,7 @@ def recipe(topic):
     text = RECIPES.get(topic)
     if text is None:
         raise ValueError('topic')
-    return text if topic in ('tool', 'hook', 'attachment') else text+'\n'+STEPS
+    return text if topic in ('tool', 'hook', 'listen', 'attachment') else text+'\n'+STEPS
 
 
 def about(text, path):

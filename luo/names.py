@@ -57,6 +57,9 @@ def init(db):
     db.execute('''CREATE TABLE IF NOT EXISTS aliases(
         room TEXT,uid TEXT,alias TEXT,preferred TEXT,source TEXT,updated INTEGER,
         PRIMARY KEY(room,uid,alias))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS learned_name_sources(
+        uid TEXT NOT NULL, alias TEXT NOT NULL, room TEXT NOT NULL, mid TEXT NOT NULL,
+        speaker TEXT, ts REAL NOT NULL, PRIMARY KEY(uid,alias,room,mid))''')
 
 
 def clean(name, *, owner=False) -> str:
@@ -260,6 +263,11 @@ def add(db, uid, name, *, owner=False, source='owner', use=True):
     if others:
         return 'taken', min(others)
     if _alias_key(word) in map(_alias_key, known(db, uid)):
+        if source == 'owner':
+            for alias, in db.execute("SELECT DISTINCT alias FROM aliases WHERE uid=? AND source='card'", (uid,)).fetchall():
+                if _alias_key(alias) == _alias_key(word):
+                    db.execute("UPDATE aliases SET source='owner' WHERE uid=? AND alias=? AND source='card'", (uid, alias))
+                    db.execute("DELETE FROM learned_name_sources WHERE uid=? AND alias=?", (uid, alias))
         return 'ok', ''
     if source != 'owner' and uid in (wrong := fixes(db)) and _alias_key(word) in wrong[uid][0]:
         return 'blocked', ''  # Taken off this person before. Only the owner puts it back.
@@ -271,12 +279,39 @@ def add(db, uid, name, *, owner=False, source='owner', use=True):
     return 'ok', ''
 
 
+def learn(db, room, uid, name, cited):
+    word = clean(name)
+    if add(db, uid, name, source='card', use=False)[0] != 'ok':
+        return
+    if db.execute("SELECT 1 FROM aliases WHERE uid=? AND alias=? AND source='card'", (uid, word)).fetchone():
+        db.executemany("INSERT OR IGNORE INTO learned_name_sources VALUES(?,?,?,?,?,?)",
+                       [(uid, word, room, line["mid"], line.get("uid"), line["ts"]) for line in cited])
+
+
+def prune_sources(db, room, mid=None):
+    if mid is None:
+        predicate = """EXISTS(SELECT 1 FROM person_cutoff c WHERE
+                       (c.uid=s.uid OR c.uid=s.speaker) AND s.ts<=c.ts)"""
+        args = ()
+    else:
+        predicate, args = "s.room=? AND s.mid=?", (room, mid)
+    lost = db.execute(f"SELECT DISTINCT uid,alias FROM learned_name_sources s WHERE {predicate}", args).fetchall()
+    db.execute(f"DELETE FROM learned_name_sources AS s WHERE {predicate}", args)
+    for uid, alias in lost:
+        if not db.execute("SELECT 1 FROM learned_name_sources WHERE uid=? AND alias=?", (uid, alias)).fetchone():
+            db.execute("DELETE FROM aliases WHERE uid=? AND alias=? AND source='card'", (uid, alias))
+            # A name chosen manually has an owner alias; keep that preference.
+            if not db.execute("SELECT 1 FROM aliases WHERE uid=? AND alias=?", (uid, alias)).fetchone():
+                db.execute("UPDATE aliases SET preferred='' WHERE uid=? AND preferred=?", (uid, alias))
+
+
 def choose(db, uid, name) -> bool:
     """What she calls this person from now on: one of the names she already knows."""
     word = next((w for w in known(db, uid) if _alias_key(w) == _alias_key(name)), '')
     if not word:
         return False
     _settle(db, uid)
+    db.execute("DELETE FROM learned_name_sources WHERE uid=? AND alias=?", (uid, word))
     for rowid, alias in db.execute('SELECT rowid,alias FROM aliases WHERE uid=?', (uid,)).fetchall():
         if _alias_key(alias) == _alias_key(word):
             db.execute('DELETE FROM aliases WHERE rowid=?', (rowid,))
@@ -344,6 +379,7 @@ def remove(db, uid, name) -> bool:
     for rowid, room, alias, _ in rows:
         if _alias_key(alias) == key:
             db.execute('DELETE FROM aliases WHERE rowid=?', (rowid,))
+            db.execute('DELETE FROM learned_name_sources WHERE uid=? AND alias=?', (uid, alias))
     for word, room in db.execute("""SELECT alias,room FROM aliases WHERE uid=? AND source<>'seed'
                                     ORDER BY updated DESC,rowid DESC""", (uid,)):
         left.setdefault(room, word)
@@ -386,32 +422,54 @@ def _known_as(db, uid, right):
     return any(key in _alias_key(w) for w in words)
 
 
-def _rewrite(value, wrong, right):
+def _rewrite(value, wrong, right, protected=()):
     if isinstance(value, str):
-        # The longer of the two first, so that a name inside the other is not replaced twice.
-        words = sorted((wrong, right), key=len, reverse=True)
-        return re.sub('|'.join(map(re.escape, words)), lambda _: right, value)
+        words = sorted({wrong, right, *protected}, key=len, reverse=True)
+        return re.sub('|'.join(map(re.escape, words)),
+                      lambda match: match[0] if match[0] in protected else right, value)
     if isinstance(value, list):
-        return [_rewrite(x, wrong, right) for x in value]
+        return [_rewrite(x, wrong, right, protected) for x in value]
     if isinstance(value, dict):
-        return {k: _rewrite(v, wrong, right) for k, v in value.items()}
+        return {k: _rewrite(v, wrong, right, protected) for k, v in value.items()}
     return value
 
 
-def _repair_notes(db, room, wrong, right):
+def _repair_notes(db, room, uid, wrong, right):
     """What she wrote down herself while she showed this person under the wrong name. Chat lines stay."""
     changed = 0
     if len(wrong) < 2:
         return changed
+    peers = {word for row in db.execute("SELECT alias,preferred FROM aliases WHERE room=? AND uid<>?", (room, uid))
+             for word in row if word}
+    if _has_cards(db):
+        peers.update(name for name, in db.execute("SELECT name FROM display_names WHERE room=? AND uid<>?", (room, uid)))
+    peers.update(call(db, room, member) for member, in db.execute(
+        "SELECT user FROM handles WHERE room=? AND user<>?", (room, uid)))
+    peers.update(clean(word, owner=True) for word in list(peers))
+    if wrong in peers:
+        return changed
+    protected = {word for word in peers if word and (wrong in word or right in word)}
+    from . import cards
     for name, columns in (('room_cards', ('ongoing',)), ('self_diary', ('did', 'views', 'promises'))):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone():
             continue
         for column in columns:
-            for row, text in db.execute(f'SELECT rowid,{column} FROM {name} WHERE room=?', (room,)).fetchall():
-                new = json.dumps(_rewrite(json.loads(text), wrong, right), ensure_ascii=False, separators=(',', ':'))
-                if json.loads(new) != json.loads(text):
+            day_column = 'day' if name == 'self_diary' else "''"
+            for row, day, text in db.execute(f'SELECT rowid,{day_column},{column} FROM {name} WHERE room=?', (room,)).fetchall():
+                old = json.loads(text)
+                new = _rewrite(old, wrong, right, protected)
+                if new != old:
                     changed += 1
-                    db.execute(f'UPDATE {name} SET {column}=? WHERE rowid=?', (new, row))
+                    db.execute(f'UPDATE {name} SET {column}=? WHERE rowid=?', (cards._dump(new), row))
+                    for original, replacement in zip(old, new):
+                        before, after = cards._item_key(original), cards._item_key(replacement)
+                        if before != after:
+                            db.execute("""INSERT OR IGNORE INTO card_item_sources
+                                          SELECT room,day,field,?,mid,uid,ts FROM card_item_sources
+                                          WHERE room=? AND day=? AND field=? AND item=?""",
+                                       (after, room, day, column, before))
+                            db.execute("DELETE FROM card_item_sources WHERE room=? AND day=? AND field=? AND item=?",
+                                       (room, day, column, before))
     return changed
 
 
@@ -438,7 +496,7 @@ def correct(db, rooms, wrong, right, about='', *, skip=(), repair=True, more=Fal
         return 'blocked', ''
     # A note may mean somebody else who is shown under the same name in that room.
     others = set().union(*(rooms for who, rooms in everyone.items() if who != uid))
-    changed = sum(_repair_notes(db, room, wrong.strip(), right) for room in sorted(shown - others)) if repair else 0
+    changed = sum(_repair_notes(db, room, uid, wrong.strip(), right) for room in sorted(shown - others)) if repair else 0
     db.execute('DELETE FROM name_fixes WHERE uid=? AND key IN (?,?)', (uid, _alias_key(right), _alias_key(wrong)))
     db.execute('INSERT INTO name_fixes VALUES(?,?,?,?,?,?)', (uid, _alias_key(wrong), wrong.strip(), right,
                about, int(time.time())))

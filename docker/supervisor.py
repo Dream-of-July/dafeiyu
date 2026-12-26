@@ -33,7 +33,7 @@ from docker.broker import Broker, MediaServer
 from docker.console_proxy import Facade, serve as serve_facade
 from docker.manager import Manager
 from docker.netbridge import start_bridges
-from docker.setup import EXAMPLE, UPSTREAMS, binding, environment
+from docker.setup import EXAMPLE, UPSTREAMS, binding, environment, subscription_files
 
 DATA = Path(os.environ.get('DAFEIYU_DATA') or '/data')
 BASE = Path(os.environ.get('DAFEIYU_BASE') or '/opt/dafeiyu-base')
@@ -164,12 +164,15 @@ def import_config(manager):
         log('尚未配置。请运行 docker compose run --rm dafeiyu setup。')
         return sdk
     try:
-        files = binding(lane=os.environ.get('DAFEIYU_MODEL_LANE', ''),
+        lane = os.environ.get('DAFEIYU_MODEL_LANE', '')
+        files = binding(lane=lane,
                         key=environment('DAFEIYU_MODEL_KEY'), access=environment('DAFEIYU_ONEBOT_TOKEN'),
                         model=os.environ.get('DAFEIYU_MODEL_NAME', ''),
                         owner_name=os.environ.get('DAFEIYU_OWNER_NAME', ''),
                         owner_pronoun=os.environ.get('DAFEIYU_OWNER_PRONOUN', ''), **answers)
-    except ValueError as error:
+        if lane == 'subscription':
+            files = subscription_files(home, files)
+    except (ValueError, OSError) as error:
         log(f'环境变量里的配置有误，未生成配置：{error}')
         return sdk
     for name, data in files.items():
@@ -288,7 +291,7 @@ def spawn_worker(manager, release, tier, broker, media, internal_port):
     return proc, secret
 
 
-def stop_worker(proc, grace=8):
+def stop_worker(proc, grace=45):
     """End the worker and its model gateway, also when the worker itself has already crashed."""
     if proc is None:
         return
@@ -359,6 +362,8 @@ def watch(proc, port, secret, manager, trial, facade, *, startup_timeout=120):
     began = time.monotonic()
     ready = wired = False
     silent = None
+    next_probe = 0
+    misses = 0
     while True:
         if STOP.is_set():
             return 'stop', ''
@@ -367,9 +372,11 @@ def watch(proc, port, secret, manager, trial, facade, *, startup_timeout=120):
         elapsed = time.monotonic() - began
         data = None
         up = False
-        if trial or not ready:
+        probing = trial or not ready or elapsed >= next_probe
+        if probing:
             data = probe_internal(port, secret)
             up = _is_ready(data)
+            next_probe = elapsed + 5
             if up and not ready and proc.poll() is None:
                 ready = True
                 facade.set_worker(secret, True)
@@ -398,6 +405,11 @@ def watch(proc, port, secret, manager, trial, facade, *, startup_timeout=120):
                 log('自更新试用期通过。')
                 trial = None
         elif ready:
+            if probing:
+                misses = 0 if up else misses + 1
+                if misses >= 3:
+                    facade.set_worker(secret, False)
+                    return 'exit', '工作台 health 连续无响应'
             if RESTART.is_set():
                 return 'restart', ''
         elif elapsed > startup_timeout:

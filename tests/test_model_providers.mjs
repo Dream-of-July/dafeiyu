@@ -69,6 +69,41 @@ try {
    return Response.json({choices:[{message:{content:'{}'}}]});
  };
  const api=(msg=body)=>rpc('/v1/chat/completions',msg);
+ const image={type:'image_url',image_url:{url:'data:image/png;base64,QQ=='}};
+ const segmented=(count=3,pictures=1)=>({...body,messages:[body.messages[0],{role:'user',content:[
+   ...Array.from({length:count},(_,i)=>({type:'text',text:String(i)})),...Array(pictures).fill(image)]}]});
+ const note='请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。';
+ const textPart=text=>({type:'input_text',text});
+ const splitInput=[
+   {role:'developer',content:[textPart('format')]},
+   {role:'user',content:[textPart(note),textPart('0')]},
+   {role:'user',content:[textPart('1')]},
+   {role:'user',content:[textPart('2'),{type:'input_image',image_url:image.image_url.url}]}
+ ];
+ assert.equal(await call(segmented()),200);
+ assert.deepEqual(seen.at(-1).request,{
+   model:claude,system:[{type:'text',text:'format',cache_control:{type:'ephemeral',ttl:'1h'}}],
+   messages:[{role:'user',content:[{type:'text',text:note},{type:'text',text:'0'},
+     {type:'text',text:'1',cache_control:{type:'ephemeral'}},{type:'text',text:'2'},
+     {type:'image',source:{type:'base64',media_type:'image/png',data:'QQ=='}}]}],
+   max_tokens:1536,stream:false,output_config:{effort:'medium'}
+ });
+ assert.equal(await call(segmented(16,4)),200);
+ const sent=seen.length;
+ for(const invalid of [segmented(17,0),segmented(2,5)])assert.notEqual(await call(invalid),200);
+ assert.equal(seen.length,sent);
+ for(const route of ['api','subscription']){
+   config(route,{apiStyle:'responses',apiModel:'o3'});
+   assert.equal(await call(segmented()),200);
+   assert.deepEqual(seen.at(-1).request,{model:route==='api'?'o3':'gpt-5.1',input:splitInput,store:false,
+     stream:route==='subscription',...(route==='api'?{max_output_tokens:1536,text:{format:{type:'json_object'}}}:{})});
+ }
+ config('api');
+ assert.equal(await call(segmented()),200);
+ assert.deepEqual(seen.at(-1).request,{model:'gpt-5-mini',messages:[body.messages[0],
+   {role:'user',content:[{type:'text',text:'012'},image]}],response_format:{type:'json_object'},
+   max_completion_tokens:1536,stream:false,store:false});
+ config('api',only);
  assert.equal((await health()).activeModel,claude);
  const [status,catalog]=await rpc('/model-options',{},{'content-length':'0'});
  assert.equal(status,200);assert.deepEqual(catalog.anthropic,[claude]);
@@ -77,7 +112,7 @@ try {
  assert.equal(ok,200);assert.equal(result.usage.total_tokens,20);
  assert.equal(JSON.parse(result.choices[0].message.content).ok,true);
  assert.equal(seen.at(-1).url,'https://api.anthropic.com/v1/messages');
- assert.equal(seen.at(-1).request.system,'format');
+ assert.deepEqual(seen.at(-1).request.system,[{type:'text',text:'format',cache_control:{type:'ephemeral',ttl:'1h'}}]);
  assert.equal(result.usage.prompt_tokens_details.cached_tokens,4);
  assert.deepEqual(seen.at(-1).request.output_config,{effort:'medium'});
  assert.deepEqual(seen.at(-1).request.messages[0].content.at(-1).source,{type:'base64',media_type:'image/png',data:'QQ=='});

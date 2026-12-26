@@ -57,8 +57,8 @@ try {
    if(url.endsWith('/oauth/token')){
      refreshed.push(opts.body.get('refresh_token'));
      if(mode==='token-down')throw new TypeError('fetch failed');
-     if(mode==='token-spent')return Response.json({error:'invalid_grant'},{status:400});
-     return Response.json({access_token:mode==='full-disk'?'renewed':'local-sub',refresh_token:'second',expires_in:3600,scope:'resource.invoke chatgpt.tokens.use.direct',
+     if(mode==='token-spent'||mode==='auth-rejected')return Response.json({error:'invalid_grant'},{status:400});
+     return Response.json({access_token:['full-disk','auth-renew'].includes(mode)?'renewed':'local-sub',refresh_token:'second',expires_in:3600,scope:'resource.invoke chatgpt.tokens.use.direct',
        id_token:'x.'+Buffer.from(JSON.stringify({sub:mode==='other-person'?'b':'a'})).toString('base64url')+'.x'});
    }
    assert.ok(/^https:\/\/api\.openai\.com\/v1\/(models|chat\/completions|responses)$/.test(url));
@@ -82,6 +82,7 @@ try {
      return Response.json(sub?{models:[...ids.map(slug=>({slug,visibility:'list'})),{slug:'gpt-5.2',visibility:'hide'}]}:{data:[...ids.map(id=>({id})),{id:'gpt-5.3'}]});
    }
    if(!sub) return Response.json({choices:[{message:{content:'{}'}}]});
+   if(mode==='auth-rejected'||(mode==='auth-renew'&&key==='Bearer local-sub'))return Response.json({error:{code:'invalid_api_key'}},{status:401});
    if(mode==='quota')return Response.json({error:{code:'subscription_sharing_usage_limit_exceeded'}},{status:429});
    const fail='data: '+JSON.stringify({type:'response.failed',response:{error:{code:'server_error'}}})+'\n\n';
    if(mode==='error')return new Response(fail);
@@ -243,6 +244,30 @@ try {
  plan();mode='quota';
  assert.notEqual(await call(),424);
  assert.ok(Math.abs(read('subscription.json').blockedUntil-now()-600)<=1);
+ // A rejected access token is renewed once, even if its local expiry is in the future.
+ config('subscription');plan({sub:'a',client_id:'c',refresh_token:'first'});
+ mode='auth-renew';refreshed.length=0;
+ const rejectedAt=seen.length;
+ assert.equal(await call(),200);
+ assert.deepEqual(refreshed,['first']);
+ assert.equal(read('subscription.json').access_token,'renewed');
+ assert.deepEqual(seen.slice(rejectedAt).map(x=>x.key),['Bearer local-sub','Bearer renewed']);
+ // No renewal possible: only auto may hand the refused attempt back as 424.
+ write('openai.secret','local-api');
+ config('auto');plan({sub:'a',client_id:'c',refresh_token:'first'});mode='auth-rejected';refreshed.length=0;
+ assert.equal(await call(),424);
+ assert.deepEqual(refreshed,['first']);
+ assert.equal((await health()).subscription,false);
+ assert.equal(await call(),200);
+ assert.equal(seen.at(-1).sub,false);
+ config('subscription');plan({sub:'a',client_id:'c',refresh_token:'first'});refreshed.length=0;
+ const onlyAt=seen.length;
+ assert.equal(await call(),401);
+ assert.equal(await call(),503);
+ assert.deepEqual(refreshed,['first']);
+ assert.equal(seen.length,onlyAt+1);
+ fs.unlinkSync(path.join(data,'openai.secret'));
+ config('subscription');mode='ok';refreshed.length=0;
  // A refreshed login is kept at once, and only a spent one asks for a new sign-in.
  const old={sub:'a',client_id:'c',expires:now()+10,refresh_token:'first'};
  plan(old);mode='token-down';
@@ -343,6 +368,25 @@ try {
  open[0].resolve('quota');assert.equal(await first,429);
  assert.ok(Math.abs(blocked()-600)<=1);
  assert.equal(read('subscription.json').access_token,'renewed');
+ // Concurrent 401 responses use one renewal and neither rejects the freshly saved login.
+ open.length=0;plan({sub:'a',client_id:'c',refresh_token:'first'});refreshed.length=0;
+ refresh={asked:Promise.withResolvers(),done:Promise.withResolvers()};
+ first=call();second=call();await arrive(2);
+ open[0].resolve('auth-renew');await refresh.asked.promise;
+ open[1].resolve('auth-renew');await new Promise(r=>setImmediate(r));
+ refresh.done.resolve();await arrive(4);
+ open[2].resolve('ok');open[3].resolve('ok');
+ assert.deepEqual(await Promise.all([first,second]),[200,200]);
+ assert.deepEqual(refreshed,['first']);
+ assert.equal(read('subscription.json').access_token,'renewed');
+ // A late 401 for the old login must not invalidate a login renewed by another call.
+ open.length=0;plan({sub:'a',client_id:'c',refresh_token:'first'});refreshed.length=0;refresh=null;
+ first=call();await arrive(1);
+ plan({sub:'a',client_id:'c',access_token:'renewed',refresh_token:'second'});
+ open[0].resolve('auth-renew');await arrive(2);open[1].resolve('ok');
+ assert.equal(await first,200);
+ assert.deepEqual(refreshed,[]);
+ assert.equal(read('subscription.json').access_token,'renewed');
  globalThis.fetch=provider;config('subscription');mode='ok';
  // A long self-development answer passes 2 MB, and reading it costs time in proportion to its length.
  plan();mode='long';
@@ -363,6 +407,26 @@ try {
  mode='quota';assert.equal(await call(),429);
  const waiting=await health();
  assert.deepEqual([waiting.subscription,waiting.authorized,waiting.status],[false,true,'']);
+ // The Docker supervisor and the worker may both send SIGTERM while renewal is pending.
+ plan(old);mode='full-disk';
+ const askedRefresh=Promise.withResolvers(), finishRefresh=Promise.withResolvers();
+ globalThis.fetch=async(url,opts)=>{
+   if(url.endsWith('/oauth/token')){askedRefresh.resolve();await finishRefresh.promise}
+   return provider(url,opts)
+ };
+ const stopping=call();await askedRefresh.promise;
+ const exit=process.exit,exits=[];
+ process.exit=code=>exits.push([code,read('subscription.json').refresh_token]);
+ try{
+   assert.equal(process.emit('SIGTERM'),true);
+   assert.equal(process.emit('SIGTERM'),true);
+   assert.deepEqual(exits,[]);
+ }finally{
+   finishRefresh.resolve();
+   await stopping;
+   process.exit=exit;
+ }
+ assert.deepEqual(exits,[[0,'second']]);
  console.log('offline model controls, isolation, quota, retry, catalog and authorization checks passed');
 }finally{
  http.createServer=original.server;globalThis.fetch=original.fetch;process.argv=original.argv;process.umask(original.umask);

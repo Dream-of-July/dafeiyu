@@ -237,11 +237,15 @@ def write(path, value):
         require(len(body) <= DATA_LIMIT, '控制文件过大。')
     # Create with O_EXCL|O_NOFOLLOW in trusted ROOT. Atomic replacement
     # never opens an app-controlled destination, even if it changes to a link.
-    with tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False, encoding='utf8') as tmp:
-        tmp.write(body)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-    os.replace(tmp.name, path)
+    tmp = tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False, encoding='utf8')
+    try:
+        with tmp:
+            tmp.write(body)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        forget(Path(tmp.name))
 
 
 def read(path):
@@ -566,9 +570,10 @@ def settle(trial, outcome, reason):
                            at=time.time(), from_release=trial['from_release'],
                            to_release=trial['to_release']))
     except (Failure, OSError):
-        pass
+        return False
     forget(PENDING)
     forget(UNHEALTHY)
+    return True
 
 
 def restack(top, drop, live, stopping):
@@ -604,20 +609,24 @@ def watch(child, port, version, trial, stopping, note, probe=health,
     asked = asked or RESTART.exists
     began = clock()
     ready = wired = False
+    saving_kept = False
     silent = None
     while True:
         if stopping():
             return 'stop', ''
+        if saving_kept and note('kept') is not False:
+            trial = None
+            saving_kept = False
         if child.poll() is not None:
-            return ('failed', '新版本进程在观察期内退出') if trial else ('exit', '')
+            return ('failed', '新版本进程在观察期内退出') if trial and not saving_kept else ('exit', '')
         elapsed = clock() - began
-        if trial or not ready:
+        if (trial and not saving_kept) or not ready:
             data = probe(port)
             up = is_ready(data, version)
             if up and not ready and child.poll() is None:
                 ready = True
                 note('ready')
-        if trial:
+        if trial and not saving_kept:
             patience = limit(trial, 'health_seconds', 60)
             starting = not ready and data and data.get('starting') is True
             silent = None if up or starting else clock() if silent is None else silent
@@ -635,10 +644,11 @@ def watch(child, port, version, trial, stopping, note, probe=health,
             if needed and not wired and elapsed > limit(trial, 'ready_seconds', 120):
                 return 'failed', '新版本没有在限时内恢复配置就绪和 QQ 连接'
             if elapsed >= limit(trial, 'probation_seconds', 600) and up and (wired or not needed):
-                note('kept')
-                trial = None
+                saving_kept = note('kept') is False
+                if not saving_kept:
+                    trial = None
         elif ready:
-            if asked():
+            if not saving_kept and asked():
                 return 'restart', ''
         elif elapsed > (120 if data and data.get('starting') is True else startup_timeout):
             return 'exit', ''
@@ -684,9 +694,7 @@ def retreat(info, trial, reason, stopping):
             write(path, data)
     except (Failure, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
-    if done:
-        settle(trial, 'rolled_back', reason)
-    return done
+    return done and settle(trial, 'rolled_back', reason)
 
 
 def supervise(name, nonce, port, probe=health):
@@ -783,26 +791,35 @@ def supervise(name, nonce, port, probe=health):
                     continue
 
                 began = time.monotonic()
+                ready_child = False
+                retry_owed_at = 0
+
+                def retry_owed():
+                    nonlocal owed, retry_owed_at
+                    retry_owed_at = time.monotonic() + 5
+                    # An Open that waited for this held manage.lock all the while. Now it lets go.
+                    try:
+                        if restack(info['release'], owed[0]['to_release'], dict(info, phase='ready'), stopping):
+                            if settle(owed[0], 'rolled_back', owed[1]):
+                                owed = None
+                    except (Failure, OSError, ValueError):
+                        pass
 
                 def note(event, trial=trial):
-                    nonlocal served, owed
+                    nonlocal served, ready_child
                     if event == 'ready':
-                        served = True
+                        served = ready_child = True
                         write(LIVE, dict(info, phase='ready'))
                         if owed:
-                            # An Open that waited for this held manage.lock all the while. Now it lets go.
-                            try:
-                                if restack(info['release'], owed[0]['to_release'], dict(info, phase='ready'), stopping):
-                                    settle(owed[0], 'rolled_back', owed[1])
-                                    owed = None
-                            except (Failure, OSError, ValueError):
-                                pass
+                            retry_owed()
                     elif event == 'kept':
-                        settle(trial, 'kept', '')
+                        return settle(trial, 'kept', '')
 
                 tail = deque(maxlen=20)
 
                 def check_stop():
+                    if ready_child and owed and not stopping() and time.monotonic() >= retry_owed_at:
+                        retry_owed()
                     # O_APPEND keeps the next write at EOF after truncation.
                     try:
                         if os.fstat(log.fileno()).st_size > STDERR_LIMIT and child.poll() is None:

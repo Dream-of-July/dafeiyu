@@ -61,6 +61,45 @@ class Tools(unittest.TestCase):
         self.app.transport.history=history
         self.app.catchup=NS(_event=lambda x:x)
         return rows
+    def test_partial_local_day_is_supplemented_and_incomplete_is_reported(self):
+        rows=self.old_day(400)
+        item=rows[400]
+        with self.db:
+            peer=memory.handle(self.db,'10',item['user_id'])
+            self.db.execute('INSERT INTO lines VALUES(NULL,?,?,?,?,?,?,?,?)',
+                            ('10',item['message_id'],peer,'旧话第400句',item['time'],'','human','history'))
+        out,_=self.tools().history('2026-03-14',scope=1)
+        self.assertEqual(out['共有'],144)
+        self.assertNotIn('说明',out)
+        self.app.transport.history=lambda *a:[]
+        out,_=self.tools().history('2026-03-14',scope=1,q='不存在')
+        self.assertIn('没翻全',out['说明'])
+
+    def test_a_busy_local_day_does_not_wait_for_qq(self):
+        self.old_day(400)
+        noon=1773460800
+        with self.db:
+            peer=memory.handle(self.db,'10','102')
+            for n in range(r.lookback.RECORDED):
+                self.db.execute('INSERT INTO lines VALUES(NULL,?,?,?,?,?,?,?,?)',
+                                ('10',f'k{n}',peer,'旧话',noon+n,'','human','history'))
+        out,_=self.tools().history('2026-03-14',scope=1)
+        self.assertEqual(out['共有'],r.lookback.RECORDED)
+        self.assertNotIn('说明',out)
+        self.assertEqual(self.asked,[])
+
+    def test_history_at_is_local_clock_on_dst_day(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        self.app.settings['timezone']='Europe/London'
+        stamp=int(datetime(2026,3,29,9,30,tzinfo=ZoneInfo('Europe/London')).timestamp())
+        with self.db:
+            peer=memory.handle(self.db,'10','101')
+            self.db.execute('INSERT INTO lines VALUES(NULL,?,?,?,?,?,?,?,?)',
+                            ('10','dst',peer,'早上九点半',stamp,'','human','history'))
+        out,_=self.tools().history('2026-03-29',scope=1,at=9)
+        self.assertEqual(out['原话'],['09:30 提问者本人：早上九点半'])
+
     def test_a_day_that_only_qq_still_has(self):
         for marked,ways in ((700,{True}),(400,{True,False}),(100,{False})):
             with self.subTest(marked=marked):

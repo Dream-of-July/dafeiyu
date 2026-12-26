@@ -314,10 +314,11 @@ function talkRoutes(data, w) {
   const logs = {
     [cid(1)]: [you(1, 60, '下雨的时候，顺便提醒群里带伞'), her(4, 58, '小雨也要提醒吗？还是下得大一点再说？', {ask: true}), you(5, 50, '中雨以上再提醒，早上八点说一次就好'),
       her(12, 44, '改好了，现在就能用。\n\n- 每天 `8:00` 看一次当天的天气\n- **中雨以上**才会提醒，小雨不说\n- 一天最多说一次', {steps: [step(1, 49, '先看看现在的天气工具是怎么写的。', 'read_file', 'def run(args, ctx): …'), step(2, 47, '加上雨量判断，中雨从 10 毫米算起。', 'edit_file', 'ok'), step(3, 46, '有一项测试没过，零点前后的日期算错了。', 'run_tests', '1 failed', false), step(4, 45, '改用当地时间，这次都过了。', 'run_tests', '6 passed')], published: about ? [{...about, version: 2}] : []}),
-      {...you(13, 44, '已整理较早的对话'), who: 'note', via: ''}, you(14, 1, '周末改成十点再说'), her(18, 0, '', {steps: [step(1, .6, '看一下现在定时是在哪里设的。', 'read_file', 'SCHEDULE = "0 8 * * *"'), step(2, .3, '周末和平时要分开写，先改时间表。', 'edit_file', 'ok')]})],
-    [cid(2)]: [you(1, 300, '帮大家记住谁答应过请客'), her(3, 290, '要不要等过了一周还没请，再提醒那个人？', {ask: true})],
+      {...you(13, 44, '已整理较早的对话'), who: 'note', via: ''}, you(14, 1, '周末改成十点再说'), you(17, .2, '节假日也算周末', {pending: true}), her(18, 0, '', {started: ago(1.3), steps: [step(1, .6, '看一下现在定时是在哪里设的。', 'read_file', 'SCHEDULE = "0 8 * * *"'), step(2, .3, '周末和平时要分开写，先改时间表。', 'edit_file', 'ok')]})],
+    [cid(2)]: [you(1, 300, '帮大家记住谁答应过请客'), her(3, 290, '', {ask: true, started: ago(290.4), steps: [step(1, 290.2, '先看有没有现成的。', 'list_tools', '[]')], questions: [{question: '在哪个群里记？', options: [{label: '周末开黑群'}, {label: '画画练习群'}, {label: '两个都要', detail: '分开记，不会混在一起'}]}, {question: '到时间怎么提醒？', multiple: true, options: [{label: '在群里 @ 他'}, {label: '私聊告诉他'}, {label: '只在有人问的时候说'}]}]})],
     [cid(3)]: [you(1, 3000, '你怎么知道一张图是哪部动画的？'), her(2, 2999, '我先看画面里的人和字，再上网对一下。认不准的时候会直说。')],
   };
+  const queued = {[cid(1)]: [{n: 16, at: ago(.5), text: '做完以后把这个能力的名字改成“带伞”', via: 'mac'}]};
   w.chats = [chat(1, '下雨提醒带伞', 'working', .3, {activity: '正在继续', about}), chat(2, '记住谁答应请客', 'waiting', 290, {unread: true}), chat(3, '认动画截图', 'ready', 2999)];
   w.spend = {day: '2026-12-19', cap: 2, talk: {usd: .42, tokens: 210000, unpriced: 0}, auto: {usd: .8, tokens: 400000, unpriced: 0, cap_usd: 2, cap_tokens: 2000000, left: .6}, subscription: false};
   w.files = {available: true};
@@ -325,7 +326,15 @@ function talkRoutes(data, w) {
   logs[cid(3)].unshift(you(0, 3001, '这张图是哪部动画？', {files: [{id: 'a', name: '截图.png', kind: 'image', size: 240000, summary: '1 张图片'}]}));
   const find = p => w.chats.find(c => c.id === p.id) || fail('找不到这段对话');
   return {
-    'ws-chat': p => { const c = find(p); c.unread = false; return {chat: {...c}, items: structuredClone(logs[c.id]), more: false}; },
+    'ws-chat': p => { const c = find(p); c.unread = false; return {chat: {...c}, items: structuredClone(logs[c.id]), queued: structuredClone(queued[c.id] || []), more: false}; },
+    'ws-chat-queue': p => {
+      const rows = logs[p.id], wait = queued[p.id] ||= [], from = p.op === 'now' ? wait : [wait, rows].find(a => a.some(x => x.n === p.n)), at = from?.findIndex(x => x.n === p.n) ?? -1;
+      if (at < 0) fail('她已经看到这条了。');
+      const [x] = from.splice(at, 1);
+      if (p.op === 'later') wait.push({n: x.n, at: x.at, text: x.text, via: x.via});
+      if (p.op === 'now') rows.splice(-1, 0, you(x.n, 0, x.text, {pending: true}));
+      return {ok: true, text: x.text};
+    },
     'ws-chat-lines': () => ({lines: [{line: null, same: {route: 'subscription', model: 'gpt-6.1-terra'}, label: 'gpt-6.1-terra', provider: 'OpenAI', paid: false, to: '内容会发给OpenAI', context: 400000, compact_at: 240000, images: true, priced: true}, ...['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'].map(model => ({line: {route: 'subscription', model}, label: model, provider: 'OpenAI', paid: false, to: '', context: 400000, compact_at: 240000, images: true, priced: true})), {line: paid, label: 'Claude Sonnet 5.6', provider: 'Anthropic', paid: true, to: '内容会发给Anthropic', context: 1000000, compact_at: 367000, images: true, priced: true}]}),
     'ws-chat-open': p => ({id: w.chats.find(c => c.about?.name === p.about.name)?.id || ''}),
     'ws-chat-send': p => {

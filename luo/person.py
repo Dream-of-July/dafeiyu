@@ -316,6 +316,8 @@ def forget_all(app, db, uid, cutoff):
         db.execute('BEGIN IMMEDIATE')
         rooms = forget(db, uid, app.bot, app.july, cutoff, directory=directory)
         cutoff = db.execute('SELECT ts FROM person_cutoff WHERE uid=?', (uid,)).fetchone()[0]
+    from . import workshop_runs
+    workshop_runs.erase(app, sender=uid)
     inbox = app.inbox
     try:
         # A model call can finish during the private writes. Cancel prepared

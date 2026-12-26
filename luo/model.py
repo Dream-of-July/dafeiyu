@@ -26,6 +26,7 @@ class ModelError(Exception):
         super().__init__(code)
         self.code = code
         self.unsent = unsent  # certain that no model was asked
+        self.meter = None  # sanitized provider counts, even when the reply was rejected
 
 
 class _Place:
@@ -134,9 +135,22 @@ def _encode(obj):
 class TextPayload(dict):
     """A user message sent word for word. The mapping only carries host labels such as `task`."""
 
-    def __init__(self, text, **labels):
+    def __init__(self, text, *, parts=None, **labels):
         super().__init__(labels)
         self.text = text
+        self.parts = tuple(parts) if parts else None
+        if self.parts and (len(self.parts) > 16 or not all(isinstance(p, str) and p for p in self.parts)
+                           or ''.join(self.parts) != text):
+            raise ModelError('bad_input')
+
+
+def _text_blocks(payload, text):
+    # A note describing attached frames belongs to the variable last block.
+    parts = payload.parts if isinstance(payload, TextPayload) else None
+    if not parts or len(parts) == 1:
+        return [dict(type='text', text=text)]
+    return [dict(type='text', text=p) for p in parts[:-1]] + [
+        dict(type='text', text=parts[-1]+text[len(payload.text):])]
 
 
 def _content(payload):
@@ -390,8 +404,33 @@ def _cached(result):
     if not isinstance(usage, dict):
         return 0
     details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details')
-    value = details.get('cached_tokens') if isinstance(details, dict) else usage.get('cache_read_input_tokens')
+    fallback = usage.get('cache_read_input_tokens', usage.get('prompt_cache_hit_tokens'))
+    value = details.get('cached_tokens', fallback) if isinstance(details, dict) else fallback
     return value if type(value) is int and 0 <= value <= 10**10 else 0
+
+
+_ops_lock = threading.Lock()
+
+
+def init_ops(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS ops(
+        ts INTEGER,lane TEXT,task TEXT,outcome TEXT,prompt INTEGER,completion INTEGER,charged INTEGER)""")
+    _init_cached(db)
+
+
+def _init_cached(db):
+    # A table of its own, because an older version fills in ops with exactly its columns.
+    db.execute('CREATE TABLE IF NOT EXISTS ops_cached(op INTEGER PRIMARY KEY,cached INTEGER NOT NULL)')
+
+
+def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0):
+    # Threads share this connection. Not lastrowid: an insert into another table can change it.
+    with _ops_lock:
+        (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
+                            (ts, lane, task, outcome, prompt, output, charged)).fetchall()
+        if cached:
+            _init_cached(db)
+            db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
 
 
 def _answer(result):
@@ -458,7 +497,7 @@ class Model:
         values.update(day=day, daily_calls=self.daily_calls, daily_tokens=self.daily_tokens)
         return values
 
-    def _request(self, system, payload, images):
+    def _request(self, system, payload, images, *, split=None):
         if not self.base or not self.model:
             raise ModelError('not_configured')
         if self.key and not re.fullmatch(r'[!-~]{1,4096}', self.key):
@@ -475,9 +514,12 @@ class Model:
             if size > 65536:
                 raise ModelError('input_too_large')
             content = text.decode()
-            if images:
-                content = [{'type': 'text', 'text': content}] + [
-                    {'type': 'image_url', 'image_url': {'url': uri}} for uri in images]
+            if split or split is None and self.base == 'http://127.0.0.1:18766/v1':
+                blocks = _text_blocks(payload, content)
+            else:
+                blocks = [dict(type='text', text=content)]
+            if images or len(blocks) > 1:
+                content = blocks + [{'type': 'image_url', 'image_url': {'url': uri}} for uri in images]
             body = _encode({
                 'model': self.vision if images else self.model,
                 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
@@ -502,6 +544,7 @@ class Model:
              reserve, self.daily_tokens, search_cap, search_cap)).fetchall()
         if not granted:
             raise ModelError('budget')
+        self.cached = 0
         self.receipt = 0, 0, 0, reserve  # stays if the disk refuses the settlement
 
     def _estimate(self, reserve, images):
@@ -521,7 +564,7 @@ class Model:
         return charge
 
     def _count_cached(self, day, result):
-        cached = _cached(result)
+        self.cached = cached = _cached(result)
         if cached:
             self.db.execute('UPDATE luo_model_usage SET cached_tokens=cached_tokens+? WHERE day=?', (cached, day))
 
@@ -550,6 +593,11 @@ class Model:
             return answer
         except ModelError as error:
             code = error.code
+            if error.meter is not None:
+                total, prompt, self.cached, _, output = error.meter
+                cached = self.cached
+                if cached:
+                    self.db.execute('UPDATE luo_model_usage SET cached_tokens=cached_tokens+? WHERE day=?', (cached, day))
             if error.unsent:
                 estimate = 0
             raise

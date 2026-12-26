@@ -334,7 +334,7 @@ ALLOWED = frozenset("""
     ws-all ws-bonus ws-cancel ws-dev-config ws-file ws-grant ws-incident ws-limits ws-overlay
     ws-patch ws-repair ws-restart ws-retry ws-enable ws-revert ws-revoke ws-rollback ws-state
     ws-submit ws-update-approve
-    ws-chat ws-chat-send ws-chat-open ws-chat-stop ws-chat-delete ws-chat-rename ws-chat-line
+    ws-chat ws-chat-send ws-chat-queue ws-chat-open ws-chat-stop ws-chat-delete ws-chat-rename ws-chat-line
     ws-chat-lines ws-spend-cap ws-spend-more ws-upload ws-upload-state ws-upload-drop
     phone-state phone-leave
 """.split())

@@ -127,7 +127,12 @@ class Transcripts:
 
     def can(self, scope, mid):
         with self.lock:
-            return (scope, mid) in self.folded and (scope, mid) not in self.items
+            owner = scope, mid
+            entry = self.items.get(owner)
+            if (owner in self.folded and entry and entry.done.is_set() and not entry.text
+                    and entry.stamp < time.monotonic() - 600):
+                self._remove(owner)
+            return owner in self.folded and owner not in self.items
 
     def open(self, room, scope, mid, allowed):
         """Fetch it unless its words are already in the transcript. Returns what to wait for."""
@@ -204,6 +209,8 @@ class Transcripts:
             try:
                 text = clean(app.transport.voice_text(room, uid, mid, current, min(ASK, max(1, left))))
                 _LOG.warning('语音问了 %d 次，用了 %.0f 秒，%s', asked, time.monotonic()-entry.stamp, '有字' if text else '没有字')
+                if not text and helper and current():
+                    text = self._send_out(helper, entry, room, uid, current) or ''  # QQ heard nothing in it.
                 return text
             except onebot.Rejected as exc:
                 # QQ often refuses a short voice that has only just arrived.

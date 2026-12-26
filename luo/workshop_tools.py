@@ -4,6 +4,7 @@ Everything here is optional. Without `app.workshop` and `app.dev` nothing is
 registered and a turn behaves exactly as before. Her code always runs in the
 workshop sandbox; this module only prepares its context and host services.
 """
+from dataclasses import replace
 from itertools import islice
 import json
 import re
@@ -13,6 +14,7 @@ from . import owner as owner_info
 from .model import ModelError
 
 PREFIX = 'ws_'
+DIRECT_SEND = '要说的话直接写在回复里；转发这类用做好的工具'
 RECALL = ('groups', 'find', 'recent', 'around', 'topics', 'member', 'direct', 'public', 'image_match')
 NOTE_CHARS = 1200
 ASK_PER_TURN = 3
@@ -62,8 +64,34 @@ def segments(body):
     return out
 
 
+def identifiers(mid, uid, room=None, quote_id=None, quote_images=None):
+    values = dict(message_id=mid, sender_id=uid, room_id=room, quote_id=quote_id,
+                  quote_images=quote_images if quote_id else None)
+    return {k: v for k, v in values.items() if type(v) in (int, str) and v != ''}
+
+
+def bind_chat(session, quote_id=None, quote_images=None):
+    """Bind the legacy speaking turn. collect() installs its own stricter wrappers."""
+    from . import qq_policy
+    session.workshop_ids = identifiers(session.mid, session.uid, session.room, quote_id, quote_images)
+    tool = session.tools.get('qq_action')
+    if tool is None:
+        return
+    bridge = getattr(session, 'workshop_bridge', None)
+    if bridge:
+        bridge.qq_call = tool.execute
+
+    def direct(action, params=None):
+        if type(action) is str and qq_policy.FREE_WRITES.get(action) == 'send':
+            return dict(status='refused', message=DIRECT_SEND), DIRECT_SEND
+        return tool.execute(action, params)
+    session.tools['qq_action'] = replace(tool, execute=direct)
+
+
 def describe(session, *, body=None, quote=None, sender=None):
     """Called by the group and private paths with what they already parsed."""
+    from . import qq_scope
+    session.qq_media_refs = qq_scope.media_refs(body)
     session.message = dict(segments=segments(body), quote=_plain(quote, 400), sender=_plain(sender, 40))
 
 
@@ -77,6 +105,16 @@ def overlay_text(app):
         return ''
     text = text.strip() if isinstance(text, str) else ''
     return HEADING + text if text else ''
+
+
+def _without_ids(value, ids):
+    # A diagnostic tool may echo host.context, including inside a larger object.
+    if isinstance(value, dict):
+        return {k: _without_ids(v, ids) for k, v in value.items()
+                if not (k in ids and k.endswith('_id') and str(v) == str(ids[k]))}
+    if isinstance(value, list):
+        return [_without_ids(v, ids) for v in value]
+    return value
 
 
 def fit(value, budget):
@@ -97,6 +135,7 @@ class Bridge:
         self.s, self.shop, self.dev = session, shop, dev
         self.body = {}
         self.asked = 0
+        self.qq_call = None
 
     # ------------------------------------------------------------ context
 
@@ -118,7 +157,7 @@ class Bridge:
             return ''
 
     def context(self):
-        """What her code sees as host.context. Names as the model sees them, no account data."""
+        """Build a separate code-only context. Never merge these identifiers into the model body."""
         s = self.s
         info = getattr(s, 'message', {})
         body = self.body
@@ -137,6 +176,10 @@ class Bridge:
         ctx = dict(kind='group' if s.room else 'private', room=room, sender=self._sender(),
                    text=_plain(body.get('text', '') if isinstance(body.get('text'), str) else '', 3000),
                    segments=list(info.get('segments') or ()), images=len(pictures))
+        if hasattr(s, 'workshop_ids'):
+            ctx.update(s.workshop_ids)
+        elif 'qq_action' in s.tools:
+            ctx.update(identifiers(s.mid, s.uid, s.room, getattr(s, 'qq_quote', None), body.get('quote_images')))
         if quote:
             ctx['quote'] = quote
         # Turn images live in memory as data URIs. No path is exposed because the
@@ -163,7 +206,7 @@ class Bridge:
         if tool is None or not self.s.allowed():
             return dict(status='not_sent', message='会话已变化，没有执行')
         # Same policy context, guard and external_read handling as a qq_action call by the model.
-        value = tool.execute(action, params or None)
+        value = (self.qq_call or tool.execute)(action, params or None)
         if value is None:
             return dict(status='not_sent', message='会话已变化，没有执行')
         return value[0]
@@ -215,7 +258,8 @@ class Bridge:
                 return None
             wall = getattr(self.shop, 'wall', 60)
             timeout = self._remaining(wall)
-            out = self.shop.call(name, args, self.context(), self.services(),
+            ctx = self.context()
+            out = self.shop.call(name, args, ctx, self.services(),
                                  timeout=timeout, record=self._own_fault(timeout, wall))
             if type(out) is not dict or not out.get('ok'):
                 error = _plain(str(out.get('error') if type(out) is dict else ''), 1200) or '没有结果'
@@ -224,7 +268,7 @@ class Bridge:
                 return (dict(ok=False, error=error,
                              note='工具这次没跑成，已记进工坊故障记录。不要猜结果，可以用 build 提修复。'),
                         '运行失败，已记录')
-            value, cut = fit(out.get('result'), s.limits['tool_results_bytes'])
+            value, cut = fit(_without_ids(out.get('result'), ctx), s.limits['tool_results_bytes'])
             result = dict(ok=True, result=value)
             if cut:
                 result['note'] = '结果太长，只保留了前面一段'
@@ -376,3 +420,69 @@ def attach(session):
         session.register(PREFIX + name, _plain(str(item.get('title') or ''), 40) or name, spec, bridge.tool(name))
     session.before_turn = bridge.before_turn
     session.after_reply = bridge.after_reply
+
+
+def decision(action, params, context, *, broker=None, listener=False, external_read=False, owner=False):
+    """Preview a host.qq call without using the transport, requesting grants or reserving quota."""
+    from types import SimpleNamespace
+    from . import mate_tools, qq_policy as policy
+
+    try:
+        ctx = policy.context(dict(kind=context['kind'], room=context.get('room_id'), peer=context.get('sender_id'),
+                                  message=context.get('message_id'), bot=context.get('bot_id', '999999990'),
+                                  owner=context.get('sender_id') if owner else '',
+                                  message_ids=[context['quote_id']] if context.get('quote_id') else []))
+    except (ValueError, TypeError, KeyError):
+        return dict(status='refused', message='会话无效')
+    access = None
+    if listener:
+        from .listeners import RoomAccess, group_action
+        access = RoomAccess(ctx)
+        if action in policy.snow_catalog.ACTIONS and policy.tier(action) != policy.SEALED:
+            try:
+                if not group_action(action, params, ctx, access):
+                    return dict(status='refused', message='只能在当前群操作')
+            except (ValueError, TypeError, AttributeError):
+                return dict(status='refused', message='目标无法核实')
+    else:
+        ask = SimpleNamespace(room=ctx.room, uid=ctx.peer, mid=ctx.message, quote_id=context.get('quote_id'))
+        session = SimpleNamespace(app=SimpleNamespace(bot=ctx.bot), guard=lambda: False,
+                                  qq_known=ctx.message_ids, qq_broker=broker, external_read=external_read)
+        if not mate_tools._permitted(session, ask, action, params, owner, set(), workshop=True):
+            return dict(status='refused', message='权限不够')
+    status, detail = policy.decide_call(action, params, ctx, getattr(broker, 'grants', None),
+                                        external_read=external_read, read_access=access)
+    if status == 'needs_grant':
+        return dict(status=status, message=detail['reason'])
+    if status != 'run':
+        return dict(status=status, message=detail)
+    if detail['route'] == 'moderation':
+        field = policy.MODERATION_TARGET[action]
+        if field not in params:
+            return dict(status='refused', message=f'请明确填写 {field}。')
+    elif broker and policy.is_write(action) and broker._switched_off(action, detail['params']):
+        return dict(status='refused', message=f'{owner_info.name}关了和这个人的私聊，没有发出')
+    return dict(status='ok')
+
+
+def routes(result, context, **options):
+    """Explain the workshop route for a call with implicit current-chat targets."""
+    from . import qq_policy as policy
+    for doc in result.get('docs', []):
+        action = doc['action']
+        params = {}
+        if policy._declared(action).get('user_id') and policy.tier(action) == policy.GRANT:
+            params['user_id'] = '$actor'
+        if action in policy.MODERATION:
+            params[policy.MODERATION_TARGET[action]] = '$actor' if action == 'set_group_ban' else '$message'
+        outcome = decision(action, params, context, **options)
+        status = outcome['status']
+        route = doc.setdefault('route', {})
+        route.update(access={'ok': 'open', 'needs_grant': 'gated'}.get(status, 'reference'),
+                     granted=status == 'ok', notice=outcome.get('message') or policy.describe(action)['note'])
+        if action in policy.qq_scope.MEDIA_READ_FIELDS and not options.get('listener'):
+            route.update(access=policy.access(action), granted=policy.tier(action) == policy.FREE,
+                         notice=policy.qq_scope.MEDIA_SOURCE_MESSAGE)
+        elif status == 'refused' and outcome.get('message') == '权限不够':
+            route['notice'] = '当前查资料步骤限制跨会话或全局内容，无法在这里读取或执行。'
+    return result

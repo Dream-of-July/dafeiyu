@@ -161,6 +161,5 @@ def search(query, guard, *, fresh=False):
             raise
         finally:
             charge = meter._settle(day,reserve,int(outcome!='ok'),total,prompt,output,code=outcome)
-            app.meter.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
-                              (now,'openai','自主搜索',outcome,prompt,output,charge))
+            model.record_op(app.meter,now,'openai','自主搜索',outcome,prompt,output,charge,meter.cached)
             app.meter.commit()

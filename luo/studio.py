@@ -33,7 +33,7 @@ from .anthropic import ClaudeModel
 from .engine import Config, Engine
 from . import api_profiles, card_page, card_worker, cards, mate_live, person, self_voice, writer
 from .harness import Harness
-from .model import DEV_MAX_OUTPUT, CallGate, Model, ModelError, complete as model_complete, development_prompt
+from .model import DEV_MAX_OUTPUT, CallGate, Model, ModelError, complete as model_complete, development_prompt, init_ops, record_op
 
 ROOT=Path(__file__).resolve().parents[1]
 VERSION='1.0'
@@ -487,9 +487,8 @@ class Pool:
                 total,prompt,output,charge=client.receipt
                 if total:self.reported=total
                 self.billed+=1
-                db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
-                           (actual,self.lane,'群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion'),outcome,
-                            prompt,output,charge))
+                task='群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion')
+                record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0))
             elif getattr(self,'no_charge',None):
                 self.no_charge()
             db.commit()
@@ -570,8 +569,7 @@ class Studio:
         self.settings['voiceLines']=voice_lines.seed(self.home)
         self.meter=_conn(self.home/'meter.sqlite')
         self.meter.isolation_level=None
-        self.meter.execute('''CREATE TABLE IF NOT EXISTS ops(
-              ts INTEGER,lane TEXT,task TEXT,outcome TEXT,prompt INTEGER,completion INTEGER,charged INTEGER)''')
+        init_ops(self.meter)
         self.bot=p.get('bot','')
         self.rooms=p.get('rooms',[])
         self.aliases=p.get('aliases',{})
@@ -696,16 +694,21 @@ class Studio:
             return Pool(self).dev_line_facts(line)
         def services(info):
             # --- W6b: the dev agent's QQ calls go through the broker with a development context.
-            return {'qq':lambda action,params:self._dev_qq(action,params,info)}
+            return {'qq':lambda action,params:self._dev_qq(action,params,info), 'people':self._dev_people}
         try:
             self.workshop=workshop.Workshop(self.home)
             self.dev=devagent.DevAgent(self.workshop,generate=generate,generate_cached=partial(generate,cached=True),
                 ledger=devagent.DevLedger(self.home/'dev'/'ledger.json'),services=services,
                 harness_root=ROOT,docs=lambda q:self.forge.docs(q,8),
                 lines=lines if hasattr(Pool,'dev_lines') else None,
-                facts=facts if hasattr(Pool,'dev_line_facts') else None)
+                facts=facts if hasattr(Pool,'dev_line_facts') else None, places=self._dev_places)
+            self.dev.preview_broker=self._broker()
             self._open_workshop_page()  # --- W6b
             self.dev.start()
+            from .listeners import Listeners
+            self.listeners=Listeners(self,self.workshop)
+            self.listeners.start()
+            self.threads.append(self.listeners.thread)
         except Exception:
             # The chat side must come up even if the workshop cannot (no git, odd directory state).
             self.workshop=self.dev=None
@@ -844,12 +847,16 @@ class Studio:
         broker=self._broker()
         check(broker is not None,'QQ 连接尚未启动',409)
         check(type(request_id) is str and type(allow) is bool and scope in (None,'all'))
-        row=next((r for r in broker.snapshot().get('requests',[]) if r.get('id')==request_id),None)
+        pending=broker.snapshot().get('requests',[])
+        row=next((r for r in pending if r.get('id')==request_id),None)
         check(row and broker.confirm(request_id,allow,scope),'此请求已处理或已失效',409)
-        if self.dev and allow:
-            self.dev.notify_grant(row['action'])
-        elif self.dev and not any(r.get('action')==row['action'] for r in broker.snapshot().get('requests',[])):
-            self.dev.deny_grant(row['action'])
+        if self.dev:
+            action=row['action']
+            ids={request_id}
+            if allow and (scope or row.get('scope_id'))=='all':
+                ids.update(r['id'] for r in pending if r['action']==action)
+            remaining=any(r.get('action')==action for r in broker.snapshot().get('requests',[]))
+            self.dev.grant_decided(action,ids,allow,remaining)
 
     def _ws_revoke(self,action,scope):
         broker=self._broker()
@@ -892,7 +899,9 @@ class Studio:
                 about=''
             hooks.append(dict(name=name,path='hooks/'+name+'.py',active=bool(entry),
                               about=about,at=history[-1].get('at','') if history else '',
-                              version=int(entry.get('version') or 0) if entry else 0,history=history))
+                              version=int(entry.get('version') or 0) if entry else 0,history=history,
+                              **(ws.listener_fields(name,entry) if entry else
+                                 {k: history[-1][k] for k in ('title','paused') if history and k in history[-1]})))
         return hooks
 
     def _ws_updates(self):
@@ -1001,6 +1010,55 @@ class Studio:
             self.updates.deploy(patch_id)
         self._ws_redo(patch_id)
 
+    def _dev_places(self):
+        return dict(groups=[dict(id=room, name=self.directory.roster.get(room,{}).get('name')
+                                 or self.aliases.get(room) or '') for room in self.rooms])
+
+    def _dev_people(self, room, q):
+        if room not in self.rooms:
+            return dict(ok=False,error='找不到这个群')
+        directory=self.directory
+        members=directory.roster.get(room,{}).get('members',{})
+        # Read only the local names and owner-entered labels for this selected group.
+        labels={}
+        display={}
+        path=getattr(self,'path',None)
+        if path and path.is_file():
+            with closing(storage.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+                for sql, params, is_card in (
+                    ("SELECT uid,name FROM display_names WHERE room=?", (room,), True),
+                    ("SELECT uid,alias FROM aliases WHERE room=?", (room,), False),
+                    ("SELECT uid,value FROM person_shared WHERE field IN ('name','call')", (), False)):
+                    try:
+                        for uid, name in db.execute(sql,params):
+                            if uid in members:
+                                labels.setdefault(uid,[]).append(name)
+                                if is_card:
+                                    display[uid]=name
+                    except sqlite3.OperationalError as err:
+                        if 'no such table' not in str(err):
+                            raise  # Older databases may lack one of these tables.
+        people=[]
+        term=q.strip().casefold()
+        for uid, info in sorted(members.items()):
+            nick=presentation.clean(info.get('nickname'))
+            card=presentation.clean(display.get(uid) or info.get('card') or info.get('name'))
+            role=presentation.clean(info.get('role'))
+            relations=directory.relations
+            known=relations.roster.get(uid,'')
+            address=relations.preferences(room,uid).get('address','') if uid!=directory.bot else ''
+            if term and not any(term in presentation.clean(name).casefold()
+                                for name in [nick,card,info.get('name'),info.get('card'),known,address,
+                                             *labels.get(uid,[])]):
+                continue
+            item=dict(user_id=uid,name=nick or card or known)
+            if card:
+                item['card']=card
+            if role:
+                item['role']=role
+            people.append(item)
+        return dict(ok=True,people=people[:20],total=len(people))
+
     def _workshop_action(self,route,p):
         from .devagent import DevError
         from .dev_chats import ChatError
@@ -1051,7 +1109,10 @@ class Studio:
                 return dict(id=dev.chats.lookup(p.get('about')))
             if route=='ws-chat-send':
                 return dev.chats.send(p.get('text',''),files=p.get('files',[]),id=p.get('id'),about=p.get('about'),
-                                      line=p.get('line',...),via=viewer)
+                                      line=p.get('line',...),via=viewer,later=p.get('later',False),
+                                      request_id=p.get('request_id'),question_n=p.get('question_n'))
+            if route=='ws-chat-queue':
+                return dev.chats.queue(p.get('id'),p.get('n'),p.get('op'))
             if route=='ws-chat-lines':
                 check(type(p.get('refresh',False)) is bool)
                 return dict(lines=dev.chats.lines(refresh=True) if p.get('refresh') else dev.chats.lines())
@@ -1127,7 +1188,7 @@ class Studio:
                 else:
                     result=(ws.revert if kind=='tool' else ws.revert_hook)(name,version)
                 check(result.get('ok'),str(result.get('output') or '未恢复')[:200],409)
-                message=('已启用' if route=='ws-enable' else '已下架' if result.get('version')==0
+                message=('已暂停' if result.get('paused') else '已启用' if route=='ws-enable' else '已下架' if result.get('version')==0
                          else '已回退到 v'+str(result['version']))
             elif route=='ws-overlay':
                 text=p.get('text')
@@ -1258,6 +1319,7 @@ class Studio:
         checks=changed=0
         since,patience=time.monotonic(),60
         while not self.halt.wait(1):
+            if getattr(self,'timeline',None):self.timeline.flush_due()
             checks+=1
             if self.links and checks%8==0 and liveconfig.exists_unchanged(self.home,self.plan):
                 now=time.monotonic()
@@ -1563,7 +1625,7 @@ class Studio:
                 try:out,note=tool.history(p['day'],scope=p.get('scope',0))
                 except ValueError:raise Problem('日期或群聊无效')
                 return dict(diary=sum(len(d['记了']) for d in out['日记']),lines=out.get('共有',0),
-                            whole='说明' not in out,asked=note.endswith('翻的'),seconds=round(time.monotonic()-began,1))
+                            whole='共有' in out and '说明' not in out,asked=note.endswith('翻的'),seconds=round(time.monotonic()-began,1))
             result=tool.run([dict(op='recent',scope=0,hours=2)])
             check(tool.allowed(),'连接或授权已改变，请重查',409)
             return dict(verified=len(rooms),enabled=sum(self.live_allowed(r) for r in self.rooms),
@@ -1599,8 +1661,8 @@ class Studio:
                 direct = self.home if getattr(self,'without_node',False) else None
                 result=controls.api_profiles.run_test(self.links,p['id'],receipt,direct_home=direct)
                 try:
-                    self.meter.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',(int(time.time()),'test','连接测试',
-                        'ok' if result['ok'] else result['category'] or 'failed',0,0,0))
+                    record_op(self.meter,int(time.time()),'test','连接测试',
+                              'ok' if result['ok'] else result['category'] or 'failed',0,0,0)
                 except sqlite3.Error:pass
                 return result
             if route=='model-options':
@@ -1660,6 +1722,9 @@ class Studio:
                         else:check(uid and biography.amend(db,room,uid,p['value'],int(time.time()),p['previous']),'备注已更改或包含不宜保存的内容，请核对后重试',409)
                     else:
                         check(evolution.retire(db,room,string(p['id'],48),int(time.time())),'调整已变化',409)
+                if route=='diary-clear':
+                    from . import workshop_runs
+                    workshop_runs.erase(self,room=room)
                 if route=='card':
                     for target in dict.fromkeys(touched):
                         if target in self.rooms:self.live.revoke(target)
@@ -1872,6 +1937,7 @@ class Studio:
             if self.stop.is_set():
                 return
             if self.moderator:self.moderator.revoke()
+            if getattr(self,"listeners",None):self.listeners.stop()
             if self.dev:self.dev.stop(.5)  # W2: a job in mid-step is queued again on the next start
             f=getattr(self,'forge',None)
             with f.lock if f else self.mutex:

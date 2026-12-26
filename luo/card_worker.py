@@ -11,7 +11,7 @@ import time
 from contextlib import closing
 
 from . import cards, localtime, self_voice, voice
-from .model import ModelError
+from .model import ModelError, record_op
 
 TASK = "整理印象"
 DAILY_RUNS = 14
@@ -77,9 +77,8 @@ class Worker:
             finally:
                 if submitted and outcome not in UNSENT:
                     spent = tokens or ((len(system) + len(payload)) // 2 if outcome in BAD_ANSWER else 0)
-                    self.app.meter.execute(
-                        "INSERT INTO ops VALUES(?,?,?,?,?,?,?)",
-                        (int(now), self.app.session["lane"], task, outcome, spent, 0, spent))
+                    record_op(self.app.meter, int(now), self.app.session["lane"], task, outcome,
+                              spent, 0, spent, getattr(reply, 'cached', 0))
                     self.app.meter.commit()
                     if spent and self.app.dev:
                         self.app.dev.ledger.charge(spent, reply=reply)

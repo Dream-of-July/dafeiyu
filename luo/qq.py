@@ -242,7 +242,7 @@ def _card(data):
 
 
 def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
-          resolve_image: Callable[[str, str], bytes] | None = None) -> dict:
+          resolve_image: Callable[[str, str], bytes] | None = None, track_images=False) -> dict:
     """Accept a trusted group event. The caller authorises the room and commits."""
     if (not isinstance(raw, dict) or raw.get("message_type", "group") != "group"
             or raw.get("post_type", "message") != "message"
@@ -337,14 +337,19 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
             elif kind in ("image", "sticker", "mface", "market_face"):
                 label = market_face_label(d) if kind in ("mface", "market_face") else ""
                 try:
-                    out["images"].append(read_image(d, None if depth else image_index))
+                    picture = read_image(d, None if depth else image_index)
+                    out["images"].append(picture)
                 except Exception:  # A failed resolver must not discard surrounding text.
+                    if track_images:
+                        out.setdefault("image_slots", []).append(None)
                     gap("image")
                     from . import qq_media as _media
                     cause = _media.take_reason()
                     why = f"（{_media.describe(cause)}）" if cause else ""
                     put(f"[商城表情 · {label}]" if label else "[图片未读取]" + why)
                 else:
+                    if track_images:
+                        out.setdefault("image_slots", []).append(picture)
                     detail = f" · 商城表情 {label}" if label else ""
                     put(f"[原图{len(out['images'])}{detail}]")
                 image_index += 1

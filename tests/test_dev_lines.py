@@ -53,6 +53,65 @@ class Lines(unittest.TestCase):
         self.base = 'http://127.0.0.1:%d/v1' % server.server_port
         return server
 
+    def test_paid_and_subscription_spend_are_separate_but_budget_is_combined(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from luo.dev_ledger import DevLedger
+        home = Path(self.enterContext(TemporaryDirectory()))
+        ledger = DevLedger(home / 'ledger.json')
+        ledger.charge(100, reply=NS(usd=.75, subscription=True))
+        ledger.charge(100, reply=NS(usd=.5, subscription=False))
+        ledger.charge(100, talk=True, reply=NS(usd=.25, subscription=True))
+        ledger.charge(100, talk=True, reply=NS(usd=.1, subscription=False))
+        spend = DevLedger(ledger.path).spend()
+        self.assertEqual((spend['auto']['paid_usd'], spend['auto']['subscription_usd']), (.5, .75))
+        self.assertEqual((spend['talk']['paid_usd'], spend['talk']['subscription_usd']), (.1, .25))
+        self.assertEqual((spend['auto']['usd'], spend['auto']['left']), (1.25, .375))
+        self.assertFalse(spend['subscription'])
+        ledger.charge(1, reply=NS(usd=.75, subscription=True))
+        self.assertEqual(ledger.remaining(), 0)
+
+    def test_legacy_spend_keeps_mixed_amounts_and_reads_old_writer_updates(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from luo.dev_ledger import DevLedger
+        home = Path(self.enterContext(TemporaryDirectory()))
+        ledger = DevLedger(home / 'ledger.json', clock=lambda: 0)
+        row = dict(tokens=100, calls=1, subscription=True, paid=True,
+                   auto=dict(usd=.8, tokens=100, unpriced=0), talk=dict(usd=.2, tokens=0, unpriced=0))
+        ledger.path.write_text(json.dumps({'days': {'1970-01-01': row}}))
+        self.assertEqual((ledger.spend()['auto']['paid_usd'], ledger.spend()['talk']['paid_usd']), (.8, .2))
+        # A subscription-only day can still be split exactly after an older app adds usage.
+        row['paid'] = False
+        row['auto']['subscription_usd'] = .5
+        ledger.path.write_text(json.dumps({'days': {'1970-01-01': row}}))
+        ledger.charge(10, reply=NS(usd=.1, subscription=False))
+        spend = ledger.spend()['auto']
+        self.assertEqual((spend['paid_usd'], spend['subscription_usd']), (.1, .8))
+
+    def test_truncated_paid_chat_counts_provider_usage_without_delivering_content(self):
+        responses = dict(status='incomplete', incomplete_details={'reason': 'max_output_tokens'},
+                         usage=dict(input_tokens=30, output_tokens=5, input_tokens_details={'cached_tokens': 7}))
+        chat = dict(CHAT, choices=[dict(finish_reason='length', message=dict(content='{}'))],
+                    usage=dict(prompt_tokens=30, completion_tokens=5, total_tokens=35,
+                               prompt_tokens_details=dict(cached_tokens=7)))
+        messages = dict(MESSAGES, stop_reason='max_tokens')
+        for style, result, counts in [('chat', chat, (35, 30, 5, 7)),
+                                       ('responses', responses, (35, 30, 5, 7)),
+                                       ('messages', messages, (25, 20, 5, 6))]:
+            with self.subTest(style=style):
+                client = api_profiles.PaidModel(self.app, dict(LUO_BASE_URL='http://127.0.0.1:9123/v1',
+                                                            LUO_MODEL='fixture'),
+                                               selection=(dict(model='fixture', style=style), 'fake-key'))
+                now = {'chat': 1, 'responses': 86401, 'messages': 172801}[style]
+                with patch.object(api_profiles, '_ask', return_value=result) as asked:
+                    with self.assertRaisesRegex(model.ModelError, 'incomplete'):
+                        client.generate('s', {}, [], now)
+                asked.assert_called_once()
+                usage = client.usage(now)
+                self.assertEqual(tuple(usage[k] for k in ('actual_tokens', 'prompt_tokens', 'completion_tokens', 'cached_tokens')), counts)
+                self.assertEqual((usage['calls'], usage['failures'], usage['charged_tokens'], usage['reserved_tokens']), (1, 1, counts[0], 0))
+
     def test_failed_development_receipt_charged_once(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
@@ -148,7 +207,7 @@ class Lines(unittest.TestCase):
         plain = model.Model(self.app.meter, env=env)._request('s', {'x':'y'}, [])[1]
         claude = anthropic.ClaudeModel(self.app.meter, env=env)._request('s', {'x':'y'}, [])[0]
         self.assertEqual(plain, rb'{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"{\"x\":\"y\"}"}],"response_format":{"type":"json_object"},"max_tokens":768,"stream":false}')
-        self.assertEqual(claude, rb'{"model":"claude-sonnet-5-5","max_tokens":768,"stream":false,"output_config":{"effort":"medium"},"system":"s","messages":[{"role":"user","content":"{\"x\":\"y\"}"}]}')
+        self.assertEqual(claude, rb'{"model":"claude-sonnet-5-5","max_tokens":768,"stream":false,"output_config":{"effort":"medium"},"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"{\"x\":\"y\"}"}]}')
         converted = api_profiles._paid_request(json.loads(plain), dict(model='m', style='responses'))
         self.assertEqual(model._encode(converted), r'{"model":"m","instructions":"s","input":[{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"{\"x\":\"y\"}"}]}],"store":false,"stream":false,"max_output_tokens":768,"text":{"format":{"type":"json_object"}}}'.encode())
 

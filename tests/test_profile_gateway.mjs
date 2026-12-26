@@ -62,7 +62,7 @@ async function endpoint(){
       const parts=[];
       for await(const chunk of req)parts.push(chunk);
       const body=parts.length?JSON.parse(Buffer.concat(parts).toString()):null;
-      local.push({base:'http://'+req.headers.host+'/sub/v1',method:req.method,url:req.url,headers:req.headers,body});
+      local.push({bytes:Buffer.concat(parts),base:'http://'+req.headers.host+'/sub/v1',method:req.method,url:req.url,headers:req.headers,body});
       res.setHeader('content-type','application/json');
       res.setHeader('connection','close');
       if(req.url==='/sub/v1/models'){
@@ -257,6 +257,18 @@ try{
   http.createServer=original.createServer;
   assert.equal(typeof listener,'function');
 
+  // An internal text split must be invisible to all compatible providers.
+  for(const p of profiles){
+    config(p);
+    for(const images of [[],fixture.messages[1].content.slice(1)]){
+      const submit=content=>rpc('/v1/chat/completions',{...fixture,messages:[fixture.messages[0],{role:'user',content}]});
+      assert.equal((await submit(images.length?fixture.messages[1].content:'synthetic input'))[0],200);
+      const plain=local.at(-1).bytes;
+      assert.equal((await submit([{type:'text',text:'synthetic '},{type:'text',text:'input'},...images]))[0],200);
+      assert.deepEqual(local.at(-1).bytes,plain)
+    }
+  }
+  config(chat);
   // Development selects a saved target per call, even while another profile handles chat.
   const turns=[{role:'user',content:'one'},{role:'assistant',content:'two'},{role:'user',content:'three'}];
   const step=p=>({...fixture,max_tokens:8000,messages:[fixture.messages[0],...turns],

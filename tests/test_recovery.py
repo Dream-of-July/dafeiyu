@@ -118,6 +118,45 @@ class Connection(TestCase):
                 self.assertEqual(len(got), heard)
                 self.assertTrue(all(event['time'] <= int(time.time()) for event in got))
 
+    def test_recalls_during_verification_precede_catchup_and_reply(self):
+        now = int(time.time())
+        order = []
+        with tempfile.TemporaryDirectory() as home:
+            bot = onebot.OneBot('ws://127.0.0.1:1/', 'token', BOT, [ROOM],
+                               lambda e: None,
+                               threading.Event(), lambda s: None)
+            app = NS(bot=BOT, rooms=[ROOM], home=Path(home), live_allowed=lambda r: True,
+                     private_allowed=lambda u: True, inbox=NS(contacts={PEER: {}}))
+            bot.timeline = timeline.Timeline(app)
+            log = bot.timeline
+            self.addCleanup(log.clips.clear)
+            def receive(event):
+                if event.get('_notice'):
+                    order.append(('notice', event['_notice']))
+                elif not log.withdrawn(ROOM, None, event['message_id']):
+                    order.append(('message', event['message_id']))
+            bot.on_message = receive
+            bot.catchup = NS(start=lambda wire: order.append(
+                ('catchup', log.withdrawn(ROOM, None, '5'), log.is_recalled(PEER, '6'))))
+            wire = NS(deadline=0, since=now, closed=False, sendall=lambda data: None,
+                      lock=threading.RLock(), references={}, files={})
+            message = dict(post_type='message', message_type='group', group_id=ROOM,
+                           self_id=BOT, user_id=PEER, message_id='5', time=now, message='在吗')
+            recall = dict(post_type='notice', notice_type='group_recall', group_id=ROOM,
+                          self_id=BOT, user_id=PEER, message_id='5', time=now)
+            private = dict(recall, notice_type='friend_recall', message_id='6')
+            private.pop('group_id')
+            packets = [message, recall, dict(message, message_id='7'), private,
+                       dict(status='ok', retcode=0, echo='e', data=dict(user_id=BOT))]
+            with (patch.object(bridge, '_handshake'), patch.object(onebot.secrets, 'token_hex', return_value='e'),
+                  patch.object(bot, '_refresh_qq_faces'), patch.object(bridge, '_events', return_value=iter(packets))):
+                bot._read(wire)
+            self.assertEqual(order, [('notice', 'recall'), ('message', '7'), ('catchup', True, True)])
+            restored = timeline.Timeline(app)
+            self.addCleanup(restored.clips.clear)
+            self.assertTrue(restored.withdrawn(ROOM, None, '5'))
+            self.assertTrue(restored.is_recalled(PEER, '6'))
+
     def wire(self):
         near, far = socket.socketpair()
         self.addCleanup(near.close)
@@ -631,7 +670,7 @@ class Provider(TestCase):
             self.assertEqual(client.generate('固定', {}, [], 1), dict(ok=1))
             self.assertEqual(model.complete(client, '固定', 'text'), ('{"ok":1}', 59))
             (path, chat), (_, step) = self.asked
-            self.assertEqual((path, chat['system']), ('/v1/messages', '固定'))
+            self.assertEqual((path, chat['system']), ('/v1/messages', [dict(type='text', text='固定', cache_control=dict(type='ephemeral', ttl='1h'))]))
             self.assertEqual(step['system'], [dict(type='text', text='固定', cache_control=dict(type='ephemeral'))])
             self.assertEqual(step['messages'], [dict(role='user', content='text')])
             self.pause = 1.7

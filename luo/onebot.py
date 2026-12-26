@@ -872,7 +872,20 @@ class OneBot:
         finally:
             wire.direct_event = None
 
-    def _incoming(self, event):
+    def _record_notice(self, wire, packet):
+        now = int(time.time())
+        stamp = _event_time(packet.get('time'), wire.since, now)
+        if getattr(self, 'timeline', None):
+            # Late recalls still remove the message, without triggering a reply.
+            saved = stamp
+            if saved is None and packet.get('notice_type') in ('group_recall', 'friend_recall'):
+                saved = _event_time(packet.get('time'), 0, now, 86400)
+            if saved is not None:
+                try:self.timeline.notice(dict(packet, time=saved))
+                except Exception:pass
+        return stamp
+
+    def _incoming(self, event, *, deliver=None):
         if self.connected:
             try:
                 # Only the live, verified inbound path can issue a media capability.
@@ -909,7 +922,7 @@ class OneBot:
                 if getattr(self,'timeline',None):
                     try:self.timeline.capture(event)
                     except Exception:pass
-                self.on_message(event)
+                (self.on_message if deliver is None else deliver)(event)
             except Exception:
                 self._status('consumer_error')
 
@@ -923,6 +936,7 @@ class OneBot:
         login = secrets.token_hex(16)
         wire.sendall(_frame(bridge._encode(dict(action='get_login_info',params={},echo=login))))
         deferred = []
+        recalls = 0
         faces_due = time.monotonic()+3600
         refused, wrong_clock = [], False
 
@@ -971,12 +985,28 @@ class OneBot:
                     self._current = wire
                     self._status('connected')
                     self._refresh_qq_faces()
+                    # Capture in arrival order before releasing any work to the reply worker.
+                    # A later recall in this batch must already be visible when a message is admitted.
+                    ready = []
+                    for event in deferred:
+                        if event.get('post_type') == 'notice':
+                            stamp = self._record_notice(wire, event)
+                            if stamp is not None:
+                                ready.append((event, stamp))
+                        else:
+                            self._incoming(event, deliver=lambda e: ready.append((e, None)))
+                    for event, stamp in ready:
+                        if not self.connected:
+                            break
+                        try:
+                            if stamp is None:self.on_message(event)
+                            else:self._notice_trigger(wire,event,stamp)
+                        except Exception:self._status('consumer_error')
+                    deferred.clear()
+                    recalls = 0
                     if self.catchup:
                         try:self.catchup.start(wire)
                         except Exception:pass
-                    for event in deferred:
-                        self._incoming(event)
-                    deferred.clear()
                 elif not wire.deadline:
                     with wire.lock:
                         req = wire.pending
@@ -1015,22 +1045,19 @@ class OneBot:
                             photo.ready.set()
                 continue
             wire.since = min(wire.since,int(time.time()))  # The local clock was ahead and has been set right.
-            if (packet.get('post_type')=='notice' and not wire.deadline and self._current is wire
-                and self.connected and not any(k in packet for k in ('echo','action','retcode'))):
-                now=int(time.time())
-                stamp=_event_time(packet.get('time'),wire.since,now)
-                if stamp is None and packet.get('notice_type') in ('group_recall','friend_recall') and getattr(self,'timeline',None):
-                    # Late, so no reply. What was taken back still has to go.
-                    late=_event_time(packet.get('time'),0,now,86400)
-                    if late is not None:
-                        try:self.timeline.notice(dict(packet,time=late))
-                        except Exception:pass
-                if stamp is not None:
-                    if getattr(self,'timeline',None):
-                        try:self.timeline.notice(dict(packet,time=stamp))
-                        except Exception:pass
-                    try:self._notice_trigger(wire,packet,stamp)
-                    except Exception:self._status('consumer_error')
+            if packet.get('post_type')=='notice' and not any(k in packet for k in ('echo','action','retcode')):
+                if wire.deadline and packet.get('notice_type') in ('group_recall','friend_recall'):
+                    # Recalls have their own bounded allowance, even when the message buffer is full.
+                    if recalls >= bridge.MAX_PENDING:
+                        raise bridge.BridgeError('overflow')
+                    deferred.append(packet)
+                    recalls += 1
+                    continue
+                if not wire.deadline and self._current is wire and self.connected:
+                    stamp = self._record_notice(wire, packet)
+                    if stamp is not None:
+                        try:self._notice_trigger(wire,packet,stamp)
+                        except Exception:self._status('consumer_error')
             if packet.get('post_type')=='notice' and packet.get('notice_type')=='group_ban':
                 if (not wire.deadline and self._current is wire and self.moderator
                         and str(packet.get('self_id'))==self.bot and str(packet.get('group_id')) in self.rooms
@@ -1068,7 +1095,7 @@ class OneBot:
             if isinstance(display,str) and display.strip():
                 event['_display']=display[:80]
             if wire.deadline:
-                if len(deferred) < bridge.MAX_PENDING:
+                if len(deferred) - recalls < bridge.MAX_PENDING:
                     deferred.append(event)
                 else:
                     self._status('overflow')

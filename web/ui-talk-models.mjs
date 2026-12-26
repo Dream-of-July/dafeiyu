@@ -17,7 +17,7 @@ export function newest(all, now) {
   return all.filter(l => !l.line || l.line.route === 'subscription' || keep.has(l) || same(l.line, now));
 }
 /** The menu under the message field, by service and by how it is paid. */
-export function menu(all, now) {
+export function menu(all, now, busy = false) {
   // Without a choice of its own a conversation uses the model she chats with. That one is shown by its name, once.
   const usual = all.find(l => !l.line), found = all.find(l => same(l.line, now)), groups = new Map(), using = now || usual?.same || null;
   const is = l => same(l.line, usual?.same), listed = newest(all, using);
@@ -26,7 +26,7 @@ export function menu(all, now) {
     groups.set(name, [...groups.get(name) || [], l]);
   }
   const option = l => html`<option value="${is(l) ? '' : JSON.stringify(l.line)}"${attr('selected', same(l.line, using))}>${l.label}</option>`;
-  return html`<label class="model"><span class="vh">模型</span><select class="pick" data-change="talk-line" aria-label="这段对话使用的模型">
+  return html`<label class="model"><span class="vh">模型</span><select class="pick" data-change="talk-line" aria-label="这段对话使用的模型"${attr('disabled', busy)}>
     ${listed.some(is) ? '' : html`<option value=""${attr('selected', !now)}>${usual?.label || '正在载入…'}</option>`}
     ${found || now === null ? '' : html`<option value="${JSON.stringify(now)}" selected>${now.model}（不可用）</option>`}
     ${[...groups].map(([name, some]) => html`<optgroup label="${name}">${some.map(option)}</optgroup>`)}</select></label>

@@ -57,7 +57,10 @@ class TestDockerPackaging(unittest.TestCase):
 
     def test_compose_and_workflow_invariants(self):
         compose = (ROOT / 'docker-compose.yml').read_text(encoding='utf8')
-        self.assertIn('stop_grace_period: 20s', compose)
+        grace = int(re.search(r'stop_grace_period: (\d+)s', compose)[1])
+        supervisor = (ROOT / 'docker/supervisor.py').read_text(encoding='utf8')
+        worker = int(re.search(r'def stop_worker\(proc, grace=(\d+)\)', supervisor)[1])
+        self.assertGreater(grace, worker + 5)  # Docker must not kill it before the worker's own stop is over.
         self.assertIn('max-size: "10m"', compose)
         self.assertNotIn('DAFEIYU_PORT:', compose)
         self.assertIn('"127.0.0.1:18765:18765"', compose)

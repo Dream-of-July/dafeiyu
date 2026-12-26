@@ -445,11 +445,13 @@ class Inbox:
                 queued=time.monotonic(),stop=bool(boundary))
             if not self._allowed(job):
                 return False
-            with self._lock:
+            with self._sql, self._lock:
                 key = uid,mid
                 if not self._accepting or ts<self._since or key in self._pending or self._epoch[uid]!=job.epoch:
                     return False
                 if job.stop:
+                    if self.db.execute('SELECT 1 FROM inbox WHERE uid=? AND mid=?', key).fetchone():
+                        return False
                     self.revoke(uid)
                     job.epoch = self._epoch[uid]
                 if (self._q.full() or (not (member and job.stop) and
@@ -861,6 +863,8 @@ class Inbox:
             tools=research.Tools(self.studio,j.uid,j.ts,j.mid,pool.guard,zone=zone,
                                  private=lambda q:self._search(j,q,zone=zone))
             tools.message=dict(segments=getattr(j,'segments',[]),quote=(quoted or {}).get('text',''),sender=self.contacts[j.uid].get('name',''))
+            count = len(imgs) if prior and getattr(j,'prior_mid',None)==j.quoted else None
+            workshop_tools.bind_chat(tools,j.quoted,count)
             pool.guard=tools.allowed
             try:
                 result=tools.generate(pool,system,payload,imgs,_now())

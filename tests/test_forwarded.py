@@ -182,6 +182,25 @@ class Groups(unittest.TestCase):
             self.assertIn('[转发未展开]', self.body(event['message_id']))
             self.assertIn(voice_text.CLOSED, prompt)
 
+    def test_expired_failed_forward_can_be_opened_again(self):
+        from luo import timeline
+        self.asked.answer = None
+        event = self.ingest([self.call, CHAT])
+        self.turn(dict(say=[], open=1), dict(say=[]))
+        scope, mid = timeline.channel(self.room, None), event['message_id']
+        store = self.ears.log.voices
+        entry = store.get(scope, mid)
+        self.assertTrue(entry.done.is_set())
+        self.assertFalse(store.can(scope, mid))
+        self.assertEqual(len(self.asked.calls), 1)
+        self.g.now += 601
+        self.assertTrue(store.can(scope, mid))
+        self.asked.answer = NODES
+        reopened = store.open(self.room, scope, mid, lambda: True)[mid]
+        self.assertTrue(reopened.done.wait(3))
+        self.assertEqual(len(self.asked.calls), 2)
+        self.assertIn('周六去不去', self.body(mid))
+
     def test_a_number_that_is_no_forwarded_chat_changes_nothing(self):
         for n in (1, 99, -1, True, 'x', None, [1]):
             self.g.calls.clear()

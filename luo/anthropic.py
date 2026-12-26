@@ -14,9 +14,9 @@ DEFAULT_MODEL = 'claude-sonnet-5-5'
 _NO_EFFORT = re.compile(r'claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))')
 
 
-def reusable(system):
-    """Fixed instructions marked for the provider's cache: a job sends the same ones at every step."""
-    return [dict(type='text', text=system, cache_control=dict(type='ephemeral'))] if system else system
+def reusable(system, **options):
+    """Fixed instructions marked for the provider's cache: nothing unmarked is ever cached."""
+    return [dict(type='text', text=system, cache_control=dict(type='ephemeral', **options))] if system else system
 
 
 def development(messages):
@@ -127,15 +127,19 @@ class ClaudeModel(Model):
             if size > 65536:
                 raise ModelError('input_too_large')
             content=text.decode()
-            if images:
-                content=[dict(type='text',text=content)]
+            blocks = model._text_blocks(payload, content)
+            if images or len(blocks) > 1:
+                content = blocks
+                if len(blocks) > 1:
+                    blocks[-2]['cache_control'] = dict(type='ephemeral')
                 for image in images:
                     meta,encoded=image.split(',',1)
                     content.append(dict(type='image',source=dict(
                          type='base64',media_type=meta[5:].split(';')[0],data=encoded)))
             body = _encode({
                 'model': self.model, 'max_tokens': self.max_output, 'stream': False,
-                **({} if _NO_EFFORT.match(self.model) else {'output_config': {'effort': 'medium'}}), 'system': system,
+                **({} if _NO_EFFORT.match(self.model) else {'output_config': {'effort': 'medium'}}),
+                'system': reusable(system, ttl='1h'),  # chats can pause for longer than the default five minutes
                 'messages': [{'role': 'user', 'content': content}],
             })
         except (ValueError, TypeError, RecursionError):

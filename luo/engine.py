@@ -225,12 +225,12 @@ class Engine:
         with self.db:
             return self._hear(raw,now,backfill)
 
-    def ingest(self, raw, now, *, parsed=None, **context):
+    def ingest(self, raw, now, *, parsed=None, track_images=False, **context):
         """Commit a live line without invoking the conversation model."""
         with self.db:
-            return self._store(raw, now, False, parsed=parsed, member=context)
+            return self._store(raw, now, False, parsed=parsed, member=context, track_images=track_images)
 
-    def _store(self, raw, now, backfill, *, parsed=None, flow=(), member=None):
+    def _store(self, raw, now, backfill, *, parsed=None, flow=(), member=None, track_images=False):
         db,cfg = self.db,self.cfg
         self.management=self.review=self.research=None
         if not isinstance(raw,dict) or str(raw.get('group_id','')) not in cfg.rooms:
@@ -244,7 +244,8 @@ class Engine:
         if first(db,'SELECT 1 FROM lines WHERE room=? AND mid=?',room,mid):
             return quiet('duplicate')
         try:
-            m = parsed if parsed is not None else qq.parse(raw,cfg.bot,db,resolve_image=None if backfill else self.resolve_image)
+            m = parsed if parsed is not None else qq.parse(raw,cfg.bot,db,resolve_image=None if backfill else self.resolve_image,
+                                                        track_images=track_images)
         except (TypeError,ValueError,RecursionError):
             return quiet('invalid')
         memory.cleanup(db,room,now)
@@ -469,6 +470,7 @@ class Engine:
             self.research.card_sources=[item for row in flow or (m,) for item in row.get('sources',[])][:2]
             body = m['text'] if writing and flow else raw.get('message',raw.get('raw_message'))
             workshop_tools.describe(self.research,body=body,quote=quote.get('body') if quote else '')
+            workshop_tools.bind_chat(self.research,m['reply_to'],quote_images if quote else None)
         trace = self.research.trace if self.research else []
         if not writing and self.controls['tone'] and tone.burst(db,room,strand,ctx):
             ctx['burst_brake']=True

@@ -221,6 +221,68 @@ class Routes(Base):
 
 
 class Grants(Base):
+    def test_saved_decision_survives_restart_before_notify(self):
+        from test_devagent import Script, step, finish
+        action = 'set_group_name'
+        b = self.s.forge.qq = qq_broker.Broker(Obj(app=Obj(home=self.home, rooms=['20001'],
+                                                         transport=None, bot='10001')))
+        self.s.dev._generate = Script([
+            step("qq", action=action, params=dict(group_id=20001, group_name="测试")),
+            finish(waiting_grant=action)])
+        cid = self.s.dev.chats.send("改群名")["id"]
+        self.s.dev.run_once()
+        with patch.object(self.s.dev, "notify_grant", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.s._ws_confirm(b.grants.pending()[0]["id"], True)
+        restarted = self.make().dev
+        self.assertEqual(restarted.chats.get(cid)["state"], "working")
+        self.assertEqual(restarted.chats.get(cid)["turn"]["grant_answers"][action], "granted")
+
+    def test_grant_only_wakes_matching_request(self):
+        from test_devagent import Script, step, finish
+        action = 'set_group_name'
+        b = self.s.forge.qq = qq_broker.Broker(Obj(app=Obj(home=self.home, rooms=['20001', '20002'],
+                                                         transport=None, bot='10001')))
+        chats = self.s.dev.chats
+        for room in (20001, 20002):
+            self.s.dev._generate = Script([
+                step("qq", action=action, params=dict(group_id=room, group_name="测试")),
+                finish(waiting_grant=action)])
+            chats.send(str(room))
+            self.s.dev.run_once()
+        first, second = chats.all.values()
+        r1, r2 = b.grants.pending()
+        self.s._ws_confirm(r1["id"], False)
+        self.assertEqual(first["state"], "working")
+        self.assertEqual(second["state"], "waiting_grant")
+        self.s._ws_confirm(r2["id"], True)
+        self.assertEqual(second["state"], "working")
+        self.assertEqual(first["turn"]["grant_answers"][action], "denied")
+
+    def test_decision_before_qq_returns_is_not_lost(self):
+        from test_devagent import Script, step, finish
+        for allow in (True, False):
+            with self.subTest(allow=allow):
+                s = self.make()
+                action = 'set_group_name'
+                b = s.forge.qq = qq_broker.Broker(Obj(app=Obj(home=self.home, rooms=['20001', '20002'],
+                                                              transport=None, bot='10001')))
+                s.dev._generate = script = Script([
+                    step("qq", action=action, params=dict(group_id=20001 if allow else 20002, group_name="测试")),
+                    finish(waiting_grant=action), step("reply", text="收到")])
+                execute = b.execute
+                def fast(*args, **kwargs):
+                    result = execute(*args, **kwargs)
+                    s._ws_confirm(result["request_id"], allow)
+                    return result
+                b.execute = fast
+                cid = s.dev.chats.send("改群名")["id"]
+                s.dev.run_once()
+                self.assertFalse(b.grants.pending())
+                self.assertEqual(s.dev.chats.get(cid)["state"], "working")
+                self.assertEqual(s.dev.run_once(), cid)
+                self.assertIn("已经授权" if allow else "拒绝", str(script.calls[-1]["messages"]))
+
+
     def test_dev_qq_returns_broker_result_and_passes_external_read(self):
         broker = self.s.forge.qq
         qq = self.s.dev._services({'external_read': True, 'job_id': 'j'})['qq']

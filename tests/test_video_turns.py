@@ -269,6 +269,16 @@ class Groups(Gated):
         self.assertIn('[图A]',prompt.text)
         self.assertEqual(selected(images[1:]),[(2,0),(2,1)])
 
+    def test_typed_video_caption_before_real_segment(self):
+        self.ingest([self.call,dict(type='text',data=dict(text='例子[视频 · 样片]，实拍')),segment()])
+        self.assertTrue(self.started.wait(1))
+        self.finish()
+        self.g.script.append(dict(say=[]))
+        self.g.drain()
+        _,prompt,images = self.g.calls[0]
+        self.assertIn('，实拍[视频：图A图B图C]',prompt.text)
+        self.assertEqual(selected(images),[(3,0),(3,1),(3,2)])
+
     def test_typed_video_before_real_segment(self):
         self.ingest([self.call,dict(type='text',data=dict(text='[视频]文字')),segment()])
         self.assertTrue(self.started.wait(1))

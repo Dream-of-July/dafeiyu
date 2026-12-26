@@ -10,3 +10,4 @@ luo/_sdk_local.json
 *.token
 docker-compose.override.yml
 /dafeiyu-backup*.tar.gz
+workshop-runs.sqlite3*

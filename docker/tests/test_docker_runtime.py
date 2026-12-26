@@ -683,6 +683,31 @@ class TestConfiguration(unittest.TestCase):
             # Another owner does not get the last one's name.
             self.assertNotIn('owner_name', self.wizard(home, ['', '100003', '', '', ''], ['', ''])[1])
 
+    def test_subscription_setup_preserves_paid_settings_but_selects_subscription(self):
+        from luo import controls
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder) / 'data-live'
+            self.wizard(home, ['100001', '100002', '200001', 'terra'], ['k-1', 'qq-1'])
+            profile = dict(id='c'*32, slot='d'*32, name='synthetic', format='openai', style='chat',
+                           base='https://fixture.example/v1', model='custom')
+            options = dict(controls.DEFAULTS, route='api', apiModel='gpt-5-mini',
+                           apiProvider='anthropic', openaiSlot='a'*32, anthropicSlot='b'*32,
+                           apiProfiles=[profile], apiProfile=profile['id'])
+            setup._private(home / 'controls.json', json.dumps(options).encode())
+            setup._private(home / 'openai.secret', b'synthetic-paid-key')
+            setup._private(home / 'anthropic.secret', b'synthetic-other-key')
+            slot = home / ('profile-' + profile['slot'] + '.secret')
+            setup._private(slot, b'synthetic-custom-key')
+            self.assertEqual(self.wizard(home, ['', '', '', 'subscription'], [''])[0], 0)
+            if os.geteuid() == 0:
+                # Setup hands the folder to the worker account; these settings only open for their owner.
+                for item in (home, *home.iterdir()):
+                    os.chown(item, 0, 0)
+            self.assertEqual(controls.load(home), dict(options, route='subscription'))
+            self.assertEqual((home / 'openai.secret').read_bytes(), b'synthetic-paid-key')
+            self.assertEqual((home / 'anthropic.secret').read_bytes(), b'synthetic-other-key')
+            self.assertEqual(slot.read_bytes(), b'synthetic-custom-key')
+
     def test_a_refused_answer_changes_nothing(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder) / 'data-live'
@@ -739,6 +764,39 @@ class TestConfiguration(unittest.TestCase):
             with patch('os.geteuid', return_value=0), patch('os.chown') as chown, self.assertRaises(SystemExit):
                 supervisor._chown(link, 10001, 10001, 0o700)
             chown.assert_not_called()
+
+
+class TestSupervisorHealth(unittest.TestCase):
+    def test_stop_allows_a_31_second_renewal_to_finish(self):
+        proc = Mock(pid=12345)
+        def wait(timeout):
+            if timeout < 31:
+                raise subprocess.TimeoutExpired('worker', timeout)
+            return 0
+        proc.wait.side_effect = wait
+        with patch.object(supervisor.os, 'killpg') as kill:
+            supervisor.stop_worker(proc)
+        self.assertGreaterEqual(proc.wait.call_args_list[0].kwargs['timeout'], 35)
+        self.assertEqual(kill.call_args_list[0].args[1], supervisor.signal.SIGTERM)
+
+    def test_steady_worker_recovers_brief_timeouts_then_exits_on_sustained_loss(self):
+        proc, manager, facade = Mock(), Mock(), Mock()
+        proc.poll.return_value = None
+        good = {'app': 'ALuo'}
+        readings = iter([good, None, None, good, None, None, None])
+        clock = [0.0]
+        def wait(seconds):
+            clock[0] += seconds
+        with patch.object(supervisor, 'probe_internal', side_effect=lambda *_: next(readings)) as probe, \
+                patch.object(supervisor, 'STOP') as stop, patch.object(supervisor, 'RESTART') as restart, \
+                patch.object(supervisor.time, 'monotonic', side_effect=lambda: clock[0]):
+            stop.is_set.side_effect = lambda: clock[0] > 90
+            stop.wait.side_effect = wait
+            restart.is_set.return_value = False
+            outcome, _ = supervisor.watch(proc, 1, 'secret', manager, None, facade)
+        self.assertEqual(outcome, 'exit')
+        self.assertEqual(probe.call_count, 7)
+        facade.set_worker.assert_called_with('secret', False)
 
 
 class TestManagerStage(unittest.TestCase):

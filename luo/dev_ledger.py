@@ -71,6 +71,12 @@ class DevLedger:
             old = row["tokens"] if key == "auto" else 0
             if not isinstance(row.get(key), dict):
                 row[key] = dict(tokens=old, unpriced=old, usd=0.0)
+            bucket = row[key]
+            # Existing mixed days have no way to identify the subscription portion.
+            if row.get("subscription") and not row.get("paid"):
+                bucket["subscription_usd"] = bucket["usd"]
+            else:
+                bucket.setdefault("subscription_usd", 0.0)
         return data, day, row
 
     def _save(self, data):
@@ -85,8 +91,10 @@ class DevLedger:
         auto = row["auto"]
         left = min(1 - auto["usd"] / dollars if dollars else 0,
                    1 - auto["unpriced"] / tokens if tokens else 0)
-        return dict(day=day, talk=row["talk"], subscription=bool(row.get("subscription")) and not row.get("paid"), cap=data.get("cap_usd", 2.0),
-                    auto=dict(auto, cap_usd=dollars, cap_tokens=tokens, left=max(0, left)))
+        def amounts(bucket):
+            return dict(bucket, paid_usd=round(bucket["usd"] - bucket["subscription_usd"], 12))
+        return dict(day=day, talk=amounts(row["talk"]), subscription=bool(row.get("subscription")) and not row.get("paid"), cap=data.get("cap_usd", 2.0),
+                    auto=dict(amounts(auto), cap_usd=dollars, cap_tokens=tokens, left=max(0, left)))
 
     def spend(self):
         with self._lock:
@@ -137,6 +145,8 @@ class DevLedger:
             bucket["tokens"] += tokens
             if isinstance(usd, (float, int)) and math.isfinite(usd) and usd >= 0:
                 bucket["usd"] = round(bucket["usd"] + usd, 12)
+                if getattr(reply, "subscription", False):
+                    bucket["subscription_usd"] = round(bucket["subscription_usd"] + usd, 12)
             else:
                 bucket["unpriced"] += tokens
             if getattr(reply, "subscription", False):

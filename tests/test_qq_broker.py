@@ -109,6 +109,34 @@ class Checks(unittest.TestCase):
     def ctx(self):
         return dict(kind='group',room='110001',peer='220001',message='330001',bot='100000')
 
+    def test_grant_revoked_while_waiting_for_wire(self):
+        action, scope = 'set_group_name', '110002'
+        params = dict(group_id=int(scope), group_name='测试')
+        self.b.grants.grants[action,scope] = 1
+        def release(delay):
+            self.assertTrue(self.b.revoke(action,scope))
+            self.w._current.extension_pending = None
+            return True
+        self.w._current.extension_pending = NS(ready=NS(wait=release))
+        self.assertEqual(self.b.execute(action,params,self.ctx())['status'],'not_sent')
+        self.assertFalse(self.calls)
+        self.b.grants.grants[action,scope] = 1
+        self.assertEqual(self.b.execute(action,params,self.ctx())['status'],'ok')
+        self.assertEqual(self.calls,[(action,params)])
+
+    def test_guard_rechecks_the_second_target_too(self):
+        action = 'set_group_name'
+        for scope in ('110002','110003'):
+            self.b.grants.grants[action,scope] = 1
+        def release(delay):
+            self.assertTrue(self.b.revoke(action,'110003'))
+            self.w._current.extension_pending = None
+            return True
+        self.w._current.extension_pending = NS(ready=NS(wait=release))
+        params = dict(group_id=110002, group_ids=[110003], group_name='测试')
+        self.assertEqual(self.b.execute(action,params,self.ctx())['status'],'not_sent')
+        self.assertFalse(self.calls)
+
     def test_rich_message_to_current_room(self):
         self.reply=dict(message_id=777)
         message=[dict(type='music',data=dict(type='163',id='28949129')),dict(type='dice',data={})]
@@ -154,6 +182,34 @@ class Checks(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertFalse(self.b.snapshot()['requests'])
         self.assertEqual(self.run_it('set_group_name',group_id=110002,group_name='再试一次')['status'],'needs_grant')
+
+    def test_grant_approved_between_decision_and_request(self):
+        rid = self.b.grants.request('set_group_kick', '110001')
+        request = self.b.grants.request
+        def approve(*args):
+            self.b.confirm(rid, True)
+            return request(*args)
+        with patch.object(self.b.grants, 'request', side_effect=approve):
+            out = self.run_it('set_group_kick', user_id=220002)
+        self.assertEqual(out['status'], 'ok')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_deny_cooldown_is_distinct_from_full_queue(self):
+        rid = self.b.grants.request('set_group_kick', '110001')
+        self.b.confirm(rid, False)
+        with patch.object(policy, 'PENDING_CAP', 1):
+            self.b.grants.request('set_group_admin', '110001')
+            denied = self.b.execute('set_group_kick', dict(user_id=220002), self.ctx())
+            full = self.b.execute('set_group_kick', dict(group_id=110002, user_id=220002), self.ctx())
+        self.assertIn('没有同意', denied['message'])
+        self.assertIn('待办已满', full['message'])
+        self.assertFalse(self.calls)
+
+    def test_unbound_media_result_needs_message_source(self):
+        with patch.object(self.w, '_admin_call', return_value=dict(file='sample')):
+            result = self.run_it('get_image', file='unknown.image')
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('先读', result['message'])
 
     def test_refused_grant(self):
         out=self.run_it('set_group_kick',user_id=220002)

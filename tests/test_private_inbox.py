@@ -217,6 +217,14 @@ class TestInbox(unittest.TestCase):
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.out,[])
 
+    def test_replayed_stop_does_not_cancel_new_reply(self):
+        self.feed(A, '1', '别回了')
+        admitted = []
+        self.before = lambda: admitted.append(self.inbox.submit(self.packet(A, '1', '别回了'), 1))
+        self.feed(A, '2', '新的问题')
+        self.assertEqual(admitted, [False])
+        self.assertEqual(self.out, [(A, '示例回复')])
+
     def test_no_hidden_text_or_commands(self):
         for i,reply in enumerate([dict(move='pass',text='回复'),dict(text='无动作'),
                         dict(move='answer',text='[CQ:at,qq=all]'),dict(move='answer',text='<think>隐私')]):

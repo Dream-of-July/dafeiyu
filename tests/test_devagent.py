@@ -349,6 +349,43 @@ class JobLoopTest(Base):
         self.assertEqual((row["state"], row["step"]), ("cancelled", 2))  # stops after the step in flight
         self.assertEqual(len(self.script.steps), 1)
 
+    def test_cancel_blocks_late_writes(self):
+        self.shop.write_file("notes/original", "before")
+        for call in (step("write_file", path="notes/new", text="late"),
+                     step("edit_file", path="notes/original", old="before", new="after"),
+                     step("note", text="late"),
+                     step("propose_patch", files={"luo/engine.py": "LIMIT = 5"}, reason="late")):
+            with self.subTest(call=call["tool"]):
+                agent = self.agent([lambda: agent.cancel(jid) and call])
+                jid = agent.submit("改一次", origin={})
+                agent.run_once()
+                self.assertEqual(agent._find(jid)["state"], "cancelled")
+                self.assertFalse(agent._find(jid)["steps"][-1]["ok"])
+                self.assertEqual(self.shop.read_file("notes/original"), "before")
+                self.assertFalse((self.shop.workspace / "notes/new").exists())
+                self.assertFalse((self.shop.workspace / "notes/devlog.md").exists())
+                self.assertFalse(agent.patches())
+
+    def test_cancel_after_selection_does_not_restart_job(self):
+        agent = self.agent([step("write_file", path="notes/new", text="late"), finish()])
+        jid = agent.submit("改一次", origin={})
+        def selected():
+            agent.cancel(jid)
+            return agent._find(jid)
+        with unittest.mock.patch.object(agent, "_next", selected):
+            agent.run_once()
+        self.assertEqual(agent._find(jid)["state"], "cancelled")
+        self.assertFalse(self.script.calls)
+
+    def test_background_python_step_exit(self):
+        call = step("run_python", code="pass")
+        agent = self.agent([call, call, call, finish()])
+        jid = agent.submit("跑一下", origin={})
+        with unittest.mock.patch.object(self.shop, "run_python", side_effect=[
+                dict(exit=1), dict(exit=0, timed_out=True), dict(exit=0)]):
+            agent.run_once()
+        self.assertEqual([s["ok"] for s in agent._find(jid)["steps"][:3]], [False, False, True])
+
     def test_owner_retry(self):
         agent = self.agent([finish()], settings={"dev_max_steps": 1})
         job_id = agent.submit("x", origin={})
@@ -709,6 +746,17 @@ class _Pages(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         type(self).seen.append((self.headers.get("Host"), self.path))
+        if self.path in ("/short", "/chunk", "/trailer", "/complete"):
+            self.send_response(200)
+            if self.path == "/short":
+                self.send_header("Content-Length", "12")
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write({"/short": b"abc", "/chunk": b"6\r\nabc",
+                              "/trailer": b"3\r\nabc\r\n0\r\nX-Test: partial",
+                              "/complete": b"3\r\nabc\r\n0\r\nX-Test: done\r\n\r\n"}[self.path])
+            return
         if self.path == "/go":
             self.send_response(302)
             self.send_header("Location", "http://internal.test/secret")
@@ -741,6 +789,13 @@ class WebTest(Base):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def test_interrupted_response_is_not_complete(self):
+        for path in ("/short", "/chunk", "/trailer"):
+            with self.subTest(path=path):
+                result = devagent.fetch_public(self.base + path, allow_private=True)
+                self.assertFalse(result["ok"], result)
+        self.assertEqual(devagent.fetch_public(self.base + "/complete", allow_private=True)["body"], b"abc")
 
     def test_web_fetch_refuses_private_and_loopback_addresses(self):
         agent = self.agent()

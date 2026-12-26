@@ -8,8 +8,9 @@ import os
 import re
 import secrets
 import shutil
+from contextlib import closing, nullcontext
 
-from . import dev_files
+from . import dev_files, selfupdate, storage
 from .dev_ledger import atomic_write, read_json
 from .workshop import WorkshopError
 
@@ -59,6 +60,7 @@ class Chats:
         if self.root.is_symlink():
             raise OSError("invalid chat directory")
         self.uploads = dev_files.Uploads(agent)
+        self.receipts = agent.dir / "chat-sends.sqlite"
         self.vision_path = agent.dir / "text-only.json"
         self.blind_lines = set(read_json(self.vision_path, []))
         self.all = {}
@@ -78,6 +80,7 @@ class Chats:
                 self.all[folder.name] = chat
         self.serial = max((m["order"] for m in self.all.values()), default=0)
         for chat in self.all.values():
+            chat.setdefault("queued", [])
             if "sending" in chat:
                 self._finish_send(chat, recovering=True)
             self.recover(chat)
@@ -90,40 +93,59 @@ class Chats:
             return
         rows = self.records(m)
         first_send = m["n"] == 0
+        ending = None
         for row in rows:
             if row["n"] <= m["n"]:
                 continue
             m["n"] = row["n"]
-            if row["type"] == "you":
-                if row.get("files"):
-                    m["external_read"] = True
-                    if "turn" in m:
-                        m["turn"]["external_read"] = True
-                self._queue(m, row["n"])
+            if row["type"] in ("you", "queued", "removed"):
+                self._apply_message(m, row)
             elif row["type"] == "seen":
                 self._consume_origin(m, row["messages"], rows)
                 m["pending"] = [n for n in m["pending"] if n not in row["messages"]]
+                m["question"] = ""
+            elif row["type"] == "context" and row.get("redo"):
+                m.get("redos", {}).pop(row["redo"], None)
+                m["turn"].pop("redo_id", None)
             elif row["type"] == "step":
                 m["turn"]["step"] = row["step"]["n"]
-                if row.get("external") or row["step"]["tool"] in ("web_search", "web_fetch", "keep_file", *dev_files.TOOLS):
+                if row.get("proposal"):
+                    pid = row["proposal"]
+                    m.setdefault("proposals", {})[pid] = row["n"]
+                    self.touched(m, row["step"], {"id": pid})
+                    if row.get("deferred"):
+                        m["turn"]["pending_patch"] = pid
+                if row.get("external") or row["step"]["tool"] in ("web_search", "web_fetch", "people", "keep_file", *dev_files.TOOLS):
                     m["turn"]["external_read"] = m["external_read"] = True
+                ending = row.get("ending")
             elif row["type"] == "her":
-                state = "waiting_grant" if row.get("grant") else "waiting" if row.get("ask") else "ready"
-                m.update(state=state, activity="", unread=True, resume=row.get("resume", False))
-                m["turn"]["grant_action"] = row.get("grant", "")
-                if m["pending"] and state != "waiting_grant":
-                    if m["resume"]:
-                        m.update(state="working", not_before=0)
-                    else:
-                        self._begin(m)
+                ending = None
+                self._apply_end(m, row)
             elif row["type"] == "permission" and row.get("action"):
                 m["turn"].setdefault("grant_answers", {})[row["action"]] = row["answer"]
                 if m["state"] == "waiting_grant" and m["turn"]["grant_action"] == row["action"]:
                     m.update(state="working", activity="正在继续", not_before=0)
                     m["turn"]["grant_action"] = ""
             elif row["type"] == "note" and row["text"] == "已停止":
+                ending = None
+                m.pop("redos", None)
+                self.agent.cancel_chat_patches(m)
                 m.update(state="stopped", activity="", stop=False, resume=False)
         m["log_bytes"] = path.stat().st_size
+        # A terminal step can be durable while its reply has not been appended.
+        if ending:
+            if ending.get("stopped"):
+                self.stopped(m)
+                self.save(m, touch=False)
+            else:
+                self.end(m, **ending)
+            return
+        if rows and rows[-1]["type"] == "her" and rows[-1].get("stopped"):
+            self.stopped(m)
+        # A normal reply and the next queued message share one metadata write.
+        # If just the reply survived, append the missing promotion now.
+        if m["state"] == "ready" and not m["pending"]:
+            self._advance(m)
         try:
             self.save(m, touch=False)
         except OSError:
@@ -141,6 +163,7 @@ class Chats:
             self.serial += 1
             m.update(updated_at=self.agent._now(), order=self.serial)
         atomic_write(self.root / m["id"] / "chat.json", encode(m))
+        self.sync_patches(m)
 
     def records(self, m):
         cid = m["id"]
@@ -216,6 +239,23 @@ class Chats:
         vision = {}
         return [self.info(m, vision) for m in latest[:100]]
 
+    @staticmethod
+    def _superseded(rows):
+        # Each move or withdrawal retires its source record, even after replay.
+        return {r["source"] for r in rows
+                if r["type"] in ("you", "queued", "removed") and "source" in r}
+
+    @staticmethod
+    def _message_fields(row):
+        return {k: row[k] for k in ("text", "via", "files") if k in row}
+
+    @staticmethod
+    def _question_text(row):
+        text = row.get("text", "")
+        if row.get("questions"):
+            text = (text + "\n" if text else "") + json.dumps(row["questions"], ensure_ascii=False)
+        return text
+
     def page(self, cid, before=None):
         with self.agent._lock:
             m = self.get(cid)
@@ -233,25 +273,39 @@ class Chats:
                             grant=row.get("grant", ""), pending=row["n"] in m["pending"])
 
             rows = self.records(m)
+            superseded = self._superseded(rows)
+            started = None
             installed = {r["source"]: r["published"] for r in rows if r["type"] == "installed"}
             for row in rows:
                 kind = row["type"]
+                if kind in ("seen", "step") and started is None:
+                    started = row["at"]
                 if kind == "step":
                     steps.append(row["step"])
                     publication = row.get("published") or installed.get(row["n"])
                     if publication:
                         shipped.append(publication)
                 elif kind == "her":
-                    items.append(dict(item(row, kind), steps=steps, published=shipped))
+                    items.append(dict(item(row, kind), steps=steps, published=shipped,
+                                      **({"started": started} if started is not None else {}),
+                                      **({"questions": row["questions"]} if "questions" in row else {})))
                     steps, shipped = [], []
-                elif kind in ("you", "note"):
+                    started = None
+                elif kind == "note" or kind == "you" and row["n"] not in superseded:
                     items.append(item(row, kind))
+                    if kind == "note" and row["text"] == "已停止":
+                        started = None
             if m["state"] == "working" or steps:
                 row = dict(n=m["n"] + 1, at=m["updated_at"])
-                items.append(dict(item(row, "her"), steps=steps, published=shipped))
+                items.append(dict(item(row, "her"), steps=steps, published=shipped,
+                                  **({"started": started} if started is not None else {})))
             if before is not None:
                 items = [x for x in items if x["n"] < before]
-            return dict(chat=self.info(m), items=copy.deepcopy(items[-60:]), more=len(items) > 60)
+            queued_ids = set(m.get("queued", []))
+            queued = [dict(n=r["n"], at=r["at"], **self._message_fields(r))
+                      for r in rows if r["n"] in queued_ids]
+            return dict(chat=self.info(m), items=copy.deepcopy(items[-60:]), more=len(items) > 60,
+                        queued=copy.deepcopy(queued))
 
     def lookup(self, about):
         key = about_key(check_about(about))
@@ -282,21 +336,62 @@ class Chats:
 
     def _new(self, cid, title, about, line, at, order):
         return dict(id=cid, title=title.strip()[:20], about=about, line=line, state="ready",
-                    model=self.facts(line)["model"], unread=False, n=0, pending=[], summary="",
+                    model=self.facts(line)["model"], unread=False, n=0, pending=[], queued=[], summary="",
                     through=0, external_read=False, seen={}, links={about_key(about): order} if about else {},
                     approvals={}, prompt=0, updated_at=at, order=order)
 
-    def send(self, text, *, id=None, about=None, via="mac", line=..., files=()):
+    def _receipt(self, request_id, result=None, done=False):
+        # The log and the receipt share the agent lock. A reserved receipt lets
+        # us find an append that survived a crash before the final receipt.
+        with closing(storage.connect(self.receipts)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS chat_sends "
+                       "(request_id TEXT PRIMARY KEY, cid TEXT, n INTEGER, done INTEGER)")
+            if result is not None:
+                db.execute("INSERT OR REPLACE INTO chat_sends VALUES (?, ?, ?, ?)",
+                           (request_id, result["id"], result["n"], done))
+                return
+            row = db.execute("SELECT cid, n, done FROM chat_sends WHERE request_id=?",
+                             (request_id,)).fetchone()
+            if row:
+                cid, n, saved = row
+                if saved or cid in self.all and any(
+                        r["n"] == n and r.get("request_id") == request_id
+                        for r in self.records(self.all[cid])):
+                    if not saved:
+                        db.execute("UPDATE chat_sends SET done=1 WHERE request_id=?", (request_id,))
+                    return dict(id=cid, n=n)
+
+    def _update_lock(self):
+        updates = self.agent.updates
+        return updates.lock if isinstance(updates, selfupdate.SelfUpdate) else nullcontext()
+
+    def send(self, text, *, id=None, about=None, via="mac", line=..., files=(), later=False,
+             request_id=None, question_n=None):
+        if type(later) is not bool:
+            raise ChatError("请选择现在发送还是排队")
         if id is not None and not isinstance(id, str):
             raise ChatError("找不到这段对话")
         if not isinstance(text, str) or (not text.strip() and not files) or len(text) > 20000 or "\x00" in text:
             raise ChatError("请写一句话，最多两万字")
         text = text.encode("utf-8", "replace").decode()
-        if line is not ...:
-            self.validate_line(line)
         if about is not None:
             about = check_about(about)
-        with self.agent._lock, self.uploads.lock:
+        # Serialize the durable message and its hold with deploy's final state check.
+        with self.agent._lock, self.uploads.lock, self._update_lock():
+            if request_id is not None:
+                if not isinstance(request_id, str) or not request_id:
+                    raise ChatError("请重新打开对话")
+                prior = self._receipt(request_id)
+                if prior is not None:
+                    return prior
+            if line is not ...:
+                self.validate_line(line)
+            if question_n is not None:
+                m = self.get(id)
+                last = next((r for r in reversed(self.records(m)) if r["type"] == "her"), None)
+                if (type(question_n) is not int or m["state"] != "waiting" or
+                        not last or last["n"] != question_n or not last.get("questions")):
+                    raise ChatError("这个问题已经回答过了")
             uploads = self.uploads.ready(files) if files != () else []
             if not id and about:
                 id = self.lookup(about)
@@ -308,17 +403,22 @@ class Chats:
                     self._line(m, line)
             else:
                 cid = secrets.token_hex(12)
-                (self.root / cid).mkdir(mode=0o700)
                 selected = None if line is ... else line
                 m = self._new(cid, text.strip() or uploads[0]["name"], about, selected,
                               self.agent._now(), self.serial + 1)
+            kind = "queued" if later and m["state"] in ("working", "waiting_grant") else "you"
             fields = dict(text=text, via=via)
+            if request_id:
+                self._receipt(request_id, dict(id=m["id"], n=m["n"] + 1))
+                fields["request_id"] = request_id
+            if not id:
+                (self.root / cid).mkdir(mode=0o700)
             if uploads:
                 fields["files"] = [{k: f[k] for k in ("id", "name", "kind", "size", "summary")} for f in uploads]
                 if any(f["via"] == "phone" for f in uploads):
                     fields["via"] = "phone"
                 # Durable intent before the first rename. Replay before pruning uploads.
-                m["sending"] = fields
+                m["sending"] = dict(fields, kind=kind)
                 expected = m["n"] + 1
                 self.uploads.claimed.update(files)
                 try:
@@ -326,7 +426,7 @@ class Chats:
                     self.all[m["id"]] = m
                     return self._finish_send(m)
                 except OSError:
-                    if "sending" in m and not any(r["n"] == expected and r["type"] == "you"
+                    if "sending" in m and not any(r["n"] == expected and r["type"] == kind
                                                    for r in self.records(m)):
                         # A failed rename must not strand one file in each region. Keep
                         # the intent and reservations until rollback is itself durable.
@@ -344,7 +444,7 @@ class Chats:
                         self.uploads.claimed.difference_update(files)
                     raise
             if id:
-                return self._sent(m, self.append(m, "you", **fields))
+                return self._sent(m, self.append(m, kind, **fields), kind, fields)
             try:
                 n = self.append(m, "you", about=about, line=selected, order=m["order"], **fields)
             except BaseException:
@@ -357,10 +457,11 @@ class Chats:
                     shutil.rmtree(self.root / cid)
                 raise
             self.all[cid] = m
-            return self._sent(m, n)
+            return self._sent(m, n, "you", fields)
 
     def _finish_send(self, m, recovering=False):
-        fields = m["sending"]
+        fields = dict(m["sending"])
+        kind = fields.pop("kind", "you")
         dest = self.root / m["id"] / "files"
         dest.mkdir(mode=0o700, exist_ok=True)
         if dest.is_symlink():
@@ -372,16 +473,80 @@ class Chats:
             if not (dest / fid).is_dir():
                 (self.uploads.root / fid).rename(dest / fid)
         n = m["n"] + 1
-        if recovering and any(r["n"] == n and r["type"] == "you" for r in self.records(m)):
+        if recovering and any(r["n"] == n and r["type"] == kind for r in self.records(m)):
             m.update(n=n, log_bytes=(dest.parent / "log.jsonl").stat().st_size)
         else:
-            self.append(m, "you", **fields)
+            self.append(m, kind, **fields)
         del m["sending"]
         self.uploads.claimed.difference_update(item["id"] for item in fields["files"])
-        m["external_read"] = True
-        if "turn" in m:
-            m["turn"]["external_read"] = True
-        return self._sent(m, n)
+        return self._sent(m, n, kind, fields)
+
+    def _apply_message(self, m, row):
+        source = row.get("source")
+        for key in ("pending", "queued"):
+            if source in m[key]:
+                m[key].remove(source)
+        if row["type"] in ("you", "queued"):
+            ids = set(m.get("proposals", {}))
+            if m.get("inflight_patch"):
+                ids.add(m["inflight_patch"])
+            if m.get("turn", {}).get("pending_patch"):
+                ids.add(m["turn"]["pending_patch"])
+            updates = self.agent.updates
+            for pid in ids:
+                # During startup the updater is attached after log replay.
+                if updates is None or updates.hold(pid, True):
+                    m.setdefault("held", {})[pid] = row["n"]
+        if row["type"] == "queued":
+            m["queued"].append(row["n"])
+        elif row["type"] == "you":
+            if row.get("files"):
+                m["external_read"] = True
+                if "turn" in m:
+                    m["turn"]["external_read"] = True
+            self._queue(m, row["n"])
+        elif row["type"] == "removed":
+            self.settle_patches(m)
+
+    def _advance(self, m):
+        if not m["queued"]:
+            return
+        source = m["queued"][0]
+        row = next(r for r in self.records(m) if r["n"] == source)
+        fields = dict(self._message_fields(row), source=source)
+        n = self.append(m, "you", **fields)
+        self._apply_message(m, dict(n=n, type="you", **fields))
+
+    def queue(self, cid, n, op):
+        with self.agent._lock:
+            m = self.get(cid)
+            if type(n) is not int or op not in ("now", "later", "remove"):
+                raise ChatError("请选择要处理的消息")
+            queued = n in m["queued"]
+            pending = n in m["pending"]
+            if op == "remove" and not queued and not pending:
+                rows = self.records(m)
+                if any(r["type"] == "removed" and r.get("source") == n for r in rows):
+                    return dict(ok=True, text=next(r["text"] for r in rows if r["n"] == n))
+            if "sending" in m:
+                raise ChatError("上一次文件发送还未完成，请重启后继续")
+            if not queued and not pending:
+                raise ChatError("她已经看到这条了")
+            if (pending and m["state"] == "working" and not m["turn"]["origin"]
+                    and n == m["pending"][0]):
+                raise ChatError("她正要开始看这条，停止后可以重新说")
+            if op == "now" and not queued:
+                raise ChatError("这条消息已经在等着看了")
+            if op == "later" and not pending:
+                raise ChatError("这条消息已经排队了")
+            kind = {"now": "you", "later": "queued", "remove": "removed"}[op]
+            row = next(r for r in self.records(m) if r["n"] == n)
+            fields = dict(self._message_fields(row), source=n) if op != "remove" else dict(source=n)
+            index = self.append(m, kind, **fields)
+            self._apply_message(m, dict(n=index, type=kind, **fields))
+            self.save(m)
+            self.agent._wake.set()
+            return dict(ok=True, text=row["text"])  # an edit puts the words back in the field
 
     def _queue(self, m, n):
         m["pending"].append(n)
@@ -391,25 +556,33 @@ class Chats:
         elif m["state"] != "waiting_grant":
             self._begin(m)
 
-    def _sent(self, m, n):
-        self._queue(m, n)
+    def _sent(self, m, n, kind, fields):
+        self._apply_message(m, dict(n=n, type=kind, **fields))
         self.save(m)
+        result = dict(id=m["id"], n=n)
         self.agent._wake.set()
-        return dict(id=m["id"], n=n)
+        if fields.get("request_id"):
+            self._receipt(fields["request_id"], result, done=True)
+        return result
 
     def change(self, cid, op, value=None):
-        with self.agent._lock:
+        with self.agent._lock, self._update_lock():
             m = self.get(cid)
             if "sending" in m:
                 raise ChatError("上一次文件发送还未完成，请重启后继续")
             if op == "delete":
                 if m["state"] == "working" or cid in self.live:
                     raise ChatError("请先停止这段对话")
+                self.agent.cancel_chat_patches(m)
+                self.save(m, touch=False)
+                if m.get("withdraw"):
+                    self.deleted_patches(m["withdraw"])
                 shutil.rmtree(self.root / cid)
                 del self.all[cid]
                 return
             if op == "stop":
-                self.agent.cancel_turn_patches(m)
+                m.pop("redos", None)
+                self.agent.cancel_chat_patches(m)
                 if cid in self.live and m["state"] == "working":
                     m["stop"] = True
                 elif m["state"] in ("working", "waiting", "waiting_grant"):
@@ -428,8 +601,17 @@ class Chats:
         m.update(stop=False, state="stopped", activity="", resume=False)
         last = next((r for r in reversed(self.records(m)) if r["type"] in ("step", "her")), None)
         if last and last["type"] == "step":
-            self.append(m, "her", text="")
+            self.append(m, "her", text="", stopped=True)
         self.append(m, "note", text="已停止")
+
+    def start_redo(self, m):
+        if not m.get("redos") or m["state"] not in ("ready", "waiting"):
+            return
+        pid, redo = next(iter(m["redos"].items()))
+        if redo["turn"] != m["turn"]["id"]:
+            self._begin(m)
+        m["turn"].update(redo_id=pid, origin=redo["origin"].copy(), redo_turn=redo["redo_turn"])
+        m.update(state="working", activity="正在继续", not_before=0)
 
     def next(self):
         now = self.agent._now()
@@ -465,11 +647,28 @@ class Chats:
         m["activity"] = "正在想"
         self.save(m)
 
-    def grant(self, action, answer):
+    def grant_decision(self, action, request_id, answer=None):
+        with closing(storage.connect(self.receipts)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS grant_decisions "
+                       "(request_id TEXT PRIMARY KEY, action TEXT, answer TEXT)")
+            if answer is not None:
+                db.execute("INSERT OR REPLACE INTO grant_decisions VALUES (?, ?, ?)",
+                           (request_id, action, answer))
+            else:
+                row = db.execute("SELECT answer FROM grant_decisions WHERE request_id=? AND action=?",
+                                 (request_id, action)).fetchone()
+                return row[0] if row else None
+
+    def grant(self, action, answer, requests=None):
         count = 0
         for m in self.all.values():
             job = m["turn"]
             if action not in job["grants_seen"] or m["state"] not in ("working", "waiting_grant"):
+                continue
+            request_id = job.get("grant_requests", {}).get(action)
+            if requests is not None and request_id not in requests:
+                continue
+            if job.get("grant_answers", {}).get(action) == answer:
                 continue
             job.setdefault("grant_answers", {})[action] = answer
             text = "主人已经授权，可以继续" if answer == "granted" else "主人拒绝了授权，请据此收尾"
@@ -554,7 +753,8 @@ class Chats:
         key = f"{kind}:{name}"
         info = m["seen"][key] = self._version(key)
         if kind == "patch":
-            m.setdefault("proposals", {})[name] = m["n"] + 1
+            m.pop("inflight_patch", None)
+            m.setdefault("proposals", {}).setdefault(name, m["n"] + 1)
         if result.get("ok") and tool.startswith("publish_"):
             info["version"] = result.get("version", info["version"])
             m["about"] = dict(kind=kind, name=name, title=info["title"])
@@ -579,14 +779,37 @@ class Chats:
                 break
 
     def requirements(self, m, limit=20000):
-        """Only the owner's words, independent of summaries and step output."""
+        """Owner's words and the questions they answer, independent of summaries."""
         words = []
         with self.agent._lock:
-            for row in reversed(self.records(m)):
-                if row["type"] == "you":
+            rows = self.records(m)
+            superseded = self._superseded(rows)
+            questions = {}
+            question = ""
+            pending = []
+            for row in rows:
+                if row["n"] in superseded:
+                    continue
+                if row["type"] == "her" and row.get("ask"):
+                    question = self._question_text(row)
+                elif row["type"] == "you":
+                    pending.append(row["n"])
+                elif row["type"] == "seen":
+                    if question and row["messages"]:
+                        questions[row["messages"][0]] = question
+                        question = ""
+                    pending = [n for n in pending if n not in row["messages"]]
+            if question and pending:
+                questions[pending[0]] = question
+            for row in reversed(rows):
+                if row["type"] == "you" and row["n"] not in superseded:
                     text = row["text"]
                     for item in row.get("files", []):
                         text += f'\n附件：{item["name"]}（{item["kind"]}）'
+                    if row["n"] in questions:
+                        prefix = "她当时问的问题（她问的）：\n" + questions[row["n"]] + "\n主人的回答：\n"
+                        if len(prefix) < limit:
+                            text = prefix + text[-(limit-len(prefix)):]
                     words.append(text[-limit:])
                     limit -= len(words[-1])
                     if limit <= 0:
@@ -595,8 +818,9 @@ class Chats:
 
     def entries(self, m):
         rows = self.live[m["id"]]
-        words = {r["n"]: r["text"] for r in rows if r["type"] == "you"}
-        files = {r["n"]: r["files"] for r in rows if r.get("files") and r["type"] == "you"}
+        superseded = self._superseded(rows)
+        words = {r["n"]: r["text"] for r in rows if r["type"] == "you" and r["n"] not in superseded}
+        files = {r["n"]: r["files"] for r in rows if r.get("files") and r["n"] in words}
         keep = set()
         if words:
             first = next(iter(words))
@@ -617,8 +841,13 @@ class Chats:
         if m["seen"]:
             versions = {k: v["version"] for k, v in m["seen"].items()}
             add("user", "versions", "涉及的能力和当前版本：" + json.dumps(versions, ensure_ascii=False))
-        if m.get("question"):
-            add("assistant", "question", m["question"])
+        proposals = set(m.get("proposals", {})) | set(m.get("held", {}))
+        if proposals and self.agent.updates:
+            records = self.agent.updates.all_records()
+            for pid in sorted(proposals):
+                state = records.get(pid, {}).get("state")
+                if state in ("ready", "waiting_owner"):
+                    add("user", "context", f"还有一份等着装的补丁 {pid}（{state}）。")
         for row in rows:
             n, kind = row["n"], row["type"]
             if kind == "seen":
@@ -631,13 +860,15 @@ class Chats:
                         entries[-1]["pictures"] = pictures
                     elif index in words and retain:
                         add("user", "owner", words[index], n, owner=index)
+            elif kind == "her" and row.get("ask"):
+                add("assistant", "question", self._question_text(row), n)
             elif kind == "permission":
                 add("user", kind, row["text"], n)
             elif n > m["through"]:
                 if kind == "step":
                     step = row["step"]
                     add("assistant", "call", row["raw"], n)
-                    external = row.get("external") or step["tool"] in ("web_search", "web_fetch", "keep_file", *dev_files.TOOLS)
+                    external = row.get("external") or step["tool"] in ("web_search", "web_fetch", "people", "keep_file", *dev_files.TOOLS)
                     result = dev_files.external(step["result"]) if external else step["result"]
                     brief = dev_files.external(step["result"][:200]) if external else step["result"][:200]
                     add("user", "result", f"第 {step['n']} 步 {step['tool']} 的结果：\n{result}",
@@ -650,6 +881,9 @@ class Chats:
                     add("user", kind, row["text"], n)
                 elif kind == "her" and row.get("generated"):
                     add("assistant", kind, row["text"], n)
+        redo = m.get("redos", {}).get(m["turn"].get("redo_id"))
+        if redo:
+            add("user", "context", redo["text"])
         return entries
 
     def organize(self, m, run, *, force=False):
@@ -728,16 +962,64 @@ class Chats:
                 return False
             self.consume(m)
             run.entries = self.entries(m)
+            run.redo_id = run.job.get("redo_id")
             run.line = m["line"]
             run.meter_at = m["n"]
             return True
 
-    def end(self, m, text, *, ask=False, grant="", generated=False, resume=False):
+    def settle_patches(self, m, *, failed=False):
+        # A late reply cannot release a hold for words not yet read.
+        if not m.get("held"):
+            return
+        if not failed and (m["state"] == "working" or m["pending"] or m["queued"]):
+            return
+        if failed:
+            m.setdefault("withdraw", []).extend(m["held"])
+        else:
+            m.setdefault("release", []).extend(m["held"])
+        del m["held"]
+
+    def deleted_patches(self, ids=()):
+        # Without an updater the deletion must outlive the chat directory.
+        if not ids and not self.receipts.exists():
+            return
+        with closing(storage.connect(self.receipts)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS deleted_patches (id TEXT PRIMARY KEY)")
+            if ids:
+                db.executemany("INSERT OR IGNORE INTO deleted_patches VALUES (?)", [(pid,) for pid in ids])
+            else:
+                for pid, in db.execute("SELECT id FROM deleted_patches"):
+                    self.agent.updates.cancel(pid)
+                db.execute("DELETE FROM deleted_patches")
+
+    def sync_patches(self, m):
+        updates = self.agent.updates
+        if updates is None:
+            return
+        for pid in m.get("withdraw", ()):
+            updates.cancel(pid)
+        for pid in m.get("release", ()):
+            updates.hold(pid, False)
+        m.pop("withdraw", None)
+        m.pop("release", None)
+
+    def _apply_end(self, m, row):
         job = m["turn"]
-        self.append(m, "her", text=text, ask=ask, grant=grant, generated=generated, resume=resume)
+        ask, grant, resume = row.get("ask", False), row.get("grant", ""), row.get("resume", False)
+        if row.get("generated"):
+            self.settle_patches(m, failed=True)
+        if row.get("stopped"):
+            m.pop("redos", None)
+            self.agent.cancel_chat_patches(m)
+            m.update(state="stopped", activity="", stop=False, resume=False)
+            return
+        if row.get("generated") and not ask and not grant:
+            m.update(state="failed", activity="", unread=True, resume=False)
+            return
         m.update(activity="", state="waiting" if ask else "ready", unread=True, resume=resume)
         if ask:
-            m["question"] = text
+            m["question"] = self._question_text(row)
+        job["grant_action"] = grant
         if grant:
             if job.get("grant_answers", {}).get(grant):
                 m.update(state="working", activity="正在继续")
@@ -749,6 +1031,19 @@ class Chats:
                 m.update(state="working", not_before=0)
             else:
                 self._begin(m)
+
+        self.settle_patches(m)
+        if not row.get("generated"):
+            self.start_redo(m)
+
+    def end(self, m, text, *, ask=False, grant="", generated=False, resume=False, questions=None):
+        fields = dict(text=text, ask=ask, grant=grant, generated=generated, resume=resume)
+        if questions is not None:
+            fields["questions"] = questions
+        self.append(m, "her", **fields)
+        self._apply_end(m, fields)
+        if m["state"] == "ready" and not m["pending"]:
+            self._advance(m)
         self.save(m)
         self.agent._wake.set()
 
@@ -786,14 +1081,16 @@ class Chats:
             m.update(external_read=job["external_read"], activity="正在继续")
             if run.line == m["line"]:
                 m.update(model=run.model, prompt=run.prompt, meter_at=run.meter_at)
+            # Only the model call that included this notice can acknowledge it.
+            pid = getattr(run, "redo_id", None)
+            if pid in m.get("redos", {}) and tool != "invalid":
+                self.append(m, "context", text=m["redos"][pid]["text"], redo=pid)
+                del m["redos"][pid]
+                job.pop("redo_id", None)
             published = self.touched(m, call, result if isinstance(result, dict) else {})
             step = dict(n=job["step"], at=self.agent._now(), tool=tool, thought=call["thought"],
                         args=args, result=shown, ok=ok)
             pictures = getattr(run, "pictures", [])
-            self.append(m, "step", step=step, raw=run.raw, published=published,
-                        **({"pictures": pictures} if pictures else {}),
-                        **({"external": True} if getattr(run, "external_result", False) else {}))
-            run.pictures = []
             signature = hashlib.sha256(json.dumps([tool, args], sort_keys=True).encode()).hexdigest()
             same = job.get("last") == signature
             progress = bool(published or run.changed or (tool == "run_tests" and ok and not job.get("green")))
@@ -804,17 +1101,30 @@ class Chats:
             job["last"] = signature
             job["repeats"] = 0 if progress else (job.get("repeats", 0) + 1 if same else 1)
             job["failures"] = 0 if progress or ok else job.get("failures", 0) + 1
+            ending = None
             if m.get("stop"):
-                self.stopped(m)
-                self.save(m)
-                return True
-            if run.ending:
+                ending = dict(stopped=True)
+            elif run.ending:
                 state, text, _ = run.ending
-                self.end(m, text, ask=state == "waiting",
-                         grant=job["grant_action"] if state == "waiting_grant" else "")
-                return True
-            if max(job["repeats"], job["failures"]) >= 8 or job["step"] >= 200:
-                self.end(m, "这一步卡住了，能再说说你希望怎么做吗？", ask=True, generated=True)
+                ending = dict(text=text, ask=state == "waiting",
+                              grant=job["grant_action"] if state == "waiting_grant" else "")
+                if getattr(run, "questions", None) is not None:
+                    ending["questions"] = run.questions
+            elif max(job["repeats"], job["failures"]) >= 8 or job["step"] >= 200:
+                ending = dict(text="这一步卡住了，能再说说你希望怎么做吗？", ask=True, generated=True)
+            self.append(m, "step", step=step, raw=run.raw, published=published,
+                        **({"proposal": result["id"], "deferred": bool(run.deferred)}
+                           if tool == "propose_patch" and result.get("id") else {}),
+                        **({"ending": ending} if ending else {}),
+                        **({"pictures": pictures} if pictures else {}),
+                        **({"external": True} if getattr(run, "external_result", False) else {}))
+            run.pictures = []
+            if ending:
+                if ending.get("stopped"):
+                    self.stopped(m)
+                    self.save(m)
+                else:
+                    self.end(m, **ending)
                 return True
             self.save(m)
             return False

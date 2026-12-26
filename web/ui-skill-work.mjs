@@ -39,9 +39,10 @@ export const forge = (app, key, route, body, done) => app.run(key, async () => {
 /** Read steps again whenever one of the watched jobs moved on. Called after every paint. */
 export async function follow(app) {
   const jobs = list(app.ws?.jobs), ids = watched(app), at = ids.map(id => { const j = jobs.find(x => x.id === id); return [id, j.steps_total ?? j.step, j.state].join(); }).join(' ');
-  if (at !== app.ui.following) {
-    app.ui.following = at;
-    if (ids.length) try { absorb(app, await app.api('ws-state', {open: ids})); } catch { /* the next poll tries again */ }
+  const page = app.ui;
+  if (at !== page.following) {
+    page.following = at;
+    if (ids.length) try { absorb(app, await app.api('ws-state', {open: ids})); } catch { if (page.following === at) delete page.following; }
   }
   const ui = app.ui, seen = ui.details ||= {};
   for (const j of list(app.S.forge?.jobs)) {

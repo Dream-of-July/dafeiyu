@@ -234,18 +234,21 @@ class Tools(Session):
                 result['说明']='要看原话，挑一天再查一次 day。'
                 return result,f'{self.name(room)} · 日记 {len(diary)} 天'
             start,end=(localtime.day_start(x,self.zone) for x in (first,last))
-            if at is not None:start+=at*3600
+            if at is not None:start=localtime.day_start(first,self.zone,at)
             end=min(end,self.now+1)
             timeline=getattr(self.app,'timeline',None)
             began,old=time.monotonic(),lookback.archive(self.app.directory.base/'search.sqlite',self.app.bot)
             def alive():return self.allowed() and time.monotonic()-began<40
             try:
-                rows,whole,asked=lookback.stored(db,old,room,start,end,self.app.bot),True,False
+                rows,asked=lookback.stored(db,old,room,start,end,self.app.bot),False
+                # A busy day was plainly recorded here. A handful of messages may be all that was kept of it.
+                whole=start>=end or len(rows)>=lookback.RECORDED
                 catchup=getattr(self.app,'catchup',None)
-                if not rows and start<end and catchup:
+                if not whole and catchup:
                     def page(mid,older):
                         return [x for x in map(catchup._event,self.wire.history(room,alive,mid,older)) if x]
-                    rows,whole=lookback.from_qq(db,old,room,start,end,page,alive)
+                    qq,whole=lookback.from_qq(db,old,room,start,end,page,alive)
+                    rows=sorted({x["mid"]:x for x in [*qq,*rows]}.values(),key=lambda x:x["ts"])
                     asked=True
                 rows=lookback.allowed(db,room,rows,(lambda mid:timeline.withdrawn(room,None,mid)) if timeline else None)
             finally:

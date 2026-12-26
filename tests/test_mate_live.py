@@ -11,7 +11,7 @@ from concurrent.futures import wait as finished
 import time
 
 from test_owner_name import use_legacy_owner as setUpModule
-from luo import controls, engine, live, mate_live, model, onebot, rhythm
+from luo import controls, engine, live, mate_live, memory, model, onebot, person, rhythm, scene
 
 
 class Worker(TestCase):
@@ -87,6 +87,79 @@ class Worker(TestCase):
             else:
                 return
         self.fail('worker did not drain')
+
+    def test_long_burst_fits_model_with_trigger_quote_and_recent_lines(self):
+        client = model.Model(self.db,env=dict(LUO_MODEL='m',LUO_BASE_URL='http://127.0.0.1:18766/v1'))
+        peer = memory.handle(self.db,'10','102')
+        self.db.executemany("INSERT INTO lines VALUES(NULL,'10',?,?,?,?,'x','human','listen')",
+            [(str(i),peer,f'第{i}句'+'群'*150,self.now-1000+i) for i in range(2,152)])
+        self.db.commit()
+        self.add('[CQ:reply,id=2]大肥鱼，看看刚才的话')
+        self.script.append(dict(say=[]))
+        self.drain()
+        system,payload,images = self.calls[0]
+        client._request(system,payload,images)
+        self.assertIn('大肥鱼，看看刚才的话',payload.text)
+        self.assertIn('第2句'+'群'*150,payload.text)
+        self.assertIn('第151句'+'群'*150,payload.text)
+        self.assertIn('第3句',payload.text)
+        self.assertIn('…',payload.text)
+        self.assertEqual(self.live.mate.seen['10'],151)
+
+    def test_omitted_count_matches_the_missing_lines(self):
+        peer = memory.handle(self.db,'10','102')
+        self.db.executemany("INSERT INTO lines VALUES(NULL,'10',?,?,?,?,'x','human','listen')",
+            [(str(i),peer,f'长句{i}号'+'鱼'*150,self.now-1000+i) for i in range(2,902)])
+        self.db.commit()
+        self.add()
+        self.script.append(dict(say=[]))
+        self.drain()
+        system,payload,_ = self.calls[0]
+        omitted = 900-payload.text.count('长句')
+        self.assertGreater(omitted,0)
+        self.assertIn(f'前面还有 {omitted} 条没列出',payload.text)
+        self.assertLessEqual(len((system+payload.text).encode()),65536)
+        self.assertNotIn('长句2号',payload.text)
+        self.index = 901
+        self.now += 60
+        self.add()
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.assertIn('长句2号',self.calls[-1][1].text)
+
+    def test_unsent_request_keeps_unread_and_history_never_advances_seen(self):
+        def refused():
+            raise model.ModelError('input_too_large')
+        self.add()
+        self.step()
+        self.db.execute("INSERT INTO lines VALUES(NULL,'10','late','p1','补看',?,'x','human','history')",
+                        (self.now-1,))
+        self.db.commit()
+        self.script.extend([refused,dict(say=[])])
+        self.now += 7
+        self.step()
+        self.assertEqual(self.live.mate.seen.get('10',0),0)
+        self.pump(60)
+        self.assertEqual(len(self.calls),2)
+        self.assertIn(scene._NEW,self.calls[-1][1].text)
+        self.assertEqual(self.live.mate.seen['10'],1)
+
+    def test_burst_beyond_the_line_numbers_keeps_omitted_messages_unread(self):
+        peer = memory.handle(self.db,'10','102')
+        self.db.executemany("INSERT INTO lines VALUES(NULL,'10',?,?,?,?,'x','human','listen')",
+            [(str(i),peer,f'消息{i}号',self.now-1100+i) for i in range(2,1003)])
+        self.db.commit()
+        self.add()
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.assertIn('前面还有 2 条没列出',self.calls[0][1].text)
+        self.index = 1002
+        self.now += 60
+        self.add()
+        self.script.append(dict(say=[]))
+        self.drain()
+        self.assertIn('消息2号',self.calls[-1][1].text)
+        self.assertIn('消息3号',self.calls[-1][1].text)
 
     def test_burst(self):
         self.add()
@@ -869,6 +942,22 @@ class Worker(TestCase):
         self.assertEqual(self.db.execute("SELECT status,reason FROM live_turns ORDER BY rowid").fetchall(),
                          [('silent','seen'),('silent','expired'),('silent','seen')])
         self.assertEqual(self.db.execute('SELECT count(*) FROM line_links').fetchone()[0],3)
+
+    def test_normalized_bot_markers_survive_second_admission(self):
+        for fields in (dict(is_robot=True), dict(sender=dict(user_id='101', is_bot=1)),
+                       dict(sender=dict(user_id='101', role='bot'))):
+            raw = dict(post_type='message', message_type='group', self_id='999', group_id='10',
+                       user_id='101', message_id=str(len(self.live._pending)+1),
+                       message='大肥鱼，测试一下', time=int(self.now), **fields)
+            from luo import bridge
+            event = bridge.normalize(raw, '999', ['10'])
+            self.assertIs(event.get('_bot'), True)
+            self.assertFalse(set(event).intersection(('sender', 'is_bot', 'is_robot')))
+            self.assertTrue(self.live.submit(event))
+        self.drain()
+        self.assertFalse(self.calls)
+        self.assertEqual(self.db.execute("SELECT status,reason FROM live_turns ORDER BY rowid").fetchall(),
+                         [('silent','seen')]*3)
 
     def test_worker_outlives_a_failed_write(self):
         self.add()
@@ -1869,6 +1958,29 @@ class Worker(TestCase):
                 self.morning()
                 self.assertEqual(len(self.sent)-before, 2)
                 self.now += 7200
+
+    def test_share_and_wake_skip_cleared_words(self):
+        self.night('102')
+        self.add('另一句',uid='103')
+        self.step()
+        person.forget(self.db,'102','999','101',int(self.now))
+        self.script.append(dict(say=[]))
+        mate_live.share(self.engine('10',self.db),'10',dict(title='测试'),self.now+600)
+        self.assertIn('另一句',self.calls[-1][1].text)
+        self.assertNotIn('明天几点集合',self.calls[-1][1].text)
+        self.live.mate.close()
+        self.live.mate = mate_live.MateLive(self.live,self.db)
+        self.assertFalse(self.live.mate.attention._rooms['10'].missed)
+
+    def test_clear_after_missed_is_queued_cancels_wake_reply(self):
+        self.night('102')
+        host = self.live.mate
+        person.forget(self.db,'102','999','101',int(self.now))
+        view = scene.build(self.db,'10',self.now,bot='999',windows={})
+        turn = NS(room='10',mid='1',peer='p1',look=NS(reason='missed'),relook=False)
+        self.assertNotIn('明天几点集合',host._why(turn,self.engine('10',self.db).cfg,view,self.now))
+        self.morning()
+        self.assertFalse(self.calls)
 
     def test_a_restart_keeps_the_calls_of_the_night(self):
         def restart():

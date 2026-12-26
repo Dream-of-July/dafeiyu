@@ -137,6 +137,9 @@ class Host:
     def recall(self, op: str, **kw):
         return self._channel.request("recall", {"op": op, "kw": kw})
 
+    def look(self, index: int, prompt: str, max_tokens: int = 300) -> str:
+        return self._channel.request("look", {"index": index, "prompt": prompt, "max_tokens": max_tokens})
+
     def ask_model(self, prompt: str, max_tokens: int = 800) -> str:
         return self._channel.request("ask_model", {"prompt": prompt, "max_tokens": max_tokens})
 
@@ -190,6 +193,13 @@ def _run_callable(job: dict, channel: Channel) -> dict:
     if not callable(run):
         return {"ok": False, "error": "module has no run(args, host) function"}
     result = run(job.get("input"), host)
+    if job.get("ignore_result"):
+        # Listener returns have no effects. Only send a bounded diagnostic preview.
+        try:
+            preview = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            return {"ok": True, "result": preview[:300] if result is not None else None}
+        except Exception:
+            return {"ok": True, "result": None}
     try:
         json.dumps(result)
     except (TypeError, ValueError) as error:

@@ -151,7 +151,7 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
             quote = box._quoted(j)
             if quote:
                 j.used_quote = links[j.mid] = j.quoted
-                hints[j.mid] = ('你' if quote['side']=='self' else name) + '：' + _clean(quote['text'])[:24]
+                hints[j.mid] = ('你' if quote['side']=='self' else name) + '：' + scene.quote_start(_clean(quote['text']))
     lines = [line for line in lines[:-30] if line.new] + lines[-30:]
     while len(lines) > 30:
         lines.pop(next(i for i, line in enumerate(lines) if not line.new))
@@ -164,7 +164,7 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=()):
             hint = ''
             if target and target not in numbers:
                 old = targets.get(target)
-                hint = f'{old.name}：{old.text[:24]}' if old else hints.get(line.mid, '')
+                hint = f'{old.name}：{scene.quote_start(old.text)}' if old else hints.get(line.mid, '')
             most = 1600 if line.mid in opened and len(opened) < 2 else 1100 if line.mid in opened else 600 if i >= len(lines)-3 else 160
             rendered.append(replace(line, n=numbers[line.mid], reply=numbers.get(target),
                                     reply_hint=hint, quote_mid=target or '',
@@ -697,13 +697,18 @@ class Turn:
                        if not line.new or voice_text.HEARD.search(line.text))
         # 「查查这个」 often points at a shared card, a picture or a quoted line.
         raw = next((job.raw for job in reversed(self.burst) if job.raw), None)
-        quote = next((q for job in reversed(self.burst) if job.quoted and (q := self.box._quoted(job))), None)
+        quote_id, quote = next(((job.quoted, q) for job in reversed(self.burst)
+                                if job.quoted and (q := self.box._quoted(job))), (j.quoted, None))
+        pictures = self.pictures.get(quote_id) or self.earlier.get(quote_id)
+        if quote_id and quote_id == getattr(j, 'prior_mid', None):
+            pictures = self.pictures.get(j.mid)
+        quote_images = len(pictures) if pictures else None
         if quote:
             quote = dict(who='你' if quote['side'] == 'self' else self.name, said=quote['text'])
         images = self.attached
         ask = mate_tools.Ask(room='', uid=self.uid, mid=j.mid, name=self.name, speaker='',
             text='\n'.join(job.text for job in self.burst), need=need, recent=recent, quote=quote,
-            images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
+            quote_id=quote_id, quote_images=quote_images, images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
         self.lookup = self.app.controls.get('lookup','off')
         if self.lookup == 'off':
             return '没查成：查询已关闭', ''

@@ -58,6 +58,25 @@ class Display(unittest.TestCase):
             with patch.object(timeline.time,'monotonic',return_value=timeline.time.monotonic()+6):
                 t.capture(dict(e,message_id=151))
             self.assertEqual(json.loads(t.path.read_text()),t.rows)
+    def test_idle_maintenance_persists_quotes_without_rewriting_clean_file(self):
+        from luo import studio
+        t,e = self.t,self.e
+        clock = [100.]
+        def tick(seconds):
+            clock[0] += seconds
+            return clock[0] > 110
+        self.app.halt = NS(wait=tick)
+        self.app.timeline, self.app.links, self.app.plan = t, None, None
+        with (patch.object(studio.liveconfig, 'binding', return_value=True),
+              patch.object(timeline.time, 'monotonic', side_effect=lambda: clock[0]),
+              patch.object(timeline.emoji_library, '_write', wraps=timeline.emoji_library._write) as write):
+            t.quoted('10', None, '20', '19')
+            t.quoted('10', None, '21', '20')
+            self.assertEqual(write.call_count, 1)
+            studio.Studio._watch(self.app)
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(json.loads(t.path.read_text()), t.rows)
+
     def test_a_recall_that_could_not_be_written_is_written_on_stop(self):
         t,e=self.t,self.e
         t.capture(e)

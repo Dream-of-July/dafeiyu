@@ -7,6 +7,9 @@ from platforms import native
 from . import cards, localtime, memory, storage
 
 
+RECORDED = 200  # from this many messages on, one day counts as recorded on this Mac
+
+
 def parse_day(value, now, zone):
     """'2026-11-03', '11-03' or '2026-11' as a stretch of time. Without a year it is the latest one that has been."""
     found = re.fullmatch(r'(?:(\d{4})-)?(\d{1,2})(?:-(\d{1,2}))?', value.strip()) if type(value) is str else None
@@ -49,7 +52,7 @@ def stored(db, old, room, start, end, bot):
     rows.update((mid, dict(mid=mid, uid=uid, ts=ts, body=body or '')) for mid, uid, ts, body in db.execute(
         """SELECT l.mid,CASE WHEN l.side='self' THEN ? ELSE h.user END,l.ts,l.body FROM lines l
            LEFT JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
-           WHERE l.room=? AND l.ts>=? AND l.ts<?""", (bot, room, start, end)))
+           WHERE l.room=? AND l.ts>=? AND l.ts<? ORDER BY l.ts,l.seq""", (bot, room, start, end)))
     return sorted((r for r in rows.values() if r['uid']), key=lambda r: r['ts'])
 
 

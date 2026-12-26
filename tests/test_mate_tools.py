@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from catalog_mode import requires_sdk
 from luo import (harness, mate_text, mate_tools, memory, public_reader, qq_broker, qq_policy,
-                 research, search_policy, web_lookup)
+                 research, search_policy, web_lookup, workshop_tools)
 from luo.model import ModelError
 
 
@@ -102,11 +102,76 @@ class ToolTurn(unittest.TestCase):
             self.assertTrue(mate_tools._requested(wish), wish)
         self.assertEqual(self.body()['tool_results'][-1]['result']['status'], 'refused')
 
+    def test_verified_quote_and_history_message_read(self):
+        self.wire.policy_call.side_effect = [
+            dict(message_id=32, message=[]),
+            dict(messages=[dict(group_id=10, message_id=33)]),
+            dict(group_id=10, message_id=33, message=[])]
+        found = self.collect(lookup(action('get_msg', message_id=32),
+                                    action('get_group_msg_history', group_id=10),
+                                    action('get_msg', message_id=33)), ANSWER,
+                             ask=replace(self.ask, quote_id='32', quote=dict(said='引用')))
+        self.assertEqual([e['result']['status'] for e in found.session.events], ['ok']*3)
+
+    def test_safe_reads_and_authorized_group_writes(self):
+        self.broker.grants.grants['set_group_kick', '10'] = 1
+        self.wire.policy_call.side_effect = [dict(online=True, good=True), dict(yes=True),
+                                             {}, {}, [dict(group_id=10), dict(group_id=20)]]
+        found = self.collect(lookup(action('get_status'), action('can_send_image'),
+                                    action('set_group_kick', user_id=3),
+                                    action('set_group_whole_ban', enable=True),
+                                    action('get_group_list')), ANSWER)
+        results = [e['result'] for e in found.session.events]
+        self.assertEqual([r['status'] for r in results], ['ok']*5)
+        self.assertEqual(results[-1]['data'], {'count': 2})
+
+    def test_authorized_group_writes_from_private_lookup(self):
+        ask = replace(self.ask, room='')
+        for name in ('set_group_kick', 'set_group_whole_ban'):
+            self.broker.grants.grants[name, '10'] = 1
+        result = self.collect(lookup(action('set_group_kick', group_id=10, user_id=3),
+                                     action('set_group_whole_ban', group_id=10, enable=True)),
+                              ANSWER, ask=ask)
+        self.assertEqual([e['result']['status'] for e in result.session.events], ['ok', 'ok'])
+        self.assertEqual(self.wire.policy_call.call_count, 2)
+
+    def test_lookup_documentation_matches_authorized_route(self):
+        self.broker.grants.grants['set_group_kick', '10'] = 1
+        names = ('get_status', 'can_send_image', 'set_group_kick', 'set_group_whole_ban',
+                 'get_group_list', 'get_friend_list', 'get_image')
+        docs = dict(docs=[dict(action=name) for name in names])
+        workshop_tools.routes(docs, dict(kind='group', room_id='10', sender_id='2', message_id='31'),
+                              broker=self.broker)
+        routes = {doc['action']: doc['route'] for doc in docs['docs']}
+        self.assertTrue(all(routes[name]['granted'] for name in names[:5]))
+        self.assertIn('数量', routes['get_group_list']['notice'])
+        self.assertFalse(routes['get_friend_list']['granted'])
+        self.assertIn('先读', routes['get_image']['notice'])
+        self.wire.policy_call.assert_not_called()
+
+    def test_media_bound_to_the_current_message_and_verified_quote(self):
+        body = [dict(type='image', data=dict(file='a.image')),
+                dict(type='record', data=dict(file='0123456789abcdef.amr'))]
+        self.wire.policy_call.side_effect = [
+            dict(file='sample'), dict(file='sample'),
+            dict(group_id=10, message_id=32, message=[dict(type='forward', data=dict(id='opaque'))]),
+            dict(message=[dict(type='node', data=dict(content='sample'))])]
+        found = self.collect(lookup(action('get_image', file='a.image'),
+                                    action('get_record', file='0123456789abcdef.amr', out_format='mp3'),
+                                    action('get_msg', message_id=32),
+                                    action('get_forward_msg', id='opaque'),
+                                    action('get_image', file='unknown.image')), ANSWER,
+                             ask=replace(self.ask, raw=body, quote_id='32', quote=dict(said='引用')))
+        results = [e['result'] for e in found.session.events]
+        self.assertEqual([r['status'] for r in results], ['ok']*4+['refused'])
+        self.assertIn('先', results[-1]['message'])
+        self.assertEqual(self.wire.policy_call.call_count, 4)
+
     def test_group_refusals_before_broker_for_both_roles(self):
         calls = [action('get_group_info', group_id=20), action('group_poke', group_id='20'),
                  action('get_msg', message_id=99), action('get_forward_msg', id='foreign'),
                  action('get_friend_list', group_id=10), action('get_friends_with_category'),
-                 action('get_recent_contact'), action('get_group_list'), action('get_friend_msg_history'),
+                 action('get_recent_contact'), action('get_friend_msg_history'),
                  action('get_private_file_url'), action('get_unidirectional_friend_list'),
                  action('get_group_ignored_notifies'), action('get_group_ignore_add_request')]
         calls += [action(k) for k, v in qq_policy.FREE_WRITES.items() if v == 'send']
@@ -116,6 +181,9 @@ class ToolTurn(unittest.TestCase):
                 found = self.collect(lookup(*batch), ANSWER, ask=replace(self.ask, uid=uid))
                 self.assertEqual([r['result']['status'] for r in found.session.events],
                                  ['refused'] * len(batch))
+        # The owner would get every name. A member gets a count, tested below.
+        found = self.collect(lookup(action('get_group_list')), ANSWER, ask=replace(self.ask, uid='1'))
+        self.assertEqual(found.session.events[0]['result']['status'], 'refused')
         self.wire.policy_call.assert_not_called()
         self.assertFalse(self.broker.grants.pending())
 
@@ -317,13 +385,16 @@ class ToolTurn(unittest.TestCase):
         ask = replace(self.ask, room='')
         denied = ['get_friend_list','get_friends_with_category','get_unidirectional_friend_list',
                   'get_recent_contact','set_self_longnick','set_qq_profile','set_qq_avatar',
-                  'set_diy_online_status','set_online_status','get_group_list']
+                  'set_diy_online_status','set_online_status']
         for i in range(0, len(denied), 5):
             batch = denied[i:i+5]
             found = self.collect(lookup(*(action(name) for name in batch)), ANSWER, ask=ask)
             self.assertEqual([e['result']['status'] for e in found.session.events], ['refused']*len(batch))
         self.assertFalse(self.broker.grants.pending())
         self.wire.policy_call.assert_not_called()
+        with patch.object(self.wire, 'policy_call', return_value=[dict(group_id=10, group_name='样例群')]):
+            found = self.collect(lookup(action('get_group_list')), ANSWER, ask=ask)
+        self.assertEqual(found.session.events[0]['result']['data'], {'count': 1})
         with patch.object(research, 'scope_ok', side_effect=lambda app, room, uid, guard:
                           room=='10' and uid==ask.uid and guard()):
             for name in ('get_group_info','get_group_msg_history','get_group_member_list'):

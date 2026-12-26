@@ -3,8 +3,8 @@
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
-from itertools import count
+from dataclasses import dataclass, replace
+from itertools import count, pairwise
 
 from . import localtime, memory, names
 from .timeline import channel, key
@@ -35,6 +35,9 @@ class Scene:
     names: dict
     images: tuple
     last_self: Line | None
+    settled: tuple[str, ...] = ()
+    recent: str = ''
+    deferred: tuple[int, ...] = ()
 
     def by_n(self, n) -> Line | None:
         return next((line for line in self.lines if line.n == n), None)
@@ -50,6 +53,16 @@ _IMAGE = re.compile(r'\[原图([1-9][0-9]{0,2})(?: · 商城表情 [^\]]*)?\]|\[
 _WINDOW = '''SELECT l.seq,l.mid,l.speaker,l.ts,l.body,k.mid AS linked,k.reply_to,k.at,l.kind
     FROM lines l LEFT JOIN line_links k USING(room,mid)
     WHERE l.room=? AND l.ts BETWEEN ? AND ? ORDER BY l.ts DESC,l.seq DESC'''
+
+
+# Clearing a person leaves the room log intact. Apply the same cutoff to
+# external quote lookups, including those resolved through the legacy timeline.
+_VISIBLE = """ AND NOT EXISTS (SELECT 1 FROM withdrawn w WHERE w.room=l.room AND w.mid=l.mid)
+    AND NOT EXISTS (SELECT 1 FROM handles h JOIN person_cutoff c ON h.user=c.uid
+        WHERE h.room=l.room AND h.id=CAST(substr(l.speaker,2) AS INTEGER)
+        AND 'p'||h.id=l.speaker AND l.ts<=c.ts)"""
+_VISIBLE_WINDOW = _WINDOW.replace(' ORDER BY', _VISIBLE + ' ORDER BY')
+_BLOCK = 8
 
 
 _UNREAD = re.compile(r'\[图片未读取\](?:（[^）]{0,40}）)?')
@@ -83,23 +96,29 @@ def _short(text, size):
     return text if len(text) <= size else text[:size-1] + '…'
 
 
-def _window(db, room, now, limit, floor, window, withdrawn):
+def quote_start(text):
+    """The start of a quoted message. A video cut off by the length still shows that it is there."""
+    left = text.count('[视频]') - text[:24].count('[视频]')
+    return text[:24] + '[视频]' * left
+
+
+def _window(db, room, now, limit, floor, window, withdrawn, through=None):
     fields = ('seq', 'mid', 'speaker', 'ts', 'body', 'linked', 'reply_to', 'at', 'kind')
     fresh = []
     if limit <= 0:
         return fresh
-    cursor = db.execute(_WINDOW, (room, now-window, now))
+    cursor = db.execute(_VISIBLE_WINDOW, (room, now-window, now))
     try:
         for row in cursor:
             if not withdrawn(row[1]):
                 fresh.append(dict(zip(fields, row)))
-                if len(fresh) == limit:
+                if len(fresh) == 1000 or (len(fresh) >= limit and (through is None or through(fresh[-1]))):
                     break
     finally:
         cursor.close()
     needed = min(floor, limit) - len(fresh)
     if needed > 0 and window < 86400:
-        sql = _WINDOW.replace('BETWEEN ? AND ?', '>= ? AND l.ts < ?')
+        sql = _VISIBLE_WINDOW.replace('BETWEEN ? AND ?', '>= ? AND l.ts < ?')
         cursor = db.execute(sql, (room, now-86400, now-window))
         try:
             for row in cursor:
@@ -111,6 +130,62 @@ def _window(db, room, now, limit, floor, window, withdrawn):
         finally:
             cursor.close()
     return fresh[::-1]
+
+
+def _live_window(db, room, now, limit, floor, window, withdrawn, windows, seen_seq, unlisted):
+    # Store only sequence numbers. Resume at the same position even when many
+    # messages have the same timestamp, or the first one has been withdrawn.
+    start = windows.get(room)
+    anchor = db.execute('SELECT ts,seq FROM lines WHERE room=? AND seq=?',
+                        (room, start)).fetchone() if start is not None else None
+    span = max(window, now-anchor[0]) if anchor else window
+
+    # Arrival order can differ from transcript order, especially after catch-up.
+    scan_after = min(seen_seq, min(unlisted)-1) if unlisted else seen_seq
+    unread_start = db.execute("""SELECT ts,seq FROM lines l WHERE room=? AND ts BETWEEN ? AND ?
+        AND seq>? AND kind<>'history'""" + _VISIBLE + ' ORDER BY ts,seq LIMIT 1',
+        (room, now-window, now, scan_after)).fetchone()
+
+    def reached_start(row):
+        position = row['ts'], row['seq']
+        return (not unread_start or position <= unread_start) and (not anchor or position <= anchor)
+
+    rows = _window(db, room, now, limit, floor, span, withdrawn, reached_start)
+    if not rows:
+        windows.pop(room, None)
+        return []
+    # The usual time window (including its floor) is the minimum to keep.
+    ordinary = next((i for i, r in enumerate(rows) if r['ts'] >= now-window), len(rows))
+    if window < 86400:
+        ordinary = min(ordinary, max(0, len(rows)-floor))
+        while ordinary < len(rows) and rows[ordinary]['ts'] < now-86400:
+            ordinary += 1
+    first = max(ordinary, len(rows)-limit)
+    if anchor:
+        held = next((i for i,r in enumerate(rows) if (r['ts'], r['seq']) >= anchor), len(rows))
+        stamps = [r['ts'] for r in rows[held:]] + [now]
+        idle = any(b-a > window for a,b in pairwise(stamps))
+        if not idle and held < len(rows):
+            # A character cut can leave fewer than 45 lines. Do not refill
+            # behind it, except for history newly fetched during catch-up.
+            first = min(first, held) if any(r['kind'] == 'history' for r in rows[first:held]) else held
+    unread = next((i for i,r in enumerate(rows) if i >= ordinary and (r['seq'] > seen_seq or r['seq'] in unlisted)
+                   and r['kind'] != 'history'), len(rows))
+    return rows[min(first, unread):]
+
+
+def _include(db, room, rows, now, mids, withdrawn, trigger=''):
+    # A delayed turn can still need a message outside the held window. The one she is about to
+    # answer stays even when its sender was cleared while it waited.
+    missing = mids - {r['mid'] for r in rows}
+    if missing:
+        for query, wanted in ((_VISIBLE_WINDOW, missing-{trigger}), (_WINDOW, missing&{trigger})):
+            if wanted:
+                slots = ','.join('?' for _ in wanted)
+                sql = query.replace('l.ts BETWEEN ? AND ?', f'l.ts<=? AND l.mid IN ({slots})')
+                rows.extend(r for r in memory.rows(db, sql, room, now, *wanted)
+                            if not memory.withdrawn(db, room, r['mid']) and not withdrawn(r['mid']))
+        rows.sort(key=lambda r: (r['ts'], r['seq']))
 
 
 def _links(db, room, rows, bot, timeline, now, withdrawn):
@@ -147,7 +222,7 @@ def _links(db, room, rows, bot, timeline, now, withdrawn):
     if external or missing:
         # Native links can use the room/mid index. Old timeline references contain
         # only hashes, so a scoped scan is needed when one points outside the window.
-        sql = 'SELECT mid,speaker,body FROM lines WHERE room=? AND ts<=?'
+        sql = 'SELECT mid,speaker,body FROM lines l WHERE room=? AND ts<=?' + _VISIBLE
         args = (room, now)
         if not missing:
             sql += ' AND mid IN (' + ','.join('?' for _ in external) + ')'
@@ -223,14 +298,15 @@ def _texts(rows, image_mids, trigger='', whole=()):
     return texts, tuple(images)
 
 
-def _render(lines, zone=localtime.DEFAULT):
-    output, previous = [], None
+def _render_rows(lines, zone):
+    previous = None
     boundary = None
     away = [i for i, line in enumerate(lines) if line.away]
     back = away[-1] if away else -1
     if any(not line.new for line in lines):
         boundary = next((i for i, line in enumerate(lines) if line.new and i > back), None)
     for i, line in enumerate(lines):
+        output = []
         stamp = localtime.local(line.ts, zone)
         if previous is not None:
             if stamp.date() != localtime.day(previous, zone):
@@ -249,19 +325,139 @@ def _render(lines, zone=localtime.DEFAULT):
         mentions = '（' + ' '.join('@'+name for name in line.at) + '）' if line.at else ''
         output.append(f'#{line.n} {stamp:%H:%M} {line.name}{quote}{mentions}：{line.text}')
         previous = line.ts
-    return '\n'.join(output)
+        yield '\n'.join(output)
+
+
+def _render(lines, zone=localtime.DEFAULT):
+    return '\n'.join(_render_rows(lines, zone))
+
+
+def _recent_start(lines, trigger, protected):
+    quoted = next((line.quote_mid for line in lines if line.mid == trigger), '')
+    return next((i for i, line in enumerate(lines) if i >= len(lines)-12 or line.new
+                 or line.mid in protected or line.mid in (trigger, quoted)), len(lines))
+
+
+def _trim_blocks(lines, rendered, stop, limit, chars):
+    size = sum(map(len, rendered)) + len(lines)-1
+    if len(lines) < max(90, limit) and size < max(8400, chars):
+        return 0
+    # Tomorrow's 160-character lines can be much shorter than today's last
+    # three. Keep enough context even after those and the unread marker shrink.
+    size -= sum(max(0, len(line.text)-160) for line in lines)
+    size -= len(_NEW)+1 if any(line.new for line in lines) else 0
+    cut = 0
+    while cut+_BLOCK <= stop:
+        rest = size - sum(len(s)+1 for s in rendered[cut:cut+_BLOCK])
+        if len(lines)-cut-_BLOCK < limit and rest < chars:
+            break
+        cut += _BLOCK
+        size = rest
+    return cut
+
+
+def _partition(rows, stop):
+    # Render in one pass so day, gap, away and unread markers stay on the
+    # correct side of a block boundary, including after media relabelling.
+    stop = stop // _BLOCK * _BLOCK
+    settled = tuple('\n'.join(rows[i:i+_BLOCK]) for i in range(0, stop, _BLOCK))
+    return dict(text='\n'.join(rows), settled=settled, recent='\n'.join(rows[stop:]))
+
+
+def fit(view, budget, zone, trigger='', whole=()):
+    """Fit an oversized transcript only. Keep numbers and attached media stable."""
+    lines = list(view.lines)
+    quote = next((x.quote_mid for x in lines if x.mid == trigger), '')
+    pinned = {trigger, quote, *whole}
+    media = re.compile(r'\[图[A-D]\]|\[视频：(?:图[A-D]){1,3}\]')
+    candidates = [i for i,x in enumerate(lines)
+                  if x.mid not in pinned and not media.search(x.text + x.reply_hint)]
+    omitted = set()
+
+    def notice():
+        n = len(view.deferred) + len(omitted)
+        return f'前面还有 {n} 条没列出\n' if n else ''
+
+    def render():
+        kept = tuple(replace(x,reply=None,quote_mid='') if x.reply in omitted else x
+                     for x in lines if x.n not in omitted)
+        text = notice() + _render(kept,zone)
+        return replace(view,lines=kept,text=text,settled=(),recent=text,
+                       last_self=next((x for x in reversed(kept) if x.who=='self'),None))
+
+    # Give the most recent context the same preference as the ordinary window.
+    size = len(view.text.encode()) + len(notice().encode())
+    for recent in (False, True):
+        group = [i for i in candidates if (i >= len(lines)-12) == recent]
+        for i in group:
+            if size <= budget:
+                break
+            line = lines[i]
+            short = _short(line.text,24)
+            size -= len(line.text.encode()) - len(short.encode())
+            lines[i] = replace(line,text=short)
+        if size <= budget:
+            return render()
+        # Drop already read context before unread lines. Recompute markers and
+        # quote links at the cut, including the bytes of the omission notice.
+        for i in sorted(group,key=lambda i: lines[i].new):
+            line = lines[i]
+            omitted.add(line.n)
+            size -= len(_render([line],zone).encode())+1
+            if size <= budget:
+                result = render()
+                size = len(result.text.encode())
+                if size <= budget:
+                    return result
+        size = len(render().text.encode())
+    return render()
 
 
 def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
-          limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='', zone=localtime.DEFAULT, trigger='', whole=()) -> Scene:
+          limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='', zone=localtime.DEFAULT, trigger='', whole=(),
+          windows=None, unlisted=()) -> Scene:
     def withdrawn(mid):
         return timeline is not None and timeline.withdrawn(room, None, mid)
 
-    rows = _window(db, room, now, min(limit, 1000), floor, window, withdrawn)
+    live = windows is not None
+    rows = (_live_window(db, room, now, limit, floor, window, withdrawn, windows, seen_seq, unlisted)
+            if live else _window(db, room, now, min(limit, 1000), floor, window, withdrawn))
+    image_mids = set(image_mids)
+    protected = image_mids.union(whole)
+    deferred = set()
+    if live:
+        ordinary = {r['seq'] for r in rows}
+        wanted = protected | ({trigger} if trigger else set())
+        if len(rows) == 1000:
+            # Line numbers are limited to three digits. Track older unread IDs
+            # without loading their bodies, then reuse slots from read context.
+            older = [(seq,mid) for seq,mid in db.execute("""SELECT seq,mid FROM lines l
+                WHERE room=? AND ts BETWEEN ? AND ? AND (ts,seq)<(?,?)
+                AND side='human' AND kind<>'history'""" + _VISIBLE + ' ORDER BY ts DESC,seq DESC',
+                (room,now-window,now,rows[0]['ts'],rows[0]['seq']))
+                if (seq > seen_seq or seq in unlisted) and not withdrawn(mid)]
+            deferred.update(seq for seq,_ in older)
+            spare = sum(r['seq'] <= seen_seq and r['seq'] not in unlisted or r['kind']=='history'
+                        for r in rows[:-12] if r['mid'] not in wanted)
+            wanted.update(mid for _,mid in older[:spare])
+        _include(db, room, rows, now, wanted, withdrawn, trigger)
     if not rows:
         return Scene(room, (), '', {}, (), None)
     targets = _links(db, room, rows, bot, timeline, now, withdrawn)
-    image_mids = set(image_mids)
+    if live and trigger in targets:
+        quote = targets[trigger].get('reply_to')
+        if quote in targets and 'seq' not in targets[quote]:
+            _include(db, room, rows, now, {quote}, withdrawn)
+            targets = _links(db, room, rows, bot, timeline, now, withdrawn)
+    if len(rows) > 1000:  # All three-digit line numbers are taken.
+        pinned = protected | {trigger, targets.get(trigger, {}).get('reply_to')}
+        removable = sorted((r for r in rows[:-12] if r['mid'] not in pinned),
+                           key=lambda r: r['kind'] != 'history' and (r['seq'] > seen_seq or r['seq'] in unlisted))
+        drop = {r['seq'] for r in removable[:len(rows)-1000]}
+        deferred.update(r['seq'] for r in rows if r['seq'] in drop and r['kind'] != 'history'
+                        and (r['seq'] > seen_seq or r['seq'] in unlisted))
+        rows = [r for r in rows if r['seq'] not in drop]
+    deferred.difference_update(r['seq'] for r in rows)
     for row in rows:
         row['clean'] = _clean(_recovered(row['body']) if row['mid'] in image_mids else row['body'])
     mentioned = names.mentioned(db, room, '\n'.join(row['clean'] for row in rows))
@@ -286,15 +482,30 @@ def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
             reply = numbers[reply_to] if reply_to in visible else None
             hint = ''
             if target and reply is None:
-                quoted = _IMAGE.sub('[图]', _clean(target['body']))[:24]
+                quoted = quote_start(_IMAGE.sub('[图]', _clean(target['body'])))
                 hint = f"{labels_with_roles[target['speaker']]}：{quoted}"
             lines.append(Line(numbers[mid], row['seq'], mid, who, labels_with_roles[who], row['ts'],
                               texts[mid], tuple(labels_with_roles[code] for code in row['at_codes']),
-                              reply, hint, row['seq'] > seen_seq and row['kind'] != 'history',
+                              reply, hint, (row['seq'] > seen_seq or row['seq'] in unlisted) and row['kind'] != 'history',
                               reply_to if target else '', row['kind'] == 'history' and who != 'self'))
-        text = _render(lines, zone)
-        if len(text) <= chars or len(lines) <= 12:
-            last_self = next((line for line in reversed(lines) if line.who == 'self'), None)
-            return Scene(room, tuple(lines), text, labels, images, last_self)
-        # The oldest goes first, but not a chat she has just opened.
-        rows.pop(next(i for i, row in enumerate(rows) if row['mid'] not in whole))
+        if live:
+            start = _recent_start(lines, trigger, protected)
+            rendered = list(_render_rows(lines, zone))
+            cut = _trim_blocks(lines, rendered, start, limit, chars)
+            if cut:
+                rows = rows[cut:]
+                continue
+            retained = next((line.seq for line in lines if line.seq in ordinary), None)
+            if retained is not None:
+                windows[room] = retained
+            transcript = _partition(rendered, start)
+        else:
+            text = _render(lines, zone)
+            if len(text) > chars and len(lines) > 12:
+                # The oldest goes first, but not a chat she has just opened.
+                rows.pop(next(i for i, row in enumerate(rows) if row['mid'] not in whole))
+                continue
+            transcript = dict(text=text, recent=text)
+        last_self = next((line for line in reversed(lines) if line.who == 'self'), None)
+        return Scene(room, tuple(lines), names=labels, images=images, last_self=last_self,
+                     deferred=tuple(deferred), **transcript)

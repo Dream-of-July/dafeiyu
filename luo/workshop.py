@@ -42,13 +42,14 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
 from . import owner as owner_info
-from . import outside
-from .workshop_stub import valid_data_filename
+from . import outside, workshop_runs
+from .workshop_stub import Unavailable, valid_data_filename
 
 _fence = None
 
@@ -151,7 +152,8 @@ class FakeHost:
     Each service is None (raises Unavailable), a callable, a dict keyed by
     action/op, an exception instance (raised), or any fixed value.
     Callables get the same arguments as the real services:
-    qq(action, params), recall(op, kw), ask_model(prompt, max_tokens).
+    qq(action, params), recall(op, kw), ask_model(prompt, max_tokens),
+    look(index, prompt, max_tokens).
     Every call is appended to ``calls`` as (service, first_argument, rest).
     """
 
@@ -159,10 +161,10 @@ class FakeHost:
     Unavailable = Unavailable
     Refused = Refused
 
-    def __init__(self, context=None, qq=None, recall=None, ask_model=None, *, name=None, kind="tool"):
+    def __init__(self, context=None, qq=None, recall=None, ask_model=None, *, name=None, kind="tool", look=None):
         self.context = dict(context or {})
         self.calls = []
-        self._services = {"qq": qq, "recall": recall, "ask_model": ask_model}
+        self._services = {"qq": qq, "recall": recall, "ask_model": ask_model, "look": look}
         if name is not None and (not isinstance(name, str) or not re.fullmatch("[a-z][a-z0-9_]{1,39}", name)):
             raise Refused("能力名称不合法")
         if kind not in ("tool", "hook"):
@@ -183,7 +185,7 @@ class FakeHost:
         if isinstance(handler, BaseException):
             raise handler
         if callable(handler):
-            return handler(first, rest)
+            return handler(first, *rest) if service == "look" else handler(first, rest)
         if isinstance(handler, dict) and service != "ask_model":
             if first not in handler:
                 raise Refused("no fake answer for " + str(first))
@@ -198,6 +200,9 @@ class FakeHost:
 
     def ask_model(self, prompt, max_tokens=800):
         return self._answer("ask_model", prompt, max_tokens)
+
+    def look(self, index, prompt, max_tokens=300):
+        return self._answer("look", index, (prompt, max_tokens))
 '''
 
 GITIGNORE = "state/tmp/\n__pycache__/\n*.pyc\n.DS_Store\n"
@@ -381,6 +386,7 @@ class Workshop:
     ):
         self.home = Path(os.path.realpath(home))
         self.workspace = self.home / "workshop"
+        self.runs = workshop_runs.Runs(self.home)
         self.wall = float(wall)
         self.memory_mb = int(memory_mb)
         self.max_rpc_calls = int(max_rpc_calls)
@@ -394,7 +400,10 @@ class Workshop:
         self._git = _native.git_executable() \
             or next((path for path in REAL_GIT if os.access(path, os.X_OK)), None) \
             or shutil.which("git", path=SANDBOX_ENV_PATH)
+        self.listener_entries = {}
+        self.listener_groups = {}
         self._ensure_workspace()
+        self._refresh_listeners(self._load_active())
 
     # ------------------------------------------------------------------
     # workspace setup
@@ -735,7 +744,7 @@ class Workshop:
             ],
         }
 
-    def _spawn(self, job: dict, *, timeout: float | None, services: dict | None = None, stdin: str = "") -> _Run:
+    def _spawn(self, job: dict, *, timeout: float | None, services: dict | None = None, stdin: str = "", hard_timeout=False, guard=None) -> _Run:
         timeout = self.wall if timeout is None else float(timeout)
         if not outside.enabled() and not os.path.exists(SANDBOX_EXEC):
             return _Run(problem="sandbox-exec is not available on this machine", infra=True)
@@ -748,6 +757,8 @@ class Workshop:
             self._refresh_runtime()
             self._open_dir_and_close(["state", "tmp"], create=True)
 
+        if guard is not None and not guard():
+            return _Run(problem="listener cancelled", infra=True)
         from_child_r, from_child_w = os.pipe()
         to_child_r, to_child_w = os.pipe()
         started = time.monotonic()
@@ -798,6 +809,13 @@ class Workshop:
                 waiting = (now - state.in_service_since) if state.in_service_since else 0.0
                 in_services = state.service_seconds + waiting
                 finished = state.done is not None
+            if hard_timeout and now - started >= timeout:
+                run.timed_out = True
+                break
+            if guard is not None and ticks % 5 == 0 and not guard():
+                run.infra = True
+                run.problem = "listener cancelled"
+                break
             if finished:
                 # The answer is in; give the process a moment to exit by itself.
                 done_at = done_at or now
@@ -899,6 +917,8 @@ class Workshop:
             elif service == "recall":
                 kw = payload.get("kw")
                 result = handler(str(payload.get("op") or ""), kw if isinstance(kw, dict) else {})
+            elif service == "look":
+                result = handler(payload.get("index"), str(payload.get("prompt") or ""), payload.get("max_tokens", 300))
             elif service == "ask_model":
                 try:
                     max_tokens = int(payload.get("max_tokens") or 800)
@@ -908,6 +928,8 @@ class Workshop:
             else:
                 return refuse(f"service {service} is unavailable", "unavailable")
             encoded = json.dumps(result, ensure_ascii=False)
+        except Unavailable as error:
+            return refuse(str(error), "unavailable" if service == "look" else "refused")
         except Exception as error:  # a service failing must never crash the host
             text = str(error)
             return refuse(text if text else type(error).__name__)
@@ -953,6 +975,45 @@ class Workshop:
     def _save_active(self, data: dict) -> None:
         text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         self._write_bytes("active.json", text.encode("utf-8"), internal=True)
+        self._refresh_listeners(data)
+
+    @staticmethod
+    def _listener_failures(active, name, version):
+        return active.get("listener_failures", {}).get(name, {}).get(str(version), 0)
+
+    def _refresh_listeners(self, active):
+        from .listeners import FAILURE_LIMIT
+        entries, groups = {}, {}
+        for name, entry in active["hooks"].items():
+            if not entry.get("listen") or self._listener_failures(active, name, entry["version"]) >= FAILURE_LIMIT:
+                continue
+            # Preserve identity across unrelated publications; removal/re-enable invalidates queued work.
+            old = self.listener_entries.get(name)
+            entries[name] = old if old == entry else entry
+            for room in entry["listen"]["groups"]:
+                groups.setdefault(room, []).append((name, entries[name]))
+        self.listener_entries = entries
+        self.listener_groups = {room: tuple(items) for room, items in groups.items()}
+
+    def _listener_fields(self, active, name, entry):
+        from .listeners import hook_fields
+        return hook_fields(entry, self._listener_failures(active, name, entry["version"]) if entry else 0)
+
+    def listener_fields(self, name, entry):
+        return self._listener_fields(self._load_active(), name, entry) if entry and entry.get("listen") else {}
+
+    def _listener_result(self, name, entry, success):
+        with self._lock:
+            if self.listener_entries.get(name) is not entry:
+                return
+            active = self._load_active()
+            counts = active.setdefault("listener_failures", {}).setdefault(name, {})
+            version = str(entry["version"])
+            previous = counts.get(version, 0)
+            count = 0 if success else previous + 1
+            if count != previous:
+                counts[version] = count
+                self._save_active(active)
 
     @staticmethod
     def _kind_paths(kind: str, name: str) -> tuple[str, str, str]:
@@ -1149,10 +1210,11 @@ class Workshop:
             if len(parts) == 2 and parts[1].endswith(".py") and NAME_RE.match(parts[1][:-3]):
                 names.add(parts[1][:-3])
         tools = []
+        latest = self.runs.latest()
         for name in sorted(names):
             entry = active.get(name)
             info = {
-                "name": name, "title": "", "description": "", "params": {},
+                "name": name, "title": "", "description": "", "params": {}, "last_run": latest.get(name),
                 "active": bool(entry), "version": int(entry["version"]) if entry else 0,
             }
             try:
@@ -1189,6 +1251,7 @@ class Workshop:
         *,
         timeout: float | None = None,
         preview: bool = False,
+        live: bool = True,
         record=None,
     ) -> dict:
         """Run a tool.  Live calls run the published snapshot; ``preview`` runs
@@ -1228,7 +1291,10 @@ class Workshop:
         job = self._base_job("tool")
         job.update(path=str(self.workspace / rel), module=f"ws_tool_{name}", input=args, context=ctx,
                    data_files=data_files)
-        run = self._spawn(job, timeout=timeout, services=services)
+        if services and "look" in services:
+            services = {key: value for key, value in services.items() if key != "look"}
+        log = self.runs.start(name, ctx) if live and not preview else None
+        run = self._spawn(job, timeout=timeout, services=log.services(services) if log else services)
         error = self._failure_text(run, timeout)
         result = run.done.get("result") if run.done and not error else None
         if not error and _is_empty(result):
@@ -1238,6 +1304,8 @@ class Workshop:
                 json.dumps(result, allow_nan=False)
             except ValueError:  # the model request it goes into would be refused as a whole
                 error = "result contains NaN or Infinity"
+        if log:
+            self.runs.finish(log, version, args, ctx, result, error, run.ms)
         if error:
             out = answer(False, error=error, run=run)
             if not preview:
@@ -1302,13 +1370,13 @@ class Workshop:
     # publish / revert / history
     # ------------------------------------------------------------------
 
-    def publish(self, name: str, check=None) -> dict:
-        return self._publish("tools", name, check)
+    def publish(self, name: str, check=None, *, guard=None, expected=None) -> dict:
+        return self._publish("tools", name, check, guard, expected)
 
-    def publish_hook(self, name: str, check=None) -> dict:
-        return self._publish("hooks", name, check)
+    def publish_hook(self, name: str, check=None, *, guard=None, expected=None) -> dict:
+        return self._publish("hooks", name, check, guard, expected)
 
-    def _publish(self, kind: str, name: str, check=None) -> dict:
+    def _publish(self, kind: str, name: str, check=None, guard=None, expected=None) -> dict:
         label = "tool" if kind == "tools" else "hook"
 
         def refuse(reason: str, output: str = "") -> dict:
@@ -1323,15 +1391,22 @@ class Workshop:
                 parse_tool_source(source.decode("utf-8", "replace"))
             else:
                 check_hook_source(source.decode("utf-8", "replace"))
+                from .listeners import declaration
+                try:
+                    listen = declaration(source.decode("utf-8", "replace"), name)
+                except ValueError as error:
+                    return refuse(str(error))
             if not self._exists(test_file):
                 return refuse(f"refused: {test_file} does not exist; write a test first")
             if check is not None:
                 test_source = self._read_bytes(test_file)
+                current = self._load_active()[kind].get(name)
+                if expected is not None and (current or {}).get("version", 0) != expected:
+                    return refuse("refused: active version changed before tests")
             tests = self.run_tests([test_file.split("/")[-1][:-3]])
             if not tests["ok"]:
                 return refuse(f"refused: {test_file} does not pass", tests["output"])
             if check is not None:
-                current = self._load_active()[kind].get(name)
                 old = self._snapshot_source(kind, name, current)[1] if current else None
                 if current:
                     self._snapshot_data(current)
@@ -1341,7 +1416,7 @@ class Workshop:
                                      data=self._data_review(files, current)))
                 if not isinstance(verdict, dict) or verdict.get("pass") is not True:
                     return refuse("refused: check failed")
-            with self._lock:
+            with guard or nullcontext(), self._lock:
                 if check is not None:
                     if self._read_bytes(test_file) != test_source:
                         return refuse(f"refused: {test_file} changed during review; publish again")
@@ -1354,6 +1429,8 @@ class Workshop:
                 index = self._load_index(kind, name)
                 version = max([int(item.get("version") or 0) for item in index] + [0]) + 1
                 entry = {"version": version, "sha256": _sha256(source), "at": _now()}
+                if kind == "hooks" and listen:
+                    entry["listen"] = listen
                 if files:
                     entry["data"] = {}
                     for filename, raw in files.items():
@@ -1379,13 +1456,13 @@ class Workshop:
             return refuse(f"refused: {error}")
         return {"ok": True, "version": version, "output": (tests["output"] + "\n" + note).strip()}
 
-    def revert(self, name: str, version: int | None = None) -> dict:
+    def revert(self, name: str, version: int | None = None, *, expected=None) -> dict:
         """Go back to the previous snapshot (or to ``version``).  With no older
         snapshot the tool is taken down.  The working file is left alone."""
-        return self._revert("tools", name, version)
+        return self._revert("tools", name, version, expected)
 
-    def revert_hook(self, name: str, version: int | None = None) -> dict:
-        return self._revert("hooks", name, version)
+    def revert_hook(self, name: str, version: int | None = None, *, expected=None) -> dict:
+        return self._revert("hooks", name, version, expected)
 
     def unpublish(self, name: str) -> dict:
         return self._revert("tools", name, 0)
@@ -1399,7 +1476,8 @@ class Workshop:
             active = self._load_active()
             current = active[folder].get(name)
             if current:
-                return {"ok": True, "version": current["version"], "output": "already published"}
+                return {"ok": True, "version": current["version"], "output": "already published",
+                        **(self._listener_fields(active, name, current) if current.get("listen") else {})}
             saved = active.get("disabled", {}).get(folder, {}).get(name)
             if saved:
                 return self._revert(folder, name, saved)
@@ -1412,13 +1490,15 @@ class Workshop:
                 return self._revert(folder, name, entry["version"])
             return {"ok": False, "version": 0, "output": f"{name} has no intact version"}
 
-    def _revert(self, kind: str, name: str, version: int | None) -> dict:
+    def _revert(self, kind: str, name: str, version: int | None, expected=None) -> dict:
         label = "tool" if kind == "tools" else "hook"
         try:
             self._check_name(name)
             with self._lock:
                 active = self._load_active()
                 current = active[kind].get(name)
+                if expected is not None and (current or {}).get("version") != expected:
+                    return {"ok": False, "version": 0, "output": "active version changed"}
                 index = {int(item.get("version") or 0): item for item in self._load_index(kind, name)}
                 if version is None:
                     if not current:
@@ -1445,7 +1525,8 @@ class Workshop:
                 note = self._commit(f"revert {label} {name} to v{version}")
         except WorkshopError as error:
             return {"ok": False, "version": 0, "output": str(error)}
-        return {"ok": True, "version": version, "output": f"{name} now runs v{version}\n{note}"}
+        return {"ok": True, "version": version, "output": f"{name} now runs v{version}\n{note}",
+                **(self._listener_fields(active, name, entry) if entry.get("listen") else {})}
 
     def history(self, name: str) -> list[dict]:
         return self._history("tools", name)
@@ -1455,7 +1536,8 @@ class Workshop:
 
     def _history(self, kind: str, name: str) -> list[dict]:
         self._check_name(name)
-        current = self._load_active()[kind].get(name)
+        active = self._load_active()
+        current = active[kind].get(name)
         live = int(current["version"]) if current else 0
         return [
             {
@@ -1463,6 +1545,7 @@ class Workshop:
                 "sha256": item.get("sha256", ""),
                 "at": item.get("at", ""),
                 "active": int(item.get("version") or 0) == live,
+                **(self._listener_fields(active, name, item) if kind == "hooks" and item.get("listen") else {}),
             }
             for item in self._load_index(kind, name)
         ]
@@ -1472,38 +1555,77 @@ class Workshop:
     # ------------------------------------------------------------------
 
     def run_hook(self, name: str, payload, *, services: dict | None = None, timeout: float | None = None,
-                 record=None, preview=False):
+                 record=None, preview=False, listener_entry=None, listener_guard=None, verify_listener=False, live=True):
         """Run a published hook.  Returns its dict, or None when there is no
         such hook or it failed (failures are recorded as incidents, see call())."""
         try:
             self._check_name(name)
             if preview:
                 rel = f"hooks/{name}.py"
-                self._read_bytes(rel)
+                source = self._read_bytes(rel)
+                from .listeners import declaration
+                try:
+                    listen = declaration(source.decode("utf-8", "replace"), name)
+                except (ValueError, SyntaxError) as error:
+                    raise WorkshopError(str(error)) from None
                 data_files = {filename: f"{self._data_dir('hook', name)}/{filename}"
                               for filename in self._working_data("hook", name)}
             else:
                 entry = self._load_active()["hooks"].get(name)
                 if not entry or not self._exists(f"hooks/{name}.py"):
+                    if verify_listener and record:
+                        record("listener snapshot unavailable")
+                    return None
+                listen = entry.get("listen")
+                if listen and listener_entry is None and not verify_listener:
+                    return None
+                if listen and listener_entry is not None and (self.listener_entries.get(name) is not listener_entry
+                               or entry != listener_entry or not listener_guard()):
+                    return None
+                if listener_entry is not None and not listen:
                     return None
                 version = int(entry["version"])
                 rel = self._snapshot_source("hooks", name, entry)[0]
                 data_files = self._snapshot_data(entry)
-        except WorkshopError:
+        except WorkshopError as error:
             if preview:
                 raise
+            if verify_listener and record:
+                record(str(error))
             return None
         job = self._base_job("hook")
         context = payload.get("context") if isinstance(payload, dict) and isinstance(payload.get("context"), dict) else {}
         job.update(path=str(self.workspace / rel), module=f"ws_hook_{name}", input=payload, context=context,
                    data_files=data_files)
-        run = self._spawn(job, timeout=timeout, services=services)
+        log = self.runs.start(f"hook:{name}", context) if live and not preview and not verify_listener else None
+        if log:
+            services = log.services(services)
+        excluded = "recall" if listen else "look"
+        if services and excluded in services:
+            services = {key: value for key, value in services.items() if key != excluded}
+        if listen:
+            from .listeners import RUN_SECONDS
+            timeout = RUN_SECONDS if timeout is None else min(timeout, RUN_SECONDS)
+            if listener_guard is not None and not listener_guard():
+                return None
+            job["ignore_result"] = not preview
+            run = self._spawn(job, timeout=timeout, services=services, hard_timeout=True, guard=listener_guard)
+        else:
+            run = self._spawn(job, timeout=timeout, services=services)
         error = self._failure_text(run, timeout)
         result = run.done.get("result") if run.done and not error else None
+        if not (listen and not preview) and not error and result is not None and not isinstance(result, dict):
+            error = f"hook returned {type(result).__name__}, expected dict or None"
+        if log:
+            self.runs.finish(log, version, payload, context, result, error, run.ms)
+        if listen and not preview and listener_entry is not None:
+            if not run.infra and listener_guard():
+                if error:
+                    self._record_incident(f"hook:{name}", version, payload, context, error, deduplicate=True)
+                self._listener_result(name, listener_entry, not error)
+            return None
         if not error and result is None:
             return None  # a hook may decline to say anything
-        if not error and not isinstance(result, dict):
-            error = f"hook returned {type(result).__name__}, expected dict or None"
         if error:
             if preview:
                 raise WorkshopError(error)
@@ -1541,7 +1663,7 @@ class Workshop:
         self._record_incident(tool, version, args, ctx, error)
         return True
 
-    def _record_incident(self, tool: str, version: int, args, ctx: dict, error: str) -> None:
+    def _record_incident(self, tool: str, version: int, args, ctx: dict, error: str, *, deduplicate=False) -> None:
         incident = {
             "id": secrets.token_hex(6),
             "at": _now(),
@@ -1559,6 +1681,9 @@ class Workshop:
         try:
             with self._lock:
                 items = self._load_incidents()
+                if deduplicate and any(item.get("tool") == tool and item.get("version") == version
+                                       and item.get("error") == incident["error"] and not item.get("resolved") for item in items):
+                    return
                 items.append(incident)
                 self._save_incidents(items)
         except (WorkshopError, OSError, ValueError):

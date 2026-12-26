@@ -148,7 +148,7 @@ const chatOutput=1536,devOutput=8000;
 // These answer 400 to an effort setting. Keep in sync with _NO_EFFORT in luo/anthropic.py.
 const noEffort=/^claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))/;
 function claudeRequest(plan,model,cap=chatOutput,official=true){
-  const content=plan.input[0].content.map(p=>{
+  const content=plan.input.flatMap(m=>m.content).map(p=>{
     if(p.type==='input_text')return {type:'text',text:p.text};
     const [,media_type,data]=/^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(p.image_url)||[];
     requireOK(data);
@@ -156,9 +156,12 @@ function claudeRequest(plan,model,cap=chatOutput,official=true){
   });
   const body={model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false};
   if(!official)return body; // Other services may refuse the fields below.
+  // The first block is convert's JSON instruction, followed by one block per part.
+  if(plan.input.length>1)content[plan.input.length-1].cache_control={type:'ephemeral'};
   if(!noEffort.test(model))body.output_config={effort:'medium'};
-  // A self-development job sends the same instructions at every step.
-  if(cap===devOutput&&body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral'}}];
+  // The instructions stay the same from call to call. Claude caches nothing that is not marked.
+  // Chats can pause for longer than the default five minutes.
+  if(body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral',...(cap===devOutput?{}:{ttl:'1h'})}}];
   return body
 }
 function develop(body){
@@ -228,6 +231,11 @@ function claudeDevelopment(plan,model,cap,official){
   const body={model,system,messages,max_tokens:cap,stream:false};
   if(official&&!noEffort.test(model))body.output_config={effort:'medium'};
   return body
+}
+// OpenAI bills top-level instructions at the full rate on every call. The same words at the start of the input are cached.
+function leading({instructions,...plan}){
+  if(!instructions)return plan;
+  return {...plan,input:[{role:'developer',content:[{type:'input_text',text:instructions}]},...plan.input]}
 }
 const noImages=[400,{error:{code:'images_unsupported'}}];
 const tooLarge=[400,{error:{code:'context_too_large'}}];
@@ -371,6 +379,12 @@ async function tend(){
     if(p?.refresh_token&&p.expires<now()-idleLogin)await active(true)
   }catch{} // No network or a full disk. The next round tries again.
 }
+async function rejectLogin(p){
+  const held=stored();
+  if(held?.access_token===p.access_token&&held.refresh_token===p.refresh_token&&held.expires===p.expires){
+    await keep({...held,expires:0})
+  }
+}
 async function activeOnce(idle){
   let p=stored();
   if(!ready(idle&&p?{...p,blockedUntil:0}:p))return null;
@@ -439,14 +453,31 @@ function convert(body){
   const [sys,user]=body.messages;
   requireOK(sys.role==='system'&&typeof sys.content==='string'&&user.role==='user');
   const parts=typeof user.content==='string'?[{type:'text',text:user.content}]:user.content;
-  requireOK(Array.isArray(parts)&&parts.length>=1&&parts.length<=5);
+  requireOK(Array.isArray(parts)&&parts.length>=1&&parts.length<=20);
+  let texts=0,images=0;
   const content=parts.map(p=>{
-    if(p.type==='text'&&typeof p.text==='string')return {type:'input_text',text:p.text};
-    requireOK(p.type==='image_url'&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
+    if(p.type==='text'&&typeof p.text==='string'){
+      requireOK(!images&&++texts<=16);
+      return {type:'input_text',text:p.text}
+    }
+    requireOK(p.type==='image_url'&&++images<=4&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
     return {type:'input_image',image_url:p.image_url.url}
   });
   content.unshift({type:'input_text',text:'请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。'});
-  return {model,instructions:sys.content,input:[{role:'user',content}],store:false,stream:true}
+  requireOK(texts>0);
+  const input=[];
+  for(let i=1;i<=texts;i++){
+    // Keep the JSON instruction in the first message and images in the last.
+    input.push({role:'user',content:content.slice(i===1?0:i,i===texts?undefined:i+1)})
+  }
+  return {model,instructions:sys.content,input,store:false,stream:true}
+}
+function joined(body){
+  const [system,user]=body.messages;
+  const images=user.content.filter(p=>p.type==='image_url');
+  const text=user.content.filter(p=>p.type==='text').map(p=>p.text).join('');
+  const content=images.length?[{type:'text',text},...images]:text;
+  return {...body,messages:[system,{role:'user',content}]}
 }
 const planIssues=['subscription_sharing_usage_limit_exceeded','subscription_sharing_usage_unavailable',
   'subscription_sharing_user_unavailable','subscription_sharing_user_not_eligible',
@@ -537,7 +568,7 @@ async function parseStream(stream,diag={},dev=false){
   return {choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:{prompt_tokens:u.input_tokens,completion_tokens:u.output_tokens,total_tokens:u.total_tokens,...cachedCount(u.input_tokens_details?.cached_tokens)}}
 }
 const notSent=[503,null,true]; // refused here, before any provider was asked
-async function dispatch(body,signal){
+async function dispatch(body,signal,renewed=null){
   const multi=Object.hasOwn(body,'development'),dev=body.max_tokens===devOutput;
   let planBody;
   if(multi){try{planBody=develop(body)}catch{return [400,null]}}
@@ -547,7 +578,13 @@ async function dispatch(body,signal){
   let c;
   try{c=pinned(controls(),line)}catch{return multi?unavailable:notSent}
   let p=null;
-  if(c.route!=='api'){
+  if(renewed){
+    // Settings or the login may have changed while the refresh was in flight.
+    // This retry cannot cross into the paid lane without a new host reservation.
+    p=stored();
+    if(c.route==='api'||!ready(p)||p.access_token!==renewed.access_token||p.refresh_token!==renewed.refresh_token)
+      return [401,null]
+  }else if(c.route!=='api'){
     try{p=await patient()}catch{}
     if(!p&&c.route==='subscription')return multi?unavailable:notSent
   }
@@ -557,9 +594,13 @@ async function dispatch(body,signal){
   const provider=claude?'anthropic':'openai';
   const token=p?p.access_token:apiKey(c);
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
+  if(!multi&&planBody.input.length>1&&!p&&(custom||!claude&&!responses)){
+    body=joined(body);
+    planBody=convert(body)
+  }
   // The subscription route is never sent an output cap.
-  const requestBody=p?{...planBody,model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom):
-    responses?{...planBody,model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
+  const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom):
+    responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
       ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{})}:
     {model:upstream,messages:body.messages,response_format:{type:'json_object'},max_completion_tokens:cap,
@@ -600,6 +641,16 @@ async function dispatch(body,signal){
           if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
         }catch{}
         if(!p)return [result.status===424?503:result.status,null];
+        if(result.status===401){
+          await rejectLogin(p);
+          let fresh=null;
+          if(!renewed){try{fresh=await patient()}catch{}}
+          // The rejected request generated nothing. Only retry once on a renewed subscription.
+          if(fresh&&ready(fresh))return dispatch(body,signal,fresh);
+          // A paid retry is still reserved and metered by the host, never here.
+          if(backoff())return [424,null];
+          return [401,null]
+        }
         const quota=result.status===429&&(!diag.category||diag.category==='subscription_sharing_usage_limit_exceeded');
         if((quota||(result.status===503&&allowBackup(diag)))&&backoff())return [424,null];
       }
@@ -733,7 +784,12 @@ function serve(){
   setTimeout(tend,60000).unref();
   setInterval(tend,1800000).unref();
   // Stopping in the middle of a renewal would lose the new login after the old one is spent.
-  process.once('SIGTERM',()=>{Promise.resolve(activating).catch(()=>{}).finally(()=>process.exit(0))});
+  let stopping=false;
+  process.on('SIGTERM',()=>{
+    if(stopping)return;
+    stopping=true;
+    Promise.resolve(activating).catch(()=>{}).finally(()=>process.exit(0))
+  });
   const http=createRequire(import.meta.url)('node:http');
   const server=http.createServer(handler());
   server.requestTimeout=12000;
