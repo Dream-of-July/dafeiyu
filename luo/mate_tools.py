@@ -28,6 +28,8 @@ class Ask:
     private: object = None
     cards: tuple = ()
     zone: str | None = None
+    quote_id: str = ""
+    quote_images: int | None = None
 
 
 @dataclass(frozen=True)
@@ -88,9 +90,11 @@ def _private_permitted(s, ask, action, params, rooms):
     return bool(peers.intersection(fields) or peers and qq_policy.FREE_WRITES.get(action) in ('person','poke'))
 
 
-def _permitted(s, ask, action, params, owner, rooms):
-    if type(action) is not str or qq_policy.FREE_WRITES.get(action) == 'send':
+def _permitted(s, ask, action, params, owner, rooms, *, workshop=False):
+    if type(action) is not str:
         return False
+    if qq_policy.FREE_WRITES.get(action) == 'send':
+        return workshop  # The broker binds the destination and checks every forwarded node.
     if action in qq_policy.MODERATION:
         return True  # The broker checks the original target and refuses non-group calls.
     if not ask.room:
@@ -135,10 +139,10 @@ def _describe(s, ask):
     s.qq_mentions = set()
     replies = []
     for part in body[:128] if isinstance(body, list) else ():
-        if ask.room and isinstance(part, dict) and isinstance(part.get('data'), dict):
+        if isinstance(part, dict) and isinstance(part.get('data'), dict):
             data = part['data']
             uid = str(data.get('qq', ''))
-            if part.get('type') == 'at' and uid != s.app.bot and re.fullmatch('[1-9][0-9]{0,19}', uid):
+            if ask.room and part.get('type') == 'at' and uid != s.app.bot and re.fullmatch('[1-9][0-9]{0,19}', uid):
                 s.qq_mentions.add(uid)
             if part.get('type') == 'reply':
                 replies.append(str(data.get('id', '')))
@@ -146,7 +150,11 @@ def _describe(s, ask):
             data = part.get('data')
             if isinstance(data, dict) and (source := qq.card_source(data)):
                 s.card_sources.append(source)
-    s.qq_quote = replies[0] if len(replies) == 1 and re.fullmatch(r'-?[1-9][0-9]{0,18}', replies[0]) else ''
+    reply = replies[0] if len(replies) == 1 and re.fullmatch(r'-?[1-9][0-9]{0,18}', replies[0]) else ''
+    s.qq_quote = reply if ask.room else ''
+    quote_id = ask.quote_id or reply or quote.get('message_id') or quote.get('mid') or quote.get('id')
+    count = ask.quote_images if ask.quote_images is not None else quote.get('images')
+    s.workshop_ids = workshop_tools.identifiers(ask.mid, ask.uid, ask.room, quote_id, count)
     s.card_sources = [*s.card_sources, *(x for x in ask.cards if x not in s.card_sources)][:2]
 
 
@@ -225,13 +233,17 @@ def _restrict(s, ask, owner, clock, urls, given):
     built = False
     rooms = set()
 
-    def wrap(key, execute):
+    def wrap(key, execute, *, workshop=False):
         def run(*args, **kwargs):
             nonlocal built
             if key == 'qq_action':
                 action = args[0] if args else kwargs.get('action')
                 params = args[1] if len(args) > 1 else kwargs.get('params')
-                if not clock.call(_permitted, s, ask, action, {} if params is None else params, owner, rooms):
+                if not workshop and type(action) is str and qq_policy.FREE_WRITES.get(action) == 'send':
+                    reason = workshop_tools.DIRECT_SEND
+                    return dict(status='refused', message=reason), reason
+                if not clock.call(_permitted, s, ask, action, {} if params is None else params, owner, rooms,
+                                  workshop=workshop):
                     return dict(status='refused', message='权限不够'), '权限不够'
             if key == 'build':
                 if not _requested(ask.text, private=not ask.room):
@@ -248,11 +260,15 @@ def _restrict(s, ask, owner, clock, urls, given):
             else:
                 value = clock.call(execute, *args, **kwargs)
             if value:
+                if key == 'snow_docs' and isinstance(value[0], dict):
+                    workshop_tools.routes(value[0], dict(s.workshop_ids, kind='group' if ask.room else 'private'),
+                                          broker=getattr(s.app.forge, 'qq', None), owner=owner,
+                                          external_read=getattr(s, 'external_read', False))
                 # Keep the actual moderation receipt even if the model drops or
                 # contradicts it when composing its answer.
                 if key == 'qq_action' and action in qq_policy.MODERATION:
                     message, status = value[0].get('message'), value[0].get('status')
-                    s.qq_sent = ''
+                    s.qq_sent = ' '.join(s.send_receipts)
                     target = params.get(qq_policy.MODERATION_TARGET[action]) if type(params) is dict else None
                     act = action, str(target or '')
                     # A later attempt at the same target supersedes a refusal, never a real receipt.
@@ -279,6 +295,9 @@ def _restrict(s, ask, owner, clock, urls, given):
         return run
 
     for key, tool in s.tools.items():
+        if key == 'qq_action' and hasattr(s, 'workshop_bridge'):
+            # A separate closure: no argument supplied by the model can opt in.
+            s.workshop_bridge.qq_call = wrap(key, tool.execute, workshop=True)
         s.tools[key] = replace(tool, execute=wrap(key, tool.execute))
     return rooms
 
@@ -338,6 +357,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         s.thread = threading.get_ident()
         s.facts_only = True
         s.moderation_receipts = []
+        s.send_receipts = []
         s.qq_sent = ''
         s.moderation_succeeded = s.other_results = False
         s.observing = False
@@ -356,6 +376,9 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         payload = dict(task='群聊' if ask.room else '私聊', route='direct', speaker=ask.speaker,
                        text=ask.text, direct_text=ask.text, need=ask.need, recent=list(ask.recent),
                        quote=ask.quote, is_july=owner, local_time=s.date(now))
+        if ask.quote:
+            payload['quote'] = {k: v for k, v in ask.quote.items()
+                                if k not in ('id', 'mid', 'message_id', 'sender_id', 'room_id', 'quote_id')}
         if s.qq_mentions or s.qq_quote:
             payload['qq_targets'] = dict(at=len(s.qq_mentions), quote=bool(s.qq_quote))
         if hasattr(s, 'workshop_bridge'):
@@ -384,7 +407,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
             checked = False
         if not checked:
             return finish('中断了')
-        prefix = ' '.join([*(r[2] for r in s.moderation_receipts), getattr(s, 'qq_clarify', '')]).strip()
+        prefix = ' '.join([*s.send_receipts, *(r[2] for r in s.moderation_receipts), getattr(s, 'qq_clarify', '')]).strip()
         if prefix and (failure or not s.other_results):
             return finish(text=prefix)
         fixed = getattr(s, 'name_fixed', '')
@@ -396,7 +419,8 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         else:
             text = fixed
         if prefix:
-            text = prefix + ('\n其余结果（群管以回执为准）\n' + text if text else '')
+            separator = '\n其余结果（群管以回执为准）\n' if s.moderation_receipts else '\n'
+            text = prefix + (separator + text if text else '')
         if not text:
             if any(e.get('result', {}).get('status') in ('refused', 'denied', 'sealed')
                    for e in s.events if isinstance(e.get('result'), dict)):

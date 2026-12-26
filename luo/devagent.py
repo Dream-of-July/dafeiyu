@@ -39,7 +39,7 @@ import zlib
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
-from . import dev_check, dev_files, dev_guide, owner as owner_info, qq_policy, selfupdate
+from . import dev_check, dev_files, dev_guide, owner as owner_info, qq_policy, selfupdate, workshop_tools
 from .dev_chats import Chats
 from .dev_ledger import DevLedger, atomic_write, next_utc_midnight, read_json
 from .model import development_prompt as flatten
@@ -637,6 +637,7 @@ class DevAgent:
         self._generate_cached = generate_cached or generate
         self._services = services
         self._docs = docs
+        self.preview_broker = None
         self._web = web
         self._places_callback = places
         self._clock = clock or time.time
@@ -662,7 +663,7 @@ class DevAgent:
             "run_python": self._tool_run_python, "run_tests": self._tool_run_tests,
             "publish_tool": self._tool_publish_tool, "publish_hook": self._tool_publish_hook,
             "revert_tool": self._tool_revert_tool, "list_tools": self._tool_list_tools,
-            "call_tool": self._tool_call_tool, "incidents": self._tool_incidents,
+            "call_tool": self._tool_call_tool, "incidents": self._tool_incidents, "runs": self._tool_runs,
             "web_fetch": self._tool_web_fetch, "web_search": self._tool_web_search,
             "snow_docs": self._tool_snow_docs, "qq": self._tool_qq,
             "read_harness": self._tool_read_harness, "list_harness": self._tool_list_harness,
@@ -1048,6 +1049,7 @@ class DevAgent:
                 worked = self.run_once()
                 if not worked and time.monotonic() - self._last_scan >= self.settings["dev_scan_seconds"]:
                     self._last_scan = time.monotonic()
+                    self.workshop.runs.expire()
                     if self.settings["dev_enabled"]:
                         self.scan_incidents()
                     continue
@@ -1634,10 +1636,75 @@ class DevAgent:
         return str(text)
 
     @staticmethod
-    def _context(job: dict) -> dict:
-        origin = job.get("origin") or {}
-        incident = job.get("incident") or {}
-        return {"kind": str(incident.get("ctx_kind") or origin.get("kind") or "dev")}
+    def _context(job, overrides=None):
+        kind = (job.get("incident") or {}).get("ctx_kind") or (job.get("origin") or {}).get("kind")
+        ctx = dict(kind="private" if kind == "private" else "group", room="试用群", sender="试用成员",
+                   text="这是一条试用消息", segments=[dict(type="text", chars=8)], images=0,
+                   room_id="999999991", sender_id="999999992", message_id="999999993")
+        ctx.update(overrides or {})
+        if ctx["kind"] == "private":
+            ctx.pop("room_id", None)
+            ctx["room"] = ""
+        return ctx
+
+    def _preview_services(self, run, services, ctx, fixtures, log, listen=False):
+        proxy = services.get("qq")
+
+        def qq(action, params):
+            event = dict(action=action, params=copy.deepcopy(params))
+            log.append(event)
+            try:
+                if qq_policy.is_read(action):
+                    if action in fixtures:
+                        data = fixtures[action]
+                        result = data if isinstance(data, dict) and "status" in data else dict(status="ok", data=data)
+                    else:
+                        result = proxy(action, params) if proxy else {"status": "unavailable"}
+                else:
+                    result = workshop_tools.decision(action, params, ctx, listener=listen,
+                        broker=getattr(self, "preview_broker", None), external_read=bool(run.job.get("external_read")),
+                        owner=self._from_owner(run.job.get("origin") or {}))
+                    if result["status"] == "needs_grant":
+                        result["message"] += "，试用没有真的执行"
+                    if result["status"] == "ok":
+                        data = fixtures.get(action, {"message_id": 999999994})
+                        if isinstance(data, dict) and "status" in data:
+                            result = dict(data, simulated=True)
+                        else:
+                            result.update(simulated=True, data=data, message="试用，没有真的执行")
+                event["result"] = copy.deepcopy(result)
+                return result
+            except Exception as exc:
+                event["error"] = str(exc)
+                raise
+        return dict(services, qq=qq)
+
+    def _preview(self, run, services, params, *, hook=False, listen=False, call_tool=False):
+        params = copy.deepcopy(params)
+        overrides = params.pop("_context", {}) if isinstance(params, dict) else {}
+        fixtures = params.pop("_qq", {}) if isinstance(params, dict) else {}
+        if not isinstance(overrides, dict) or not isinstance(fixtures, dict):
+            raise DevError("_context 和 _qq 要用字典")
+        if hook and isinstance(params, dict) and isinstance(params.get("context"), dict):
+            overrides = dict(params["context"], **overrides)
+        # Publication starts in a synthetic group. A standalone reproduction can
+        # also inherit an explicit private origin without copying real identities.
+        ctx = self._context(run.job if call_tool else {}, overrides)
+        calls = []
+        services = self._preview_services(run, services, ctx, fixtures, calls, listen)
+        if hook and isinstance(params, dict):
+            if listen:
+                pictures = params.pop("_look", {})
+                services["look"] = lambda index, prompt, max_tokens=300: (
+                    pictures.get(str(index), pictures.get(index, "试用，没有真的看图"))
+                    if isinstance(pictures, dict) else "试用，没有真的看图")
+                defaults = dict(room=ctx.get("room_id"), room_name=ctx["room"], sender=ctx["sender_id"],
+                                sender_name=ctx["sender"], message_id=ctx["message_id"], text=ctx["text"],
+                                images=ctx["images"], at=int(time.time()))
+            else:
+                defaults = ctx
+            params = {**defaults, **params, "context": ctx}
+        return params, ctx, services, calls
 
     # ------------------------------------------------------------------
     # dev tools: workspace
@@ -1651,7 +1718,7 @@ class DevAgent:
         return {"text": piece, "chars": len(text), "offset": offset, "more": offset + len(piece) < len(text)}
 
     def _reads_retained_data(self, tool, args):
-        if tool == "keep_file":
+        if tool in ("keep_file", "runs"):
             return True
         if tool in ("read_file", "edit_file"):
             try:
@@ -1717,14 +1784,26 @@ class DevAgent:
         return self.workshop.run_tests(list(names) if names else None)
 
     def _tool_list_tools(self, run, args):
-        return {"tools": self.workshop.list_tools()}
+        latest = self.workshop.runs.latest()
+        hooks = [dict(name="hook:" + name, version=entry["version"], last_run=latest.get("hook:" + name))
+                 for name, entry in self.workshop._load_active()["hooks"].items()]
+        return {"tools": self.workshop.list_tools(), "hooks": hooks}
+
+    def _tool_runs(self, run, args):
+        name = str(args.get("name") or "")
+        active = self.workshop._load_active()
+        if name not in active["tools"]:
+            name = name.removeprefix("ws_")
+        if name in active["hooks"] and name not in active["tools"]:
+            name = "hook:" + name
+        return {"runs": self.workshop.runs.recent(name, args.get("limit", 5))}
 
     def _tool_call_tool(self, run, args):
-        params = args.get("args")
-        return self.workshop.call(
-            str(args.get("name") or ""), params if isinstance(params, dict) else {},
-            self._context(run.job), self._job_services(run), preview=True,
-        )
+        params = dict(args["args"]) if isinstance(args.get("args"), dict) else {}
+        params.update({k: args[k] for k in ("_context", "_qq") if k in args})
+        params, ctx, services, calls = self._preview(run, self._job_services(run), params, call_tool=True)
+        out = self.workshop.call(str(args.get("name") or ""), params, ctx, services, preview=True)
+        return dict(out, qq=calls)
 
     def _tool_incidents(self, run, args):
         items = self.workshop.incidents()[-30:]
@@ -1789,9 +1868,8 @@ class DevAgent:
         if not trials:
             return []
         self._activity(run.job, "正在试用")
-        services = self._job_services(run)
-        proxy = services.get("qq")
-        services["ask_model"] = lambda prompt, max_tokens=800: self.ask_model(
+        base = self._job_services(run)
+        base["ask_model"] = lambda prompt, max_tokens=800: self.ask_model(
             prompt, max_tokens, line=run.writer_line, cached=True)
         listen = False
         if hook:
@@ -1803,27 +1881,14 @@ class DevAgent:
                 raise dev_check.Deferred("interrupted")
             if self.ledger.remaining() <= 0:
                 raise dev_check.Deferred("budget")
-            if listen:
-                params = dict(params) if isinstance(params, dict) else params
-                pictures = params.pop("_look", {}) if isinstance(params, dict) else {}
-                services["look"] = lambda index, prompt, max_tokens=300, pictures=pictures: (
-                    pictures.get(str(index), pictures.get(index, "试用，没有真的看图"))
-                    if isinstance(pictures, dict) else "试用，没有真的看图")
-            row = {"input": params, "qq": []}
+            params, ctx, services, calls = self._preview(run, base, params, hook=hook, listen=listen)
+            row = {"input": params, "context": ctx, "qq": calls}
             results.append(row)
-
-            def trial_qq(action, args, log=row["qq"]):
-                log.append(dict(action=action, params=copy.deepcopy(args)))
-                if qq_policy.is_read(action):
-                    return proxy(action, args) if proxy else {"status": "unavailable"}
-                return {"status": "simulated", "message": "试用，没有真的执行"}
-
-            services["qq"] = trial_qq
             try:
                 if hook:
                     row["result"] = self.workshop.run_hook(name, params, services=services, preview=True)
                 else:
-                    out = self.workshop.call(name, params, self._context(run.job), services, preview=True)
+                    out = self.workshop.call(name, params, ctx, services, preview=True)
                     if out.get("ok"):
                         row["result"] = out.get("result")
                     else:
@@ -1894,12 +1959,19 @@ class DevAgent:
             raise DevError("try 请给最多三组输入，工具的每组参数要用字典")
         label = f"hook:{name}" if hook else name
         verdict = None
+        trial = []
+        missed = ""
 
         def check(data):
-            nonlocal verdict
+            nonlocal verdict, trial, missed
             trial = self._trial(run, name, hook, trials)
             actions = set(dev_check.actions(data["source"]))
-            actions.update(event["action"] for row in trial for event in row["qq"])
+            writes = sorted(a for a in actions if qq_policy.is_write(a))
+            reached = {event["action"] for row in trial for event in row["qq"]}
+            if writes and not any(qq_policy.is_write(a) for a in reached):
+                missed = "试用没有走到 " + "、".join(writes) + "，用 _context 和 _qq 补上再试"
+                return {"pass": False}
+            actions.update(reached)
             material = dict(name=label, diff=dev_check.change(data["path"], data["old"], data["source"]),
                             tests=data["tests"], test_result=data["result"], trial=trial or "没有试用",
                             qq_actions=sorted(actions))
@@ -1912,9 +1984,13 @@ class DevAgent:
 
         publish = self.workshop.publish_hook if hook else self.workshop.publish
         result = publish(name, check=check)
+        if missed:
+            return dict(ok=False, error=missed, trial=trial)
+        if trial:
+            result["trial"] = trial
         if verdict is not None:
             if not verdict["pass"]:
-                return self._check_failed(run, label, verdict)
+                return dict(self._check_failed(run, label, verdict), trial=trial)
             result = dict(check=verdict, **result)
         result["output"] = clip(str(result.get("output") or ""), 6000)
         if not result.get("ok"):
@@ -1947,22 +2023,25 @@ class DevAgent:
         """Re-run the LIVE version with the recorded failing input."""
         job = run.job
         incident = job["incident"]
-        services = self._job_services(run)
+        base = self._job_services(run)
 
         def attempt(item: dict) -> tuple[bool, str]:
             failures = []  # kept here: a failure of this check is not a new live failure
+            params = item.get("args")
+            entry = self.workshop._load_active()["hooks"].get(name, {}) if hook else {}
+            listen = bool(entry.get("listen"))
+            ctx = params.get("context") if hook and isinstance(params, dict) else None
+            ctx = ctx or {"kind": str(item.get("ctx_kind") or "repair")}
+            # Verify the published snapshot with the original input. Never replay a live write.
+            services = self._preview_services(run, base, self._context(job, ctx), {}, [], listen)
             if hook:
-                entry = self.workshop._load_active()["hooks"].get(name, {})
-                if entry.get("listen"):
-                    trial_services = dict(services, look=lambda *args: "试用，没有真的看图",
-                                          qq=lambda *args: {"status": "simulated", "message": "试用，没有真的执行"})
-                    self.workshop.run_hook(name, item.get("args"), services=trial_services,
-                                           record=failures.append, verify_listener=True)
-                else:
-                    self.workshop.run_hook(name, item.get("args"), services=services, record=failures.append)
+                if listen:
+                    services["look"] = lambda *args: "试用，没有真的看图"
+                self.workshop.run_hook(name, params, services=services, record=failures.append,
+                                       verify_listener=listen, live=False)
             else:
-                outcome = self.workshop.call(name, item.get("args"), {"kind": str(item.get("ctx_kind") or "repair")},
-                                             services, preview=False, record=failures.append)
+                outcome = self.workshop.call(name, params, ctx, services, preview=False,
+                                             record=failures.append, live=False)
                 if not outcome.get("ok"):
                     failures.append(str(outcome.get("error") or "failed"))
             return not failures, failures[0] if failures else ""
@@ -2090,7 +2169,10 @@ class DevAgent:
     def _tool_snow_docs(self, run, args):
         if self._docs is None:
             return {"ok": False, "error": "本机接口目录没有接上"}
-        return self._docs(" ".join(str(args.get("query") or "").split())[:60])
+        result = self._docs(" ".join(str(args.get("query") or "").split())[:60])
+        return workshop_tools.routes(result, self._context(run.job, args.get("_context")),
+                                     broker=self.preview_broker, external_read=bool(run.job.get("external_read")),
+                                     owner=self._from_owner(run.job.get("origin") or {}))
 
     def _tool_qq(self, run, args):
         action = str(args.get("action") or "").strip()
@@ -2196,22 +2278,58 @@ class DevAgent:
         query, sub = str(args.get("query") or ""), str(args.get("sub") or "")
         if not query.strip() or len(query) > 200:
             raise DevError("query 要是 1 到 200 个字")
-        found, total = [], 0
-        for sub in [sub] if sub else ["luo", "web"]:
-            for path, text in self._sources(sub):
-                if query.lower() not in text.lower():
-                    continue
+        sources = [(path, text) for root in ([sub] if sub else ["luo", "web"])
+                   for path, text in self._sources(root)]
+
+        def outline(path, text):
+            if path.endswith((".py", ".mjs", ".js")):
                 try:
-                    parts = dev_guide.outline(text, path) if path.endswith((".py", ".mjs", ".js")) else []
+                    return dev_guide.outline(text, path)
                 except (SyntaxError, ValueError):
-                    parts = []
+                    pass
+            return []
+
+        def normalize(value):
+            return value.lower().replace('"', "'")
+
+        clean = normalize(query.strip())
+        if len(clean) > 2 and clean.startswith("'") and clean.endswith("'"):
+            clean = clean[1:-1]
+        for needle, convert in ((query.lower(), str.lower), (clean, normalize)):
+            found, total = [], 0
+            for path, text in sources:
+                if needle not in convert(text):
+                    continue
+                parts = outline(path, text)
                 for number, line in enumerate(text.split("\n"), 1):
-                    if query.lower() in line.lower():
+                    if needle in convert(line):
                         total += 1
                         if len(found) < 60:
                             inside = [name for name, first, last, _ in parts if first <= number <= last]
                             found.append(f"{path}:{number} {inside[-1] if inside else ''}｜{line.strip()[:160]}")
-        return {"total": total, "found": "\n".join(found)}
+            if total:
+                return {"total": total, "found": "\n".join(found)}
+
+        terms = set(filter(None, re.split(r"[\s_]+", clean)))
+        matches = []
+        for path, text in sources:
+            folded = normalize(text)
+            if not any(term in folded for term in terms):
+                continue
+            lines = text.split("\n")
+            for name, first, last, note in outline(path, text):
+                line = lines[first-1].strip()
+                if path.endswith(".py") and not line.startswith(("def ", "async def ")):
+                    continue
+                body = normalize("\n".join(lines[first-1:last]))
+                score = sum(term in body for term in terms)
+                if score:
+                    title = (path + " " + name).lower()
+                    matches.append((score, sum(term in title for term in terms),
+                                    f"{path}:{first} {name}｜{note or line[:160]}"))
+        matches.sort(key=lambda m: (-m[0], -m[1]))
+        best = [row for score, _, row in matches if score == matches[0][0]]
+        return {"total": len(best), "found": "相近的函数\n" + "\n".join(best[:60]) if best else ""}
 
     def _apply_edits(self, rel, changes):
         """Turn [{old, new}, ...] into the whole new text of one existing harness file."""

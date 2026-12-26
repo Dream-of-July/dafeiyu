@@ -242,6 +242,10 @@ class Timeline:
             else:self._save()  # Not shown, but the mark has to outlive a restart.
         finally:
             # Never wait for SQLite while holding the timeline lock.
+            if t in ('group_recall','friend_recall'):
+                from . import workshop_runs
+                if t=='group_recall':workshop_runs.erase(self.app,room=group,mid=mid)
+                else:workshop_runs.erase(self.app,sender=uid,mid=mid)
             if t=='group_recall':
                 try:self._redact(group,mid,ts)
                 except sqlite3.OperationalError:

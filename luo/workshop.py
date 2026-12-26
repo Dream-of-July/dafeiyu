@@ -47,7 +47,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import owner as owner_info
-from . import outside
+from . import outside, workshop_runs
 from .workshop_stub import Unavailable, valid_data_filename
 
 _fence = None
@@ -385,6 +385,7 @@ class Workshop:
     ):
         self.home = Path(os.path.realpath(home))
         self.workspace = self.home / "workshop"
+        self.runs = workshop_runs.Runs(self.home)
         self.wall = float(wall)
         self.memory_mb = int(memory_mb)
         self.max_rpc_calls = int(max_rpc_calls)
@@ -1208,10 +1209,11 @@ class Workshop:
             if len(parts) == 2 and parts[1].endswith(".py") and NAME_RE.match(parts[1][:-3]):
                 names.add(parts[1][:-3])
         tools = []
+        latest = self.runs.latest()
         for name in sorted(names):
             entry = active.get(name)
             info = {
-                "name": name, "title": "", "description": "", "params": {},
+                "name": name, "title": "", "description": "", "params": {}, "last_run": latest.get(name),
                 "active": bool(entry), "version": int(entry["version"]) if entry else 0,
             }
             try:
@@ -1248,6 +1250,7 @@ class Workshop:
         *,
         timeout: float | None = None,
         preview: bool = False,
+        live: bool = True,
         record=None,
     ) -> dict:
         """Run a tool.  Live calls run the published snapshot; ``preview`` runs
@@ -1289,7 +1292,8 @@ class Workshop:
                    data_files=data_files)
         if services and "look" in services:
             services = {key: value for key, value in services.items() if key != "look"}
-        run = self._spawn(job, timeout=timeout, services=services)
+        log = self.runs.start(name, ctx) if live and not preview else None
+        run = self._spawn(job, timeout=timeout, services=log.services(services) if log else services)
         error = self._failure_text(run, timeout)
         result = run.done.get("result") if run.done and not error else None
         if not error and _is_empty(result):
@@ -1299,6 +1303,8 @@ class Workshop:
                 json.dumps(result, allow_nan=False)
             except ValueError:  # the model request it goes into would be refused as a whole
                 error = "result contains NaN or Infinity"
+        if log:
+            self.runs.finish(log, version, args, ctx, result, error, run.ms)
         if error:
             out = answer(False, error=error, run=run)
             if not preview:
@@ -1542,7 +1548,7 @@ class Workshop:
     # ------------------------------------------------------------------
 
     def run_hook(self, name: str, payload, *, services: dict | None = None, timeout: float | None = None,
-                 record=None, preview=False, listener_entry=None, listener_guard=None, verify_listener=False):
+                 record=None, preview=False, listener_entry=None, listener_guard=None, verify_listener=False, live=True):
         """Run a published hook.  Returns its dict, or None when there is no
         such hook or it failed (failures are recorded as incidents, see call())."""
         try:
@@ -1584,6 +1590,9 @@ class Workshop:
         context = payload.get("context") if isinstance(payload, dict) and isinstance(payload.get("context"), dict) else {}
         job.update(path=str(self.workspace / rel), module=f"ws_hook_{name}", input=payload, context=context,
                    data_files=data_files)
+        log = self.runs.start(f"hook:{name}", context) if live and not preview and not verify_listener else None
+        if log:
+            services = log.services(services)
         excluded = "recall" if listen else "look"
         if services and excluded in services:
             services = {key: value for key, value in services.items() if key != excluded}
@@ -1598,6 +1607,10 @@ class Workshop:
             run = self._spawn(job, timeout=timeout, services=services)
         error = self._failure_text(run, timeout)
         result = run.done.get("result") if run.done and not error else None
+        if not (listen and not preview) and not error and result is not None and not isinstance(result, dict):
+            error = f"hook returned {type(result).__name__}, expected dict or None"
+        if log:
+            self.runs.finish(log, version, payload, context, result, error, run.ms)
         if listen and not preview and listener_entry is not None:
             if not run.infra and listener_guard():
                 if error:
@@ -1606,8 +1619,6 @@ class Workshop:
             return None
         if not error and result is None:
             return None  # a hook may decline to say anything
-        if not error and not isinstance(result, dict):
-            error = f"hook returned {type(result).__name__}, expected dict or None"
         if error:
             if preview:
                 raise WorkshopError(error)

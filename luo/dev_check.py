@@ -51,10 +51,19 @@ def actions(source):
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return []
-    return sorted({node.args[0].value for node in ast.walk(tree)
-                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                   and node.func.attr == "qq" and node.args and isinstance(node.args[0], ast.Constant)
-                   and isinstance(node.args[0].value, str)})
+    constants = {node.targets[0].id: node.value for node in tree.body
+                 if isinstance(node, ast.Assign) and len(node.targets) == 1
+                 and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)}
+    found = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "qq"):
+            continue
+        arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "action"), None)
+        if isinstance(arg, ast.Name):
+            arg = constants.get(arg.id)
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            found.add(arg.value)
+    return sorted(found)
 
 
 def change(path, old, new):

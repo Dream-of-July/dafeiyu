@@ -1158,6 +1158,8 @@ class MateLive:
             link = memory.first(self.db,'SELECT reply_to FROM line_links WHERE room=? AND mid=?',t.room,t.mid)
             if link.get('reply_to'):
                 mids.append(link['reply_to'])
+        quote_id = quote.mid if quote else target.quote_mid if target else ''
+        pictures = self.pictures.get((t.room,quote_id))
         sources = []
         timeline = getattr(self.app,'timeline',None)
         for mid in dict.fromkeys(mids):
@@ -1172,6 +1174,7 @@ class MateLive:
                     name=view.names.get(t.peer,'群友'),speaker=t.peer,
                     text=text,need=t.reply.need,cards=tuple(sources[:2]),
                     recent=recent,quote=dict(who=quote.who,said=quote.text) if quote else None,
+                    quote_id=quote_id,quote_images=len(pictures[1]) if pictures else None,
                     images=tuple(images),raw=trigger[0] if trigger else None,private=None,zone=t.cfg.timezone)
 
     def _collect(self,t,e):

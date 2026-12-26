@@ -209,6 +209,16 @@ class Broker:
                 self._receipt(action, 'confirmed' if result['status'] == 'ok' else 'unknown', result['message'])
             return result
         result = self._run(action, detail, ctx, guard, access, external_read)
+        if (_session is not None and policy.FREE_WRITES.get(action) == 'send'
+                and result['status'] in ('ok', 'unknown')):
+            # Keep the receipt before control returns to sandbox code or a timed model call.
+            label = self._title(action)
+            receipt = label + ('已发送' if result['status'] == 'ok' else '回执未确认，不重复发送')
+            if not hasattr(_session, 'send_receipts'):
+                _session.send_receipts = []
+            _session.send_receipts.append(receipt)
+            _session.qq_sent = ' '.join(_session.send_receipts)
+            _session.other_results = True
         if access.checked and hasattr(_session, 'related'):
             _session.related.update(access.checked)
         return result

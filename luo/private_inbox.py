@@ -861,6 +861,8 @@ class Inbox:
             tools=research.Tools(self.studio,j.uid,j.ts,j.mid,pool.guard,zone=zone,
                                  private=lambda q:self._search(j,q,zone=zone))
             tools.message=dict(segments=getattr(j,'segments',[]),quote=(quoted or {}).get('text',''),sender=self.contacts[j.uid].get('name',''))
+            count = len(imgs) if prior and getattr(j,'prior_mid',None)==j.quoted else None
+            workshop_tools.bind_chat(tools,j.quoted,count)
             pool.guard=tools.allowed
             try:
                 result=tools.generate(pool,system,payload,imgs,_now())

@@ -704,6 +704,7 @@ class Studio:
                 harness_root=ROOT,docs=lambda q:self.forge.docs(q,8),
                 lines=lines if hasattr(Pool,'dev_lines') else None,
                 facts=facts if hasattr(Pool,'dev_line_facts') else None, places=self._dev_places)
+            self.dev.preview_broker=self._broker()
             self._open_workshop_page()  # --- W6b
             self.dev.start()
             from .listeners import Listeners
@@ -1717,6 +1718,9 @@ class Studio:
                         else:check(uid and biography.amend(db,room,uid,p['value'],int(time.time()),p['previous']),'备注已更改或包含不宜保存的内容，请核对后重试',409)
                     else:
                         check(evolution.retire(db,room,string(p['id'],48),int(time.time())),'调整已变化',409)
+                if route=='diary-clear':
+                    from . import workshop_runs
+                    workshop_runs.erase(self,room=room)
                 if route=='card':
                     for target in dict.fromkeys(touched):
                         if target in self.rooms:self.live.revoke(target)

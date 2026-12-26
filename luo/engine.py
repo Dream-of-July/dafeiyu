@@ -470,6 +470,7 @@ class Engine:
             self.research.card_sources=[item for row in flow or (m,) for item in row.get('sources',[])][:2]
             body = m['text'] if writing and flow else raw.get('message',raw.get('raw_message'))
             workshop_tools.describe(self.research,body=body,quote=quote.get('body') if quote else '')
+            workshop_tools.bind_chat(self.research,m['reply_to'],quote_images if quote else None)
         trace = self.research.trace if self.research else []
         if not writing and self.controls['tone'] and tone.burst(db,room,strand,ctx):
             ctx['burst_brake']=True

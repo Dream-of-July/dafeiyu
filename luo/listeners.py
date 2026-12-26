@@ -132,6 +132,8 @@ class Message:
     model: object
     queued: float
     looks: int = 0
+    quote_id: str = ""
+    quote_images: int | None = None
 
 
 class Listeners:
@@ -179,6 +181,9 @@ class Listeners:
         # The delegate uses the shared daily meter. Do not send the worker's SQLite Harness across threads.
         model = getattr(engine.model, 'delegate', engine.model)
         item = Message(payload, pictures, hooks, live, job, model, time.monotonic())
+        item.quote_id = message.get('reply_to') or ''
+        quote = result.get('quote') or {}
+        item.quote_images = quote['body'].count('[原图') if quote.get('body') else None
         with self.cv:
             if self.closed:
                 return
@@ -225,7 +230,11 @@ class Listeners:
                 continue
             try:
                 services = self._services(item, guard, deadline)
-                self.shop.run_hook(name, item.payload, services=services, timeout=RUN_SECONDS,
+                payload = item.payload
+                ids = workshop_tools.identifiers(payload['message_id'], payload['sender'], payload['room'],
+                                                 item.quote_id, item.quote_images)
+                payload = dict(payload, context=dict(payload['context'], **ids))
+                self.shop.run_hook(name, payload, services=services, timeout=RUN_SECONDS,
                                    listener_entry=entry, listener_guard=alive)
             except Exception:
                 # The workshop handles sandbox failures. An unexpected host failure must not stop intake.

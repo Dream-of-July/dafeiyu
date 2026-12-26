@@ -697,13 +697,18 @@ class Turn:
                        if not line.new or voice_text.HEARD.search(line.text))
         # 「查查这个」 often points at a shared card, a picture or a quoted line.
         raw = next((job.raw for job in reversed(self.burst) if job.raw), None)
-        quote = next((q for job in reversed(self.burst) if job.quoted and (q := self.box._quoted(job))), None)
+        quote_id, quote = next(((job.quoted, q) for job in reversed(self.burst)
+                                if job.quoted and (q := self.box._quoted(job))), (j.quoted, None))
+        pictures = self.pictures.get(quote_id) or self.earlier.get(quote_id)
+        if quote_id and quote_id == getattr(j, 'prior_mid', None):
+            pictures = self.pictures.get(j.mid)
+        quote_images = len(pictures) if pictures else None
         if quote:
             quote = dict(who='你' if quote['side'] == 'self' else self.name, said=quote['text'])
         images = self.attached
         ask = mate_tools.Ask(room='', uid=self.uid, mid=j.mid, name=self.name, speaker='',
             text='\n'.join(job.text for job in self.burst), need=need, recent=recent, quote=quote,
-            images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
+            quote_id=quote_id, quote_images=quote_images, images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
         self.lookup = self.app.controls.get('lookup','off')
         if self.lookup == 'off':
             return '没查成：查询已关闭', ''

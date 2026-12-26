@@ -194,7 +194,12 @@ def _run_callable(job: dict, channel: Channel) -> dict:
         return {"ok": False, "error": "module has no run(args, host) function"}
     result = run(job.get("input"), host)
     if job.get("ignore_result"):
-        return {"ok": True, "result": None}
+        # Listener returns have no effects. Only send a bounded diagnostic preview.
+        try:
+            preview = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            return {"ok": True, "result": preview[:300] if result is not None else None}
+        except Exception:
+            return {"ok": True, "result": None}
     try:
         json.dumps(result)
     except (TypeError, ValueError) as error:
