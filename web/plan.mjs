@@ -157,8 +157,9 @@ function claudeRequest(plan,model,cap=chatOutput,official=true){
   const body={model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false};
   if(!official)return body; // Other services may refuse the fields below.
   if(!noEffort.test(model))body.output_config={effort:'medium'};
-  // A self-development job sends the same instructions at every step.
-  if(cap===devOutput&&body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral'}}];
+  // The instructions stay the same from call to call. Claude caches nothing that is not marked.
+  // Chats can pause for longer than the default five minutes.
+  if(body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral',...(cap===devOutput?{}:{ttl:'1h'})}}];
   return body
 }
 function develop(body){
@@ -228,6 +229,11 @@ function claudeDevelopment(plan,model,cap,official){
   const body={model,system,messages,max_tokens:cap,stream:false};
   if(official&&!noEffort.test(model))body.output_config={effort:'medium'};
   return body
+}
+// OpenAI bills top-level instructions at the full rate on every call. The same words at the start of the input are cached.
+function leading({instructions,...plan}){
+  if(!instructions)return plan;
+  return {...plan,input:[{role:'developer',content:[{type:'input_text',text:instructions}]},...plan.input]}
 }
 const noImages=[400,{error:{code:'images_unsupported'}}];
 const tooLarge=[400,{error:{code:'context_too_large'}}];
@@ -558,8 +564,8 @@ async function dispatch(body,signal){
   const token=p?p.access_token:apiKey(c);
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
   // The subscription route is never sent an output cap.
-  const requestBody=p?{...planBody,model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom):
-    responses?{...planBody,model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
+  const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom):
+    responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
       ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{})}:
     {model:upstream,messages:body.messages,response_format:{type:'json_object'},max_completion_tokens:cap,

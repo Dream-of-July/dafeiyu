@@ -32,13 +32,17 @@ as 留空用原名，或填安全的单层文件名；用 drop_file(name, kind, 
 2. 要用 QQ 接口就先 snow_docs 查名字和参数，要用网站就先 web_fetch 看一眼真实返回。
 3. write_file 写工具和测试，run_tests 只跑这一个测试。
 4. publish_tool 用 try 给接近真实的参数试用，检查没过就按指出的改，不要绕开。
+host.context 的字段：kind（group 或 private）、room（群名）、sender（名字）、text、segments、images（张数）、quote（被引用那条的文字）、message_id、sender_id、room_id（群聊才有）、quote_id（引用了消息才有）。没有的字段不会出现，用 .get 取。
+聊天时的你看不到任何编号，所以别把消息编号、群号、QQ 号设成必填参数：当前这条用 message_id，被引用的用 quote_id，其余在代码里用 host.qq 查。
+发到当前会话可以直接发，发到别处要主人授权。每次都看返回的 status，不是 ok 就把原因原样返回，不要说成做好了。
+要用 QQ 接口的工具，try 至少给一组能走到最后那个动作的：{"参数": "…", "_context": {"kind": "group", "quote_id": "1001"}, "_qq": {"get_msg": {…}}}。
 资料随版本发布和回退。代码用 open(host.file("题库.csv"), encoding="utf-8") 读取，测试用 FakeHost(name="名字") 读工作副本。
 一般 6 到 10 步就够。不用读 luo/ 的源码。''',
     'hook': '''\
 文件：hooks/<名字>.py 和 tests/test_hook_<名字>.py
 1. list_files 看有没有现成的 hook。
 2. before_turn 在说话前运行，返回的内容会进这次的提示；after_reply 在说完后运行。每句话都会跑一次，要快。
-3. 写好，run_tests，再 publish_hook，用 try 给接近真实的 payload 试用。
+3. 写好，run_tests，再 publish_hook，用 try 给接近真实的 payload 试用。host.context 的字段见 guide tool。
 资料用 kind="hook" 保留，测试用 FakeHost(name="名字", kind="hook")，代码同样使用 host.file。''',
     'listen': '''\
 文件：hooks/<名字>.py 和 tests/test_hook_<名字>.py，名字自己起，不能叫 before_turn、after_reply。

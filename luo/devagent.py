@@ -526,12 +526,13 @@ TOOL_GUIDE_TEMPLATE = """\
 - run_python(code 或 path, stdin="", timeout=秒)：在沙箱里跑一段代码或工作区里的脚本，返回 exit/stdout/stderr。
 - run_tests(names=[])：跑 tests/ 下的 unittest；names 例 ["test_weather"]，不填跑全部。
 - drop_file(name, kind="tool", as)：移除能力工作副本中的指定资料文件。
-- call_tool(name, args)：用真实参数预演 tools/<name>.py 的当前工作副本（不记事故）。
-- publish_tool(name, try=[参数字典])：重新跑 tests/test_<name>.py，再用最多三组接近真实的输入试用（QQ 写操作只模拟），检查通过才上线。
+- call_tool(name, args)：用真实参数预演 tools/<name>.py 的当前工作副本（不记事故）。args 里可带 _context 和 _qq，同 publish_tool。
+- publish_tool(name, try=[参数字典])：重新跑 tests/test_<name>.py，再用最多三组接近真实的输入试用，检查通过才上线。每组可带 _context（当前会话的字段）和 _qq（{动作名: 返回值}，照真实返回写）。QQ 写操作不会真的发生，但会不会被拒和线上一样。代码里有写操作，就至少有一组要走到它。
 - publish_hook(name, try=[payload])：同上，对象是 hooks/<name>.py 和 tests/test_hook_<name>.py。
 - revert_tool(name, version=0)：退回上一个版本；指定 version 则回到那一版。
 - list_tools()：现有工具、是否在线、版本、工作副本是否有未发布改动。
-- incidents()：线上工具最近的失败记录（含当时的完整参数）。
+- incidents()：线上工具最近报错的记录（含当时的完整参数）。
+- runs(name, limit=5)：某个能力最近在真实聊天里的运行：参数、调了哪些 QQ 动作、各自的结果、返回了什么。
 - web_search(query)：联网搜索，返回标题、网址、摘要。
 - web_fetch(url, offset=0, limit=0, links=false, raw=false)：读公开网页或接口；HTML 会转成正文，links=true 附带链接，raw=true 给原文。
 - snow_docs(query)：查本机的 SnowLuma / OneBot 接口目录（动作名、参数、返回、档位）。
@@ -563,7 +564,7 @@ SYSTEM_PROMPT_TEMPLATE = """\
 - notes/、state/：你自己的笔记和数据。
 - data/<name>/（hook 为 data/hook_<name>/）：随能力版本发布、回退的资料，单个最多 8 MB、合计 20 MB、最多 20 个。
 - 代码是完整的 Python 3：标准库随便用，可以联网，可以读写工作区。它在沙箱里运行：读不到密钥、数据库和主人的私人目录，单次运行有时间和内存上限。
-- run 里的 host：host.qq(action, **params)、host.recall(op, **kw)、host.ask_model(prompt, max_tokens=800)、host.file("题库.csv")（资料文件的绝对路径，正式调用读取该版本的只读快照；测试用 FakeHost(name="name", kind="tool")，hook 的 kind 为 "hook"）、host.context（当前会话：类型、群和发送者代号、消息内容、图片视频的本地路径）。服务不可用抛 host.Unavailable，被拒绝抛 host.Refused。
+- run 里的 host：host.qq(action, **params)、host.recall(op, **kw)、host.ask_model(prompt, max_tokens=800)、host.file("题库.csv")（资料文件的绝对路径，正式调用读取该版本的只读快照；测试用 FakeHost(name="name", kind="tool")，hook 的 kind 为 "hook"）、host.context（当前会话，字段见 guide tool）。服务不可用抛 host.Unavailable，被拒绝抛 host.Refused。
 - 工具返回空结果（None、""、{}、[]）会被当成失败记成事故；查不到东西时也要返回一句说明。
 - 上线后的工具在聊天里以 ws_<name> 的名字出现。
 
@@ -576,11 +577,12 @@ __GUIDE__
 ## 做事方式
 - 先看再写：先用 guide 拿到这一类改动的步骤，照着做；拿不准的接口再查（snow_docs、web_search、web_fetch、search_harness），不要凭印象写。
 - 工具和测试一起写。run_tests 红了就读输出、改、再跑；发布时用 try 给接近真实的输入。
+- 有人说某个能力不好用：先看 runs，再动手。没报错也可能没做成，要看每个 QQ 动作的结果。runs 里没有记录，就说明聊天里根本没调用到它，去改 TOOL 的说明。
 - 修复任务（repair）：第一步用 call_tool 带上记录里的原失败参数把问题复现出来；修好以后必须用同一组参数再跑通，并把这组输入写进测试，才能 publish_tool。上线后我会用原失败参数对线上版本再跑一次：不过就自动退回上一版，这次修复不算数。
 - QQ 动作返回 needs_grant 时，授权要等{owner_name}在工作台点。如果任务只差这一步，就 finish 并把 waiting_grant 填成那个动作名；授权下来我会叫你继续。没有调用过、没有拿到 needs_grant 的动作不能说在等授权。
 - 想改自己的 harness（luo/、web/ 的源码）：按 guide 找到要改的函数，只读那几个，再用 propose_patch 的 edits 交改动。已经知道的不用再翻一遍。
 - 值得以后记住的坑和结论，用 note 记下来。
-- 诚实：finish 的 summary 写清楚实际做成了什么、没做成什么、还差什么。没上线就不要写上线了；published 只列这次真正发布成功的名字。做不到就说做不到和原因。"""
+- 诚实：finish 的 summary 写清楚实际做成了什么、没做成什么、还差什么。没上线就不要写上线了；published 只列这次真正发布成功的名字。做不到就说做不到和原因。试用通过只能说「试用过了」，在真实聊天里跑成功过才能说「能用了」。"""
 
 
 @owner_info.on_configure

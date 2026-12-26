@@ -77,7 +77,7 @@ try {
  assert.equal(ok,200);assert.equal(result.usage.total_tokens,20);
  assert.equal(JSON.parse(result.choices[0].message.content).ok,true);
  assert.equal(seen.at(-1).url,'https://api.anthropic.com/v1/messages');
- assert.equal(seen.at(-1).request.system,'format');
+ assert.deepEqual(seen.at(-1).request.system,[{type:'text',text:'format',cache_control:{type:'ephemeral',ttl:'1h'}}]);
  assert.equal(result.usage.prompt_tokens_details.cached_tokens,4);
  assert.deepEqual(seen.at(-1).request.output_config,{effort:'medium'});
  assert.deepEqual(seen.at(-1).request.messages[0].content.at(-1).source,{type:'base64',media_type:'image/png',data:'QQ=='});

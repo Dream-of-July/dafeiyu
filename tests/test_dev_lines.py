@@ -148,7 +148,7 @@ class Lines(unittest.TestCase):
         plain = model.Model(self.app.meter, env=env)._request('s', {'x':'y'}, [])[1]
         claude = anthropic.ClaudeModel(self.app.meter, env=env)._request('s', {'x':'y'}, [])[0]
         self.assertEqual(plain, rb'{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"{\"x\":\"y\"}"}],"response_format":{"type":"json_object"},"max_tokens":768,"stream":false}')
-        self.assertEqual(claude, rb'{"model":"claude-sonnet-5-5","max_tokens":768,"stream":false,"output_config":{"effort":"medium"},"system":"s","messages":[{"role":"user","content":"{\"x\":\"y\"}"}]}')
+        self.assertEqual(claude, rb'{"model":"claude-sonnet-5-5","max_tokens":768,"stream":false,"output_config":{"effort":"medium"},"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"{\"x\":\"y\"}"}]}')
         converted = api_profiles._paid_request(json.loads(plain), dict(model='m', style='responses'))
         self.assertEqual(model._encode(converted), r'{"model":"m","instructions":"s","input":[{"role":"user","content":[{"type":"input_text","text":"请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。"},{"type":"input_text","text":"{\"x\":\"y\"}"}]}],"store":false,"stream":false,"max_output_tokens":768,"text":{"format":{"type":"json_object"}}}'.encode())
 

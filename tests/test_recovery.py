@@ -631,7 +631,7 @@ class Provider(TestCase):
             self.assertEqual(client.generate('固定', {}, [], 1), dict(ok=1))
             self.assertEqual(model.complete(client, '固定', 'text'), ('{"ok":1}', 59))
             (path, chat), (_, step) = self.asked
-            self.assertEqual((path, chat['system']), ('/v1/messages', '固定'))
+            self.assertEqual((path, chat['system']), ('/v1/messages', [dict(type='text', text='固定', cache_control=dict(type='ephemeral', ttl='1h'))]))
             self.assertEqual(step['system'], [dict(type='text', text='固定', cache_control=dict(type='ephemeral'))])
             self.assertEqual(step['messages'], [dict(role='user', content='text')])
             self.pause = 1.7
