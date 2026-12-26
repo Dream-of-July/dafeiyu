@@ -37,6 +37,22 @@ def about_key(about):
     return about["kind"] + ":" + about["name"]
 
 
+def _corrects_patch(text):
+    # Only direct corrections or an explicit withdrawal. A new request,
+    # a question about the patch or an ambiguous follow-up leaves it alone.
+    text = text.strip()
+    if text.endswith(("？", "?", "吗", "呢")):
+        return False
+    target = r"(?:(?:刚才|之前|上面|上一轮|前面)的?)?(?:那个|那份|这个|这份|上一个)?(?:补丁|改动|要求|方案|版本)?"
+    start = r"^(?:(?:不对|不是这个意思|等等|等一下|我改主意了)[，,。\s]*)?"
+    end = r"(?=$|[，,。！!\s])"
+    subject = start + target + r"[，,。\s]*"
+    return bool(re.match(subject + r"(?:不要了[，,。\s]+)?(?:改成|改为|换成|改一下要求)", text)
+                or re.match(subject + r"(?:先|暂时)?(?:别|不要|不用|不)(?:再)?"
+                            r"(?:安装|装|上线|发布|改了|做了)" + target + r"了?" + end, text)
+                or re.match(start + r"(?:取消|撤回|撤掉)(?:安装|刚才的|这份补丁|这个改动|补丁)" + end, text))
+
+
 def check_about(value):
     if (not isinstance(value, dict) or value.get("kind") not in ("tool", "hook", "patch")
             or not isinstance(value.get("name"), str) or not value["name"].strip()
@@ -473,6 +489,9 @@ class Chats:
         if row["type"] == "queued":
             m["queued"].append(row["n"])
         elif row["type"] == "you":
+            if "turn" in m and _corrects_patch(row["text"]):
+                m["turn"]["corrected_at"] = row["n"]
+                self.agent.cancel_turn_patches(m)
             if row.get("files"):
                 m["external_read"] = True
                 if "turn" in m:
@@ -780,6 +799,12 @@ class Chats:
         if m["seen"]:
             versions = {k: v["version"] for k, v in m["seen"].items()}
             add("user", "versions", "涉及的能力和当前版本：" + json.dumps(versions, ensure_ascii=False))
+        if m.get("proposals") and self.agent.updates:
+            records = self.agent.updates.all_records()
+            for pid in m["proposals"]:
+                state = records.get(pid, {}).get("state")
+                if state in ("ready", "waiting_owner"):
+                    add("user", "context", f"还有一份等着装的补丁 {pid}（{state}）。")
         for row in rows:
             n, kind = row["n"], row["type"]
             if kind == "seen":

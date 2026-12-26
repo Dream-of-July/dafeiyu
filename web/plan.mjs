@@ -148,7 +148,7 @@ const chatOutput=1536,devOutput=8000;
 // These answer 400 to an effort setting. Keep in sync with _NO_EFFORT in luo/anthropic.py.
 const noEffort=/^claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))/;
 function claudeRequest(plan,model,cap=chatOutput,official=true){
-  const content=plan.input[0].content.map(p=>{
+  const content=plan.input.flatMap(m=>m.content).map(p=>{
     if(p.type==='input_text')return {type:'text',text:p.text};
     const [,media_type,data]=/^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(p.image_url)||[];
     requireOK(data);
@@ -156,6 +156,8 @@ function claudeRequest(plan,model,cap=chatOutput,official=true){
   });
   const body={model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false};
   if(!official)return body; // Other services may refuse the fields below.
+  // The first block is convert's JSON instruction, followed by one block per part.
+  if(plan.input.length>1)content[plan.input.length-1].cache_control={type:'ephemeral'};
   if(!noEffort.test(model))body.output_config={effort:'medium'};
   // The instructions stay the same from call to call. Claude caches nothing that is not marked.
   // Chats can pause for longer than the default five minutes.
@@ -451,14 +453,31 @@ function convert(body){
   const [sys,user]=body.messages;
   requireOK(sys.role==='system'&&typeof sys.content==='string'&&user.role==='user');
   const parts=typeof user.content==='string'?[{type:'text',text:user.content}]:user.content;
-  requireOK(Array.isArray(parts)&&parts.length>=1&&parts.length<=5);
+  requireOK(Array.isArray(parts)&&parts.length>=1&&parts.length<=20);
+  let texts=0,images=0;
   const content=parts.map(p=>{
-    if(p.type==='text'&&typeof p.text==='string')return {type:'input_text',text:p.text};
-    requireOK(p.type==='image_url'&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
+    if(p.type==='text'&&typeof p.text==='string'){
+      requireOK(!images&&++texts<=16);
+      return {type:'input_text',text:p.text}
+    }
+    requireOK(p.type==='image_url'&&++images<=4&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
     return {type:'input_image',image_url:p.image_url.url}
   });
   content.unshift({type:'input_text',text:'请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。'});
-  return {model,instructions:sys.content,input:[{role:'user',content}],store:false,stream:true}
+  requireOK(texts>0);
+  const input=[];
+  for(let i=1;i<=texts;i++){
+    // Keep the JSON instruction in the first message and images in the last.
+    input.push({role:'user',content:content.slice(i===1?0:i,i===texts?undefined:i+1)})
+  }
+  return {model,instructions:sys.content,input,store:false,stream:true}
+}
+function joined(body){
+  const [system,user]=body.messages;
+  const images=user.content.filter(p=>p.type==='image_url');
+  const text=user.content.filter(p=>p.type==='text').map(p=>p.text).join('');
+  const content=images.length?[{type:'text',text},...images]:text;
+  return {...body,messages:[system,{role:'user',content}]}
 }
 const planIssues=['subscription_sharing_usage_limit_exceeded','subscription_sharing_usage_unavailable',
   'subscription_sharing_user_unavailable','subscription_sharing_user_not_eligible',
@@ -575,6 +594,10 @@ async function dispatch(body,signal,renewed=null){
   const provider=claude?'anthropic':'openai';
   const token=p?p.access_token:apiKey(c);
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
+  if(!multi&&planBody.input.length>1&&!p&&(custom||!claude&&!responses)){
+    body=joined(body);
+    planBody=convert(body)
+  }
   // The subscription route is never sent an output cap.
   const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom):
     responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:

@@ -64,6 +64,7 @@ class _Known:
     def __init__(self, history, room, uid):
         self.history, self.scope = history, timeline.channel(room, uid)
         self.extra = set()
+        self.media = set()
 
     def __contains__(self, mid):
         if mid in self.extra:
@@ -87,6 +88,9 @@ def _message_ids(value, ctx, depth=0):
             return
         if value.get('message_type') and value['message_type'] != ctx.kind:
             return
+        source = qq_scope._source(value, ctx.bot)
+        if source and source != (ctx.room or 'private:' + ctx.peer):
+            return
         if type(value.get('message_id')) in (int, str):
             yield str(value['message_id'])
         for key in ('messages', 'data'):
@@ -104,6 +108,7 @@ class Broker:
         self.limiter = policy.RateLimiter(limits)
         self.log = []           # 最近的写入回执，只在内存里
         self.done = {}          # 已提交过的写入指纹 → 过期时间
+        self.effects = {}       # broker and legacy adapter receipts for the same turn
         _active = weakref.ref(self)
 
     # ------------------------------------------------------------ 工作台
@@ -180,6 +185,8 @@ class Broker:
         else:
             access = qq_scope.ReadAccess(ctx, self.lab.app, guard)
         if _session is not None:
+            if isinstance(ctx.message_ids, _Known):
+                ctx.message_ids.media.update(getattr(_session, 'qq_media_refs', ()))
             verified = vars(_session).pop('_verified_qq_read', None)
             if verified and verified[:2] == (action, ctx.peer):
                 access.checked.add(verified[2])
@@ -190,7 +197,17 @@ class Broker:
         if verdict in ('sealed', 'refused', 'unavailable'):
             return dict(status=verdict, message=detail)
         if verdict == 'needs_grant':
-            return self._request(action, detail['scope'], detail['reason'], detail['params'])
+            requested = self._request(action, detail['scope'], detail['reason'], detail['params'])
+            if requested['status'] != 'approved':
+                return requested
+            verdict, detail = policy.decide_call(action, params, ctx, self.grants,
+                                                 external_read=external_read, read_access=access)
+            if verdict == 'needs_grant':
+                requested = self._request(action, detail['scope'], detail['reason'], detail['params'])
+                return requested if requested['status'] != 'approved' else dict(
+                    status='refused', message='授权状态已变化，请重新核对')
+            if verdict != 'run':
+                return dict(status=verdict, message=detail)
         if detail['route'] == 'moderation':
             moderator = getattr(self.lab.app, 'moderator', None)
             if not moderator:
@@ -225,16 +242,71 @@ class Broker:
 
     def _request(self, action, scope, reason, params):
         try:
-            request_id = self.grants.request(action, scope, reason, params)
+            with self.grants.lock:
+                request_id = self.grants.request(action, scope, reason, params)
+                state = self.grants.request_state(action, scope) if not request_id else ''
         except OSError:
             return dict(status='unavailable', message=f'这个要{owner_info.name}授权，但待办现在存不下来，没有挂上，也没有执行')
         if not request_id:
-            full = len(self.grants.pending()) >= policy.PENDING_CAP
+            if state == 'approved':
+                return dict(status='approved')
+            full = state == 'full'
             return dict(status='denied', message=f'授权待办已满，等{owner_info.name}处理后再申请' if full
                         else f'{owner_info.name}暂时没有同意这项授权，先不要再申请')
         return dict(status='needs_grant', request_id=request_id, message=policy.NEEDS_GRANT_MESSAGE)
 
+    @staticmethod
+    def effect_key(action, params):
+        if action in snow.POKE:
+            users = {str(params[k]) for k in policy._USER_KEYS if params.get(k) is not None}
+            if len(users) == 1:
+                return ('poke', str(params.get('group_id', '')), users.pop())
+        return (action, json.dumps(params, sort_keys=True, default=str))
+
+    def begin_effect(self, room, uid, mid, action, params, origin):
+        if not mid:
+            return None, None
+        key = (room or 'private:' + uid, uid, mid, self.effect_key(action, params))
+        now = time.monotonic()
+        with self.lock:
+            self.effects = {k: entry for k, entry in self.effects.items() if entry[0] > now}
+            previous = self.effects.get(key)
+            if previous:
+                return None, previous[1:]
+            self.effects[key] = (now + 600, origin, dict(status='unknown', message='回执未确认，不重试'))
+            return key, None
+
+    def finish_effect(self, key, origin, result):
+        if key is None:
+            return
+        with self.lock:
+            if result['status'] in ('ok', 'unknown'):
+                self.effects[key] = (time.monotonic() + 600, origin, result)
+            else:
+                self.effects.pop(key, None)
+
     def _run(self, action, detail, ctx, guard, access, external_read):
+        key = None
+        if policy.is_write(action):
+            key, receipt = self.begin_effect(ctx.room, ctx.peer, ctx.message, action, detail['params'], 'broker')
+            if receipt is not None:
+                origin, previous = receipt
+                if origin == 'broker':
+                    params = detail['params']
+                    target = next((str(params[k]) for k in ('user_id', 'target_id', 'message_id')
+                                   if params.get(k) is not None), '')
+                    lane = ctx.scope if ctx.kind == 'group' else 'private:' + ctx.peer
+                    ok, wait = self.limiter.admit(action, lane, target)
+                    if not ok:
+                        return dict(status='rate_limited', retry_after=wait, receipt=previous,
+                                    message='同一请求已有回执，不重复执行')
+                    self.limiter.forget(action, lane, target)
+                return dict(status='duplicate', receipt=previous, message='同一请求已经提交过，不重复执行')
+        result = self._run_once(action, detail, ctx, guard, access, external_read)
+        self.finish_effect(key, 'broker', result)
+        return result
+
+    def _run_once(self, action, detail, ctx, guard, access, external_read):
         params = detail['params']
         write = policy.is_write(action)
         if self._switched_off(action, params):
@@ -286,20 +358,43 @@ class Broker:
                     # not a group transcript. Omit it before checking chat scopes.
                     reply = [{k: v for k, v in row.items() if k != 'group_code'}
                              if type(row) is dict else row for row in reply]
+                original_reply = reply
                 reply, missing = access.check_reply(action, reply, self.grants)
             except ValueError:
-                return dict(status='refused', message='无法核实返回内容的会话归属')
+                reason = qq_scope.MEDIA_SOURCE_MESSAGE if action in qq_scope.MEDIA_READ_FIELDS else '无法核实返回内容的会话归属'
+                return dict(status='refused', message=reason)
             if missing:
                 if external_read:
                     return dict(status='refused', message=policy.EXTERNAL_MESSAGE)
-                return self._request(action, missing, '未核实目标会话的读取权限', params)
+                requested = self._request(action, missing, '未核实目标会话的读取权限', params)
+                if requested['status'] != 'approved':
+                    return requested
+                try:
+                    reply, missing = access.check_reply(action, original_reply, self.grants)
+                except ValueError:
+                    return dict(status='refused', message='无法核实返回内容的会话归属')
+                if missing:
+                    return dict(status='refused', message='授权状态已变化，请重新核对')
             if not guard():
                 return dict(status='not_sent', message='会话已变化')
         if write:
             self._receipt(action, 'confirmed', '收到成功回执')
-        elif action in _HISTORY and isinstance(ctx.message_ids, _Known) and _same_conversation(params, ctx):
-            # 本轮从当前会话历史里读到的消息，之后可以对它们回应、设精华等。
-            ctx.message_ids.extra.update(_message_ids(reply, ctx))
+        elif isinstance(ctx.message_ids, _Known):
+            current = ctx.room or 'private:' + ctx.peer
+            if action in _HISTORY and _same_conversation(params, ctx):
+                ctx.message_ids.extra.update(_message_ids(reply, ctx))
+                rows = reply.get('messages', reply.get('data', [])) if type(reply) is dict else reply
+                if type(rows) is list:
+                    for row in rows:
+                        if type(row) is dict and str(row.get('message_id', '')) in ctx.message_ids.extra:
+                            source = qq_scope._source(row, ctx.bot)
+                            if not source or source == current:
+                                ctx.message_ids.media.update(qq_scope.media_refs(row))
+            elif action == 'get_msg':
+                source = qq_scope._source(reply, ctx.bot)
+                if source == current or not source and access.local == {current}:
+                    ctx.message_ids.extra.add(str(params['message_id']))
+                    ctx.message_ids.media.update(qq_scope.media_refs(reply))
         data, note = policy.fit(policy.strip_secrets(action, reply))
         result = dict(status='ok', data=data)
         if note:
@@ -377,6 +472,7 @@ class Broker:
                 if not guard() or self.lab.app.timeline.withdrawn(ctx.room, None, mid):
                     raise ValueError()
                 ctx.message_ids.extra.add(mid)
+                ctx.message_ids.media.update(qq_scope.media_refs(info))
                 session.qq_names[uid] = moderation.member_name(info.get('sender', {}), uid)
                 checked(uid)
                 return dict(status='ok', user_id=uid, message_id=mid), '已核对引用'
@@ -427,6 +523,8 @@ class Broker:
         ctx = policy.Context(kind='group' if room else 'private', room=room or '', peer=uid, message=mid,
                              message_ids=_Known(getattr(app, 'timeline', None), room, uid),
                              bot=app.bot, owner=str(getattr(app, 'july', '') or ''))
+        session.qq_known = ctx.message_ids
+        session.qq_broker = self
         # collect() restores session.guard for later rechecks. A blocked tool
         # must still observe its original deadline when the wire becomes free.
         turn_guard = session.guard
@@ -459,7 +557,7 @@ class Broker:
                 session.remember_names(result.get('data'))
             # 执行后不再因连接变化而丢弃结果：结果未知也要如实告诉她。会话被打断时由回合循环自己丢弃。
             summary = {'ok': '已执行', 'needs_grant': f'等待{owner_info.name}授权', 'sealed': '永不开放',
-                       'unknown': '回执未确认'}.get(result['status'], '未执行')
+                       'unknown': '回执未确认', 'duplicate': '同一请求已有回执'}.get(result['status'], '未执行')
             return result, summary
         session.register('qq_action', '使用 QQ 能力', _GUIDE, action_call)
 

@@ -2,7 +2,8 @@
 A single atomic journal contains the tested sources, test vectors and active revision IDs.
 """
 import hashlib, json, os, re, secrets, threading, time
-from contextlib import closing
+from contextlib import closing, contextmanager
+from copy import deepcopy
 from . import storage, owner as owner_info
 from . import qq_policy as policy,repair_cycle,emoji_library, tool_runtime, liveconfig, extensions, open_lab
 from .model import ModelError, _day
@@ -656,6 +657,37 @@ class Forge(extensions.Extensions):
                     self._save()
             raise Refused('复验未通过，已保留原版本') from None
 
+    @contextmanager
+    def _publication(self,j):
+        # Save the pre-publication state, keeping the same job objects for the worker.
+        before=deepcopy(self.data)
+        jobs=list(self.data['jobs'])
+        incidents=list(self.recovery.rows)
+        probes=dict(self.probes)
+        cases=dict(self.recovery.cases)
+        incident=self.recovery.find(j)
+        # Recovery normally deletes the replay evidence during publish(). Delay
+        # that side-file write until the active revision is durably saved.
+        evidence=self.recovery.cases.pop(incident['source'],None) if incident else None
+        try:
+            yield
+        except Exception:
+            for key,rows in (('jobs',jobs),('incidents',incidents)):
+                if key in before:
+                    for row,old in zip(rows,before[key]):
+                        row.clear()
+                        row.update(old)
+                    before[key]=rows
+            self.data.clear()
+            self.data.update(before)
+            self.probes=probes
+            self.recovery.cases=cases
+            raise
+        else:
+            if evidence is not None:
+                try:self.recovery.write()
+                except (OSError,ValueError):self.recovery.pending_cleanup=True
+
     def _publish(self,j,prev,code,tests):
         n=self._verify(j,code,tests)
         if j['repair']:
@@ -673,29 +705,30 @@ class Forge(extensions.Extensions):
                 require(incident and incident['replayed'] and self.recovery.active(incident),'自动复验已经失效')
             require(prev or len(self.data['active'])<MAX_ACTIVE,'在线工具数量已满')
             self.graph_check(j)
-            if extensions.kind(j)=='driver' and j['plan'].get('synthetic'):
+            with self._publication(j):
+                if extensions.kind(j)=='driver' and j['plan'].get('synthetic'):
+                    j['passed']=n
+                    info=open_lab.drivers.research(j['action'])
+                    reason=info['reason'] if info['offline'] else '参数仍为模拟占位符，尚未绑定到实际来源。'
+                    note(j,'prototype',f'通过 {n} 项模拟测试。'+reason)
+                    self._save()
+                    return
+                if extensions.kind(j) in open_lab.programs.GATED and prev and self.driver_access(j)=='gated' and self.permitted_driver(prev):
+                    j['passed']=n
+                    self.data.setdefault('candidates',{})[j['key']]=j['id']
+                    note(j,'live',f'通过 {n} 项检查，待授权。上一版本仍在使用')
+                    self.recovery.publish(j)
+                    self._save()
+                    return
+                if prev:note(prev,'superseded','新版已通过检查，保留此版以供回滚')
                 j['passed']=n
-                info=open_lab.drivers.research(j['action'])
-                reason=info['reason'] if info['offline'] else '参数仍为模拟占位符，尚未绑定到实际来源。'
-                note(j,'prototype',f'通过 {n} 项模拟测试。'+reason)
-                self._save()
-                return
-            if extensions.kind(j) in open_lab.programs.GATED and prev and self.driver_access(j)=='gated' and self.permitted_driver(prev):
-                j['passed']=n
-                self.data.setdefault('candidates',{})[j['key']]=j['id']
-                note(j,'live',f'通过 {n} 项检查，待授权。上一版本仍在使用')
+                wait=(extensions.kind(j) in open_lab.programs.GATED and self.driver_access(j)=='gated'
+                      or extensions.kind(j)=='adapter' and policy.tier(j['action'])==policy.GRANT
+                      and (not prev or not self._permitted(j['action'])))
+                note(j,'live',f'通过 {n} 项检查，'+('已安装，等待授权' if wait else '已上线'))
+                self.data['active'][j['key']]=j['id']
                 self.recovery.publish(j)
                 self._save()
-                return
-            if prev:note(prev,'superseded','新版已通过检查，保留此版以供回滚')
-            j['passed']=n
-            wait=(extensions.kind(j) in open_lab.programs.GATED and self.driver_access(j)=='gated'
-                  or extensions.kind(j)=='adapter' and policy.tier(j['action'])==policy.GRANT
-                  and (not prev or not self._permitted(j['action'])))
-            note(j,'live',f'通过 {n} 项检查，'+('已安装，等待授权' if wait else '已上线'))
-            self.data['active'][j['key']]=j['id']
-            self.recovery.publish(j)
-            self._save()
 
     def _verify(self,j,code,tests):
         try:return self._verify_once(j,code,tests)

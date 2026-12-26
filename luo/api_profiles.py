@@ -345,13 +345,24 @@ def _paid_request(request, route, *, long=False, multi=False):
             meta, data = part['image_url']['url'].split(',', 1)
             converted.append(dict(type='image', source=dict(type='base64', media_type=meta[5:].split(';')[0], data=data)))
     messages = [dict(role='user', content=converted)]
+    texts = sum(part['type'] == 'text' for part in parts)
     if style == 'responses':
-        return dict(model=name, instructions=system, input=messages, store=False, stream=False,
+        body = dict(model=name, instructions=system, input=messages, store=False, stream=False,
                     max_output_tokens=cap, text=dict(format=dict(type='json_object')))
+        if texts > 1 and 'id' not in route:
+            del body['instructions']
+            leading = [dict(role='developer', content=[dict(type='input_text', text=system)])] if system else []
+            body['input'] = leading + [dict(role='user', content=converted[:2])]
+            body['input'].extend(dict(role='user', content=[p]) for p in converted[2:texts])
+            body['input'].append(dict(role='user', content=converted[texts:]))
+        return body
     request = dict(model=name, system=system, messages=messages, max_tokens=cap, stream=False)
     if 'id' not in route:  # other services may refuse these fields
         from . import anthropic
-        if long:
+        if texts > 1:
+            request['system'] = anthropic.reusable(system, ttl='1h')
+            converted[texts-1]['cache_control'] = dict(type='ephemeral')
+        elif long:
             request['system'] = anthropic.reusable(system)
         if not anthropic._NO_EFFORT.match(name):
             request['output_config'] = dict(effort='medium')
@@ -505,7 +516,9 @@ class PaidModel(client.Model):
         selected = self.selection if self.selection is not None else paid_route(self.app.home, self.app.controls)
         if not selected:
             raise client.ModelError('not_configured')
-        _, body, reserve = super()._request(system, payload, images)
+        route, _ = selected
+        split = 'id' not in route and route['style'] in ('responses', 'messages')
+        _, body, reserve = super()._request(system, payload, images, split=split)
         return selected, body, reserve
 
     def _send(self, selected, body, timeout, limit=131072):

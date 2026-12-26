@@ -5,7 +5,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 
 from . import owner as owner_info
-from . import mate_text, turns
+from . import mate_text, model, turns
 
 
 _URL = re.compile(r'''(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>"'“”‘’「」《》【】（）。，！？、；…]+''', re.I)
@@ -69,21 +69,29 @@ def _neutralise(text):
 
 
 def user(scene, *, clock, why, card='', people=(), diary='', facts='', stickers=(), extra='',
-         private=False) -> str:
+         private=False, as_payload=False) -> str | model.TextPayload:
+    settled = () if private else getattr(scene, 'settled', ())
     people_lines = '\n'.join(' '.join(_neutralise(person).splitlines()) for person in people)
     sections = (
         ('这个群', _neutralise(card)),
         ('在场的人', people_lines),
         ('你自己', _neutralise(diary)),
-        ('你们的聊天' if private else '群聊', scene.text),
+        ('你们的聊天' if private else '群聊', scene.recent if settled else scene.text),
         ('刚查到的', _neutralise(facts)),
         ('表情', '、'.join(stickers)),
         ('', extra),
         ('现在', clock),
         ('这次', why),
     )
-    return '\n\n'.join(f'【{heading}】\n{body}' if heading else body
+    tail = '\n\n'.join(f'【{heading}】\n{body}' if heading else body
                        for heading, body in sections if body.strip())
+    parts = None
+    if settled:
+        # The separator belongs to the next part: appending a block never
+        # changes even the final bytes of the preceding one.
+        parts = ('【前面的聊天】\n'+settled[0], *('\n'+part for part in settled[1:]), '\n\n'+tail)
+    text = ''.join(parts) if parts else tail
+    return model.TextPayload(text, parts=parts, task='群聊') if as_payload else text
 
 
 def _urls(text):

@@ -43,6 +43,38 @@ class Integration(unittest.TestCase):
         self.f.work_one()
         self.assertEqual(self.f.snapshot()['jobs'][0]['status'],'live')
         self.assertEqual(self.sent,[])
+    def test_same_turn_broker_and_adapter_share_poke_receipt(self):
+        self.f.extend('adapter', action='group_poke', local=True)
+        self.f.mode('auto')
+        self.app.timeline = NS(withdrawn=lambda *args: False)
+        self.app.transport.policy_call = lambda action, params, guard, **kw: self.sent.append((action, params)) or {}
+        for first in ('broker', 'adapter', 'standalone'):
+            self.f.qq.limiter.events.clear()
+            self.f.data['effects'] = []
+            self.sent.clear()
+            s = self.session(mid={'broker':'33', 'adapter':'34', 'standalone':'35'}[first])
+            direct = lambda: s.tools['qq_action'].execute('group_poke')[0]
+            legacy = lambda: s.tools['custom_qq_group_poke'].execute()[0]
+            if first in ('broker', 'standalone'):
+                if first == 'standalone':
+                    direct = lambda: self.f.qq.execute('group_poke', {}, dict(
+                        room=s.room, peer=s.uid, message=s.mid, bot=self.app.bot))
+                self.assertEqual(direct()['status'], 'ok')
+                self.assertTrue(legacy()['confirmed'])
+            else:
+                self.assertTrue(legacy()['confirmed'])
+                self.assertEqual(direct()['status'], 'duplicate')
+            self.assertEqual(len(self.sent), 1)
+
+    def test_docs_reflect_broker_grant_in_current_room(self):
+        self.f.qq.grants.grants['set_group_kick', '42'] = 1
+        s = self.session()
+        doc = s.tools['snow_docs'].execute('set_group_kick')[0]['docs'][0]
+        self.assertTrue(doc['route']['granted'])
+        other = self.session(room='43')
+        doc = other.tools['snow_docs'].execute('set_group_kick')[0]['docs'][0]
+        self.assertFalse(doc['route']['granted'])
+
     @requires_sdk
     def test_document_action(self):
         s=self.session()

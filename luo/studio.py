@@ -33,7 +33,7 @@ from .anthropic import ClaudeModel
 from .engine import Config, Engine
 from . import api_profiles, card_page, card_worker, cards, mate_live, person, self_voice, writer
 from .harness import Harness
-from .model import DEV_MAX_OUTPUT, CallGate, Model, ModelError, complete as model_complete, development_prompt
+from .model import DEV_MAX_OUTPUT, CallGate, Model, ModelError, complete as model_complete, development_prompt, init_ops, record_op
 
 ROOT=Path(__file__).resolve().parents[1]
 VERSION='1.0'
@@ -487,9 +487,8 @@ class Pool:
                 total,prompt,output,charge=client.receipt
                 if total:self.reported=total
                 self.billed+=1
-                db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',
-                           (actual,self.lane,'群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion'),outcome,
-                            prompt,output,charge))
+                task='群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion')
+                record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0))
             elif getattr(self,'no_charge',None):
                 self.no_charge()
             db.commit()
@@ -570,8 +569,7 @@ class Studio:
         self.settings['voiceLines']=voice_lines.seed(self.home)
         self.meter=_conn(self.home/'meter.sqlite')
         self.meter.isolation_level=None
-        self.meter.execute('''CREATE TABLE IF NOT EXISTS ops(
-              ts INTEGER,lane TEXT,task TEXT,outcome TEXT,prompt INTEGER,completion INTEGER,charged INTEGER)''')
+        init_ops(self.meter)
         self.bot=p.get('bot','')
         self.rooms=p.get('rooms',[])
         self.aliases=p.get('aliases',{})
@@ -1659,8 +1657,8 @@ class Studio:
                 direct = self.home if getattr(self,'without_node',False) else None
                 result=controls.api_profiles.run_test(self.links,p['id'],receipt,direct_home=direct)
                 try:
-                    self.meter.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)',(int(time.time()),'test','连接测试',
-                        'ok' if result['ok'] else result['category'] or 'failed',0,0,0))
+                    record_op(self.meter,int(time.time()),'test','连接测试',
+                              'ok' if result['ok'] else result['category'] or 'failed',0,0,0)
                 except sqlite3.Error:pass
                 return result
             if route=='model-options':

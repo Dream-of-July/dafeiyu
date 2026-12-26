@@ -55,7 +55,7 @@ host.context 的字段：kind（group 或 private）、room（群名）、sender
 处罚别人前，把判断标准、第几次怎么处理、每天是否清零定清楚；看不准的一律不罚。''',
     'talk': '''\
 先判断是哪一种：
-- 说话的感觉、语气、例子：luo/mate_text.py，全是提示词，没有逻辑。GROUP 是群聊，PRIVATE 是私聊，两边都有的句子要一起改。性格由主人在工作台写，示例每天自己更新（luo/self_voice.py），别动。
+- 说话的感觉、语气、例子：luo/mate_text.py，全是提示词，没有逻辑。GROUP_TEMPLATE 是群聊，PRIVATE_TEMPLATE 是私聊，两边都有的句子要一起改。性格由主人在工作台写，示例每天自己更新（luo/self_voice.py），别动。
 - 提示词里带哪些资料、怎么排：luo/mate.py 的 user()。
 - 群里什么时候开口：luo/attention.py。一轮怎么走：luo/mate_live.py。私聊：luo/mate_private.py。
 - 打字快慢：luo/pacing.py。作息和心情：luo/rhythm.py。

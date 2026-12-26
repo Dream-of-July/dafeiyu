@@ -151,7 +151,7 @@ class Extensions(open_lab.Lab):
         grants=sorted(a for a in self.data.get('grants',{}) if a in installed and policy.tier(a)==policy.GRANT and self._permitted(a))
         return grants,installed
 
-    def docs(self,q,limit,origin=None):
+    def docs(self,q,limit,origin=None,*,scope=None):
         with self.lock:
             grants,installed=self.inventory()
             if origin is not None:
@@ -166,6 +166,10 @@ class Extensions(open_lab.Lab):
             if origin is None:
                 for doc in result['docs']:
                     doc['route']=self.display_route(doc['action'],grants,installed)
+            for doc in result['docs']:
+                # The generic broker has a separate ledger from installed legacy adapters.
+                route=snow.info(doc['action'],grants,installed,broker=self.qq,scope=scope)
+                doc['route'].update(granted=route['granted'],notice=route['notice'])
             return result
 
     def extension_snapshot(self):
@@ -315,7 +319,6 @@ class Extensions(open_lab.Lab):
             return -15<=stamp()-s.now<=s.limits['message_age_seconds'] and time.monotonic()-s.started<=s.limits['turn_seconds'] and active()
         def call(**kwargs):
             if not safe() or not snow.fits(action,bool(s.room)) or not self._allowed(j['origin']):return None
-            if route.write and getattr(s,'_poke_attempted',False):return None
             if set(kwargs)!=({route.argument} if route.argument else set()):return None
             arg=kwargs.get(route.argument)
             if action not in snow.SUPPORTED:
@@ -335,19 +338,32 @@ class Extensions(open_lab.Lab):
             if not safe() or not self._allowed(j['origin']):return None
             used[j['key']]=j['id']
             e=None
+            key=None
             if route.write:
+                key, receipt=self.qq.begin_effect(s.room,s.uid,s.mid,action,args,'adapter')
+                if receipt is not None:
+                    _,previous=receipt
+                    return dict(confirmed=previous['status']=='ok',receipt=previous),'同一请求已有回执'
+                if getattr(s,'_poke_attempted',False):
+                    self.qq.finish_effect(key,'adapter',dict(status='not_sent'))
+                    return None
                 s._poke_attempted=True
                 if poke and self.data.get('poke','off')=='off':
+                    self.qq.finish_effect(key,'adapter',dict(status='not_sent'))
                     return dict(confirmed=False,dry_run=True,reason='仅演练，不能说已戳人'),'只演练，未戳人'
                 try:e=self._reserve_effect(s,action,safe)
-                except Refused as exc:return dict(confirmed=False,reason=str(exc)),'已拦截'
+                except Refused as exc:
+                    self.qq.finish_effect(key,'adapter',dict(status='not_sent'))
+                    return dict(confirmed=False,reason=str(exc)),'已拦截'
             try:
                 extra=dict(mid=s.mid) if 'message_id' in route.fields else {}
                 val=s.wire.extension(action,args,s.room,s.uid,safe,**extra)
                 value=snow.projection(action,val,s.room,s.uid)
             except (OSError,ValueError,TimeoutError,RuntimeError):
+                self.qq.finish_effect(key,'adapter',dict(status='unknown',message='回执未确认，不重试'))
                 return dict(confirmed=False,reason='未确认，不重试，不宣称成功'),'回执未确认'
             if e:
+                self.qq.finish_effect(key,'adapter',dict(status='ok',data=value))
                 with self.lock:
                     e.update(status='confirmed',note=snow.ACTIONS[action][0]+' · 已收到平台成功回执')
                     self._save()
@@ -360,7 +376,7 @@ class Extensions(open_lab.Lab):
         seen=set()
         def docs(q=''):
             if not session.allowed():return None
-            results=self.docs(q,6,origin)
+            results=self.docs(q,6,origin,scope=session.room or 'private:'+session.uid)
             for doc in results['docs']:
                 if doc.get('protocol',{}).get('available') and doc['kind']=='reference':
                     doc['protocol']['guide']='可直接调用 qq_action，也可用 design_extension kind=protocol 自编请求和统计。'

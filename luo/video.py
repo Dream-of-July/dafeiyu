@@ -215,5 +215,10 @@ def attach(view, photos, store, scope, trigger, zone, first=()):
 
     lines = tuple(replace(line,text=render(line.mid,line.text),
                           reply_hint=render(line.quote_mid,line.reply_hint)) for line in view.lines)
-    view = replace(view,lines=lines,images=tuple(pictures),text=scene._render(lines,zone))
+    stop = len(view.settled)*scene._BLOCK
+    if used and stop:
+        stop = next((i for i,line in enumerate(lines[:stop])
+                     if line.mid in used or line.quote_mid in used), stop)
+    view = replace(view,lines=lines,images=tuple(pictures),
+                   **scene._partition(list(scene._render_rows(lines,zone)), stop))
     return view, images, used, missing

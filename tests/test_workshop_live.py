@@ -293,6 +293,37 @@ def other():
             self.assertEqual(result['total'], 1)
         self.assertIn('相近的', result['found'])
 
+    def test_call_tool_replays_hook_repair_and_verifies_snapshot(self):
+        from unittest.mock import Mock
+        self.dev._review = Mock(return_value={'pass': True})
+        for name, declaration in [('before_turn', ''), ('watch', 'LISTEN={"title":"监听","groups":["10"]}\n')]:
+            label = 'hook:' + name
+            original = {'text': '测试', 'context': {'kind': 'group', 'room_id': '10'},
+                        '_qq': {'send_group_msg': {'status': 'bad'}}, '_look': {'1': 'original'}}
+            self.shop.write_file(f'hooks/{name}.py', declaration +
+                                 'def run(p,host): return host.qq("send_group_msg", message=p["text"])')
+            self.shop.write_file(f'tests/test_hook_{name}.py', 'pass')
+            self.shop._record_incident(label, 1, original, original['context'], 'broken')
+            incident, = self.shop.incidents()
+            self.run_job.job.update(kind='repair', incident=incident, resolved=False)
+            seen = []
+            def spawn(job, *, services, **kwargs):
+                seen.append((job['input'], job['path'], 'look' in services))
+                result = services['qq']('send_group_msg', {'message': '测试'})
+                return workshop._Run(exit=0, done=dict(ok=True, result=result))
+            self.shop._spawn = spawn
+            out = self.dev._execute(self.run_job, 'call_tool', dict(name=label, args=original))
+            self.assertTrue(out['ok'], out)
+            self.assertEqual(out['qq'][0]['action'], 'send_group_msg')
+            self.assertEqual(seen[0][0], original)
+            self.assertEqual(seen[0][2], bool(declaration))
+            out = self.dev._execute(self.run_job, 'publish_hook', dict(name=name))
+            self.assertTrue(out['ok'], out)
+            self.assertEqual(out['verify']['resolved'], [incident['id']])
+            self.assertEqual([item[0] for item in seen], [original] * 3)
+            self.assertIn('published/', seen[-1][1])
+            self.assertFalse(self.fx.qq_calls or self.shop.runs.recent(label))
+
     def test_repair_uses_incident_inputs_without_trial_controls_or_live_writes(self):
         original = {'_context': {'kind':'group'}, '_qq': {}, 'x':31}
         self.run_job.job['incident'] = dict(id='probe', tool='forward', args=original, ctx_kind='private')

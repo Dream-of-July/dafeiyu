@@ -17,6 +17,44 @@ MIXED_READS = frozenset({'get_group_ignore_add_request', 'get_group_ignored_noti
 PRIVATE_READS = frozenset({'get_friend_msg_history', 'get_private_file_url'})
 
 
+MEDIA_READ_FIELDS = {'get_image': 'file', 'get_record': 'file', 'get_forward_msg': 'id'}
+_MEDIA_ACTIONS = {'image': 'get_image', 'record': 'get_record', 'forward': 'get_forward_msg'}
+MEDIA_SOURCE_MESSAGE = '请先读到含有这个文件标识或转发编号的消息，核实来源后再读取。'
+
+
+def media_refs(body):
+    """Only segment identifiers from a host-read message, never from model parameters."""
+    if type(body) is dict:
+        body = body.get('message', body.get('raw_message'))
+    if type(body) is str:
+        from . import qq
+        body = list(qq._cq(body))
+    refs = set()
+    for segment in body if type(body) is list else ():
+        if (type(segment) is not dict or type(segment.get('data')) is not dict
+                or type(segment.get('type')) is not str):
+            continue
+        action = _MEDIA_ACTIONS.get(segment.get('type'))
+        if action:
+            data = segment['data']
+            fields = ('id',) if action == 'get_forward_msg' else ('file', 'file_id')
+            for field in fields:
+                value = data.get(field)
+                if type(value) in (int, str) and str(value).strip():
+                    refs.add((action, str(value)))
+    return refs
+
+
+def media_bound(action, params, refs):
+    field = MEDIA_READ_FIELDS.get(action)
+    if not field or (action, str(params.get(field, ''))) not in refs:
+        return False
+    from . import sdk_shapes
+    declared = sdk_shapes.SHAPES.get(action, ({}, {}))[0]
+    # An additional unrecognized target cannot inherit this file's provenance.
+    return params.keys() <= {key.rstrip('?') for key in declared}
+
+
 def number(value, signed=False):
     if type(value) not in (str, int):
         raise ValueError('编号无效')
@@ -113,6 +151,8 @@ class ReadAccess:
                 if (action != 'get_forward_msg' or 'message_id' in params
                         or type(params['id']) not in (int, str) or not str(params['id']).strip()):
                     raise ValueError('转发编号无效')
+                if media_bound(action, params, getattr(self.ctx.message_ids, 'media', ())):
+                    self.local = {self.ctx.room or 'private:' + self.ctx.peer}
             elif 'message_id' in params:
                 self.message_id = params['message_id']
                 self.local = self._local(str(self.message_id))
@@ -122,6 +162,9 @@ class ReadAccess:
                 raise ValueError('无法核实消息来源')
             return sorted(self.local)
         if action in CACHE_READS:
+            if media_bound(action, params, getattr(self.ctx.message_ids, 'media', ())):
+                self.local = {self.ctx.room or 'private:' + self.ctx.peer}
+                return sorted(self.local)
             return []  # an unbound file id must be verified from the reply
         if group_bound and 'group_id' not in params:
             raise ValueError('缺少目标群')

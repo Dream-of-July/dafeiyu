@@ -161,6 +161,10 @@ def describe(action):
         note = 'user_id 必填。当前群直接禁言，duration 为秒，省略或超长按群管理上限，0 可解除本群其他管理员设的禁言。受开关、权限、保护名单和限额约束。'
     elif action == 'delete_msg':
         note = 'message_id 必填。当前群直接撤回自己的消息或本会话已知消息。受群管理开关约束，撤回他人消息还要核对权限、保护名单和限额。'
+    elif action == 'get_group_list':
+        note = '普通用户仅返回已加入群的数量，主人可读取群列表。'
+    elif action in qq_scope.MEDIA_READ_FIELDS:
+        note = qq_scope.MEDIA_SOURCE_MESSAGE
     elif action in PRIVATE_READS:
         note = f'与本人私聊时直接可用；读别人的私聊内容需要{owner_info.name}授权一次。'
     elif FREE_WRITES.get(action) in ('own', 'account'):
@@ -661,6 +665,15 @@ class Grants:
             return False
         with self.lock:
             return (action, 'all') in self.grants or (action, str(scope)) in self.grants
+
+    def request_state(self, action, scope):
+        """Explain an empty request result using the same ledger and cooldown."""
+        with self.lock:
+            if self.allowed(action, scope):
+                return 'approved'
+            if int(self.clock()) - self.denied.get((action, str(scope)), -DENY_COOLDOWN) < DENY_COOLDOWN:
+                return 'denied'
+            return 'full' if len(self.waiting) >= PENDING_CAP else 'denied'
 
     def pending(self):
         with self.lock:

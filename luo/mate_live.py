@@ -204,6 +204,7 @@ class MateLive:
         self.voices = getattr(getattr(self.app,'timeline',None),'voices',None)
         # The reply being sent in each room. Incoming messages still take priority.
         self.outbox, self.current = {}, None
+        self.windows = {}
         self.seen, self.called, self.crisis, self.last_tool = {}, {}, {}, {}
         self.peers, self.metadata, self.pictures = {}, OrderedDict(), OrderedDict()
         self.names, self.direct = {}, set()
@@ -716,6 +717,7 @@ class MateLive:
         room = t.room
         self._trim(now)
         args = dict(bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=self.seen.get(room,0),zone=cfg.timezone,
+                    windows=self.windows,trigger=t.mid,
                     timeline=getattr(self.app,'timeline',None))
         if catchup := getattr(self.app,'catchup',None):
             args.update(catchup.view(room,now))
@@ -768,7 +770,7 @@ class MateLive:
                     focus_missing |= line.who == t.peer
             missing.extend(gaps)
         if pictures:
-            view = scene.build(self.db,room,now,**args,image_mids=pictures,trigger=t.mid)
+            view = scene.build(self.db,room,now,**args,image_mids=pictures)
         photos = [pictures[mid][i-1] if i<=len(pictures[mid]) else None for _,mid,i in view.images]
         view,images,_,unseen = video.attach(view,photos,self.films,scope,t.mid,cfg.timezone,t.opened)
         shown = {(mid,i) for _,mid,i in view.images}
@@ -1049,7 +1051,7 @@ class MateLive:
         for attempt in range(2):
             if not self._guard(t):
                 return self._finish(t,t.cancel or 'blocked')
-            payload = model.TextPayload(mate.user(view,extra='\n'.join(extra),**inputs),task='群聊')
+            payload = mate.user(view,extra='\n'.join(extra),as_payload=True,**inputs)
             t.seen = max((x.seq for x in view.lines if x.who!='self'),default=0)
             self.seen[room] = max(t.seen,self.seen.get(room,0))
             t.batch.seen = t.seen

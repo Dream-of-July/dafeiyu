@@ -8,7 +8,7 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
-from . import bili_card, harness, mate, mate_text, qq, qq_policy, research, search_policy, workshop_tools, writer
+from . import bili_card, harness, mate, mate_text, qq, qq_policy, qq_scope, research, search_policy, workshop_tools, writer
 from .model import Model, ModelError
 
 
@@ -65,6 +65,21 @@ def _requested(text, *, private=False):
     return any(_MAKE.search(part) for part in candidates)
 
 
+_SAFE_READS = frozenset({'get_status', 'get_version_info', 'can_send_image', 'can_send_record', 'get_group_list'})
+
+
+def _known_message(s, ask, mid):
+    mid = str(mid)
+    known = getattr(s, 'qq_known', ())
+    return bool(mid) and (mid in ('$message', str(ask.mid), str(getattr(ask, 'quote_id', '') or ''))
+                          or mid in getattr(known, 'extra', known))
+
+
+def _media_permitted(s, action, params):
+    refs = getattr(s, 'qq_media_refs', set()) | getattr(getattr(s, 'qq_known', None), 'media', set())
+    return qq_scope.media_bound(action, params, refs)
+
+
 def _private_permitted(s, ask, action, params, rooms):
     ctx = qq_policy.Context(kind='private', peer=ask.uid, message=ask.mid, bot=s.app.bot)
     try:
@@ -86,17 +101,35 @@ def _private_permitted(s, ask, action, params, rooms):
     if any(str(target[k]) != ask.uid for k in peers):
         return False
     if 'message_id' in fields and action not in qq_policy.PRIVATE_READS:
-        return str(target.get('message_id', '')) == ask.mid
+        return _known_message(s, ask, target.get('message_id', ''))
     return bool(peers.intersection(fields) or peers and qq_policy.FREE_WRITES.get(action) in ('person','poke'))
 
 
 def _permitted(s, ask, action, params, owner, rooms, *, workshop=False):
-    if type(action) is not str:
+    if type(action) is not str or type(params) is not dict:
         return False
+    if action == 'get_group_list' and owner and ask.room:
+        return False  # The owner gets every name, which does not belong in a group. Others get a count.
+    if action in _SAFE_READS:
+        return params.keys() <= qq_policy._declared(action).keys()
+    if action in qq_scope.MEDIA_READ_FIELDS:
+        return _media_permitted(s, action, params)
     if qq_policy.FREE_WRITES.get(action) == 'send':
         return workshop  # The broker binds the destination and checks every forwarded node.
     if action in qq_policy.MODERATION:
         return True  # The broker checks the original target and refuses non-group calls.
+    # A write that already has the required standing grant can reach the
+    # broker from either lookup lane. The broker rechecks it before dispatch.
+    if qq_policy.is_write(action):
+        broker = getattr(s, 'qq_broker', None)
+        if broker:
+            ctx = qq_policy.Context(kind='group' if ask.room else 'private', room=ask.room or '',
+                                    peer=ask.uid, message=ask.mid, bot=s.app.bot,
+                                    owner=str(getattr(s.app, 'july', '') or ''))
+            verdict, detail = qq_policy.decide_call(action, params, ctx, broker.grants,
+                                                    external_read=getattr(s, 'external_read', False))
+            if verdict == 'run' and detail['tier'] == qq_policy.GRANT:
+                return True
     if not ask.room:
         if action in ('set_group_add_request', '_send_group_notice', 'set_group_name', 'set_group_special_title'):
             return True  # The broker requires a standing grant for the destination.
@@ -122,7 +155,7 @@ def _permitted(s, ask, action, params, owner, rooms, *, workshop=False):
     if 'group_id' in fields:
         return True
     if 'message_id' in fields and 'id' not in params:
-        return str(params.get('message_id', '$message' if fields['message_id'] else '')) in ('$message', ask.mid)
+        return _known_message(s, ask, params.get('message_id', '$message' if fields['message_id'] else ''))
     return False
 
 
@@ -133,6 +166,10 @@ def _describe(s, ask):
     if isinstance(body, str):
         body = list(islice(qq._cq(body), 128))
     quote = ask.quote or {}
+    if ask.quote_id and quote and hasattr(s, 'qq_known'):
+        # Only an actual host-resolved quote proves locality. A bare reply ID
+        # can be queried, but the broker must still establish its source.
+        s.qq_known.extra.add(str(ask.quote_id))
     workshop_tools.describe(s, body=body, sender=ask.name,
                             quote=quote.get('said') or quote.get('text') or quote.get('body'))
     s.card_sources = []
@@ -244,7 +281,8 @@ def _restrict(s, ask, owner, clock, urls, given):
                     return dict(status='refused', message=reason), reason
                 if not clock.call(_permitted, s, ask, action, {} if params is None else params, owner, rooms,
                                   workshop=workshop):
-                    return dict(status='refused', message='权限不够'), '权限不够'
+                    reason = qq_scope.MEDIA_SOURCE_MESSAGE if type(action) is str and action in qq_scope.MEDIA_READ_FIELDS else '权限不够'
+                    return dict(status='refused', message=reason), reason
             if key == 'build':
                 if not _requested(ask.text, private=not ask.room):
                     reason = '这句没听出是要做新东西'

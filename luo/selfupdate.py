@@ -532,7 +532,12 @@ class SelfUpdate:
         base = dict(files=verdict['files'], needs_owner=verdict['needs_owner'],
                     digest=verdict['digest'], reason='', test=None, staging_dir=None)
         if verdict['refused']:
-            return self._set(patch_id, state='refused', **dict(base, reason=verdict['refused']))
+            with self.lock:
+                current = self._record(patch_id)
+                if current.get('state') == 'cancelled':
+                    return current
+                self._drop_staging(current)
+                return self._set(patch_id, state='refused', **dict(base, reason=verdict['refused']))
         if self.check is not None:
             base['ask'] = bool(ask)
             if old.get('digest') != verdict['digest']:

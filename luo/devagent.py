@@ -36,6 +36,7 @@ import ssl
 import threading
 import time
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
@@ -82,6 +83,8 @@ MAX_STEP_LOG = 120
 NOTES_BYTES = 400 * 1024  # below the workshop's limit for one file
 MAX_PATCH_FILES = 20
 MAX_PATCH_BYTES = 1024 * 1024
+STALE_REDO = "代码已经变了，请按现在的版本重做。"
+STALE_LIMIT = "代码又变了，自动重做两次后仍没装上。要继续吗？"
 MALFORMED_RETRIES = 2
 WEB_CAP_BYTES = 400 * 1024
 WEB_TIMEOUT = 20.0
@@ -234,8 +237,23 @@ def _is_public(address: str) -> bool:
     return bool(ip.is_global and not ip.is_multicast)
 
 
+class _WebResponse(http.client.HTTPResponse):
+    def _read_and_discard_trailer(self):
+        # http.client normally accepts EOF in place of the terminating blank line.
+        while True:
+            line = self.fp.readline(http.client._MAXLINE + 1)
+            if len(line) > http.client._MAXLINE:
+                raise http.client.LineTooLong("trailer line")
+            if not line:
+                raise http.client.IncompleteRead(b"")
+            if line in (b"\r\n", b"\n"):
+                return
+
+
 class _PinnedHTTP(http.client.HTTPConnection):
     """Connects to the address that was checked, whatever DNS says later."""
+
+    response_class = _WebResponse
 
     def __init__(self, host, port, address, timeout):
         super().__init__(host, port, timeout=timeout)
@@ -405,6 +423,8 @@ def fetch_public(url: str, *, allow_private: bool = False, timeout: float = WEB_
                     return refuse(f"HTTP {response.status} 没有给出跳转地址")
                 url = urljoin(url, location)
                 continue
+            # HTTPResponse.read1 can return EOF without raising IncompleteRead.
+            expected = response.length
             body = bytearray()
             while len(body) <= cap:
                 if time.monotonic() > deadline:
@@ -414,6 +434,8 @@ def fetch_public(url: str, *, allow_private: bool = False, timeout: float = WEB_
                     break
                 body += chunk
             truncated = len(body) > cap
+            if not truncated and expected is not None and len(body) < expected:
+                return refuse("响应没下完")
             data = bytes(body[:cap])
             encoding = (response.getheader("Content-Encoding") or "").lower()
             if encoding in ("gzip", "deflate"):
@@ -421,6 +443,8 @@ def fetch_public(url: str, *, allow_private: bool = False, timeout: float = WEB_
                     inflater = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS)
                     data = inflater.decompress(data, cap)
                     truncated = truncated or bool(inflater.unconsumed_tail)
+                    if not truncated and not inflater.eof:
+                        return refuse("响应没下完")
                 except zlib.error:
                     return refuse("响应的压缩数据损坏")
             return {
@@ -564,7 +588,7 @@ SYSTEM_PROMPT_TEMPLATE = """\
 - notes/、state/：你自己的笔记和数据。
 - data/<name>/（hook 为 data/hook_<name>/）：随能力版本发布、回退的资料，单个最多 8 MB、合计 20 MB、最多 20 个。
 - 代码是完整的 Python 3：标准库随便用，可以联网，可以读写工作区。它在沙箱里运行：读不到密钥、数据库和主人的私人目录，单次运行有时间和内存上限。
-- run 里的 host：host.qq(action, **params)、host.recall(op, **kw)、host.ask_model(prompt, max_tokens=800)、host.file("题库.csv")（资料文件的绝对路径，正式调用读取该版本的只读快照；测试用 FakeHost(name="name", kind="tool")，hook 的 kind 为 "hook"）、host.context（当前会话，字段见 guide tool）。服务不可用抛 host.Unavailable，被拒绝抛 host.Refused。
+- run 里的 host：host.qq(action, **params)、host.recall(op, **kw)、host.ask_model(prompt, max_tokens=800)、host.file("题库.csv")（资料文件的绝对路径，正式调用读取该版本的只读快照；测试用 FakeHost(name="name", kind="tool")，hook 的 kind 为 "hook"）、host.context（当前会话，字段见 guide tool）。host.qq 返回带 status 的字典，ok 才算做到，没权限或被拒也从这里看，不会抛异常。服务不可用抛 host.Unavailable，用法不对抛 host.Refused。
 - 工具返回空结果（None、""、{}、[]）会被当成失败记成事故；查不到东西时也要返回一句说明。
 - 上线后的工具在聊天里以 ws_<name> 的名字出现。
 
@@ -578,7 +602,7 @@ __GUIDE__
 - 先看再写：先用 guide 拿到这一类改动的步骤，照着做；拿不准的接口再查（snow_docs、web_search、web_fetch、search_harness），不要凭印象写。
 - 工具和测试一起写。run_tests 红了就读输出、改、再跑；发布时用 try 给接近真实的输入。
 - 有人说某个能力不好用：先看 runs，再动手。没报错也可能没做成，要看每个 QQ 动作的结果。runs 里没有记录，就说明聊天里根本没调用到它，去改 TOOL 的说明。
-- 修复任务（repair）：第一步用 call_tool 带上记录里的原失败参数把问题复现出来；修好以后必须用同一组参数再跑通，并把这组输入写进测试，才能 publish_tool。上线后我会用原失败参数对线上版本再跑一次：不过就自动退回上一版，这次修复不算数。
+- 修复任务（repair）：第一步用 call_tool 带上记录里的原失败参数把问题复现出来；修好以后必须用同一组参数再跑通，并把这组输入写进测试，才能 publish_tool。出事的是 hook 时，call_tool 的 name 写 "hook:<名字>"，不给 args 就用当时的输入，修好用 publish_hook。上线后我会用原失败参数对线上版本再跑一次：不过就自动退回上一版，这次修复不算数。
 - QQ 动作返回 needs_grant 时，授权要等{owner_name}在工作台点。如果任务只差这一步，就 finish 并把 waiting_grant 填成那个动作名；授权下来我会叫你继续。没有调用过、没有拿到 needs_grant 的动作不能说在等授权。
 - 想改自己的 harness（luo/、web/ 的源码）：按 guide 找到要改的函数，只读那几个，再用 propose_patch 的 edits 交改动。已经知道的不用再翻一遍。
 - 值得以后记住的坑和结论，用 note 记下来。
@@ -603,6 +627,12 @@ def incident_signature(incident: dict) -> str:
     lines = [line.strip() for line in str(incident.get("error") or "").splitlines() if line.strip()]
     last = re.sub(r"\d+", "#", lines[-1])[:200] if lines else ""
     return hashlib.sha256(f"{incident.get('tool')}|{last}".encode("utf-8")).hexdigest()[:16]
+
+
+def _failed_checks(job, label):
+    # Persisted count includes passes. Cached passes never increment it again.
+    checks = job.get("checks", {}).get(label, {})
+    return checks.get("count", 0) - len(checks.get("passed", {}))
 
 
 class _Run:
@@ -651,10 +681,10 @@ class DevAgent:
         self._cancel: set[str] = set()
         self._current = ""
         self._last_scan = 0.0
-        self.chats = Chats(self, lines, facts)
-        self._paused = {}
         # Set by the studio to a selfupdate.SelfUpdate; None leaves patches stored only.
         self.updates = None
+        self.chats = Chats(self, lines, facts)
+        self._paused = {}
         self.owner = ""  # the owner's QQ number, set by the studio
         self._tools = {
             "list_files": self._tool_list_files, "read_file": self._tool_read_file,
@@ -794,6 +824,10 @@ class DevAgent:
             job = self._find(job_id)
             if not job or job.get("state") not in ACTIVE:
                 return False
+            if self.updates:
+                for patch in self.patches():
+                    if patch.get("job_id") == job_id:
+                        self.updates.cancel(patch["id"])
             if job["state"] == "running":
                 self._cancel.add(job_id)  # the worker stops after the current step
                 try:
@@ -920,31 +954,64 @@ class DevAgent:
     def _refusal(action: str) -> str:
         return f"{owner_info.name}没有同意 QQ 动作：{action}"
 
+    def _stale_chat_patch(self, job, patch_id):
+        """Count replacement proposals, not repeated notifications of one refusal."""
+        chat = self.chats.get(job["chat_id"])
+        seen = chat.setdefault("stale_patches", {})
+        if patch_id in seen:
+            return None
+        meta = read_json(self.dir / "patches" / patch_id / "meta.json", {})
+        paths = sorted(item["path"] for item in meta.get("files", []))
+        key = dev_check.digest([job.get("redo_turn", job["id"]), paths])
+        retries = sum(previous == key for previous in seen.values())
+        seen[patch_id] = key
+        return retries < 2
+
     def redo_patch(self, patch_id: str, problems="") -> bool:
         """The files under a stored patch changed before it was installed: its job makes it again."""
         with self._lock:
             patches = self.patches()
             job_id = next((meta.get("job_id") for meta in patches if meta["id"] == patch_id), None)
             job = self._find(job_id)
-            if problems and not job:
+            if not job:
                 chat = next((m for m in self.chats.all.values() if job_id in m["approvals"]), None)
                 context = read_json(self.dir / "patches" / patch_id / "review.json", {})
-                if (not chat or chat["turn"]["id"] != context.get("turn") or chat["state"] == "stopped"
-                        or chat["turn"].get("pending_patch") == patch_id):
+                if (not chat or not context.get("turn") or chat.get("stop") or chat["state"] == "stopped"
+                        or chat["turn"].get("pending_patch") == patch_id or patch_id in chat.get("stale_patches", {})):
                     return False
-                if chat["turn"].get("checks", {}).get("self:patch", {}).get("count", 0) >= 2:
-                    self.chats.end(chat, "两次检查没通过，线上没变。" + problems + "。你希望我怎么改？",
-                                   ask=True, generated=True)
+                if chat["turn"]["id"] != context["turn"]:
+                    if problems:
+                        return False
+                    if chat["state"] == "ready":
+                        # A later topic finished while this patch waited. Keep the original approval scope.
+                        self.chats._begin(chat)
+                        chat["turn"].update(origin=chat["approvals"][job_id].copy(),
+                                            redo_turn=context.get("redo_turn", context["turn"]))
+                    elif chat["approvals"][job_id].get("via") == "phone":
+                        chat["turn"]["origin"] = chat["approvals"][job_id].copy()
+                if problems:
+                    retry = _failed_checks(chat["turn"], "self:patch") < 2
+                    note = "补丁检查没通过，请按这些问题修改：" + problems
+                    question = "两次检查没通过，线上没变。" + problems + "。你希望我怎么改？"
                 else:
-                    self.chats.append(chat, "context", text="补丁检查没通过，请按这些问题修改：" + problems)
-                    chat.update(state="working", activity="正在继续", not_before=0)
+                    retry = self._stale_chat_patch(chat["turn"], patch_id)
+                    if retry is None:
+                        return False
+                    note = f"补丁 {patch_id} 没有装上。{STALE_REDO}"
+                    question = STALE_LIMIT
+                if not retry:
+                    self.chats.end(chat, question, ask=True, generated=True)
+                else:
+                    self.chats.append(chat, "context", text=note)
+                    if chat["state"] != "waiting_grant":
+                        chat.update(state="working", activity="正在继续", not_before=0)
                     self.chats.save(chat)
                 self._wake.set()
                 return True
             if not job or job.get("pending_patch") == patch_id or job.get("state") not in ("done", "published", "failed") \
                     or any(meta.get("job_id") == job["id"] and meta["id"] > patch_id for meta in patches):
                 return False
-            if problems and job.get("checks", {}).get("self:patch", {}).get("count", 0) >= 2:
+            if problems and _failed_checks(job, "self:patch") >= 2:
                 self._end(job, "failed", job.get("summary", ""), "两次检查没通过：" + problems)
                 return True
             note = ("补丁检查没通过，请按这些问题修改：" + problems if problems else
@@ -1094,7 +1161,10 @@ class DevAgent:
                     self._current = ""
             return chat["id"]
         try:
-            self._set(job, state="running", needs="", not_before=0)
+            with self._lock:
+                if job["state"] != "queued":
+                    return job["id"]
+                self._set(job, state="running", needs="", not_before=0)
             run = self._paused.pop(job["id"], None) or _Run(job, self._open_conversation(job))
             try:
                 self._work(run)
@@ -1153,10 +1223,15 @@ class DevAgent:
                 else:
                     self._set(job, state="queued", not_before=retry, needs=record.get("reason", ""))
             return False
-        job.pop("pending_patch")
         note = "补丁 " + pid + " 的更新结果：" + _json({k: record.get(k) for k in ("state", "reason", "check")})
         with self._lock:
+            job.pop("pending_patch")
             if chat:
+                if record.get("state") == "refused" and str(record.get("reason")).startswith(selfupdate.STALE):
+                    if not self._stale_chat_patch(job, pid):
+                        self.chats.end(chat, STALE_LIMIT, ask=True, generated=True)
+                        return False
+                    note += STALE_REDO
                 self.chats.append(chat, "context", text=note)
                 self.chats.save(chat)
                 run.entries = self.chats.entries(chat)
@@ -1244,12 +1319,11 @@ class DevAgent:
             if chat and _size(shown) > limit:
                 shown = shown.encode()[:max(0, limit)].decode("utf-8", "ignore")
             ok = not (isinstance(result, dict) and result.get("ok") is False)
+            if call["tool"] == "run_python" and isinstance(result, dict):
+                ok = ok and result.get("exit") == 0 and not result.get("timed_out")
             if chat:
-                if isinstance(result, dict):
-                    if call["tool"] == "run_python":
-                        ok = ok and result.get("exit") == 0 and not result.get("timed_out")
-                    elif call["tool"] == "qq":
-                        ok = ok and result.get("status") in ("ok", "needs_grant")
+                if call["tool"] == "qq" and isinstance(result, dict):
+                    ok = ok and result.get("status") in ("ok", "needs_grant")
                 run.changed = not chat.get("stop") and before != self._file_content(call)
                 if self.chats.record(chat, run, call, result, shown, ok):
                     if chat["state"] != "stopped":
@@ -1576,6 +1650,11 @@ class DevAgent:
         if handler is None:
             return {"ok": False, "error": f"没有 {tool} 这个工具。可用：{', '.join(self._tools)}"}
         try:
+            if tool in ("write_file", "edit_file", "note", "keep_file", "drop_file", "revert_tool"):
+                with self._writing(run.job):
+                    return handler(run, args)
+            if tool != "finish" and self._stopped(run.job):
+                return dict(ok=False, error="已停止")
             return handler(run, args)
         except dev_check.Deferred as error:
             if error.code == "budget" and "chat_id" in run.job:
@@ -1799,10 +1878,17 @@ class DevAgent:
         return {"runs": self.workshop.runs.recent(name, args.get("limit", 5))}
 
     def _tool_call_tool(self, run, args):
+        name = str(args.get("name") or "")
+        incident = run.job.get("incident") or {}
+        label = incident.get("tool", "")
+        if run.job["kind"] == "repair" and label.startswith("hook:") and name in (label, label[5:]):
+            payload = args.get("args", incident.get("args"))
+            row, = self._trial(run, label[5:], True, [payload])
+            return dict(ok="error" not in row, result=row.get("result"), error=row.get("error", ""), qq=row["qq"])
         params = dict(args["args"]) if isinstance(args.get("args"), dict) else {}
         params.update({k: args[k] for k in ("_context", "_qq") if k in args})
         params, ctx, services, calls = self._preview(run, self._job_services(run), params, call_tool=True)
-        out = self.workshop.call(str(args.get("name") or ""), params, ctx, services, preview=True)
+        out = self.workshop.call(name, params, ctx, services, preview=True)
         return dict(out, qq=calls)
 
     def _tool_incidents(self, run, args):
@@ -1835,7 +1921,14 @@ class DevAgent:
         return self._publish(run, str(args.get("name") or ""), hook=False, trials=args.get("try", []))
 
     def _tool_publish_hook(self, run, args):
-        return self._publish(run, str(args.get("name") or ""), hook=True, trials=args.get("try", []))
+        name = str(args.get("name") or "")
+        trials = args.get("try", [])
+        incident = run.job.get("incident") or {}
+        if run.job["kind"] == "repair" and incident.get("tool") == "hook:" + name.removeprefix("hook:"):
+            name = name.removeprefix("hook:")
+            if trials is None or trials == []:
+                trials = [incident.get("args")]
+        return self._publish(run, name, hook=True, trials=trials)
 
     def _tool_revert_tool(self, run, args):
         name = str(args.get("name") or "")
@@ -1854,8 +1947,17 @@ class DevAgent:
     def _stopped(self, job):
         with self._lock:
             chat = self.chats.all.get(job.get("chat_id"))
-            return (self._stop.is_set() or job["id"] in self._cancel or job.get("state") == "cancelled" or
+            return (self._stop.is_set() or job["id"] in self._cancel or job.get("cancel_requested") or
+                    job.get("state") == "cancelled" or
                     bool(chat and chat["turn"] is job and (chat.get("stop") or chat["state"] == "stopped")))
+
+    @contextmanager
+    def _writing(self, job):
+        # Serialize the final mutation with cancel(), never the model call or tests.
+        with self._lock:
+            if self._stopped(job):
+                raise DevError("已停止")
+            yield
 
     def _requirements(self, job):
         if "chat_id" in job:
@@ -1881,7 +1983,19 @@ class DevAgent:
                 raise dev_check.Deferred("interrupted")
             if self.ledger.remaining() <= 0:
                 raise dev_check.Deferred("budget")
-            params, ctx, services, calls = self._preview(run, base, params, hook=hook, listen=listen)
+            incident = run.job.get("incident") or {}
+            if (hook and run.job.get("kind") == "repair" and incident.get("tool") == "hook:" + name
+                    and params == incident.get("args")):
+                # The recorded payload is data, including any keys named like trial controls.
+                params = copy.deepcopy(params)
+                ctx = params.get("context") if isinstance(params, dict) else None
+                ctx = self._context(run.job, ctx if isinstance(ctx, dict) else {})
+                calls = []
+                services = self._preview_services(run, base, ctx, {}, calls, listen)
+                if listen:
+                    services["look"] = lambda *args: "试用，没有真的看图"
+            else:
+                params, ctx, services, calls = self._preview(run, base, params, hook=hook, listen=listen)
             row = {"input": params, "context": ctx, "qq": calls}
             results.append(row)
             try:
@@ -1909,7 +2023,7 @@ class DevAgent:
             checks = job.setdefault("checks", {}).setdefault(label, {"count": 0, "passed": {}})
             if key in checks["passed"]:
                 return checks["passed"][key]
-            if checks["count"] >= 2:
+            if _failed_checks(job, label) >= 2:
                 return {"pass": False, "problems": checks.get("problems") or ["这轮已经检查了两次"]}
         self._activity(job, "正在检查")
         if line is None:
@@ -1942,7 +2056,7 @@ class DevAgent:
     def _check_failed(self, run, label, verdict):
         problems = verdict["problems"] or ["检查没通过"]
         reason = "；".join(problems)
-        if run and run.job.get("checks", {}).get(label, {}).get("count", 0) >= 2:
+        if run and _failed_checks(run.job, label) >= 2:
             if "chat_id" in run.job:
                 run.ending = ("waiting", "两次检查没通过，线上没变。" + reason + "。你希望我怎么改？", "")
             else:
@@ -1983,7 +2097,7 @@ class DevAgent:
             return verdict
 
         publish = self.workshop.publish_hook if hook else self.workshop.publish
-        result = publish(name, check=check)
+        result = publish(name, check=check, guard=self._writing(job))
         if missed:
             return dict(ok=False, error=missed, trial=trial)
         if trial:
@@ -2393,31 +2507,28 @@ class DevAgent:
             raise DevError("这些内容和现在的文件完全一样，没有改动")
         patch_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime(self._clock())) + "-" + secrets.token_hex(3)
         folder = self.dir / "patches" / patch_id
-        for clean, new in contents.items():
-            atomic_write(folder / "files" / clean, new.encode("utf-8"))
-        text = "".join(diff)
-        atomic_write(folder / "patch.diff", text.encode("utf-8"))
-        job_id = run.job["id"]
-        if "chat_id" in run.job:
-            with self._lock:
+        with self._writing(run.job):
+            if run.job.get("corrected_at", 0) > getattr(run, "meter_at", 0):
+                raise DevError("主人刚补充了要求，请按最新要求再发布。")
+            for clean, new in contents.items():
+                atomic_write(folder / "files" / clean, new.encode("utf-8"))
+            text = "".join(diff)
+            atomic_write(folder / "patch.diff", text.encode("utf-8"))
+            job_id = run.job["id"]
+            if "chat_id" in run.job:
                 chat = self.chats.get(run.job["chat_id"])
                 job_id = secrets.token_hex(12)
                 chat["approvals"][job_id] = run.job["origin"].copy()
                 self.chats.save(chat)
-        meta = {"id": patch_id, "job_id": job_id, "reason": reason[:2000], "at": self._now(),
-                "status": "proposed", "files": listed, "diff_bytes": len(text.encode("utf-8")),
-                "needs_owner": any(item["protected"] for item in listed)}
-        # Keep routing and turn identity out of the public patch description.
-        context = dict(turn=run.job["id"], line=run.writer_line)
-        atomic_write(folder / "review.json", _json(context).encode("utf-8"))
-        atomic_write(folder / "meta.json", _json(meta).encode("utf-8"))
-        if "chat_id" in run.job:
-            with self._lock:
-                # Stop may have arrived before the proposal was visible on disk.
-                if chat.get("stop"):
-                    if self.updates:
-                        self.updates.cancel(patch_id)
-                    raise dev_check.Deferred("interrupted")
+            meta = {"id": patch_id, "job_id": job_id, "reason": reason[:2000], "at": self._now(),
+                    "status": "proposed", "files": listed, "diff_bytes": len(text.encode("utf-8")),
+                    "needs_owner": any(item["protected"] for item in listed)}
+            # Keep routing and turn identity out of the public patch description.
+            context = dict(turn=run.job["id"], line=run.writer_line)
+            if "redo_turn" in run.job:
+                context["redo_turn"] = run.job["redo_turn"]
+            atomic_write(folder / "review.json", _json(context).encode("utf-8"))
+            atomic_write(folder / "meta.json", _json(meta).encode("utf-8"))
         result = {"ok": True, "id": patch_id, "files": [item["path"] for item in listed],
                   "needs_owner": meta["needs_owner"], "diff": clip(text, 4000),
                   "note": "补丁已存下，等更新流程测试和安装；现在线上还是旧代码。"}
@@ -2473,6 +2584,8 @@ class DevAgent:
             return dict(result, ok=False, state="error", note=f"更新流程出错：{exc}")
         state = record.get("state")
         result = dict(result, state=state)
+        if state == "cancelled":
+            return dict(result, ok=False, note="补丁已撤下，没有安装。")
         if state == "check_failed":
             verdict = record.get("check") or {"problems": [record.get("reason") or "检查没通过"]}
             failed = self._check_failed(run, "self:patch", verdict)
@@ -2491,6 +2604,11 @@ class DevAgent:
             return dict(result, ok=False, tests=clip(tail, 6000),
                         note="全量测试没过，线上没变。读输出、改好再 propose_patch 一次。")
         if state == "refused":
+            if run and "chat_id" in run.job and str(record.get("reason")).startswith(selfupdate.STALE):
+                with self._lock:
+                    if not self._stale_chat_patch(run.job, patch_id):
+                        run.ending = ("waiting", STALE_LIMIT, "")
+                return dict(result, ok=False, note=STALE_REDO, error=record["reason"])
             return dict(result, ok=False, note="这个补丁不能应用：" + str(record.get("reason") or ""))
         if state == "rejected":
             return dict(result, ok=False, note=f"{owner_info.name}不同意这个补丁，没有安装，线上没变。别再提同样的。")
@@ -2504,7 +2622,7 @@ class DevAgent:
             except Exception as exc:
                 return dict(result, ok=False, note=f"测试通过但安装失败：{exc}")
             if deployed.get("state") == "cancelled":
-                return dict(result, ok=False, state="cancelled")
+                return dict(result, ok=False, state="cancelled", note="补丁已撤下，没有安装。")
             if deployed.get("state") == "ready" and not deployed.get("busy"):
                 return dict(result, ok=False, note=deployed.get("reason") or "还没通过检查，线上没变。")
             if deployed.get("busy"):

@@ -165,6 +165,18 @@ class Order(Base):
         self.assertEqual(updater.request('p1')['state'], 'refused')
         self.assertFalse(self.runs)
 
+    def test_cancellation_wins_over_stale_evaluation(self):
+        self.patch('p1', {'luo/pacing.py': 'VALUE = 2\n'})
+        self.based_on('VALUE = 0\n')
+        updater = self.updater()
+        evaluate = updater.evaluate
+        def cancel(pid):
+            updater.cancel(pid)
+            return evaluate(pid)
+        with patch.object(updater, 'evaluate', cancel):
+            self.assertEqual(updater.request('p1')['state'], 'cancelled')
+        self.assertFalse(self.runs)
+
     def test_her_no_during_the_tests_is_final(self):
         self.patch('p1', {'luo/pacing.py': 'VALUE = 1\nMINE = 1\n'})
         updater = None

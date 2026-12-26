@@ -155,6 +155,34 @@ class Checks(unittest.TestCase):
         self.assertFalse(self.b.snapshot()['requests'])
         self.assertEqual(self.run_it('set_group_name',group_id=110002,group_name='再试一次')['status'],'needs_grant')
 
+    def test_grant_approved_between_decision_and_request(self):
+        rid = self.b.grants.request('set_group_kick', '110001')
+        request = self.b.grants.request
+        def approve(*args):
+            self.b.confirm(rid, True)
+            return request(*args)
+        with patch.object(self.b.grants, 'request', side_effect=approve):
+            out = self.run_it('set_group_kick', user_id=220002)
+        self.assertEqual(out['status'], 'ok')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_deny_cooldown_is_distinct_from_full_queue(self):
+        rid = self.b.grants.request('set_group_kick', '110001')
+        self.b.confirm(rid, False)
+        with patch.object(policy, 'PENDING_CAP', 1):
+            self.b.grants.request('set_group_admin', '110001')
+            denied = self.b.execute('set_group_kick', dict(user_id=220002), self.ctx())
+            full = self.b.execute('set_group_kick', dict(group_id=110002, user_id=220002), self.ctx())
+        self.assertIn('没有同意', denied['message'])
+        self.assertIn('待办已满', full['message'])
+        self.assertFalse(self.calls)
+
+    def test_unbound_media_result_needs_message_source(self):
+        with patch.object(self.w, '_admin_call', return_value=dict(file='sample')):
+            result = self.run_it('get_image', file='unknown.image')
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('先读', result['message'])
+
     def test_refused_grant(self):
         out=self.run_it('set_group_kick',user_id=220002)
         self.assertTrue(self.b.confirm(out['request_id'],False))

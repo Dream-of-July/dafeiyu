@@ -34,10 +34,20 @@ def route(action):
     info=policy.describe(action)
     return schema.Route(policy.access(action),'qq_action',info['note'],write=info['write'])
 
-def info(action,grants=(),installed=()):
+def info(action,grants=(),installed=(),*,broker=None,scope=None):
     r=route(action)
-    return dict(access=r.access,notice=r.notice,scope=r.scope,compiled=action in installed,
-                granted=action in grants if r.access=='gated' else r.access=='open')
+    approved = False
+    if broker:
+        if scope is None:
+            approved = any(row['action'] == action for row in broker.grants.list())
+        else:
+            approved = broker.grants.allowed(action,scope) or (
+                scope.startswith('private:') and broker.grants.allowed(action,'private'))
+    notice = policy.describe(action)['note'] if action in policy.qq_scope.MEDIA_READ_FIELDS or action == 'get_group_list' else r.notice
+    if approved and r.access=='gated':
+        notice = '已有 QQ 授权，实际调用仍按目标范围核对。'
+    return dict(access=r.access,notice=notice,scope=r.scope,compiled=action in installed,
+                granted=action in grants or approved if r.access=='gated' else r.access=='open')
 
 def document(action,grants=(),installed=()):
     title,params,result=ACTIONS[action]

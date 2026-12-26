@@ -90,6 +90,8 @@ def bind_chat(session, quote_id=None, quote_images=None):
 
 def describe(session, *, body=None, quote=None, sender=None):
     """Called by the group and private paths with what they already parsed."""
+    from . import qq_scope
+    session.qq_media_refs = qq_scope.media_refs(body)
     session.message = dict(segments=segments(body), quote=_plain(quote, 400), sender=_plain(sender, 40))
 
 
@@ -443,8 +445,9 @@ def decision(action, params, context, *, broker=None, listener=False, external_r
             except (ValueError, TypeError, AttributeError):
                 return dict(status='refused', message='目标无法核实')
     else:
-        ask = SimpleNamespace(room=ctx.room, uid=ctx.peer, mid=ctx.message)
-        session = SimpleNamespace(app=SimpleNamespace(bot=ctx.bot), guard=lambda: False)
+        ask = SimpleNamespace(room=ctx.room, uid=ctx.peer, mid=ctx.message, quote_id=context.get('quote_id'))
+        session = SimpleNamespace(app=SimpleNamespace(bot=ctx.bot), guard=lambda: False,
+                                  qq_known=ctx.message_ids, qq_broker=broker, external_read=external_read)
         if not mate_tools._permitted(session, ask, action, params, owner, set(), workshop=True):
             return dict(status='refused', message='权限不够')
     status, detail = policy.decide_call(action, params, ctx, getattr(broker, 'grants', None),
@@ -468,6 +471,8 @@ def routes(result, context, **options):
     for doc in result.get('docs', []):
         action = doc['action']
         params = {}
+        if policy._declared(action).get('user_id') and policy.tier(action) == policy.GRANT:
+            params['user_id'] = '$actor'
         if action in policy.MODERATION:
             params[policy.MODERATION_TARGET[action]] = '$actor' if action == 'set_group_ban' else '$message'
         outcome = decision(action, params, context, **options)
@@ -475,4 +480,9 @@ def routes(result, context, **options):
         route = doc.setdefault('route', {})
         route.update(access={'ok': 'open', 'needs_grant': 'gated'}.get(status, 'reference'),
                      granted=status == 'ok', notice=outcome.get('message') or policy.describe(action)['note'])
+        if action in policy.qq_scope.MEDIA_READ_FIELDS and not options.get('listener'):
+            route.update(access=policy.access(action), granted=policy.tier(action) == policy.FREE,
+                         notice=policy.qq_scope.MEDIA_SOURCE_MESSAGE)
+        elif status == 'refused' and outcome.get('message') == '权限不够':
+            route['notice'] = '当前查资料步骤限制跨会话或全局内容，无法在这里读取或执行。'
     return result

@@ -42,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -1369,13 +1370,13 @@ class Workshop:
     # publish / revert / history
     # ------------------------------------------------------------------
 
-    def publish(self, name: str, check=None) -> dict:
-        return self._publish("tools", name, check)
+    def publish(self, name: str, check=None, *, guard=None) -> dict:
+        return self._publish("tools", name, check, guard)
 
-    def publish_hook(self, name: str, check=None) -> dict:
-        return self._publish("hooks", name, check)
+    def publish_hook(self, name: str, check=None, *, guard=None) -> dict:
+        return self._publish("hooks", name, check, guard)
 
-    def _publish(self, kind: str, name: str, check=None) -> dict:
+    def _publish(self, kind: str, name: str, check=None, guard=None) -> dict:
         label = "tool" if kind == "tools" else "hook"
 
         def refuse(reason: str, output: str = "") -> dict:
@@ -1413,7 +1414,7 @@ class Workshop:
                                      data=self._data_review(files, current)))
                 if not isinstance(verdict, dict) or verdict.get("pass") is not True:
                     return refuse("refused: check failed")
-            with self._lock:
+            with guard or nullcontext(), self._lock:
                 if check is not None:
                     if self._read_bytes(test_file) != test_source:
                         return refuse(f"refused: {test_file} changed during review; publish again")
