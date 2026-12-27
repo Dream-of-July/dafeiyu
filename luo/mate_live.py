@@ -707,7 +707,8 @@ class MateLive:
             if self._withdrawn(t.room)(mid) or memory.withdrawn(self.reader,t.room,mid):
                 continue
             try:
-                album.keep(t.room,base64.b64decode(uri.split(',',1)[1],validate=True),note,live._now())
+                saved = album.keep(t.room,base64.b64decode(uri.split(',',1)[1],validate=True),note,live._now())
+                t.trace.append('存了一张表情包' if saved else '想存一张表情包，没存成')
             except (ValueError, OSError, AttributeError):
                 continue  # The gallery must never interrupt a chat.
 

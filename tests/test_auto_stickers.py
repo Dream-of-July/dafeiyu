@@ -28,7 +28,10 @@ class Auto(unittest.TestCase):
         key=self.gallery.keep('20',fixture.png(1),'无语',100)
         self.assertTrue(self.gallery.resolve(key,'20'))
         self.assertFalse(self.gallery.resolve(key,'30'))
-        self.assertFalse(self.gallery.keep('30',fixture.png(1),'无语',100))
+        # Posted in 30 by someone there, so it may be used in 30. Room 10 never had it.
+        self.assertEqual(self.gallery.keep('30',fixture.png(1),'无语',100),key)
+        self.assertTrue(self.gallery.resolve(key,'30'))
+        self.assertFalse(self.gallery.resolve(key,'10'))
         self.assertTrue(self.gallery.keep('30',fixture.png(2),'无语',100))
         subset=lib.Library(self.fx.home,self.fx.bot,['10'])
         subset.enable_auto_collection()

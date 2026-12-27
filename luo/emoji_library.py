@@ -362,7 +362,6 @@ class Library:
             if old:
                 g=old['groups'].get(room)
                 if (old.get('vision')=='deny' or old.get('frame') in self.blocked
-                        or old.get('origin_only') and not g
                         or g and (g['state']=='disabled' or g['lock'] or g.get('removed'))):
                     return ''
                 if old.get('mine') and g:
@@ -377,6 +376,7 @@ class Library:
                 _write(self.root/name,data)
             if not rec.get('mine'):
                 rec.update(mine=True,note=note,created=int(now))
+            # A picture of a protected room stays there. Posted in another room as well, it may be used in that one too.
             if room in self.protected:
                 rec['origin_only']=True
             self._share(rec,(room,) if rec.get('origin_only') else self.rooms,int(now))

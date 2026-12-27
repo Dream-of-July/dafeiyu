@@ -41,8 +41,13 @@ class Own(unittest.TestCase):
     def test_scope(self):
         local = self.album.keep('20',fixture.png(),'围观',100)
         self.assertTrue(self.album.resolve(local,'20'))
-        self.assertFalse(self.album.keep('10',fixture.png(),'越界',101))
         self.assertFalse(self.album.resolve(local,'10'))
+        # The same picture posted in an open room is hers to use there, and still nowhere else.
+        self.assertEqual(self.album.keep('10',fixture.png(),'围观',101),local)
+        self.assertTrue(self.album.resolve(local,'10'))
+        self.fx.reload()
+        self.assertFalse(self.fx.gallery.resolve(local,'30'))
+        self.album = self.fx.gallery
         public = self.album.keep('10',fixture.png(1),'猫',101)
         self.album.review('10',public,'disabled')
         self.album.review('30',public,'removed')
@@ -53,6 +58,13 @@ class Own(unittest.TestCase):
         self.album.blocked.add(hashlib.sha256(fixture.png(2)).hexdigest())
         self.assertFalse(self.album.keep('10',fixture.png(2),'猫',100))
         self.assertTrue(lib.Library(self.fx.home,self.fx.bot,['40']).resolve(public,'40'))
+
+    def test_picture_once_collected_in_a_protected_room(self):
+        key, = self.fx.pending(room='20')
+        self.album.doc['entries'][self.album._keys[key]]['origin_only'] = True
+        self.assertEqual(self.album.keep('10',fixture.png(),'气鼓鼓的鱼',100),key)
+        self.assertTrue(self.album.resolve(key,'10'))
+        self.assertFalse(self.album.resolve(key,'30'))
 
     def test_search_and_ack(self):
         a,b,c,d = [self.album.keep('10',fixture.png(i),note,100)
