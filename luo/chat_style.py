@@ -93,16 +93,18 @@ def _eligible(option, label):
             and all(option.get(k, True) is True for k in ('authorized', 'usable', 'approved')))
 
 
+def allows_sticker(packet, state, direct_text):
+    return (packet.get('move') in ('react', 'extend', 'answer')
+            and packet.get('signal', 'neutral') in ('neutral', 'warmth', 'tease')
+            and 'public_index' not in packet and _allowed(state, direct_text)
+            and _allowed(state, packet.get('text')) and len(packet['text']) <= 56)
+
+
 def choose(packet, state, direct_text, options, mode='normal', *, selected=None):
     """只返回本轮候选 ID。调用方仍须在实际发送前重新确认授权、冷却和文件。"""
-    if (mode not in ('normal', 'lively', 'quiet') or not options
-            or packet.get('move') not in ('react', 'extend', 'answer')
-            or packet.get('signal', 'neutral') not in ('neutral', 'warmth', 'tease')
-            or 'public_index' in packet or not _allowed(state, direct_text)):
+    if mode not in ('normal', 'lively', 'quiet') or not options or not allows_sticker(packet, state, direct_text):
         return ''
-    text = packet.get('text')
-    if not _allowed(state, text) or len(text) > 56:
-        return ''
+    text = packet['text']
     incoming, reply = _cue(direct_text.strip()), _cue(text.strip())
     label = state.get('sticker') or incoming or reply
     if label not in _INTENTS or (not selected and reply and reply != label):

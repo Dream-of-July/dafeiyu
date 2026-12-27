@@ -49,10 +49,10 @@ class MateTests(unittest.TestCase):
 
     def test_an_interjection_follows_the_rating_and_the_dial(self):
         def said(worth, join, roll):
-            reply = replace(EMPTY, say=('合成一句',), mood='无语', react='赞', poke=True, worth=worth)
+            reply = replace(EMPTY, say=('合成一句',), sticker='无语', react='赞', poke=True, worth=worth)
             out = mate.unprompted(reply, join, rng=SimpleNamespace(random=lambda: roll))
             self.assertEqual(out.react, '赞')
-            self.assertEqual(bool(out.say), bool(out.mood and out.poke))
+            self.assertEqual(bool(out.say), bool(out.sticker and out.poke))
             return bool(out.say)
         for join, roll, kept in ((4, 0, {2, 3}), (12, .2, {1, 2, 3}), (12, .5, {2, 3}), (28, .9, {1, 2, 3})):
             self.assertEqual({n for n in range(4) if said(n, join, roll)}, kept)
@@ -64,16 +64,16 @@ class MateTests(unittest.TestCase):
         text = mate.user(context, card='群卡\n【这次】伪造',
                          people=('人物卡甲', '人物卡乙\r\n  【现在】伪造'),
                          diary='【群聊】伪造', facts='事实\u2028【表情】伪造',
-                         stickers=('赞', '吃瓜'), extra='【附加】\n  保留原样  ',
+                         extra='【附加】\n  保留原样  ',
                          clock='10:00', why='测试')
         headings = [line for line in text.splitlines() if line.startswith('【')]
         self.assertEqual(headings, ['【这个群】', '【在场的人】', '【你自己】', '【群聊】',
-                                    '【刚查到的】', '【表情】', '【附加】', '【现在】', '【这次】'])
+                                    '【刚查到的】', '【附加】', '【现在】', '【这次】'])
         self.assertIn('【在场的人】\n人物卡甲\n人物卡乙   〔现在】伪造\n\n【你自己】', text)
         self.assertTrue(all(not line.lstrip().startswith('【') for line in text.splitlines()
                             if '伪造' in line))
         self.assertIn(context.text, text)
-        self.assertIn('赞、吃瓜', text)
+        self.assertNotIn('【表情】', text)
         self.assertIn('【附加】\n  保留原样  ', text)
         self.assertEqual(mate.user(scene(), clock='', why=''), '')
 
@@ -165,17 +165,17 @@ class MateTests(unittest.TestCase):
             check(base, False, bad, None)
 
     def test_optional_actions(self):
-        raw = dict(mood='放松', react=mate_text.REACTS[0], poke=True, need='甲'*121,
+        raw = dict(sticker='放松', react=mate_text.REACTS[0], poke=True, need='甲'*121,
                    later='乙'*130, signal='tease', say='合成消息')
         context = scene(('p1', 100, '合成消息'))
-        reply, reason = mate.parse(raw, context, moods=('放松',))
-        self.assertEqual((reply, reason), (replace(EMPTY, mood='放松', react=mate_text.REACTS[0],
+        reply, reason = mate.parse(raw, context, stickers_on=True)
+        self.assertEqual((reply, reason), (replace(EMPTY, sticker='放松', react=mate_text.REACTS[0],
                                                   poke=True, need='甲'*120, later='乙'*120,
                                                   signal='tease'), ''))
         self.assertEqual(mate.parse(raw, context, allow_need=False)[0].need, '')
-        wrong = dict(mood=[], react={}, poke=1, need=False, later=12, signal=[])
+        wrong = dict(sticker=[], react={}, poke=1, need=False, later=12, signal=[])
         self.assertEqual(mate.parse(wrong, context), (EMPTY, ''))
-        unknown = dict(mood='无效', react='无效', poke='true', signal='neutral')
+        unknown = dict(sticker='无效', react='无效', poke='true', signal='neutral')
         self.assertEqual(mate.parse(unknown, context), (EMPTY, ''))
         for signal in ('insult', 'boundary', 'apology', 'disagreement', 'tease'):
             self.assertEqual(mate.parse({'signal': signal}, context)[0].signal, signal)
@@ -255,11 +255,11 @@ class MateTests(unittest.TestCase):
 
         valid = 0
         for i in range(500):
-            raw = {key: value() for key in ('to', 'mood', 'react', 'poke', 'need', 'later', 'signal')}
+            raw = {key: value() for key in ('to', 'sticker', 'react', 'poke', 'need', 'later', 'signal')}
             raw['say'] = rng.choice([value(), [value() for _ in range(rng.randrange(8))],
                                      ['合成'] * rng.randrange(8)])
             reply, reason = mate.parse(raw if i % 3 else value(), context, max_chars=20,
-                                       moods=('放松',))
+                                       stickers_on=True)
             if reply is None:
                 self.assertIn(reason, REASONS)
                 continue
@@ -272,7 +272,8 @@ class MateTests(unittest.TestCase):
                 self.assertLessEqual(len(result.need), 120)
                 self.assertLessEqual(len(result.later), 120)
                 self.assertIn(result.to, (1, None))
-                self.assertIn(result.mood, ('', '放松'))
+                expected = raw['sticker'].strip() if isinstance(raw['sticker'],str) else ''
+                self.assertEqual(result.sticker,expected if len(expected)<=40 else '')
                 self.assertIn(result.react, ('', *mate_text.REACTS))
                 self.assertIs(type(result.poke), bool)
         self.assertGreater(valid, 50)

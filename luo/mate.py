@@ -5,7 +5,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 
 from . import owner as owner_info
-from . import mate_text, model, turns
+from . import mate_text, model, stickers, turns
 
 
 _URL = re.compile(r'''(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>"'“”‘’「」《》【】（）。，！？、；…]+''', re.I)
@@ -31,13 +31,14 @@ class Reply:
     say: tuple[str, ...]
     to: int | None
     quote: bool
-    mood: str
+    sticker: str
     react: str
     poke: bool
     need: str
     later: str
     signal: str
     worth: int = 1
+    keep: tuple[tuple[str, str], ...] = ()
 
 
 def overlay(app):
@@ -45,12 +46,13 @@ def overlay(app):
     return shop.overlay().strip() if shop else ''
 
 
-def system(name, persona, tastes, *, private=False, rules='', poke=True, moods=True, grown=None) -> str:
+def system(name, persona, tastes, *, private=False, rules='', poke=True, stickers_on=True, collect=True, grown=None) -> str:
     template = mate_text.PRIVATE if private else mate_text.GROUP
-    if not poke or not moods:
+    if not poke or not stickers_on or not collect:
         template = '\n'.join(line for line in template.split('\n')
                              if (poke or not line.startswith('"poke"')) and
-                                (moods or not line.startswith('"mood"')))
+                                (stickers_on or not line.startswith('"sticker"')) and
+                                (collect or not line.startswith('"keep"')))
     if grown:
         note, examples = grown
         head, tail = template.split(mate_text.EXAMPLES, 1)
@@ -77,7 +79,7 @@ def _people_lines(people):
     return '\n'.join(' '.join(_neutralise(person).splitlines()) for person in people)
 
 
-def user(scene, *, clock, why, card='', people=(), diary='', facts='', stickers=(), extra='',
+def user(scene, *, clock, why, card='', people=(), diary='', facts='', extra='',
          private=False, as_payload=False, live=False, speaker='', hints=(), temporary='') -> str | model.TextPayload:
     settled = () if private else getattr(scene, 'settled', ())
     group = '这个群', _neutralise(card)
@@ -86,7 +88,6 @@ def user(scene, *, clock, why, card='', people=(), diary='', facts='', stickers=
     chat = ('你们的聊天' if private else '群聊', scene.recent if settled else scene.text)
     end = (
         ('刚查到的', _neutralise(facts)),
-        ('表情', '、'.join(stickers)),
         ('', extra),
         ('现在', clock),
         ('这次', why),
@@ -162,7 +163,7 @@ def _quote(target, lines):
     return len(after) >= 2 or bool(after) and lines[-1].ts - target.ts > 40
 
 
-def parse(raw, scene, *, own=(), sources='', max_chars=300, moods=(),
+def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, attached=(),
           allow_need=True, allow_echo=False) -> tuple[Reply | None, str]:
     if not isinstance(raw, dict):
         return None, 'shape'
@@ -216,12 +217,15 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, moods=(),
         value = raw.get(field)
         return value.strip()[:120] if isinstance(value, str) else ''
 
+    keep = raw.get('keep')
+    saved = tuple((tag, note) for tag, value in keep.items()
+                  if tag in attached and (note := stickers.short_note(value)))[:2] if isinstance(keep, dict) else ()
     to = raw.get('to')
     target = scene.by_n(to) if type(to) is int else None
     return Reply(tuple(bubbles), target.n if target else None, _quote(target, lines),
-                 choice('mood', moods), choice('react', mate_text.REACTS), raw.get('poke') is True,
+                 stickers.short_note(raw.get('sticker')) if stickers_on else '', choice('react', mate_text.REACTS), raw.get('poke') is True,
                  short('need') if allow_need else '', short('later'), choice('signal', _SIGNALS),
-                 worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1), ''
+                 worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved), ''
 
 
 def _outside_quotes(text, index):
@@ -296,7 +300,7 @@ def unprompted(reply, join, *, rng) -> Reply:
         keep = reply.worth >= 1
     else:
         keep = reply.worth >= 2 or join > 7 and reply.worth == 1 and rng.random() < 1/3
-    return reply if keep else replace(reply, say=(), mood='', poke=False, need='', later='')
+    return reply if keep else replace(reply, say=(), sticker='', poke=False, need='', later='')
 
 
 def packet(reply, bubble, *, first=True) -> dict:

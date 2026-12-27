@@ -13,7 +13,7 @@ export function createApi(data) {
   const intents = '会心一笑 得意 无语 困 惊讶 疑惑 委屈 期待 加油 赞同 害羞 围观 庆祝 打招呼 感谢 可爱'.split(' ');
   const album = Array.from({length: 57}, (_, i) => {
     const state = i % 14 === 6 ? 'disabled' : i % 7 === 3 ? 'pending' : 'approved', waits = state === 'pending' && i % 2 > 0, locked = i === 34;
-    return {id: 's' + i, url: `/demo-icon/${i * 5 % 7}.svg`, state, intent: state === 'pending' || locked ? '' : intents[i * 3 % 16], source: i > 40 ? 'legacy' : 'learned', created: data.now - i * 9000, usable: state === 'approved', locked,
+    return {id: 's' + i, url: `/demo-icon/${i * 5 % 7}.svg`, state, intent: state === 'pending' || locked ? '' : intents[i * 3 % 16], source: i > 40 ? 'legacy' : 'learned', created: data.now - i * 9000, usable: state === 'approved', locked, note: state === 'approved' && i % 3 ? '小猫探头，凑热闹的时候发' : '', mine: i % 3 > 0,
       reason: locked ? '不适合用作群聊表情，已停用' : waits ? '已收藏，等待识别情绪' : state === 'pending' ? '没有确认合适的情绪，仅收藏' : state === 'disabled' ? '由本人设置' : '已根据画面识别情绪，仅在本群搭配回复', still: i % 11 === 0, removed: false, restorable: state === 'disabled' && !locked, auto_reviewable: waits, authorized: !locked};
   });
   const count = test => album.filter(x => !x.removed && test(x)).length;
@@ -49,7 +49,7 @@ export function createApi(data) {
     album: p => { const rows = album.filter(x => !x.removed && (p.state === 'all' || p.state === 'auto' ? p.state === 'all' || x.auto_reviewable : x.state === p.state)), at = p.offset || 0;
       return {items: rows.slice(at, at + 24), total: rows.length, offset: at, intents, protected: false, stats: {total: count(() => true), approved: count(x => x.state === 'approved'), pending: count(x => x.state === 'pending'), disabled: count(x => x.state === 'disabled'), learned: count(x => x.source === 'learned'), legacy: count(x => x.source === 'legacy'), collecting: true, auto_reviewable: count(x => x.auto_reviewable), locked: 1}}; },
     'review-sticker': p => { const x = album.find(s => s.id === p.key); if (p.state === 'approved' && (!p.intent || !x.usable && !x.restorable)) throw Error('请检查参数格式');
-      Object.assign(x, {state: p.state === 'removed' ? 'disabled' : p.state, removed: p.state === 'removed', intent: p.intent || x.intent, usable: p.state === 'approved', restorable: p.state === 'disabled' && (x.usable || x.restorable), auto_reviewable: false, reason: '由本人设置'}); const {url, ...rest} = x; return rest; },
+      Object.assign(x, {state: p.state === 'removed' ? 'disabled' : p.state, removed: p.state === 'removed', intent: p.intent || x.intent, note: p.note ?? x.note, usable: p.state === 'approved', restorable: p.state === 'disabled' && (x.usable || x.restorable), auto_reviewable: false, reason: '由本人设置'}); const {url, ...rest} = x; return rest; },
     ...personRoutes(data, reply),
     ...settingsRoutes(data, w, state),
     ...toolRoutes(data, w, state),

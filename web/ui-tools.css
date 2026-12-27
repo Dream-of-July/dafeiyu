@@ -88,7 +88,7 @@
 .hers > pre { margin: 8px 0; padding: 11px 14px; border-radius: 14px; background: var(--fill); overflow-x: auto; }
 .hers > .fold > summary { min-height: 30px; padding: 4px 0; font-size: 12.5px; color: var(--label2); width: fit-content; gap: 8px; }
 .hers > .fold { margin: 0 0 2px; }
-.doing time { white-space: nowrap; opacity: .8; }
+.doing time { white-space: nowrap; }
 .asks { display: grid; gap: 18px; max-width: 520px; margin: 8px 0 4px; } .asks > .btn { justify-self: start; } .ask { display: grid; gap: 7px; } .ask > b { font-weight: 600; }
 .opt { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 9px 15px; border: 0; border-radius: 17px; background: var(--card); box-shadow: inset 0 0 0 .5px var(--rim-low), inset 0 1px 0 var(--rim), 0 3px 12px rgb(8 20 56/.05); color: inherit; text-align: left; line-height: 1.4; transition: scale .25s var(--spring); }
 .opt:hover { background: var(--fill); } .opt:active { scale: .985; } .opt:disabled { opacity: .5; } .opt[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--accent); } .opt .main { flex: 1; min-width: 0; } .opt small { display: block; font-size: 12.5px; color: var(--label2); } .opt .ic { flex: none; color: var(--link); }

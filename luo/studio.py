@@ -588,12 +588,14 @@ class Studio:
         self.paused=switches['paused']
         self.modes=switches['modes']
         directory=self.home/'stickers'
-        if self.plan and (self.home/'emoji-library'/'catalog.json').exists():
+        # A new binding can save its first picture before a catalog exists.
+        manifest=(directory/'manifest.json').exists()
+        if self.plan and (not manifest or (self.home/'emoji-library'/'catalog.json').exists()):
             try:
                 self.album=emoji_library.Library(self.home,self.bot,self.rooms)
             except (ValueError,KeyError,TypeError,OSError,AttributeError):
                 self.alarm='album'
-        elif (directory/'manifest.json').exists():
+        elif manifest:
             try:
                 check(not directory.is_symlink())
                 self.album=stickers.Album(directory)
@@ -1855,7 +1857,9 @@ class Studio:
                     item['url']=self.directory.link(room,'album',item['id'])
                 page['protected']=room in self.album.protected
                 return page
-            item=self.album.review(room,string(p['key'],48),state,string(p.get('intent',''),24,empty=True))
+            note=string(p['note'],40,empty=True) if 'note' in p else None
+            item=self.album.review(room,string(p['key'],48),state if 'state' in p else None,
+                                   string(p.get('intent',''),24,empty=True),note)
             self.live.revoke(room)
             return item
         if route in ('authorize','reconnect'):

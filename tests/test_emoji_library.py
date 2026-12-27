@@ -1,11 +1,11 @@
 """Temporary-only offline checks. No generated test event reaches a service."""
 from pathlib import Path
-import base64,hashlib,os,sqlite3,struct,sys,tempfile,unittest,zlib
+import hashlib,sqlite3,struct,sys,tempfile,unittest,zlib
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from private_permissions import assert_private_file
-from luo import emoji_library as lib,qq
+from luo import emoji_library as lib
 from import_emoji import components,intent_for,disposition
 
 
@@ -22,7 +22,7 @@ def gif(c):
 
 
 def good(_):
-    return dict(safe=True,no_person=True,no_sensitive=True,sticker=True,intent='无语')
+    return dict(safe=True,no_person=True,no_sensitive=True,sticker=True,keep=True,note='无语')
 
 
 class Checks(unittest.TestCase):
@@ -42,30 +42,28 @@ class Checks(unittest.TestCase):
     def reload(self):
         self.gallery=lib.Library(self.home,self.bot,self.rooms)
 
-    def observe(self,room='10',kind='image',sub='1',data=None,reviewer=None,**kw):
+    def pending(self,room='10',data=None,reviewer=None):
+        """Seed a pre-upgrade record without going through today's keep path."""
         data=png() if data is None else data
-        part=dict(type=kind,data={'file':'base64://'+base64.b64encode(data).decode(),'sub_type':sub})
-        raw={'self_id':self.bot,'post_type':'message','message_type':'group','group_id':room,'user_id':'111',
-             'message_id':'330','message':[part]}
-        m=qq.parse(raw,self.bot,self.db)
-        raw.update(kw)
-        return self.gallery.observe(raw,m,100,reviewer)
+        h=hashlib.sha256(data).hexdigest()
+        key='s'+h[:16]
+        name=lib._filename(data,h)
+        lib._write(self.gallery.root/name,data)
+        rec=self.gallery.doc['entries'].setdefault(h,dict(source='learned',file=name,size=len(data),groups={}))
+        locked=room in self.gallery.protected and room not in self.gallery.enabled
+        rec['groups'][room]=dict(state='pending',intent='',created=100,lock=locked,
+                                 reason=lib._RESTRICT if locked else lib._PENDING,auto=not locked)
+        self.gallery._save()
+        if reviewer:self.gallery.auto_review(room,key,reviewer)
+        return [key]
 
-    def test_only_top_level_authorised(self):
-        self.assertFalse(self.observe(room='30'))
-        self.assertFalse(self.observe(sub='0'))
-        self.assertFalse(self.observe(sub='4'))
-        self.assertFalse(self.observe(sub='9'))
-        self.assertFalse(self.observe(sub=''))
-        self.assertFalse(self.observe(post_type='message_sent'))
-        self.assertFalse(self.observe(user_id=self.bot))
-        self.assertFalse(self.observe(message_type='private'))
-        self.assertFalse(self.observe(message=[{'type':'forward'}]))
-        self.assertFalse(self.observe(data=b'junk'))
+    def test_only_selected_rooms_and_valid_bytes(self):
+        for room,data,note in [('40',png(),'图'),('10',b'junk','图'),('10',png(),' '),('10',png(),'图'*41)]:
+            self.assertFalse(self.gallery.keep(room,data,note,100))
         self.assertEqual(self.gallery.stats()['total'],0)
 
     def test_approval_and_receipt(self):
-        key,=self.observe()
+        key,=self.pending()
         self.assertFalse(self.gallery.resolve(key,'10'))
         self.assertTrue(self.gallery.preview('10',key).startswith('data:image/png'))
         self.assertEqual(self.gallery.page('10','auto')['total'],1)
@@ -82,37 +80,37 @@ class Checks(unittest.TestCase):
         self.gallery.review('10',key,'disabled')
         self.reload()
         self.assertFalse(self.gallery.resolve(key,'10'))
-        self.assertFalse(self.observe())
+        self.assertFalse(self.gallery.keep('10',png(),'无语',100))
         self.assertEqual(self.gallery.stats('10')['disabled'],1)
         self.assertFalse(self.gallery.page('10','auto')['total'])
-        with self.assertRaises(ValueError):self.gallery.review('10',key,'approved','')
+        self.assertTrue(self.gallery.review('10',key,'approved','')['usable'])
         self.assertTrue(self.gallery.review('10',key,'approved','困')['usable'])
 
     def test_no_retry_wrong_review(self):
-        key,=self.observe()
+        key,=self.pending()
         def unsafe(uri):return {**good(uri),'no_sensitive':False}
         self.assertFalse(self.gallery.auto_review('10',key,unsafe)['usable'])
         self.assertEqual(self.gallery.page('10','auto')['total'],0)
         self.assertFalse(self.gallery.auto_review('10',key,good)['usable'])
 
     def test_locked(self):
-        key,=self.observe('20')
+        key,=self.pending('20')
         self.assertFalse(self.gallery.auto_review('20',key,good)['usable'])
         with self.assertRaises(ValueError):self.gallery.review('20',key,'approved','困')
         self.assertEqual(self.gallery.stats('20')['locked'],1)
         self.assertEqual(self.gallery.stats('10')['total'],0)
-        self.assertEqual(self.observe('10',reviewer=good),[key])
+        self.assertEqual(self.gallery.keep('10',png(),'无语',100),key)
         self.assertTrue(self.gallery.resolve(key,'10'))
         self.assertFalse(self.gallery.resolve(key,'20'))
 
     def test_existing_inactive(self):
         self.gallery.doc.update(blocked=[hashlib.sha256(png()).hexdigest()])
         self.gallery._save();self.reload()
-        self.assertFalse(self.observe())
+        self.assertFalse(self.gallery.keep('10',png(),'无语',100))
         self.assertFalse(self.gallery.stats()['total'])
 
     def test_guarded_by_digest(self):
-        key,=self.observe(reviewer=good)
+        key,=self.pending(reviewer=good)
         h=self.gallery._keys[key]
         p=self.gallery.root/self.gallery.doc['entries'][h]['file']
         assert_private_file(self, p)
@@ -124,7 +122,7 @@ class Checks(unittest.TestCase):
         self.assertFalse(self.gallery.preview('10',key))
 
     def test_concurrent_disable(self):
-        key,=self.observe()
+        key,=self.pending()
         def disable(uri):
             self.gallery.review('10',key,'disabled')
             return good(uri)
@@ -136,16 +134,16 @@ class Checks(unittest.TestCase):
             with self.subTest(limit=limit),patch.multiple(lib,**limit):
                 self.gallery.doc['entries'].clear()
                 self.gallery._save()
-                first,=self.observe(data=png(1))
-                second,=self.observe(data=png(2))
-                self.assertFalse(self.observe(data=png(3)))
+                first=self.gallery.keep('10',png(1),'甲',100)
+                second=self.gallery.keep('10',png(2),'乙',100)
+                self.assertFalse(self.gallery.keep('10',png(3),'图',100))
                 self.gallery.review('10',first,'disabled')
-                self.assertFalse(self.observe(data=png(3)))
-                self.gallery.review('10',first,'removed')
+                self.assertFalse(self.gallery.keep('10',png(3),'图',100))
+                for room in self.rooms:self.gallery.review(room,first,'removed')
                 self.reload()
-                self.assertFalse(self.observe(data=png(1)))
-                self.assertTrue(self.observe(data=png(3)))
-                self.assertFalse(self.observe(data=png(4)))
+                self.assertFalse(self.gallery.keep('10',png(1),'图',100))
+                self.assertTrue(self.gallery.keep('10',png(3),'图',100))
+                self.assertFalse(self.gallery.keep('10',png(4),'图',100))
                 self.assertTrue(self.gallery.preview('10',second))
 
     def files(self):
@@ -156,50 +154,52 @@ class Checks(unittest.TestCase):
         # Two animations with one first picture.
         one,two=gif(1),gif(2)
         still=png(9)
-        with patch.object(lib.preview_image,'moments',return_value=''),patch.object(lib.preview_image,'preview',return_value=still):
-            key,=self.observe(data=one,reviewer=good)
-            other,=self.observe(data=two,reviewer=good)
-            self.assertEqual(self.observe('30',data=one,reviewer=good),[key])
-            shared='still-'+hashlib.sha256(still).hexdigest()+'.png'
-            names={k:hashlib.sha256(d).hexdigest()+'.gif' for k,d in ((key,one),(other,two))}
-            self.assertEqual(self.files(),{*names.values(),shared})
-            self.gallery.review('10',key,'removed')
-            self.assertEqual(self.files(),{*names.values(),shared})
-            self.assertTrue(self.gallery.resolve(key,'30'))
-            self.gallery.review('30',key,'removed')
-            self.assertEqual(self.files(),{names[other],shared})
-            self.assertTrue(self.gallery.resolve(other,'10'))
-            self.reload()
-            self.assertEqual(self.gallery.page('10')['total'],1)
-            # A group that never had it may still collect it, looks at it anew and can send it.
-            self.gallery.doc.update(collect=['10','20','30'],autoRooms=['10','20','30']);self.gallery._save();self.reload()
-            self.assertFalse(self.observe('10',data=one))
-            seen=[]
-            self.assertEqual(self.observe('20',data=one,reviewer=lambda uri:seen.append(uri) or good(uri)),[key])
-            self.assertEqual(len(seen),1)
-            self.assertTrue(self.gallery.resolve(key,'20'))
-            self.gallery.review('20',key,'removed')
-            self.gallery.review('10',other,'removed')
+        d=hashlib.sha256(still).hexdigest()
+        shared='still-'+d+'.png'
+        lib._write(self.gallery.root/shared,still)
+        key,=self.pending(data=one)
+        other,=self.pending(data=two)
+        self.pending('30',data=one)
+        for rec in self.gallery.doc['entries'].values():
+            rec.update(frame=d,frame_size=len(still),ext='png')
+            for g in rec['groups'].values():
+                g.update(state='approved',intent='无语',still=True,auto=False)
+        self.gallery._save()
+        names={k:hashlib.sha256(data).hexdigest()+'.gif' for k,data in ((key,one),(other,two))}
+        self.assertEqual(self.files(),{*names.values(),shared})
+        self.gallery.review('10',key,'removed')
+        self.assertEqual(self.files(),{*names.values(),shared})
+        self.assertTrue(self.gallery.resolve(key,'30'))
+        self.gallery.review('30',key,'removed')
+        self.assertEqual(self.files(),{names[other],shared})
+        self.assertTrue(self.gallery.resolve(other,'10'))
+        self.reload()
+        self.assertEqual(self.gallery.page('10')['total'],1)
+        self.assertFalse(self.gallery.keep('10',one,'动图',100))
+        self.assertEqual(self.gallery.keep('20',one,'动图',100),key)
+        self.assertTrue(self.gallery.resolve(key,'20'))
+        self.gallery.review('20',key,'removed')
+        self.gallery.review('10',other,'removed')
         self.assertEqual(self.files(),set())
         self.assertEqual(self.gallery._size(),0)
 
     def test_a_refused_sticker_stays_refused_after_its_removal(self):
         self.gallery.doc.update(collect=['10','30'],autoRooms=['10','30'],protected=[]);self.gallery._save();self.reload()
-        key,=self.observe(reviewer=lambda uri:{**good(uri),'safe':False})
+        key,=self.pending(reviewer=lambda uri:{**good(uri),'safe':False})
         self.gallery.review('10',key,'removed')
-        self.observe('30',reviewer=lambda uri:self.fail('asked again'))
+        self.assertFalse(self.gallery.keep('30',png(),'无语',100))
         self.assertFalse(self.gallery.resolve(key,'30'))
-        self.assertEqual(self.gallery.stats('30')['locked'],1)
+        self.assertEqual(self.gallery.stats('30')['total'],0)
 
     def test_a_missing_file_is_written_again(self):
         self.gallery.doc.update(collect=['10','30'],protected=[]);self.gallery._save();self.reload()
-        key,=self.observe()
+        key,=self.pending()
         for name in self.files():(self.gallery.root/name).unlink()
-        self.observe('30')
+        self.assertEqual(self.gallery.keep('30',png(),'无语',100),key)
         self.assertTrue(self.gallery.preview('30',key))
 
     def test_a_removal_that_was_not_saved_keeps_the_file(self):
-        key,=self.observe()
+        key,=self.pending()
         with patch.object(self.gallery,'_save',side_effect=OSError),self.assertRaises(OSError):
             self.gallery.review('10',key,'removed')
         self.assertTrue(self.gallery.preview('10',key))

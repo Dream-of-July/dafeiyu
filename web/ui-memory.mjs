@@ -36,7 +36,7 @@ function diary(app, c) {
         <section class="leaf">${part('想法', day.views)}${part('约定', day.promises)}</section></div>`
     : html`<div class="book-open" data-key="blank"><section class="leaf"><p>${blank}</p></section><section class="leaf"></section></div>`}
     </div>
-    <footer>每个群聊单独记录，保留最近 7 天。发言时会参考最近两天的内容。</footer></section>`;
+    <footer>每个群聊单独记录，这里显示最近 7 天。发言时会参考最近两天的内容。</footer></section>`;
 }
 
 const textOf = x => x.text;
@@ -66,7 +66,7 @@ function known(app) {
 function keeping(app) {
   const S = app.S, auto = S.settings.auto, on = S.controls.background, b = app.ws?.budget, spent = b && b.remaining <= 0;
   return group('学习与记忆', html`
-    ${toggle(app, 'settings.auto', '自动学习', {sub: '自动记录群友、写日记、识别新表情，并自行制作工具。'})}
+    ${toggle(app, 'settings.auto', '自动学习', {sub: '自动记录群友、写日记、整理旧表情，并自行制作工具。'})}
     ${toggle(app, 'controls.background', '记录群友和日记', {disabled: !auto, sub: !auto ? '需要先打开“自动学习”。' : on ? '在群聊空闲时整理。' : '已暂停更新。聊天时仍会参考已有记录。'})}
     ${auto && on && spent ? link('settings/usage', html`<span class="warn">今日记录已暂停</span>`, '', {sub: `“学习与日记”的额度已用完，${S.usage.resets_at ? clock(S.usage.resets_at, app.zone) : '明天'} 后继续。`}) : ''}`);
 }

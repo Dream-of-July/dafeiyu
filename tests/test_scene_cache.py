@@ -89,14 +89,14 @@ class GroupCache(unittest.TestCase):
         self.add(body='保留图片[原图1]')
         view = self.build(image_mids=['31'])
         inputs = dict(live=True, card='群名片', diary='写日记', people=['青芽：画船'],
-                      speaker='青芽：慢慢说', temporary='刚办完', facts='找到啦', stickers=['赞'],
+                      speaker='青芽：慢慢说', temporary='刚办完', facts='找到啦',
                       extra='附加内容', clock='周一', why='合成测试')
         images = ['data:image/gif;base64,R0lGODlh']
         _, full = mate_live._prompt('', view, images, 'UTC', trigger='31', **inputs)
         self.assertEqual(full.parts[1:-2], ('\n\n【前面的聊天】\n'+view.settled[0], '\n'+view.settled[1]))
         self.assertEqual(full.parts[-1], '\n\n【群聊】\n'+view.recent+
             '\n\n【说话的这位】\n青芽：慢慢说\n\n【你自己】\n刚办完\n\n【刚查到的】\n找到啦'
-            '\n\n【表情】\n赞\n\n附加内容\n\n【现在】\n周一\n\n【这次】\n合成测试')
+            '\n\n附加内容\n\n【现在】\n周一\n\n【这次】\n合成测试')
         system = 's'*62000
         fitted, short = mate_live._prompt(system, view, images, 'UTC', trigger='31', **inputs)
         self.assertIsNone(short.parts)

@@ -310,8 +310,6 @@ class Engine:
         if self.controls['background'] and not cards.cleared(db,uid,stamp):
             for row in flow or (m,):
                 biography.observe(db,room,uid,row['id'],row['direct_text'],now)
-        if self.controls['collect'] and self.album and hasattr(self.album,'observe'):
-            self.album.observe(raw,m,now)
         manage=False
         text=m['direct_text']
         stamp=raw.get('time')
@@ -694,17 +692,20 @@ class Engine:
             elif out.get('_reply_current') and draft['trigger'] and draft['route']!='share':
                 segments.insert(0,dict(type='reply',data=dict(id=draft['trigger'])))
             if self.album and out['sticker']:
-                uri = (self.album.resolve(out['sticker'],draft['room']) if hasattr(self.album,'observe')
-                       else self.album.resolve(out['sticker']))
-                if uri and isinstance(self.album,emoji_library.Library):
-                    args=(self.db,draft['room'],out.get('_label',''),now)
-                    candidates=(self.album.mate_offer(*args,self.controls['stickers'])
-                                if out.get('_sticker_only') and self.controls['mate'] else self.album.offer(*args))
-                    if not any(item['id']==out['sticker'] for item in candidates):
+                room,key=draft['room'],out['sticker']
+                scoped=isinstance(self.album,emoji_library.Library)
+                uri=self.album.resolve(key,room) if scoped else self.album.resolve(key)
+                if uri and out.get('_sticker_only'):
+                    if not self.album.available(self.db,room,now,self.controls['stickers'],key):
+                        uri=''
+                elif uri and scoped:
+                    candidates=self.album.offer(self.db,room,out.get('_label',''),now)
+                    if not any(item['id']==key for item in candidates):
                         uri=''
                         if '_audit' in out:out['_audit']['reason']='授权或冷却发生变化'
                 if uri:
-                    segments.append(dict(type='image',data={'file':'base64://'+uri.split(',',1)[1]}))
+                    segments.append(dict(type='image',data=dict(file='base64://'+uri.split(',',1)[1],
+                                                                sub_type=1,summary='[动画表情]')))
                 else:
                     out['sticker']=''
                     self.db.execute('UPDATE drafts SET payload=? WHERE token=?',(json.dumps(out),token))

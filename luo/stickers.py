@@ -45,6 +45,17 @@ def mate_ready(db, room, now, mode):
     return count >= messages
 
 
+def cue(words):
+    from .chat_style import _cue
+    return next((label for label in _INTENTS if label in words), '') or _cue(words)
+
+
+def short_note(value):
+    if isinstance(value, str) and 1 <= len(value.strip()) <= 40:
+        return value.strip()
+    return ''
+
+
 class Album:
     """Load a trusted local manifest. Never treat model output as a filename."""
 
@@ -87,7 +98,7 @@ class Album:
     def resolve(self, sticker_id: str) -> str:
         if not isinstance(sticker_id, str) or sticker_id not in self._items:
             return ""
-        filename, _, digest = self._items[sticker_id]
+        filename, _, digest = self._items[sticker_id][:3]
         try:
             data = self._read(filename, _MAX_IMAGE)
             if hashlib.sha256(data).hexdigest() != digest:
@@ -96,36 +107,69 @@ class Album:
         except (OSError, ValueError):
             return ""
 
-    def mate_moods(self, db, room, now, mode):
+    def _recent(self, db, room, now, mode):
         if not mate_ready(db, room, now, mode):
-            return []
+            return None
         _schema(db)
-        fresh = self._fresh(dict(db.execute("SELECT sticker, stamp FROM sticker_usage WHERE room=?", (room,))), now)
-        return sorted({label for key, (_, label, _) in self._items.items() if fresh(key)})
+        return dict(db.execute("SELECT sticker, stamp FROM sticker_usage WHERE room=?", (room,)))
+
+    def available(self, db, room, now, mode, key=None):
+        recent = self._recent(db, room, now, mode)
+        if recent is None:
+            return False
+        fresh = self._fresh(recent, now)
+        return any(fresh(k) for k in self._items) if key is None else key in self._items and fresh(key)
+
+    def search(self, db, room, words, now, mode, limit=4):
+        recent = self._recent(db, room, now, mode)
+        if recent is None or not short_note(words) or limit <= 0:
+            return []
+        fresh = self._fresh(recent, now)
+        query = ''.join(words.lower().split())
+        chars = set(query)
+        pairs = {query[i:i+2] for i in range(len(query)-1)}
+        label = cue(words)
+        # 会心一笑 is also the v1 compatibility default. It alone does not
+        # mean an unrelated picture with a note depicts laughter.
+        if label == '会心一笑':
+            from .chat_style import _CUES
+            laughter = re.compile(dict(_CUES)[label], re.I)
+        ranked = []
+        for key, item in self._items.items():
+            if not fresh(key):
+                continue
+            intent = item[1]
+            note = item[3] if len(item) > 3 else ''
+            contains = ''.join((note or intent).lower().split()).__contains__
+            score = sum(map(contains, chars)) + 2*sum(map(contains, pairs))
+            if intent == label and (label != '会心一笑' or not note or label in note or laughter.search(note)):
+                score += 2
+            if score:
+                ranked.append((-score, key in recent, recent.get(key, 0), key, note, intent))
+        result = []
+        for _, _, _, key, note, intent in sorted(ranked):
+            uri = self.resolve(key)
+            if uri:
+                result.append(dict(id=key, uri=uri, note=note, intent=intent))
+                if len(result) >= limit:
+                    break
+        return result
 
     @staticmethod
     def _fresh(recent, now):
         """The same picture waits a day, however often she may send one."""
         return lambda key: key not in recent or now - recent[key] >= _SAME_GAP
 
-    def mate_offer(self, db, room, intent, now, mode):
-        if not mate_ready(db, room, now, mode):
-            return []
-        return self._offer(db, room, intent, now, mate=True)
-
     def offer(self, db: sqlite3.Connection, room: str, intent: str, now: int) -> list[dict]:
-        return self._offer(db, room, intent, now, mate=False)
-
-    def _offer(self, db, room, intent, now, *, mate):
         """Offer one least-recently-used image, without consuming the slot."""
         if intent not in _INTENTS or not room:
             return []
         _schema(db)
         recent = dict(db.execute("SELECT sticker, stamp FROM sticker_usage WHERE room=?", (room,)))
-        if not mate and recent and now - max(recent.values()) < _ROOM_GAP:
+        if recent and now - max(recent.values()) < _ROOM_GAP:
             return []
         fresh = self._fresh(recent, now)
-        matches = [key for key, (_, label, _) in self._items.items() if label == intent and fresh(key)]
+        matches = [key for key, item in self._items.items() if item[1] == intent and fresh(key)]
         for key in sorted(matches, key=lambda k: (k in recent, recent.get(k, 0))):
             uri = self.resolve(key)
             if uri:

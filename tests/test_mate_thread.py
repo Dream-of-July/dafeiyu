@@ -335,9 +335,9 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(a.parts,(mate.user(self.view, live=True,card='群名片',diary='日记',
                                             people=['松果：爱画画'],clock='下午',why='问候'),))
         b = self.send(a,card='群名片',diary='日记',people={self.code:'松果：爱画画'},
-                      facts='纸船资料',speaker='松果',hints=['提示'],temporary='临时',stickers=['笑'],extra='补充')
+                      facts='纸船资料',speaker='松果',hints=['提示'],temporary='临时',extra='补充')
         self.assertEqual(b.parts[-1], '\n\n【说话的这位】\n松果\n\n提示\n\n【你自己】\n临时\n\n【刚查到的】\n纸船资料'
-                         '\n\n【表情】\n笑\n\n补充\n\n只看这一次，上面的「现在」和「这次」都过去了。\n\n【现在】\n下午\n\n【这次】\n问候')
+                         '\n\n补充\n\n只看这一次，上面的「现在」和「这次」都过去了。\n\n【现在】\n下午\n\n【这次】\n问候')
         c = self.send(b,card='新名片',diary='新日记',people={self.code:'松果：爱画画、划船'})
         self.assertTrue(c.parts[-1].startswith('\n\n【在场的人】\n松果：爱画画、划船\n\n【这个群】\n新名片\n\n【你自己】\n新日记'))
 

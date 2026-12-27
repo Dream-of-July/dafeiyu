@@ -339,6 +339,8 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                 try:
                     picture = read_image(d, None if depth else image_index)
                     out["images"].append(picture)
+                    if depth:
+                        out.setdefault("forwarded_images", []).append(len(out["images"]))
                 except Exception:  # A failed resolver must not discard surrounding text.
                     if track_images:
                         out.setdefault("image_slots", []).append(None)

@@ -209,6 +209,8 @@ class Worker(TestCase):
 
     def plan(self, answer):
         self.script.append(answer)
+        if isinstance(answer,dict) and answer.get('sticker'):
+            self.script.append(dict(pick=1))
         self.add()
         self.step()
         self.now += 7
@@ -360,21 +362,21 @@ class Worker(TestCase):
 
     def album(self):
         self.uri = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
-        self.app.album = NS(moods=lambda *a:['赞同'],offer=lambda *a:[dict(id='ok',uri=self.uri)],
+        self.app.album = NS(available=lambda *a:True,search=lambda *a:[dict(id='ok',uri=self.uri,intent='赞同')],
                             resolve=lambda *a:self.uri,used=lambda *a:None)
 
     def test_sticker_only(self):
         self.album()
-        self.plan(dict(say=['同意'],mood='赞同'))
+        self.plan(dict(say=['同意'],sticker='赞同'))
         self.drain()
         self.assertEqual(self.texts(),['同意'])
-        self.assertEqual(self.sent[-1][1],[dict(type='image',data=dict(file='base64://'+self.uri.split(',')[1]))])
+        self.assertEqual(self.sent[-1][1],[dict(type='image',data=dict(file='base64://'+self.uri.split(',')[1],sub_type=1,summary='[动画表情]'))])
         self.assertEqual(self.db.execute('SELECT body FROM lines ORDER BY seq DESC LIMIT 1').fetchone(),
                          ('[表情：赞同]',))
 
     def test_sticker_removed(self):
         self.album()
-        self.plan(dict(mood='赞同'))
+        self.plan(dict(sticker='赞同'))
         self.app.album.resolve = lambda *a:''
         self.drain()
         self.assertFalse(self.sent)
@@ -543,7 +545,7 @@ class Worker(TestCase):
         self.app.forge = NS(qq=NS(execute=lambda *a,**kw:self.fail('reaction')))
         for i in range(5):
             self.add('大肥鱼，我不想活了' if not i else '还在'+str(i))
-            self.script.append(dict(say=['回应'+str(i)],mood='赞同',react='赞'))
+            self.script.append(dict(say=['回应'+str(i)],sticker='赞同',react='赞'))
             self.drain()
         self.assertEqual(len(self.sent),5)
         self.assertNotIn('可以让他收尾',self.calls[-1][1].text)
@@ -631,19 +633,19 @@ class Worker(TestCase):
         self.app.album.resolve = lambda key:self.uri
         self.app.controls['stickers'] = 'lively'
         for _ in range(2):
-            self.plan(dict(mood='赞同'))
+            self.plan(dict(sticker='赞同'))
             self.drain()
         self.assertEqual(len(self.sent),2)
         self.assertEqual(self.db.execute('SELECT count(DISTINCT sticker) FROM sticker_usage').fetchone()[0],2)
         # Lively lifts the wait between pictures, not the day before the same one comes back.
         self.add()
-        self.script.append(dict(mood='赞同'))
+        self.script.append(dict(sticker='赞同'))
         self.drain()
         self.assertIn('这次没有表情包可发',self.calls[-1][1].parts[-1])
         self.assertEqual(self.calls[-1][0],self.calls[0][0])
         self.assertEqual(len(self.sent),2)
         self.now += 86400
-        self.plan(dict(mood='赞同'))
+        self.plan(dict(sticker='赞同'))
         self.drain()
         self.assertEqual(len(self.sent),3)
 
@@ -671,7 +673,7 @@ class Worker(TestCase):
         fx.setUp()
         self.addCleanup(fx.doCleanups)
         self.app.album = fx.gallery
-        key, = fx.observe()
+        key, = fx.pending()
         fx.gallery.auto_review('10',key,fixture.good)
         for mode, seconds, messages, ready in [
                 ('off',2000,21,False), ('quiet',1799,20,False), ('quiet',1800,19,False),
@@ -689,12 +691,15 @@ class Worker(TestCase):
                         self.db.execute("INSERT INTO lines VALUES(NULL,'10',?,'p1','内容',?,'','human','direct')",
                                         (f'past-{self.now}-{i}',stamp+1))
                 self.add()
-                self.script.append(dict(mood='无语'))
+                start=len(self.calls)
+                self.script.append(dict(sticker='无语'))
+                if ready:self.script.append(dict(pick=1))
                 self.sent.clear()
                 self.drain()
-                self.assertEqual('"mood"' in self.calls[-1][0],mode!='off')
-                self.assertEqual('这次没有表情包可发' in self.calls[-1][1].parts[-1],mode!='off' and not ready)
-                self.assertEqual('【表情】' in self.calls[-1][1].text,ready)
+                self.assertEqual('"sticker"' in self.calls[start][0],mode!='off')
+                self.assertEqual('这次没有表情包可发' in self.calls[start][1].parts[-1],mode!='off' and not ready)
+                self.assertNotIn('【表情】',self.calls[start][1].text)
+                self.assertEqual(len(self.calls)-start,1+int(ready))
                 self.assertEqual(bool(self.sent),ready)
 
     def test_reaction_context_and_poke(self):
@@ -1128,7 +1133,7 @@ class Worker(TestCase):
             self.add('不想活了', uid='102')
             self.step()
         for worth in (0, 1):
-            self.glance(dict(say=['合成回应'+str(worth)], worth=worth, react='赞', poke=True, mood='赞同'),
+            self.glance(dict(say=['合成回应'+str(worth)], worth=worth, react='赞', poke=True, sticker='赞同'),
                         before=more)
             self.drain()
             self.now += 3600

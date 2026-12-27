@@ -57,12 +57,7 @@
 .big-art img { max-width: 100%; height: 188px; object-fit: contain; border-radius: 22px; filter: drop-shadow(0 12px 22px rgb(8 20 56/.26)); animation: land .5s var(--spring); }
 @keyframes land { from { scale: .8; rotate: -7deg; opacity: 0; } }
 .about { padding: 0 6px; text-align: center; } .about.sub { margin-top: 14px; }
-.moods { display: flex; flex-wrap: wrap; justify-content: center; gap: 7px; min-width: 0; margin: 20px 0 0; padding: 0; border: 0; }
-.moods legend { width: 100%; padding: 0 0 9px; text-align: center; font-weight: 700; }
-.moods label { position: relative; } .moods input { position: absolute; inset: 0; margin: 0; opacity: 0; }
-.moods span { display: block; padding: 5px 13px; border-radius: 16px; background: var(--fill); font-size: 13px; line-height: 20px; font-weight: 500; transition: background .2s; } .moods span:hover { background: var(--fill-press); }
-.moods input:checked + span { color: #fff; background: linear-gradient(var(--accent-hi), var(--accent) 70%); box-shadow: inset 0 1px 0 rgb(255 255 255/.4), 0 3px 10px color-mix(in srgb, var(--accent) 30%, transparent); }
-.moods input:focus-visible + span { outline: 3px solid var(--ring); } .moods:disabled { opacity: .6; }
+.remark { display: block; margin: 18px 6px 0; } .remark > span { display: block; margin: 0 0 6px 4px; font-weight: 600; } .remark .input { width: 100%; }
 .said-line { min-height: 20px; margin: 10px 0 8px; text-align: center; } .said-line .said.err { text-align: center; }
 .side-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 
@@ -88,6 +83,5 @@
   .shelves { display: grid; margin-inline: 0; } .shelves span { padding-inline: 2px !important; font-size: 14px; } .shelves small { display: block; margin: -2px 0 0; line-height: 14px; }
   .stickers { grid-template-columns: repeat(3, 1fr); gap: 16px 10px; } .sticker b { font-size: 13.5px; line-height: 19px; } .sticker .art { border-radius: 24px; } .sticker[aria-pressed] .art { box-shadow: 0 4px 14px rgb(8 20 56/.12); }
   .group > header .pick { max-width: 56vw; }
-  .moods span { padding: 11px 15px; font-size: 15px; line-height: 22px; border-radius: 22px; }
   .paper { columns: 1; padding: 20px 20px 4px; } .paper h3 { font-size: 13.5px; } .paper li { padding: 0; } .paper li a, .paper li p { padding: 16px 0; } .paper .first a, .paper .first p { padding-bottom: 4px; } .paper .first small { margin: 0 0 11px; } .paper .first small { font-size: 14.5px; } .paper .text { min-height: 44px; font-size: 14.5px; }
 }

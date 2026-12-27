@@ -23,7 +23,7 @@ MAX_FILES = 4096
 # Virus scanners distrust this small program that few PCs have seen. Without it only some pictures are missing.
 OPTIONAL = {'runtime/media/decode.exe'}
 REQUIRED = {'windows/worker.py', 'platforms/windows.py', 'luo/studio.py', 'web/index.html', 'LICENSE'}
-INSTALLED_TESTS = ('test_backup_route', 'test_image_reason', 'test_qq_clips', 'test_avatars')
+INSTALLED_TESTS = ('test_backup_route', 'test_image_reason', 'test_qq_clips')
 TEST_FILES = frozenset(f'tests/{name}.py' for name in INSTALLED_TESTS)
 DIGEST = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})')

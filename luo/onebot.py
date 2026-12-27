@@ -101,10 +101,12 @@ def _segments(value, room):
             clean = {'text':text}
         elif kind == 'json' and type(item) is bili_card.CardSegment:
             clean = {'data':data['data']}
-        elif kind == 'image' and set(data) == {'file'}:
+        elif kind == 'image' and (set(data) == {'file'} or (
+                set(data) == {'file','sub_type','summary'} and type(data['sub_type']) is int
+                and data['sub_type'] == 1 and data['summary'] == '[动画表情]')):
             # A reviewed sticker already resolved to bytes by the local album.
             uri = qq._image_uri(data, room, None, incoming=False)
-            clean = {'file':'base64://' + uri.split(',', 1)[1]}
+            clean = dict(data, file='base64://' + uri.split(',', 1)[1])
         else:
             raise ValueError('segment')
         result.append({'type':kind,'data':clean})

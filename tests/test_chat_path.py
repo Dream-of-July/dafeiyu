@@ -29,7 +29,7 @@ class Pipeline(unittest.TestCase):
         return self.engine.hear(dict(group_id=room,user_id=uid,message_id=str(self.now),self_id='900',
             time=self.now,message_type='group',post_type='message',message=parts+[dict(type='text',data=dict(text=text))]),self.now)
     def test_album_and_background(self):
-        k,=self.fx.observe()
+        k,=self.fx.pending()
         self.fx.gallery.review('10',k,'approved','会心一笑')
         biography.observe(self.db,'10','101','55','我是设计师',self.now)
         d=self.event('哈哈哈这也行')
@@ -49,7 +49,7 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn('familiarity',state)
         self.assertNotIn('476',str(self.calls[-1]))
     def test_model_can_pick_unprompted_emotion(self):
-        key,=self.fx.observe()
+        key,=self.fx.pending()
         self.fx.gallery.review('10',key,'approved','围观')
         self.response=dict(move='react',text='前排留个位',sticker_mood='围观')
         d=self.event('今天轮到我来讲那天的故事了')
@@ -57,7 +57,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(d['sticker'],key)
         self.assertEqual([x['type'] for x in self.engine.claim(d['token'],self.now)['params']['message']],['text','image'])
     def test_model_can_decline_even_on_match(self):
-        key,=self.fx.observe()
+        key,=self.fx.pending()
         self.fx.gallery.review('10',key,'approved','会心一笑')
         self.response.update(sticker_mood='不用')
         self.assertFalse(self.event('哈哈哈这也行')['sticker'])

@@ -20,16 +20,16 @@ class Auto(unittest.TestCase):
         self.gallery=self.fx.gallery
 
     def test_authorization(self):
-        old,=self.fx.observe('20')
+        old,=self.fx.pending('20')
         self.enable()
         self.assertEqual(self.gallery.collect,set(self.fx.rooms))
         with self.assertRaises(ValueError):self.gallery.preview('10',old)
         self.assertFalse(self.gallery.auto_review('20',old,fixture.good)['usable'])
-        key,=self.fx.observe('20',data=fixture.png(1),reviewer=fixture.good)
+        key=self.gallery.keep('20',fixture.png(1),'无语',100)
         self.assertTrue(self.gallery.resolve(key,'20'))
         self.assertFalse(self.gallery.resolve(key,'30'))
-        self.assertFalse(self.fx.observe('30',data=fixture.png(1),reviewer=fixture.good))
-        self.assertTrue(self.fx.observe('30',data=fixture.png(2),reviewer=fixture.good))
+        self.assertFalse(self.gallery.keep('30',fixture.png(1),'无语',100))
+        self.assertTrue(self.gallery.keep('30',fixture.png(2),'无语',100))
         subset=lib.Library(self.fx.home,self.fx.bot,['10'])
         subset.enable_auto_collection()
         self.assertEqual(subset.enabled,{'10'})
@@ -39,7 +39,7 @@ class Auto(unittest.TestCase):
         self.assertTrue(self.fx.gallery.resolve(key,'20'))
 
     def test_legacy_scope_and_single_model_call(self):
-        key,=self.fx.observe()
+        key,=self.fx.pending()
         rec=self.gallery.doc['entries'][self.gallery._keys[key]]
         g=rec['groups']['10']
         rec.update(source='legacy')
@@ -65,33 +65,36 @@ class Auto(unittest.TestCase):
         for tag in ('[图片]','聊天截图','[照片]','[动画表情]'):
             raw['message'][0]['data']['summary']=tag
             parsed=qq.parse(raw,self.fx.bot,self.fx.db)
-            self.assertEqual(bool(self.gallery.observe(raw,parsed,100)),tag=='[动画表情]')
+            self.assertEqual(len(parsed['images']),1)
+            self.assertEqual(self.gallery.stats()['total'],0)
+            self.assertFalse(hasattr(self.gallery,'observe'))
 
-    def test_animation_uses_only_verified_frame(self):
+    def test_animation_uses_verified_grid_and_sends_original(self):
         self.enable()
-        data=base64.b64decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==')
-        checked=fixture.png(6)
+        data=fixture.gif(2)
+        checked='data:image/jpeg;base64,'+base64.b64encode(fixture.png(6)).decode()
         calls=[]
-        with patch('luo.preview_image.preview',return_value=checked):
-            key,=self.fx.observe(data=data,reviewer=lambda uri:calls.append(uri) or fixture.good(uri))
+        with patch.object(lib.preview_image,'model_image',return_value=checked),patch.object(lib.preview_image,'moments',return_value=2):
+            key,=self.fx.pending(data=data,reviewer=lambda uri:calls.append(uri) or fixture.good(uri))
         self.fx.reload()
-        expected='data:image/png;base64,'+base64.b64encode(checked).decode()
-        self.assertEqual(calls,[expected])
+        expected='data:image/gif;base64,'+base64.b64encode(data).decode()
+        self.assertEqual(calls,[checked])
         self.assertEqual(self.fx.gallery.resolve(key,'10'),expected)
         self.assertEqual(self.fx.gallery.offer(self.fx.db,'10','无语',100)[0]['uri'],expected)
-        self.assertTrue((self.gallery.root/(hashlib.sha256(data).hexdigest()+'.gif')).is_file())
-        for f in self.gallery.root.glob('*.png'):f.write_bytes(fixture.png(7))
+        f=self.gallery.root/(hashlib.sha256(data).hexdigest()+'.gif')
+        self.assertEqual(f.read_bytes(),data)
+        f.write_bytes(fixture.gif(7))
         self.assertFalse(self.fx.gallery.resolve(key,'10'))
 
     def test_removal_cannot_reactivate_or_repeat(self):
         self.enable()
-        key,=self.fx.observe()
+        key,=self.fx.pending()
         def remove(uri):
             self.gallery.review('10',key,'removed')
             return fixture.good(uri)
         self.assertFalse(self.gallery.auto_review('10',key,remove)['usable'])
         self.enable()
-        self.assertFalse(self.fx.observe(reviewer=fixture.good))
+        self.assertFalse(self.gallery.keep('10',fixture.png(),'无语',100))
         self.assertFalse(self.gallery.resolve(key,'10'))
         self.assertFalse(self.gallery.preview('10',key))
         self.assertFalse(self.gallery.page('10')['total'])
@@ -99,12 +102,12 @@ class Auto(unittest.TestCase):
 
     def test_safety(self):
         self.enable()
-        for i,k in enumerate(('safe','no_sensitive','sticker','no_person','intent')):
-            key,=self.fx.observe(data=fixture.png(i),reviewer=lambda uri:dict(fixture.good(uri),**{k:False}))
+        for i,k in enumerate(('safe','no_sensitive','sticker','no_person','keep')):
+            key,=self.fx.pending(data=fixture.png(i),reviewer=lambda uri:dict(fixture.good(uri),**{k:False}))
             self.enable()
             self.assertFalse(self.gallery.auto_review('10',key,fixture.good)['usable'])
             self.assertFalse(self.gallery.resolve(key,'10'))
-            if k!='intent':
+            if k!='keep':
                 with self.assertRaises(ValueError):self.gallery.review('10',key,'approved','感谢')
 
     def worker(self):
@@ -134,7 +137,7 @@ class Auto(unittest.TestCase):
 
     def test_unbilled_defer_and_controls(self):
         self.worker()
-        key,=self.fx.observe()
+        key,=self.fx.pending()
         for switch in ('review','collect'):
             self.app.controls[switch]=False
             self.run_one()
@@ -162,7 +165,7 @@ class Auto(unittest.TestCase):
 
     def test_cancel_and_uncertain(self):
         self.worker()
-        key,=self.fx.observe()
+        key,=self.fx.pending()
         def pause(uri):
             self.app.controls['review']=False
             return fixture.good(uri)
@@ -172,7 +175,7 @@ class Auto(unittest.TestCase):
         self.app.controls['review']=True
         self.run_one()
         self.assertEqual(len(self.calls),1)
-        key,=self.fx.observe(data=fixture.png(2))
+        key,=self.fx.pending(data=fixture.png(2))
         def timeout(uri):raise ModelError('timeout')
         self.action=timeout
         self.run_one()
@@ -185,15 +188,15 @@ class Auto(unittest.TestCase):
     def test_budget_and_rotation(self):
         self.worker()
         for i in range(4):
-            key,=self.fx.observe(data=fixture.png(i))
+            key,=self.fx.pending(data=fixture.png(i))
             self.gallery.doc['entries'][self.gallery._keys[key]]['source']='legacy'
-        key,=self.fx.observe('30',data=fixture.png(7))
+        key,=self.fx.pending('30',data=fixture.png(7))
         cursor=self.run_one()
         self.assertTrue(self.gallery.resolve(key,'30'))
         for i in range(6):cursor=self.run_one(cursor)
         self.assertEqual(self.calls,['表情识别','旧表情识别','旧表情识别'])
         self.fx.db.executemany('INSERT INTO ops VALUES (?,?)',[('表情审核',int(time.time()))]*7)
-        self.fx.observe(data=fixture.png(9))
+        self.fx.pending(data=fixture.png(9))
         self.run_one(cursor)
         self.assertEqual(len(self.calls),3)
 
@@ -208,7 +211,7 @@ class Auto(unittest.TestCase):
         app.meter_gate=CallGate()
         app.session=dict(lane='local',base='http://127.0.0.1:18766/v1',model='synthetic')
         app.links=None
-        key,=self.fx.observe()
+        key,=self.fx.pending()
         result=dict(choices=[dict(message=dict(content=json.dumps(fixture.good(''))))],
                     usage=dict(prompt_tokens=101,completion_tokens=19,total_tokens=120))
         with patch('luo.model._post',return_value=result) as mock:
@@ -222,7 +225,7 @@ class Auto(unittest.TestCase):
             self.assertTrue(self.gallery.resolve(key,'10'))
             self.assertEqual(tuple(app.meter.execute('SELECT task,outcome,charged FROM ops').fetchone()),
                              ('表情识别','ok',120))
-            self.fx.observe(data=fixture.png(2))
+            self.fx.pending(data=fixture.png(2))
             mock.side_effect=ModelError('timeout')
             for _ in range(2):lib.recognize_one(app,Pool)
             self.assertEqual(mock.call_count,2)
