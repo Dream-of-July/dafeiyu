@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from docker import fence as fence_mod
-from docker.broker import Broker, MediaServer
+from docker.broker import Broker, MediaServer, Refused
 from docker.console_proxy import Facade, serve as serve_facade
 from docker.manager import Manager
 from docker.netbridge import start_bridges
@@ -205,12 +205,13 @@ def console_token():
     return token
 
 
-def probe_internal(port, secret):
+def probe_internal(port, secret, *, readiness=True):
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
     try:
-        conn.request('GET', '/health', headers={
-            'X-Dafeiyu-Internal': secret, 'X-ALuo-Probe': 'readiness',
-            'Host': f'127.0.0.1:{port}'})
+        headers = {'X-Dafeiyu-Internal': secret, 'Host': f'127.0.0.1:{port}'}
+        if readiness:
+            headers['X-ALuo-Probe'] = 'readiness'
+        conn.request('GET', '/health', headers=headers)
         response = conn.getresponse()
         if response.status != 200:
             return None
@@ -270,7 +271,8 @@ def spawn_worker(manager, release, tier, broker, media, internal_port):
         'phone_mode': mode,
         'media_fd': media.client.fileno(),
         'setup_port': broker.setup_port,
-        'files': broker.files,
+        'files': broker.files and broker.workshop,
+        'workshop': broker.workshop,
     }
     env = {
         'PATH': '/usr/local/bin:/usr/bin:/bin',
@@ -291,10 +293,13 @@ def spawn_worker(manager, release, tier, broker, media, internal_port):
     )
     body = json.dumps(packet).encode()
     try:
-        proc.stdin.write(struct.pack('!I', len(body)) + body)
-        proc.stdin.flush()
-    finally:
-        proc.stdin.close()
+        with proc.stdin:
+            proc.stdin.write(struct.pack('!I', len(body)) + body)
+            proc.stdin.flush()
+    except OSError:
+        stop_worker(proc, grace=0)
+        raise
+    broker.health = lambda: probe_internal(internal_port, secret, readiness=False)
     WORKER['proc'] = proc
     return proc, secret
 
@@ -382,7 +387,7 @@ def watch(proc, port, secret, manager, trial, facade, *, startup_timeout=120):
         up = False
         probing = trial or not ready or elapsed >= next_probe
         if probing:
-            data = probe_internal(port, secret)
+            data = probe_internal(port, secret, readiness=False) if trial else probe_internal(port, secret)
             up = _is_ready(data)
             next_probe = elapsed + 5
             if up and not ready and proc.poll() is None:
@@ -454,6 +459,35 @@ def setup_port(specs, bridges):
     return port if any(b.local_port == port and (b.host, b.port) == target for b in bridges) else None
 
 
+def check_workshop(broker):
+    from docker import file_service, workshop_run
+    broker.workshop = broker.files = False
+    if broker.single_user:
+        return
+    isolated = workshop_run.available(broker.base)
+    documents = file_service.available(broker.m)
+    if isolated and documents and workshop_run.VERIFIED:
+        broker.workshop = broker.files = True
+
+
+def before_switch(manager, broker, current):
+    trial = manager.pending()
+    if trial and trial['from_release'] == current:
+        try:
+            trial['require_ready'] = broker.qq_baseline()
+        except Refused as error:
+            manager.settle(trial, 'aborted', str(error))
+            log(str(error))
+            return
+        manager.write(manager.PENDING, trial)
+
+
+def rollback_trial(manager, trial, reason):
+    manager.record_rollback(trial, reason)
+    manager.restack(trial['from_release'], drop=trial['to_release'])
+    manager.settle(trial, 'rolled_back', reason)
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] in ('setup', 'status', 'show-token', 'rollback', 'smoke'):
         from docker import setup as cli
@@ -503,8 +537,7 @@ def main():
     broker = Broker(manager, release, single_user=single, use_bwrap=use_bwrap,
                     on_restart=on_restart, qq_status=qq_status, base=BASE,
                     setup_port=setup_port(specs, bridges), default_bridge=default)
-    from docker import file_service
-    broker.files = not single and file_service.available(manager)
+    check_workshop(broker)
     broker.start()
     media = MediaServer(release, single_user=single, use_bwrap=use_bwrap)
     media.start()
@@ -544,19 +577,19 @@ def main():
             facade.set_worker('', False)
             try:
                 proc, secret = spawn_worker(manager, release, tier, broker, media, internal_port)
-            except OSError as error:
+            except (OSError, subprocess.SubprocessError) as error:
                 if active_trial:
-                    manager.record_rollback(active_trial, f'新版本启动失败 (errno={error.errno})')
-                    manager.settle(active_trial, 'rolled_back', f'新版本启动失败 (errno={error.errno})')
-                    manager.restack(active_trial['from_release'], drop=active_trial['to_release'])
+                    rollback_trial(manager, active_trial, f'新版本启动失败 (errno={getattr(error, "errno", None)})')
                     log(f'新版本启动失败，已回滚到 {active_trial["from_release"]}。')
                     continue
-                log(f'工作进程启动失败 (errno={error.errno})。')
+                log(f'工作进程启动失败 (errno={getattr(error, "errno", None)})。')
                 exit_code = 1
                 break
 
             facade.set_worker(secret, False)
             why, reason = watch(proc, internal_port, secret, manager, active_trial, facade)
+            if why == 'restart' and not STOP.is_set():
+                before_switch(manager, broker, current)
             facade.set_worker('', False)
             stop_worker(proc)
             proc = None
@@ -564,9 +597,7 @@ def main():
             if why == 'stop' or STOP.is_set():
                 break
             if why == 'failed' and active_trial:
-                manager.record_rollback(active_trial, reason)
-                manager.settle(active_trial, 'rolled_back', reason)
-                manager.restack(active_trial['from_release'], drop=active_trial['to_release'])
+                rollback_trial(manager, active_trial, reason)
                 log(f'已回滚到 {active_trial["from_release"]}：{reason}')
                 continue
             if why == 'restart':
@@ -587,9 +618,7 @@ def main():
                 elif trial and trial['to_release'] == current:
                     complaint = manager.complaint(trial)
                     if complaint:
-                        manager.record_rollback(trial, complaint)
-                        manager.settle(trial, 'rolled_back', complaint)
-                        manager.restack(trial['from_release'], drop=trial['to_release'])
+                        rollback_trial(manager, trial, complaint)
                         log(f'已回滚到 {trial["from_release"]}：{complaint}')
                 continue
             # Non-probation exit/timeout: fail fast so Docker restart/alerting surfaces it.

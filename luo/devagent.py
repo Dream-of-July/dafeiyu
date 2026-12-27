@@ -618,7 +618,11 @@ def _owner_prompts():
 
 
 def system_prompt(max_steps: int) -> str:
-    return (SYSTEM_PROMPT_TEMPLATE.replace("__STEPS__", str(max_steps))
+    from platforms import capabilities
+    template = SYSTEM_PROMPT_TEMPLATE
+    if capabilities.host() is capabilities.DOCKER and capabilities.DOCKER.workshop:
+        template = template.replace("可以联网", "只能通过管理进程代理访问公网 IPv4 的 TCP 80、443 端口（用 urllib.request 或 socket.create_connection）")
+    return (template.replace("__STEPS__", str(max_steps))
             .replace("__GUIDE__", dev_guide.INDEX).replace("__TOOLS__", TOOL_GUIDE_TEMPLATE).replace("{owner_name}", owner_info.name))
 
 

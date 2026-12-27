@@ -1,11 +1,12 @@
 """Launch ``workshop_stub.py`` inside a staged box without exposing data-live.
 
-Runs as UID ``workshop`` (10002). Rewrites only the workspace path prefix in
+Runs under an exclusive UID lease. Rewrites only the workspace path prefix in
 the single initial JSON job line received on ``rpc_in``, then forwards the
 remaining RPC stream verbatim to ``workshop_stub.py`` in the same process.
 """
 import json
 import os
+from pathlib import Path
 import sys
 import threading
 
@@ -47,6 +48,33 @@ def _relay(src_fd, dst_fd, first_line):
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from docker import isolation, workshop_net
+    sys.path.pop(0)
+    root = Path.cwd()
+    if sys.argv[1] == 'probe':
+        import socket
+        isolation.workshop(root, (root,))
+        for attempt in (lambda: Path(sys.argv[2]).read_bytes(),
+                        lambda: Path('/proc/self/status').read_bytes(),
+                        lambda: socket.socket(socket.AF_INET),
+                        lambda: socket.socket(socket.AF_INET6),
+                        lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM),
+                        socket.socketpair):
+            try:
+                attempt()
+            except PermissionError:
+                continue
+            raise SystemExit(1)
+        (root / 'ok').write_bytes(b'check')
+        print('isolated')
+        return
+    if sys.argv[1] == 'test':
+        isolation.workshop(root, (root, Path(os.environ['TMPDIR'])), testing=True)
+        os.execv(sys.argv[2], sys.argv[2:])
+    writable = tuple(root / name for name in sys.argv[7:])
+    isolation.workshop(root, writable)
+    workshop_net.install(int(sys.argv[6]))
     rpc_out = int(sys.argv[1])
     rpc_in = int(sys.argv[2])
     stub_path = sys.argv[3]

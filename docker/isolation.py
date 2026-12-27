@@ -5,9 +5,9 @@ import os
 import resource
 
 
-def offline():
-    # libseccomp resolves syscall numbers for both amd64 and arm64. No sockets
-    # are inherited. Descendants inherit the filter, including across exec.
+def offline(*, private_uid=False, address_mb=1024):
+    # libseccomp resolves syscall numbers for both amd64 and arm64. The workshop
+    # inherits a private web channel. Descendants inherit the filter, including across exec.
     lib = c.CDLL('libseccomp.so.2')
     lib.seccomp_init.restype = c.c_void_p
     lib.seccomp_syscall_resolve_name.argtypes = [c.c_char_p]
@@ -18,8 +18,12 @@ def offline():
     if not ctx:
         raise OSError
     try:
-        for name in (b'socket', b'socketpair', b'connect', b'io_uring_setup', b'io_uring_enter',
-                     b'io_uring_register', b'setsid', b'setpgid', b'ptrace', b'process_vm_writev',
+        # Dedicated lease holders are swept by UID even after setsid.
+        extra = (b'shmget', b'shmat', b'msgget', b'semget', b'keyctl', b'add_key',
+                 b'request_key', b'memfd_create', b'open_by_handle_at', b'perf_event_open',
+                 b'bpf', b'mount', b'fanotify_init', b'inotify_init1') if private_uid else (b'setsid', b'setpgid')
+        for name in extra + (b'socket', b'socketpair', b'connect', b'io_uring_setup', b'io_uring_enter',
+                     b'io_uring_register', b'ptrace', b'process_vm_writev',
                      b'process_vm_readv', b'pidfd_getfd', b'unshare', b'setns'):
             nr = lib.seccomp_syscall_resolve_name(name)
             if nr < 0 or lib.seccomp_rule_add(ctx, 0x50000 | errno.EPERM, nr, 0):
@@ -28,11 +32,20 @@ def offline():
             raise OSError
     finally:
         lib.seccomp_release(ctx)
-    resource.setrlimit(resource.RLIMIT_AS, (1024 << 20, 1024 << 20))
+    resource.setrlimit(resource.RLIMIT_AS, (address_mb << 20, address_mb << 20))
 
 
 def single_file(source, out):
     """Landlock v3+. Only the staged input, read-only runtime, and a fresh output tree."""
+    _restrict(source, (out,), tree=False)
+
+
+def workshop(root, writable, *, testing=False):
+    offline(private_uid=True, address_mb=8192 if testing else 1024)
+    _restrict(root, writable, tree=True)
+
+
+def _restrict(source, outputs, *, tree):
     libc = c.CDLL(None, use_errno=True)
 
     def call(nr, *args):
@@ -72,8 +85,12 @@ def single_file(source, out):
             if os.path.exists(path):
                 allow(path, read)
         allow('/dev/null', read | write)
-        allow(source, read)
-        allow(out, read | listing | write | create | mkdir | remove | rmdir | truncate)
+        if tree:
+            allow('/etc/ssl', read | listing)
+        allow(source, read | listing if tree else read)
+        for out in outputs:
+            symlink = 1 << 12 if tree else 0
+            allow(out, read | listing | write | create | mkdir | remove | rmdir | truncate | symlink)
         call(446, rules, 0)
     finally:
         os.close(rules)

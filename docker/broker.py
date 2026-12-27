@@ -1,16 +1,4 @@
-"""Broker compatible with ``luo/outside.py`` (ALUO_BROKER_FD) plus the media channel.
-
-Runs inside the supervisor (root).
-- ``tool`` stages ``data-live/workshop`` into an isolated box dir so
-  ``data-live`` remains ``0700 dafeiyu:dafeiyu`` (required by ``web/plan.mjs``
-  and ``workshop.py``), runs as UID ``workshop`` (10002) with RLIMITs,
-  NO_NEW_PRIVS, memory watchdog, and optional ``bwrap``, then syncs back only
-  safe changed regular files via ``dir_fd`` + ``O_NOFOLLOW``.
-- ``test`` runs Python and Node tests in fresh copies under UID ``10002``.
-- Media decoding uses per-request ``SCM_RIGHTS`` socketpairs on
-  ``ALUO_MEDIA_FD`` (zero cross-request desync) and runs ``media_helper.py``
-  from ``/opt/dafeiyu-media`` as zero-access UID ``10003``.
-"""
+"""Docker supervisor. Only private pipes and one web relay enter a workshop run."""
 import hashlib
 import json
 import os
@@ -30,6 +18,7 @@ import time
 
 from . import fence as fence_mod
 from .manager import Failure
+from . import workshop_run, workshop_net
 from .media_helper import OP_CODES
 
 MAX_MESSAGE = 65536
@@ -39,21 +28,9 @@ TOOL_SECONDS = 900
 SYNC_FILE_LIMIT = 32 * 1024 * 1024  # RLIMIT_FSIZE of the tools
 SYNC_TOTAL_LIMIT = 64 * 1024 * 1024
 GENERIC = '隔离服务拒绝了请求。'
-# Tools and update tests run code that group members can shape. Until a run has its own user,
-# no way to ports other than 80 and 443, and none to this container's own services, the app
-# may not start one. Only docker/tests turns this on.
 OFF = 'Docker 版暂不支持工具工坊和自我更新。'
 MEDIA_LIMIT = 48 * 1024 * 1024  # the video limit in luo/qq_clips.py
 CODE_OPS = {v: k for k, v in OP_CODES.items()}
-
-# Tests that depend on macOS Seatbelt / Setup.command / Windows AppContainer.
-LINUX_SKIP_TESTS = frozenset({
-    'test_fence', 'test_manager_start', 'test_install_fallback',
-    'test_orphan_gateway', 'test_film', 'test_phones', 'test_setup',
-    'test_devagent', 'test_workshop', 'test_workshop_tools', 'test_selfupdate',
-    'test_local_connection',
-})
-
 
 class Refused(ValueError):
     pass
@@ -206,7 +183,7 @@ def _copy_safe_tree(src_root, dst_root, *, dir_mode, file_mode, uid, gid,
             for entry in entries:
                 name = entry.name
                 rel = '/'.join((*rel_parts, name))
-                if rel in skip_rel:
+                if rel in skip_rel or name.casefold().endswith(('.secret', '.token')):
                     continue
                 try:
                     info = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
@@ -216,7 +193,7 @@ def _copy_safe_tree(src_root, dst_root, *, dir_mode, file_mode, uid, gid,
                     continue
                 if stat.S_ISDIR(info.st_mode):
                     if depth == 0 and name in writable_dirs:
-                        sub_dm, sub_fm, sub_u, sub_g = 0o700, 0o600, 10002, 10002
+                        sub_dm, sub_fm, sub_u, sub_g = 0o700, 0o600, gid, gid
                     else:
                         sub_dm, sub_fm, sub_u, sub_g = cur_dir_mode, cur_file_mode, cur_uid, cur_gid
                     child_dst = dst_path / name
@@ -230,8 +207,7 @@ def _copy_safe_tree(src_root, dst_root, *, dir_mode, file_mode, uid, gid,
                     finally:
                         os.close(child_fd)
                 elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    if info.st_size > budget[0]:
-                        continue
+                    require(info.st_size <= budget[0])
                     try:
                         fd = os.open(name, _O_SAFE, dir_fd=src_fd)
                     except OSError:
@@ -287,58 +263,41 @@ def _hash_fd(fd):
 
 
 def _snapshot_writable(root):
-    """Map relative file path -> (size, sha256) for writable subdirs (excl. state/tmp).
-
-    A file that cannot be synced has no digest, so it never looks deleted."""
     snap = {}
 
-    def walk(dir_fd, parts, depth):
-        if depth > 20:
-            return
-        with os.scandir(dir_fd) as entries:
+    def walk(directory, parts):
+        require(len(parts) <= 20)
+        with os.scandir(directory) as entries:
             for entry in entries:
                 name = entry.name
                 rel = '/'.join((*parts, name))
-                if rel == 'state/tmp' or rel.startswith('state/tmp/'):
+                if rel == 'state/tmp':
                     continue
-                try:
-                    info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-                except OSError:
-                    continue
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
+                    child = os.open(name, _O_SAFE | os.O_DIRECTORY, dir_fd=directory)
                     try:
-                        child = os.open(name, _O_SAFE | os.O_DIRECTORY, dir_fd=dir_fd)
-                    except OSError:
-                        continue
-                    try:
-                        walk(child, (*parts, name), depth + 1)
+                        walk(child, (*parts, name))
                     finally:
                         os.close(child)
-                elif stat.S_ISREG(info.st_mode):
+                else:
+                    # Never mistake an unsyncable file for a deletion.
                     snap[rel] = (info.st_size, None)
-                    if info.st_nlink != 1 or info.st_size > SYNC_FILE_LIMIT:
-                        continue
-                    try:
-                        fd = os.open(name, _O_SAFE, dir_fd=dir_fd)
-                    except OSError:
-                        continue
-                    try:
-                        st = os.fstat(fd)
-                        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= SYNC_FILE_LIMIT:
-                            snap[rel] = (st.st_size, _hash_fd(fd))
-                    finally:
-                        os.close(fd)
+                    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                            and info.st_size <= SYNC_FILE_LIMIT):
+                        fd = os.open(name, _O_SAFE, dir_fd=directory)
+                        try:
+                            snap[rel] = (info.st_size, _hash_fd(fd))
+                        finally:
+                            os.close(fd)
 
     for top in fence_mod.WRITABLE_DIRS:
-        target = root / top
-        if target.is_symlink() or not target.is_dir():
+        try:
+            fd = os.open(root / top, _O_SAFE | os.O_DIRECTORY)
+        except FileNotFoundError:
             continue
         try:
-            fd = os.open(target, _O_SAFE | os.O_DIRECTORY)
-        except OSError:
-            continue
-        try:
-            walk(fd, (top,), 1)
+            walk(fd, (top,))
         finally:
             os.close(fd)
     return snap
@@ -367,74 +326,82 @@ def _open_parent_safe(root, rel_parts, *, create=False):
         raise
 
 
-def _sync_back(box, workspace, before):
-    """Sync only files changed/created/deleted by this tool run back to data-live/workshop."""
-    after = _snapshot_writable(box)
-    removed = [rel for rel in before if rel not in after]
-    changed = [rel for rel, stamp in after.items() if before.get(rel) != stamp]
-    if not removed and not changed:
-        return
-    for rel in removed:
-        parts = rel.split('/')
+_SYNC = threading.Lock()
+
+
+def _unchanged(root, parts, original):
+    try:
+        parent = _open_parent_safe(root, parts[:-1])
         try:
-            parent = _open_parent_safe(workspace, parts[:-1], create=False)
-        except (OSError, Refused):
-            continue
-        try:
-            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode):
-                os.unlink(parts[-1], dir_fd=parent)
-        except OSError:
-            pass
+            fd = os.open(parts[-1], _O_SAFE, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and info.st_size <= SYNC_FILE_LIMIT and original is not None)
+                require(original == (info.st_size, _hash_fd(fd)))
+            finally:
+                os.close(fd)
         finally:
             os.close(parent)
-    budget = SYNC_TOTAL_LIMIT
-    for rel in changed:
-        if budget <= 0:
-            break
-        parts = rel.split('/')
+    except FileNotFoundError:
+        require(original is None)
+
+
+def _sync_back(box, workspace, before):
+    # The child UID has already been drained. Validate the entire delta before
+    # the first mutation, including creates (expected absence) and deletes.
+    with _SYNC:
         try:
-            src_parent = _open_parent_safe(box, parts[:-1], create=False)
-        except (OSError, Refused):
-            continue
-        try:
-            src_fd = os.open(parts[-1], _O_SAFE, dir_fd=src_parent)
-        except OSError:
-            os.close(src_parent)
-            continue
-        try:
-            info = os.fstat(src_fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > SYNC_FILE_LIMIT:
-                continue
-            budget -= info.st_size
-            dst_parent = _open_parent_safe(workspace, parts[:-1], create=True)
-            try:
-                tmp_name = '.sync-' + secrets.token_hex(6)
-                dst_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
-                                 dir_fd=dst_parent)
+            after = _snapshot_writable(box)
+            changes = []
+            remaining = SYNC_TOTAL_LIMIT
+            for rel in sorted(before.keys() | after.keys()):
+                original, stamp = before.get(rel), after.get(rel)
+                if original == stamp:
+                    continue
+                parts = rel.split('/')
+                require(len(parts) >= 2 and parts[0] in fence_mod.WRITABLE_DIRS
+                        and parts[:2] != ['state', 'tmp']
+                        and all(p not in ('', '.', '..') and '\x00' not in p
+                                and not p.casefold().endswith(('.secret', '.token')) for p in parts))
+                if stamp and stamp[1] is None:
+                    # Ignore new links and oversized outputs, never publish them.
+                    if (box / rel).is_symlink() and original:
+                        raise Refused(GENERIC)
+                    continue
+                if stamp is None:
+                    # A link replacing a directory is not a request to remove
+                    # its former descendants.
+                    require(not any('/'.join(parts[:i]) in after for i in range(1, len(parts))))
+                _unchanged(workspace, parts, original)
+                if stamp:
+                    remaining -= stamp[0]
+                    require(remaining >= 0)
+                changes.append((parts, stamp))
+            for parts, stamp in changes:
+                parent = _open_parent_safe(workspace, parts[:-1], create=bool(stamp))
                 try:
-                    if os.geteuid() == 0:
-                        os.fchown(dst_fd, 10001, 10001)
-                    os.fchmod(dst_fd, 0o600)
-                    os.lseek(src_fd, 0, os.SEEK_SET)
-                    while chunk := os.read(src_fd, 65536):
-                        view = memoryview(chunk)
-                        while view:
-                            view = view[os.write(dst_fd, view):]
-                    os.fsync(dst_fd)
-                except BaseException:
-                    os.close(dst_fd)
-                    os.unlink(tmp_name, dir_fd=dst_parent)
-                    raise
-                os.close(dst_fd)
-                os.replace(tmp_name, parts[-1], src_dir_fd=dst_parent, dst_dir_fd=dst_parent)
-            finally:
-                os.close(dst_parent)
-        except (OSError, Refused):
-            continue
-        finally:
-            os.close(src_fd)
-            os.close(src_parent)
+                    if not stamp:
+                        os.unlink(parts[-1], dir_fd=parent)
+                        continue
+                    tmp = '.sync-' + secrets.token_hex(12)
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=parent)
+                    try:
+                        with os.fdopen(fd, 'wb') as dest, box.joinpath(*parts).open('rb') as src:
+                            if os.geteuid() == 0:
+                                os.fchown(fd, 10001, 10001)
+                            shutil.copyfileobj(src, dest)
+                            dest.flush()
+                            os.fsync(fd)
+                        os.replace(tmp, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
+                    except BaseException:
+                        os.unlink(tmp, dir_fd=parent)
+                        raise
+                finally:
+                    os.close(parent)
+        except OSError as exc:
+            raise Refused(GENERIC) from exc
 
 
 def _chown_tree(path, uid, gid, dir_mode=0o755, file_mode=0o644):
@@ -463,18 +430,15 @@ class Broker:
         self.setup_port = setup_port
         self.default_bridge = default_bridge
         self.workshop = workshop and not single_user
-        self.use_bwrap = use_bwrap and not single_user
-        self.bwrap = shutil.which('bwrap') if self.use_bwrap else None
         self.on_restart = on_restart or (lambda: None)
         self.qq_status = qq_status or (lambda: dict(running=False, valid=True))
         self.control, self.client = socket.socketpair()
         self.done = threading.Event()
         self.slots = threading.BoundedSemaphore(MAX_CALLS)
         self.update = threading.Lock()
-        self.sync_lock = threading.Lock()
+        self.health = None
         self.tickets = {}
-        self.active = 0
-        self.active_lock = threading.Lock()
+
         self.thread = threading.Thread(target=self.serve, daemon=True, name='dafeiyu-broker')
 
     def start(self):
@@ -603,9 +567,8 @@ class Broker:
                 require(result.returncode == 0)
                 return dict(ok=True)
             if op == 'install':
-                require(set(req) == {'ticket', 'patch_id'} or set(req) == {'ticket', 'patch_id', 'require_ready'})
-                return self.install(req['ticket'], req['patch_id'], cancelled,
-                                    require_ready=req.get('require_ready', True))
+                require(set(req) == {'ticket', 'patch_id'})
+                return self.install(req['ticket'], req['patch_id'], cancelled)
             if op == 'rollback':
                 display = req.pop('owner_name', '机主')
                 require(not req and type(display) is str and 1 <= len(display) <= 12 and display.isprintable())
@@ -616,93 +579,69 @@ class Broker:
                 return {}
         raise Refused(GENERIC)
 
-    def _note(self, delta):
-        with self.active_lock:
-            self.active += delta
-            left = self.active
-        if left == 0 and delta < 0 and not self.single_user:
-            fence_mod.sweep_uid(10002)
-
     def tool(self, fds, memory, cancelled):
         import fcntl
+        require(self.workshop and not self.single_user)
         require(type(memory) is int and 0 <= memory <= 65536)
         for fd, access in zip(fds, (1, 1, 1, 0, 0)):
             require(stat.S_ISFIFO(os.fstat(fd).st_mode)
                     and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == access)
         out, err, rpc_out, rpc_in, *stdin = fds
-        workspace = (self.m.HOME / 'workshop').resolve()
-        box_root = self.m.ROOT / 'run/workshop-box'
-        _mkdir_owned(box_root, 0o711, 0, 0)
-        box = box_root / ('box-' + secrets.token_hex(8))
+        workspace = self.m.HOME / 'workshop'
+        require(not workspace.is_symlink())
         shim = self.base / 'docker/workshop_shim.py'
         require(shim.is_file() and not shim.is_symlink())
-        child = None
-        over = False
-        self._note(1)
-        try:
+        with workshop_run.temporary() as folder, workshop_run.lease() as uid:
+            box = folder / 'work'
             before = {}
-            _copy_safe_tree(
-                workspace, box,
-                dir_mode=0o750, file_mode=0o640, uid=0, gid=10002,
-                writable_dirs=fence_mod.WRITABLE_DIRS,
-                skip_rel=('state/tmp', '.git'),
-                record_writable=before,
-            )
-            _mkdir_owned(box / '.git', 0o750, 0, 0)
+            with _SYNC:
+                _copy_safe_tree(
+                    workspace, box, dir_mode=0o750, file_mode=0o640, uid=0, gid=uid,
+                    writable_dirs=fence_mod.WRITABLE_DIRS,
+                    skip_rel=('state/tmp', '.git', 'incidents.jsonl'), record_writable=before)
             for name in fence_mod.WRITABLE_DIRS:
-                target = box / name
-                if not target.exists():
-                    _mkdir_owned(target, 0o700, 10002, 10002)
-            _mkdir_owned(box / 'state/tmp', 0o700, 10002, 10002)
+                _mkdir_owned(box / name, 0o700, uid, uid)
+            _mkdir_owned(box / 'state/tmp', 0o700, uid, uid)
             box_stub = box / '.runtime/workshop_stub.py'
             require(box_stub.is_file() and not box_stub.is_symlink())
-            command = [sys.executable, '-I', '-B', str(shim),
-                       str(rpc_out), str(rpc_in), str(box_stub),
-                       str(workspace), str(box)]
-            if self.bwrap:
-                command = fence_mod.bwrap_wrap(
-                    self.bwrap, workspace=box,
-                    writable_subdirs=fence_mod.WRITABLE_DIRS,
-                    extra_ro_binds=(shim,),
-                ) + command
             env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': str(box),
-                   'TMPDIR': str(box / 'state/tmp'), 'LANG': 'en_US.UTF-8',
+                   'TMPDIR': str(box / 'state/tmp'), 'LANG': 'C.UTF-8',
                    'PYTHONDONTWRITEBYTECODE': '1'}
             require(not cancelled())
-            child = subprocess.Popen(
-                command, cwd=box, env=env, start_new_session=True,
-                pass_fds=(rpc_out, rpc_in),
-                stdin=stdin[0] if stdin else subprocess.DEVNULL,
-                stdout=out, stderr=err,
-                preexec_fn=fence_mod.preexec_for('workshop'),
-            )
-            # Parent closes its copies of the child FDs immediately after fork.
-            for fd in fds:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            fds.clear()  # The caller closes what is left in this list. By then the numbers belong to others.
-            over = fence_mod.watch_memory(child, memory, cancelled, TOOL_SECONDS)
-            fence_mod.kill_group(child)
-            with self.sync_lock:
+            server, client = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            stop = threading.Event()
+            thread = threading.Thread(target=workshop_net.serve, args=(server, stop), daemon=True)
+            child = None
+            try:
+                thread.start()
+                with client:
+                    command = [sys.executable, '-I', '-S', '-B', str(shim),
+                               str(rpc_out), str(rpc_in), str(box_stub), str(workspace),
+                               str(box), str(client.fileno()), *fence_mod.WRITABLE_DIRS]
+                    child = subprocess.Popen(
+                        command, cwd=box, env=env, start_new_session=True,
+                        pass_fds=(rpc_out, rpc_in, client.fileno()),
+                        stdin=stdin[0] if stdin else subprocess.DEVNULL,
+                        stdout=out, stderr=err, preexec_fn=workshop_run.preexec(uid))
+                while fds:
+                    os.close(fds.pop())
+                ok, over = workshop_run.watch(child, uid, box, memory, cancelled, TOOL_SECONDS)
+            finally:
+                stop.set()
+                workshop_run.stop(child, uid)
+                thread.join(.5)
+            if ok and not cancelled():
                 _sync_back(box, workspace, before)
-            return dict(exit=child.returncode, over_memory=over)
-        finally:
-            for fd in fds:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if child is not None:
-                fence_mod.kill_group(child)
-            self._note(-1)
-            shutil.rmtree(box, ignore_errors=True)
+            return dict(exit=child.returncode if ok else child.returncode or -9, over_memory=over)
 
     def test(self, source, cancelled):
-        tmp_root = (self.m.ROOT / 'run/tmp').resolve()
+        require(self.workshop and not self.single_user)
+        release = self.release
+        tmp_root = self.m.ROOT / 'run/tmp'
+        require(not tmp_root.is_symlink())
         tmp_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         staging = self.m.ROOT / 'staging'
+        require(not staging.is_symlink())
         staging.mkdir(mode=0o711, exist_ok=True)
         if os.geteuid() == 0:
             os.chmod(staging, 0o711)
@@ -712,22 +651,18 @@ class Broker:
             os.chmod(base, 0o700)
             snapshot = base / 'files'
             copy_request(tmp_root, source, snapshot, cancelled)
-            require(protected(snapshot) == protected(self.release),
+            require(protected(snapshot) == protected(release),
                     '隔离用的文件只能随安装包更新。')
             extra = {p.relative_to(snapshot) for p in snapshot.rglob('*') if p.is_file()} \
                 - set(self.m.contents(snapshot))
             require(not extra, '这个文件不会被安装：' + str(min(extra, default=''))[:200])
-            with tempfile.TemporaryDirectory(dir=staging) as work_name:
-                work = Path(work_name)
-                os.chmod(work, 0o711)
-                self._note(1)
+            folder.release = release
+            folder.fingerprint = self.m.fingerprint(snapshot)
+            with workshop_run.temporary() as work:
                 try:
-                    ok, passed, failed, output = run_tests(snapshot, work, cancelled,
-                                                           use_bwrap=bool(self.bwrap))
+                    ok, passed, failed, output = run_tests(snapshot, work, cancelled)
                 except subprocess.TimeoutExpired:
                     ok, passed, failed, output = False, 0, 1, '测试超过 600 秒，已中止。'
-                finally:
-                    self._note(-1)
             result = dict(ok=ok, passed=passed, failed=failed, output_tail=output[-6000:])
             if ok:
                 with self.update:
@@ -743,14 +678,34 @@ class Broker:
             if folder:
                 folder.cleanup()
 
-    def install(self, ticket, patch_id, cancelled, *, require_ready=True):
+    def qq_baseline(self):
+        status = self.health() if self.health is not None else None
+        require(isinstance(status, dict) and status.get('app') == 'ALuo'
+                and not status.get('starting') and status.get('wiring') == 'ready'
+                and type(status.get('connected')) is bool,
+                '无法确认 QQ 连接状态，已保留原版本。')
+        return status['connected']
+
+    def install(self, ticket, patch_id, cancelled, *, require_ready=None):
         require(type(ticket) is str and ticket in self.tickets and type(patch_id) is str
                 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}', patch_id))
         if self.m.PENDING.exists():
             return dict(busy=True)
-        with self.tickets.pop(ticket) as folder:
-            name, _target = self.m.stage(Path(folder) / 'files')
+        entry = self.tickets.pop(ticket)
+        with entry as folder:
+            snapshot = Path(folder) / 'files'
+            require(not cancelled())
+            if require_ready is None or self.health is not None:
+                require(hasattr(entry, 'fingerprint'))
+                require(entry.release == self.release and self.m.current_release() == self.release.name
+                        and self.m.fingerprint(snapshot) == entry.fingerprint
+                        and protected(snapshot) == protected(self.release))
+            name, _target = self.m.stage(snapshot)
         if name != self.release.name:
+            if self.health is not None or require_ready is None:
+                require_ready = self.qq_baseline()
+            require(type(require_ready) is bool)
+            require(not cancelled())
             # Do NOT push to releases.json here; supervisor.advance() pushes it on restart.
             self.m.write(self.m.PENDING, dict(
                 from_release=self.release.name, to_release=name, patch_id=patch_id,
@@ -785,107 +740,83 @@ class Broker:
         return self.qq_status()
 
 
-def _drain_stream(command, cwd, env, deadline, cancelled, use_bwrap=False, bwrap=None, scratch=None):
-    if use_bwrap and bwrap:
-        command = fence_mod.bwrap_wrap(
-            bwrap, workspace=cwd, network=False,
-            extra_binds=(scratch,) if scratch else (),
-        ) + command
+def _drain_stream(command, cwd, env, deadline, cancelled, uid):
+    # -I -S keeps candidate imports (including sitecustomize) behind the fence.
+    shim = Path(__file__).with_name('workshop_shim.py').resolve()
     child = subprocess.Popen(
-        command, cwd=cwd, env=env, start_new_session=True,
+        [sys.executable, '-I', '-S', '-B', str(shim), 'test', *command],
+        cwd=cwd, env=env, start_new_session=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        preexec_fn=fence_mod.preexec_for('workshop'),
-    )
-    os.set_blocking(child.stdout.fileno(), False)
+        stdin=subprocess.DEVNULL, preexec_fn=workshop_run.preexec(uid))
     output = bytearray()
     try:
+        next_check = 0
+        eof = False
         while True:
             require(not cancelled())
-            left = deadline - time.monotonic()
-            if left <= 0:
+            now = time.monotonic()
+            if now >= deadline:
                 raise subprocess.TimeoutExpired(command[0], TEST_SECONDS)
-            ready, _, _ = select.select([child.stdout], [], [], min(.1, left))
-            if ready:
-                try:
-                    chunk = os.read(child.stdout.fileno(), 65536)
-                except BlockingIOError:
-                    chunk = b''
-                if chunk:
-                    output.extend(chunk)
-                    if len(output) > 65536:
-                        del output[:-65536]
-                elif child.poll() is not None:
+            if now >= next_check:
+                require(workshop_run.rss(uid) <= 1 << 30 and workshop_run.disk_ok(cwd.parent))
+                next_check = now + .1
+            if eof:
+                if child.poll() is not None:
                     break
+                time.sleep(.05)
+            elif select.select([child.stdout], [], [], .1)[0]:
+                chunk = os.read(child.stdout.fileno(), 65536)
+                if not chunk:
+                    eof = True
+                    continue
+                output.extend(chunk)
+                del output[:-65536]
             elif child.poll() is not None:
-                # Drain any remaining bytes after exit.
-                try:
-                    while chunk := os.read(child.stdout.fileno(), 65536):
-                        output.extend(chunk)
-                        if len(output) > 65536:
-                            del output[:-65536]
-                except (BlockingIOError, OSError):
-                    pass
                 break
     finally:
-        fence_mod.kill_group(child)
-        try:
-            child.stdout.close()
-        except OSError:
-            pass
+        workshop_run.stop(child, uid)
+        child.stdout.close()
     return child.returncode, output.decode('utf8', 'replace')
 
 
-def run_tests(snapshot, work, cancelled=lambda: False, use_bwrap=False):
+def run_tests(snapshot, work, cancelled=lambda: False):
     snapshot = Path(snapshot)
-    work = Path(work)
-    bwrap = shutil.which('bwrap') if use_bwrap else None
     tests = snapshot / 'tests'
-    py_cases = sorted(p.stem for p in tests.glob('test_*.py') if p.stem not in LINUX_SKIP_TESTS)
-    if not py_cases:
-        return False, 0, 0, '这个版本里没有可在 Linux 运行的测试。'
-    tree = work / 'py'
-    shutil.copytree(snapshot, tree)
-    scratch = work / 'scratch'
-    scratch.mkdir(mode=0o700)
-    _chown_tree(tree, 10002, 10002, dir_mode=0o755, file_mode=0o644)
-    _chown_tree(scratch, 10002, 10002, dir_mode=0o700, file_mode=0o600)
-    env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': str(scratch),
-           'TMPDIR': str(scratch), 'ALUO_ROOT': str(scratch / 'ALuo'),
-           'PYTHONDONTWRITEBYTECODE': '1', 'LANG': 'en_US.UTF-8',
-           'PYTHONPATH': os.pathsep.join((str(tree), str(tree / 'tests')))}
+    if not any(tests.glob('test_*.py')):
+        return False, 0, 1, '这个版本里没有 tests/，无法验证补丁。'
     deadline = time.monotonic() + TEST_SECONDS
-    command = [sys.executable, '-B', '-m', 'unittest', *py_cases]
-    rc, text = _drain_stream(command, tree, env, deadline, cancelled,
-                             use_bwrap=use_bwrap, bwrap=bwrap, scratch=scratch)
+
+    def run(command):
+        # A fresh tree and HOME per invocation. Only root can enter the
+        # ticket's original snapshot. Never discover cases in a writable copy.
+        with tempfile.TemporaryDirectory(dir=work) as temp, workshop_run.lease() as uid:
+            root = Path(temp)
+            root.chmod(0o711)
+            tree = shutil.copytree(snapshot, root / 'run')
+            scratch = root / 'scratch'
+            scratch.mkdir(mode=0o700)
+            _chown_tree(tree, uid, uid, dir_mode=0o700, file_mode=0o600)
+            _chown_tree(scratch, uid, uid, dir_mode=0o700, file_mode=0o600)
+            env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': str(scratch),
+                   'TMPDIR': str(scratch), 'ALUO_ROOT': str(scratch / 'ALuo'),
+                   'PYTHONDONTWRITEBYTECODE': '1', 'LANG': 'C.UTF-8',
+                   'PYTHONPATH': os.pathsep.join((str(tree), str(tree / 'tests')))}
+            return _drain_stream(command, tree, env, deadline, cancelled, uid)
+
+    rc, text = run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py'])
     match = re.search(r'^Ran (\d+) tests? in', text, re.M)
     total = int(match[1]) if match else 0
     if rc or not total:
         failed = sum(int(n) for n in re.findall(r'(?:failures|errors|unexpected successes)=(\d+)', text)) or 1
         return False, max(0, total - failed), failed, text
-
-    node_cases = sorted((snapshot / 'tests').glob('test_*.mjs'))
-    if node_cases:
+    for test in sorted(tests.glob('test_*.mjs')):
         node = shutil.which('node')
         if not node:
             return False, total, 1, '找不到 Node.js，无法完成前端测试。'
-        # Run Node tests in a fresh 0700 copy so plan.mjs passes its dir checks
-        # and Python tests cannot taint them.
-        node_tree = work / 'node'
-        shutil.copytree(snapshot, node_tree)
-        _chown_tree(node_tree, 10002, 10002, dir_mode=0o700, file_mode=0o600)
-        node_scratch = work / 'node_scratch'
-        node_scratch.mkdir(mode=0o700)
-        _chown_tree(node_scratch, 10002, 10002, dir_mode=0o700, file_mode=0o600)
-        node_env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': str(node_scratch),
-                    'TMPDIR': str(node_scratch), 'LANG': 'en_US.UTF-8'}
-        for test in node_cases:
-            nrc, ntext = _drain_stream([node, str(test.relative_to(snapshot))],
-                                       node_tree, node_env, deadline, cancelled,
-                                       use_bwrap=use_bwrap, bwrap=bwrap, scratch=node_scratch)
-            if nrc:
-                return False, total, 1, text + '\n' + test.name + ' 失败\n' + ntext
-            total += 1
+        rc, output = run([node, str(test.relative_to(snapshot))])
+        if rc:
+            return False, total, 1, text + '\n' + test.name + ' 失败\n' + output
+        total += 1
     return True, total, 0, text
 
 

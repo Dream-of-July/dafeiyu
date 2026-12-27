@@ -50,10 +50,11 @@ DOCKER = Capabilities(setup=None, update=None, workshop=False, self_update=False
 
 
 # A Linux process or a legacy edition marker alone has no private Docker services.
-def activate_docker(port, isolated, files=False):
+def activate_docker(port, isolated, files=False, *, workshop=False):
     global DOCKER
     from . import linux
-    DOCKER = replace(DOCKER, setup=linux.Setup(port) if port else None, update=linux.Updates(),
+    enabled = bool(isolated and files and workshop)
+    DOCKER = replace(DOCKER, workshop=enabled, self_update=enabled, setup=linux.Setup(port) if port else None, update=linux.Updates(),
                      file_read=isolated and files, video_frames=36 if isolated else 3,
                      short_side=isolated, sticker_look=isolated)
 
@@ -117,7 +118,15 @@ def edition_name(app):
 
 def limits(app):
     if runtime(app) is None:
-        return getattr(app, 'edition', None)
+        edition = getattr(app, 'edition', None)
+        if edition and edition[0] == 'Docker':
+            unavailable = [item for item in edition[1] if item not in ('工具工坊', '自我更新')]
+            if not DOCKER.workshop:
+                unavailable.append('工具工坊')
+            if not DOCKER.self_update:
+                unavailable.append('自我更新')
+            return edition[0], unavailable
+        return edition
     profile = _windows()
     unavailable = ([] if profile.workshop else ['工具工坊']) + ([] if profile.self_update else ['自我更新'])
     return 'Windows', unavailable + ([] if app.phones else ['手机访问']) + (

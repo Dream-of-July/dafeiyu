@@ -98,11 +98,11 @@ def main():
         macos_link.GATEWAY = Path(gateway_dir) / 'plan.mjs'
 
     from platforms import capabilities
-    capabilities.activate_docker(packet.get('setup_port'), tier != 'docker-single-user', packet.get('files', False))
+    capabilities.activate_docker(packet.get('setup_port'), tier != 'docker-single-user',
+                                 packet.get('files', False), workshop=packet.get('workshop', False))
     from luo import studio
 
-    # docker/broker.py says why.
-    studio.Studio.edition = ('Docker', ['工具工坊', '自我更新'])
+    studio.Studio.edition = ('Docker', [])
 
     # Guard the server class passed to ThreadingHTTPServer BEFORE studio.start()
     # so even the early startup /health thread requires X-Dafeiyu-Internal, while
