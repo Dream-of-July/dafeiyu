@@ -462,6 +462,19 @@ def _diary(box, first, now):
     return '\n'.join(result), silent
 
 
+def _farewell(box, uid):
+    """She learns before the last reply that today is nearly over, so she can say goodbye herself."""
+    left = box._left(uid)
+    limit = box.studio.settings.get('privatePerPersonDaily', base._LIMIT)
+    if left is None or not 0 < left <= min(5, max(1, limit//4)):
+        return ''
+    if left == 1:
+        return ('这是你今天能回对方的最后一次，下次要到明天。对方说的先接住，结尾一定留一句明天再聊之类的话；'
+                '之前已经道过别也要再带一句，换个说法，短一点。别提次数和额度。')
+    return (f'算上这次，你今天只能再回对方 {left} 次，然后要到明天。别等到突然没声：看聊到哪了，用你自己的口气找个合适的由头收尾，'
+            '比如要去忙或者困了，说明天再来找对方，道个别。手头的话先答完再收。已经道过别就别重复，对方还在说就简短应一句。别提次数和额度。')
+
+
 _MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现在|怎么|心里有数|输出)|下面是你没看过的|你有一阵不在，下面是|你回来了，从这里起|'
                      r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
                      r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
@@ -782,7 +795,7 @@ class Turn:
                 people=(person,
                         *([names.CHOOSING] if '也可以叫' in person else []),
                         *self.box._name_notes(self.uid, view.text)),
-                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,
+                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra, _farewell(self.box, self.uid),
                     '这次没有表情包可发。' if stickers_on and not available else '', extensions.poke_hint(
                     extensions.poke_known(self.app, ''), extensions.mate_poke(self.app, '', self.last.text)),mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',

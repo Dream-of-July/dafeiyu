@@ -315,6 +315,21 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual(items, ['开头\n中间\n结尾'])
         self.assertEqual(self.view()['contact']['sent'], 1)
 
+    def test_says_goodbye_before_the_limit(self):
+        self.studio.settings['privatePerPersonDaily'] = 12  # A quarter of it: the last three.
+        self.script = [dict(say=[f'第{n}句']) for n in range(1, 13)]
+        seen = []
+        for n in range(1, 13):
+            self.feed(n, f'消息{n}')
+            seen.append(self.prompt())
+        self.assertFalse(any('明天再来找对方' in p for p in seen[:9]))
+        for p, words in zip(seen[9:], ('只能再回对方 3 次', '只能再回对方 2 次', '今天能回对方的最后一次')):
+            self.assertIn(words, p.split('消息')[-1])  # After the messages, where it leaves the cache alone.
+        self.assertEqual(len(self.rows()), 12)
+        self.assertTrue(all(row[1] == 'sent' for row in self.rows()))
+        self.studio.settings['privateDailyLimit'] = False
+        self.assertEqual(mate_private._farewell(self.inbox, A), '')
+
     def test_second_bubble_quote_and_recall(self):
         self.script = [dict(say=['甲段','乙段','丙段']), dict(say=[]), dict(say=['末段'])]
         self.feed(1)

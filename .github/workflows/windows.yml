@@ -91,6 +91,7 @@ jobs:
             test_links_config = 'Tests macOS links.json, process identity and Unix sockets'
             test_listeners = 'Listeners are tools she writes in the workshop, which needs POSIX folders'
             test_manager_start = 'Starts the macOS manager under sandbox-exec'
+            test_onboarding = 'The first setup in the workbench is Mac only and reads mac/ port rules'
             test_orphan_gateway = 'Uses macOS process inspection, identities and signals'
             test_setup = 'Runs the macOS setup wizard and Setup.command'
             test_studio_workshop = 'Initializes the POSIX workshop for every route fixture'

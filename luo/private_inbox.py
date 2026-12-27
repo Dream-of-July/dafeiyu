@@ -537,15 +537,20 @@ class Inbox:
             pass
 
     def _under_limit(self,uid):
+        left = self._left(uid)
+        return left is None or left > 0
+
+    def _left(self,uid):
+        """How many more replies this person gets today. None without a limit."""
         settings=self.studio.settings
         if ('privateDailyLimit' not in settings and uid==str(self.studio.july)) or not controls.private_limit_enabled(settings):
-            return True
+            return None
         with self._sql:
             start, end = self.allowance()
             # An unconfirmed delivery could have reached QQ. Never use it as
             # room for an additional reply, or count it as a confirmed send.
-            return self.db.execute("""SELECT count(*) FROM inbox WHERE uid=? AND status IN ('sent','unknown')
-                 AND sent_at>=? AND sent_at<?""",(uid,start,end)).fetchone()[0] < settings.get('privatePerPersonDaily',_LIMIT)
+            return settings.get('privatePerPersonDaily',_LIMIT) - self.db.execute("""SELECT count(*) FROM inbox
+                 WHERE uid=? AND status IN ('sent','unknown') AND sent_at>=? AND sent_at<?""",(uid,start,end)).fetchone()[0]
 
     def _topics(self,uid):
         try:
