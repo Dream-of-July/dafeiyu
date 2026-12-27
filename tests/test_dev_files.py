@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import threading
@@ -46,6 +47,10 @@ class Files(unittest.TestCase):
         self.reader = SimpleNamespace(convert=convert, render=Mock(), member=Mock(), Cancelled=InterruptedError)
         self.enterContext(patch("luo.dev_files.reader", return_value=self.reader))
         self.root = self.home / "dev/uploads"
+        if os.environ.get("DAFEIYU_TEST_PAIRS") == "1":
+            # The disposable 64 MiB tmpfs is not a user volume. Exercise
+            # admission at exactly 1 GiB and keep the low-space case below.
+            self.enterContext(patch("luo.dev_files.shutil.disk_usage", return_value=SimpleNamespace(free=1024*MB)))
 
     def put(self, data=b"file", name="a.pdf", via="mac"):
         item = self.store.receive(io.BytesIO(data), len(data), name, via, lambda: None)
@@ -487,6 +492,8 @@ class Files(unittest.TestCase):
         self.assertNotIn("data:image", str(self.calls[-1][1]))
 
     def test_what_the_owner_says_becomes_words_on_this_computer_only(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         fixture = phones.Workbench()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -519,6 +526,8 @@ class Files(unittest.TestCase):
         self.assertEqual(sent.call_args.args[1:], ("line", sound, 60, "wav"))
 
     def test_unauthenticated_and_paired_upload_thumbnail(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         fixture = phones.Workbench()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()

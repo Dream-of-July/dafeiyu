@@ -99,7 +99,8 @@ def main():
 
     from platforms import capabilities
     capabilities.activate_docker(packet.get('setup_port'), tier != 'docker-single-user',
-                                 packet.get('files', False), workshop=packet.get('workshop', False))
+                                 packet.get('files', False), workshop=packet.get('workshop', False),
+                                 self_update=packet.get('self_update', False))
     from luo import studio
 
     studio.Studio.edition = ('Docker', [])

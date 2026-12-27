@@ -68,6 +68,8 @@ class Ports(unittest.TestCase):
 
 class Routes(unittest.TestCase):
     def test_the_page_reaches_every_step_and_a_slow_one_blocks_nothing(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         home = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'data-live'
         home.mkdir(mode=0o700)
         self.enterContext(patch.object(outside, 'enabled', return_value=True))
@@ -127,6 +129,8 @@ class Setup(unittest.TestCase):
         self.restart = self.enterContext(patch.object(outside, 'call', return_value={}))
         self.o = onboarding.Onboarding(self.app)
         self.pool = self.enterContext(ThreadPoolExecutor(4))
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.server = self.enterContext(socket.create_server(('127.0.0.1', 0)))
         self.server.settimeout(3)
         port = self.server.getsockname()[1]

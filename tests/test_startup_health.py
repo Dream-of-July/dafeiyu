@@ -11,6 +11,8 @@ from luo import studio
 
 class StartupHealthTest(unittest.TestCase):
     def test_health_answers_while_studio_is_constructing(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         gate = threading.Event()
 
         class Slow:
@@ -52,6 +54,8 @@ class StartupHealthTest(unittest.TestCase):
             srv.server_close()
 
     def test_a_connection_that_never_speaks_is_closed(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.assertEqual(studio.Handler.timeout, 12)
         server = studio.ThreadingHTTPServer(('127.0.0.1', 0), studio.Handler)
         self.addCleanup(server.server_close)
@@ -92,12 +96,16 @@ class StartupHealthTest(unittest.TestCase):
         self.assertNotIn(app.transport.run, work)
 
     def test_start_never_waits_for_a_host_name(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         for name in ('getfqdn', 'gethostbyaddr'):
             self.enterContext(mock.patch('socket.' + name, side_effect=AssertionError('reverse lookup')))
         with studio.ThreadingHTTPServer(('127.0.0.1', 0), studio.Handler) as server:
             self.assertEqual((server.server_name, server.server_port), server.server_address)
 
     def test_failed_construction_closes_server(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         class Broken:
             def __init__(self, home):
                 raise ValueError('bad config')

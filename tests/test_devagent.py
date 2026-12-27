@@ -784,6 +784,8 @@ class WebTest(Base):
     def setUp(self):
         super().setUp()
         _Pages.seen = []
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Pages)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -1204,6 +1206,8 @@ class DevModelCallTest(unittest.TestCase):
         _Completions.requests = []
         _Completions.reply = {"choices": [{"finish_reason": "stop", "message": {"content": "x" * 40_000}}],
                               "usage": {"prompt_tokens": 900, "completion_tokens": 7000, "total_tokens": 7900}}
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Completions)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)

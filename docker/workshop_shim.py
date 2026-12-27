@@ -70,7 +70,16 @@ def main():
         print('isolated')
         return
     if sys.argv[1] == 'test':
-        isolation.workshop(root, (root, Path(os.environ['TMPDIR'])), testing=True)
+        if sys.argv[-1] == 'test_linux_platform.py':
+            # Only this process's own stat and the loopback line, captured
+            # before exec (same PID). Never grant the candidate /proc access.
+            os.environ['DAFEIYU_TEST_STAT'] = Path('/proc/self/stat').read_text()
+            lines = Path('/proc/net/dev').read_text().splitlines()
+            os.environ['DAFEIYU_TEST_DEV'] = '\n'.join(lines[:2] + [
+                line for line in lines[2:] if line.strip().startswith('lo:')])
+        isolation.workshop(root, (root, Path(os.environ['TMPDIR'])), testing=True,
+                           node=Path(sys.argv[2]).name == 'node' or sys.argv[-1] in (
+                               'test_initiative.py', 'test_opt18_s1.py', 'test_selfupdate.py'))
         os.execv(sys.argv[2], sys.argv[2:])
     writable = tuple(root / name for name in sys.argv[7:])
     isolation.workshop(root, writable)

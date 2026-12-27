@@ -1,5 +1,6 @@
 """Root-owned UID leases, bounded tmpfs and tree cleanup for workshop jobs."""
 from contextlib import contextmanager
+from itertools import cycle
 import os
 from pathlib import Path
 import resource
@@ -15,6 +16,8 @@ _LOCK = threading.Lock()
 _BUSY = set()
 # Keep the original first slot. Media, documents and Studio have fixed UIDs.
 _POOL = (10002, *range(20000, 20063))
+_TEST_POOL = range(21000, 25096)
+_TEST_IDS = cycle(_TEST_POOL)
 MAX_DISK = 64 << 20
 MAX_ENTRIES = 8192
 
@@ -53,9 +56,10 @@ def drain(uid):
 
 
 @contextmanager
-def lease():
+def lease(*, testing=False):
     with _LOCK:
-        uid = next((u for u in _POOL if u not in _BUSY and not any(members(u))), None)
+        pool = (next(_TEST_IDS) for _ in _TEST_POOL) if testing else _POOL
+        uid = next((u for u in pool if u not in _BUSY and not any(members(u))), None)
         if uid is None:
             raise OSError('no free workshop user')
         _BUSY.add(uid)
@@ -68,10 +72,10 @@ def lease():
             _BUSY.remove(uid)
 
 
-def preexec(uid):
+def preexec(uid, *, testing=False):
     def apply():
         fence.drop_to(uid, uid)
-        fence.limits()
+        fence.limits(nproc=256 if testing else 64)
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     return apply
 
@@ -151,9 +155,9 @@ def rss(uid):
     return total * os.sysconf('SC_PAGE_SIZE')
 
 
-# Release gate. Require live isolation evidence on both architectures and the
-# entire installed Python + Node suite before changing this in the image.
-VERIFIED = False
+# Separate image release gates. Both still require the startup isolation probes.
+WORKSHOP_VERIFIED = True
+SELF_UPDATE_VERIFIED = False
 
 
 def available(base):

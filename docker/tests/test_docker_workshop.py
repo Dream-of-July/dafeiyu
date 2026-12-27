@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -77,7 +78,7 @@ class Update(unittest.TestCase):
         self.old = '1.0-' + 'a' * 20
         self.new = '1.0-' + 'b' * 20
         self.m.save_stack([self.old])
-        self.b = broker.Broker(self.m, self.m.release_path(self.old), workshop=True)
+        self.b = broker.Broker(self.m, self.m.release_path(self.old), workshop=True, self_update=True)
         self.addCleanup(self.b.close)
         self.m.stage = Mock(return_value=(self.new, None))
         self.m.fingerprint = Mock(return_value=self.new)
@@ -179,26 +180,66 @@ class Update(unittest.TestCase):
         snapshot, work = self.m.ROOT / 'snapshot', self.m.ROOT / 'work'
         (snapshot / 'tests').mkdir(parents=True)
         work.mkdir()
-        for name in ('test_local_connection.py', 'test_selfupdate.py', 'test_workshop.py',
-                     'test_phones.py', 'test_a.mjs', 'test_b.mjs'):
+        python = ['test_local_connection.py', 'test_selfupdate.py', 'test_workshop.py', 'test_future.py']
+        javascript = ['test_a.mjs', 'test_b.mjs']
+        for name in [*python, *javascript, *broker.TEST_EXCLUSIONS]:
             (snapshot / 'tests' / name).touch()
         seen = []
+        barrier = threading.Barrier(3, timeout=5)
 
-        def run(command, tree, env, *args):
+        def run(command, tree, env, deadline, cancelled, uid):
             self.assertFalse((tree / 'taint').exists())
             self.assertFalse(list(Path(env['HOME']).iterdir()))
             self.assertNotEqual(tree, snapshot)
             (tree / 'taint').touch()
-            seen.append(command)
-            return 0, 'Ran 4 tests in 1s'
+            seen.append((command, tree, uid))
+            barrier.wait()
+            return 0, 'Ran 1 test in 1s'
 
-        from contextlib import nullcontext
-        with patch.object(workshop_run, 'lease', lambda: nullcontext(os.getuid())), \
+        with patch.object(workshop_run, 'members', return_value=[]), \
                 patch.object(broker, '_drain_stream', side_effect=run), \
                 patch.object(broker.shutil, 'which', return_value='/usr/bin/node'):
             self.assertEqual(broker.run_tests(snapshot, work)[:3], (True, 6, 0))
-        self.assertEqual(seen[0][-5:], ['discover', '-s', 'tests', '-p', 'test_*.py'])
-        self.assertEqual([cmd[-1] for cmd in seen[1:]], ['tests/test_a.mjs', 'tests/test_b.mjs'])
+        self.assertCountEqual([cmd[-5:] for cmd, _, _ in seen if cmd[-1].endswith('.py')],
+                              [['discover', '-s', 'tests', '-p', name] for name in python])
+        self.assertCountEqual([cmd[-1] for cmd, _, _ in seen if cmd[-1].endswith('.mjs')],
+                              ['tests/' + name for name in javascript])
+        self.assertEqual(len({tree for _, tree, _ in seen}), 6)
+        self.assertEqual(len({uid for _, _, uid in seen}), 6)
+        self.assertFalse(list(work.iterdir()))
+
+    def test_exclusions_are_exact_and_current(self):
+        root = Path(__file__).resolve().parents[2]
+        files = {p.name for p in (root / 'tests').iterdir()
+                 if p.is_file() and p.name.startswith('test_') and p.suffix in ('.py', '.mjs')}
+        self.assertLessEqual(set(broker.TEST_EXCLUSIONS), files)
+        for reason in broker.TEST_EXCLUSIONS.values():
+            self.assertRegex(reason, 'macOS|本机 TCP')
+        self.assertCountEqual(broker.test_groups(root), files - broker.TEST_EXCLUSIONS.keys())
+
+    def test_timeout_names_the_group_and_never_passes(self):
+        from docker import workshop_run
+        root = self.m.ROOT
+        (root / 'tests').mkdir()
+        (root / 'tests/test_stuck.py').touch()
+        with tempfile.TemporaryDirectory() as work, patch.object(workshop_run, 'members', return_value=[]), \
+                patch.object(broker, '_drain_stream', side_effect=subprocess.TimeoutExpired('python', 90)):
+            ok, good, bad, output = broker.run_tests(root, Path(work))
+        self.assertEqual((ok, good, bad), (False, 0, 1))
+        self.assertIn('test_stuck.py', output)
+        self.assertIn('超时', output)
+
+    def test_nested_runner_failure_is_counted_once(self):
+        from docker import workshop_run
+        root = self.m.ROOT
+        (root / 'tests').mkdir()
+        (root / 'tests/test_nested.py').touch()
+        text = 'Ran 3 tests in 0s\nFAILED (failures=2)\nRan 4 tests in 1s\nFAILED (errors=1)'
+        with tempfile.TemporaryDirectory() as work, patch.object(workshop_run, 'members', return_value=[]), \
+                patch.object(broker, '_drain_stream', return_value=(1, text)):
+            result = broker.run_tests(root, Path(work))
+        self.assertEqual(result[:3], (False, 3, 1))
+        self.assertIn('test_nested.py', result[3])
 
     def test_start_failure_or_repeated_crash_restores_old(self):
         for reason in ('启动失败', '观察期退出', '观察期退出'):
@@ -322,15 +363,38 @@ class Startup(unittest.TestCase):
             service = SimpleNamespace(single_user=single, base=None, m=None)
             with patch.object(workshop_run, 'available', return_value=kernel) as check, \
                     patch.object(file_service, 'available', return_value=files), \
-                    patch.object(workshop_run, 'VERIFIED', verified):
+                    patch.object(workshop_run, 'WORKSHOP_VERIFIED', verified), \
+                    patch.object(workshop_run, 'SELF_UPDATE_VERIFIED', True):
                 supervisor.check_workshop(service)
                 self.assertEqual(check.call_count, int(not single))
-            capabilities.activate_docker(None, not single, service.files, workshop=service.workshop)
+            capabilities.activate_docker(None, not single, service.files, workshop=service.workshop,
+                                         self_update=service.self_update)
             enabled = not single and kernel and files and verified
             profile = capabilities.for_app(app)
             self.assertEqual((profile.workshop, profile.file_read, profile.self_update), (enabled,) * 3)
             self.assertEqual(forge.port(app), '' if enabled else 'Docker')
             self.assertEqual(capabilities.limits(app)[1], [] if enabled else ['工具工坊', '自我更新'])
+
+    def test_workshop_alone_cannot_issue_or_use_tickets(self):
+        from docker import file_service, workshop_run
+        from platforms import capabilities
+        self.enterContext(patch.object(capabilities, 'DOCKER', capabilities.DOCKER))
+        service = broker.Broker(Manager(Path('.')), Path('.'))
+        self.addCleanup(service.close)
+        with patch.object(workshop_run, 'available', return_value=True), \
+                patch.object(file_service, 'available', return_value=True), \
+                patch.object(workshop_run, 'SELF_UPDATE_VERIFIED', False):
+            supervisor.check_workshop(service)
+        self.assertTrue(service.workshop and service.files)
+        self.assertFalse(service.self_update)
+        capabilities.activate_docker(None, True, service.files, workshop=service.workshop,
+                                     self_update=service.self_update)
+        app = SimpleNamespace(edition=('Docker', ['工具工坊', '自我更新']))
+        self.assertEqual(capabilities.limits(app), ('Docker', ['自我更新']))
+        for op in ('test', 'install', 'rollback'):
+            with self.assertRaisesRegex(broker.Refused, '暂不支持自我更新'):
+                service.dispatch(dict(op=op), [], lambda: False)
+        self.assertFalse(service.tickets)
 
     def test_chat_file_recording_and_prompt_follow_gate(self):
         import sys
@@ -359,6 +423,10 @@ class Startup(unittest.TestCase):
             self.assertEqual(app.action('ws-hear', {'sound': b'RIFF'}), {'text': 'hello'})
             transcribe.assert_called_once_with(app, 'synthetic', b'RIFF', 60, 'wav')
         self.assertIn('TCP 80、443', devagent.system_prompt(5))
+        self.assertIn('暂不支持自我更新', devagent.system_prompt(5))
+        self.assertNotIn('propose_patch', devagent.system_prompt(5))
+        with self.assertRaisesRegex(devagent.DevError, '暂不支持自我更新'):
+            devagent.DevAgent._tool_propose_patch(None, None, {})
         with patch.object(sys, 'platform', 'darwin'):
             self.assertNotIn('管理进程代理', devagent.system_prompt(5))
 

@@ -69,6 +69,7 @@ class Base(unittest.TestCase):
         s.plan = {'bot': '10001'}
         s.bot = '10001'
         s.threads = []
+        s.alarm = ''
         s.live = s.inbox = None
         s.updates = None
         s.forge = Obj(qq=FakeBroker())
@@ -614,6 +615,8 @@ class SelfUpdateAndLimits(Base):
 
 class Gate(Base):
     def test_http_routes_need_the_page_token_and_serve_assets(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         srv = studio.ThreadingHTTPServer(('127.0.0.1', 0), studio.Handler)
         srv.studio = self.s
         threading.Thread(target=srv.serve_forever, daemon=True).start()

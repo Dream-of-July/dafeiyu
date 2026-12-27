@@ -136,7 +136,7 @@ class LiveContainerIntegration(unittest.TestCase):
             os.chown(p, 10001, 10001)
             os.chmod(p, 0o600)
 
-        self.broker = Broker(self.manager, self.release, workshop=True,
+        self.broker = Broker(self.manager, self.release, workshop=True, self_update=True,
                              use_bwrap=self.use_bwrap, base=self.base)
         self.broker.start()
         self.media = MediaServer(self.release, single_user=False, use_bwrap=self.use_bwrap)

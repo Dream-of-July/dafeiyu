@@ -54,6 +54,10 @@ class Reader:
 
 
 class Connection(TestCase):
+    def setUp(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
+
     def run_with(self, *outcomes):
         """What each connection attempt ends with. Returns the attempts made and the states shown."""
         halt, states, tries = threading.Event(), [], []
@@ -612,6 +616,8 @@ class Provider(TestCase):
                     return
                 self.wfile.write(data)
         self.quiet = threading.Event()
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
         self.addCleanup(self.server.server_close)

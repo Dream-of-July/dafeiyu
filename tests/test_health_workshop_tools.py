@@ -19,6 +19,8 @@ class HealthWorkshopTools(unittest.TestCase):
         self.app.rooms = ['one', 'two']
         self.app.modes = {'one': 'mute'}
         self.app.workshop = None
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.server = HTTPServer(('127.0.0.1', 0), studio.Handler)
         self.server.studio = self.app
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

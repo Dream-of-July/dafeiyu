@@ -50,11 +50,12 @@ DOCKER = Capabilities(setup=None, update=None, workshop=False, self_update=False
 
 
 # A Linux process or a legacy edition marker alone has no private Docker services.
-def activate_docker(port, isolated, files=False, *, workshop=False):
+def activate_docker(port, isolated, files=False, *, workshop=False, self_update=False):
     global DOCKER
     from . import linux
     enabled = bool(isolated and files and workshop)
-    DOCKER = replace(DOCKER, workshop=enabled, self_update=enabled, setup=linux.Setup(port) if port else None, update=linux.Updates(),
+    DOCKER = replace(DOCKER, workshop=enabled, self_update=enabled and bool(self_update),
+                     setup=linux.Setup(port) if port else None, update=linux.Updates(),
                      file_read=isolated and files, video_frames=36 if isolated else 3,
                      short_side=isolated, sticker_look=isolated)
 

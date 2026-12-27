@@ -45,6 +45,8 @@ class Lines(unittest.TestCase):
         self.pool = studio.Pool(self.app)
 
     def server(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.calls, server.reply = [], (200, CHAT)
         self.addCleanup(server.server_close)

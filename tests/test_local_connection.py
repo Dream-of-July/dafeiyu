@@ -53,6 +53,8 @@ def websocket_upgrade(peer, stream):
 
 class Loopback(unittest.TestCase):
     def test_received_message_round_trip(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         requests = Queue()
 
         class ModelEndpoint(BaseHTTPRequestHandler):

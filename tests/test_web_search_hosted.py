@@ -78,6 +78,8 @@ class Hosted(unittest.TestCase):
                 except OSError:
                     pass
 
+        from pair_transport import use_pairs
+        use_pairs(self)
         server = ThreadingHTTPServer(('127.0.0.1',0),Handler)
         self.address=server.server_address
         self.addCleanup(server.server_close)

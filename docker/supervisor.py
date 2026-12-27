@@ -273,6 +273,7 @@ def spawn_worker(manager, release, tier, broker, media, internal_port):
         'setup_port': broker.setup_port,
         'files': broker.files and broker.workshop,
         'workshop': broker.workshop,
+        'self_update': broker.self_update,
     }
     env = {
         'PATH': '/usr/local/bin:/usr/bin:/bin',
@@ -461,13 +462,14 @@ def setup_port(specs, bridges):
 
 def check_workshop(broker):
     from docker import file_service, workshop_run
-    broker.workshop = broker.files = False
+    broker.workshop = broker.files = broker.self_update = False
     if broker.single_user:
         return
     isolated = workshop_run.available(broker.base)
     documents = file_service.available(broker.m)
-    if isolated and documents and workshop_run.VERIFIED:
+    if isolated and documents and workshop_run.WORKSHOP_VERIFIED:
         broker.workshop = broker.files = True
+        broker.self_update = workshop_run.SELF_UPDATE_VERIFIED
 
 
 def before_switch(manager, broker, current):

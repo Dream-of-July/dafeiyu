@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -128,6 +130,119 @@ else:
         result = self.shop.run_python("import time; time.sleep(60)", timeout=.5)
         self.assertTrue(result['timed_out'])
         self.assertFalse(workshop_run._BUSY)
+
+    def test_update_fence_allows_only_private_pairs(self):
+        # Both endpoints are live and reachable by an unconfined process,
+        # including the abstract name which has no filesystem permissions.
+        path = str(self.manager.ROOT / 'public.sock')
+        abstract = b'\0dafeiyu-' + os.urandom(10).hex().encode()
+        for address in (path, abstract):
+            service = self.enterContext(socket.socket(socket.AF_UNIX))
+            service.bind(address)
+            service.listen()
+            if address == path:
+                os.chmod(path, 0o777)
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(address)
+                service.accept()[0].close()
+        snapshot = self.manager.ROOT / 'snapshot'
+        tests = snapshot / 'tests'
+        tests.mkdir(parents=True)
+        (tests / 'test_boundary.py').write_text(f"""
+import asyncio, ctypes, errno, os, resource, socket, subprocess, sys, unittest
+from pathlib import Path
+
+class Boundary(unittest.TestCase):
+    def test_boundary(self):
+        for family, kind in [(socket.AF_INET, socket.SOCK_STREAM),
+                             (socket.AF_INET6, socket.SOCK_STREAM),
+                             (socket.AF_INET, socket.SOCK_DGRAM),
+                             (socket.AF_UNIX, socket.SOCK_DGRAM),
+                             (socket.AF_NETLINK, socket.SOCK_RAW)]:
+            for create in (socket.socket, socket.socketpair):
+                with self.assertRaises(PermissionError):
+                    create(family, kind)
+        for address in ({path!r}, {abstract!r}):
+            with socket.socket(socket.AF_UNIX) as sock, self.assertRaises(PermissionError):
+                sock.connect(address)
+        with socket.socket(socket.AF_UNIX) as sock, self.assertRaises(PermissionError):
+            sock.bind(b'\\0cannot-publish')
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(b'private')
+            self.assertEqual(b.recv(7), b'private')
+        asyncio.run(asyncio.sleep(0))
+        libc = ctypes.CDLL(None, use_errno=True)
+        for nr in (425, 426, 427):
+            self.assertEqual(libc.syscall(nr, 0, 0, 0, 0, 0, 0), -1)
+            self.assertEqual(ctypes.get_errno(), errno.EPERM)
+        with self.assertRaises(PermissionError):
+            Path('/proc/self/status').read_bytes()
+        first = Path('first')
+        first.write_bytes(b'ok')
+        second = Path(os.environ['TMPDIR']) / 'second'
+        first.rename(second)
+        first.hardlink_to(second)
+        self.assertEqual(first.read_bytes(), b'ok')
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC)[1], 256)
+        self.assertNotEqual(subprocess.run([sys.executable, '-c',
+            'import socket; socket.socket(socket.AF_UNIX).connect(' + repr({abstract!r}) + ')']).returncode, 0)
+""")
+        with workshop_run.temporary() as work:
+            result = broker.run_tests(snapshot, work)
+        self.assertEqual(result[:3], (True, 1, 0), result[3])
+
+    def test_stuck_update_group_is_named_and_swept(self):
+        snapshot = self.manager.ROOT / 'snapshot'
+        tests = snapshot / 'tests'
+        tests.mkdir(parents=True)
+        (tests / 'test_stuck.py').write_text("""
+import subprocess, sys, time
+subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+time.sleep(60)
+""")
+        with workshop_run.temporary() as work, patch.object(broker, 'GROUP_SECONDS', 2), \
+                patch.object(broker, '_drain_stream', wraps=broker._drain_stream) as launch:
+            start = time.monotonic()
+            ok, passed, failed, output = broker.run_tests(snapshot, work)
+            self.assertLess(time.monotonic() - start, 15)
+            self.assertFalse(list(work.iterdir()))
+        self.assertEqual((ok, passed, failed), (False, 0, 1))
+        self.assertIn('test_stuck.py', output)
+        self.assertIn('超时', output)
+        uid = launch.call_args.args[-1]
+        self.assertFalse(list(workshop_run.members(uid)))
+        self.assertNotIn(uid, workshop_run._BUSY)
+
+    def test_live_linux_sources_outside_update_fence(self):
+        # The candidate gets only the two filtered records. Check the actual
+        # proc reader and kernel interface queries on the trusted side too.
+        from platforms import linux
+        self.assertGreater(linux.process_group_rss(os.getpid()), 0)
+        self.assertIn('lo', {name for name, _, _ in linux._iface_addresses()})
+
+    def test_installed_suite_inside_update_fence(self):
+        # Stage exactly what a ticket contains, not checkout-only files or
+        # the image's compileall caches. Never import candidate code here.
+        snapshot = self.manager.ROOT / 'snapshot'
+        for rel in self.manager.contents(self.manager.BASE):
+            (snapshot / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.manager.BASE / rel, snapshot / rel)
+        installed = {p.name for p in (self.manager.BASE / 'tests').glob('test_*')
+                     if p.is_file() and p.suffix in ('.py', '.mjs')}
+        self.assertLessEqual(set(broker.TEST_EXCLUSIONS), installed)
+        self.assertTrue((self.manager.BASE / 'bench/scenes.json').is_file())
+        with workshop_run.temporary() as work, patch.object(
+                broker, '_drain_stream', wraps=broker._drain_stream) as launch:
+            ok, passed, failed, output = broker.run_tests(snapshot, work)
+            self.assertFalse(list(work.iterdir()))
+        self.assertTrue(ok, output)
+        self.assertEqual(failed, 0)
+        self.assertGreater(passed, 0)
+        expected = installed - broker.TEST_EXCLUSIONS.keys()
+        self.assertCountEqual(output.splitlines(), expected)
+        self.assertCountEqual([Path(call.args[0][-1]).name for call in launch.call_args_list], expected)
+        self.assertEqual(len({call.args[-1] for call in launch.call_args_list}), len(expected))
 
     def test_published_listener_runs_through_broker(self):
         self.shop.write_file('hooks/watch.py', '''

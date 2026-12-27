@@ -79,6 +79,8 @@ class FirstRun(unittest.TestCase):
 
     def test_web_binding_and_model_confirmation(self):
         import socket
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.server = self.enterContext(socket.create_server(('127.0.0.1', 0)))
         self.server.settimeout(4)
         self.url = f'ws://127.0.0.1:{self.server.getsockname()[1]}/'

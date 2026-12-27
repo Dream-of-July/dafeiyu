@@ -3,9 +3,10 @@ import ctypes as c
 import errno
 import os
 import resource
+import socket
 
 
-def offline(*, private_uid=False, address_mb=1024):
+def offline(*, private_uid=False, address_mb=1024, testing=False):
     # libseccomp resolves syscall numbers for both amd64 and arm64. The workshop
     # inherits a private web channel. Descendants inherit the filter, including across exec.
     lib = c.CDLL('libseccomp.so.2')
@@ -22,7 +23,14 @@ def offline(*, private_uid=False, address_mb=1024):
         extra = (b'shmget', b'shmat', b'msgget', b'semget', b'keyctl', b'add_key',
                  b'request_key', b'memfd_create', b'open_by_handle_at', b'perf_event_open',
                  b'bpf', b'mount', b'fanotify_init', b'inotify_init1') if private_uid else (b'setsid', b'setpgid')
-        for name in extra + (b'socket', b'socketpair', b'connect', b'io_uring_setup', b'io_uring_enter',
+        if testing:
+            # No connect or bind, even for abstract Unix names. Only unnamed
+            # stream pairs can communicate, and no service FD is inherited.
+            _unix_streams(lib, ctx)
+            extra += (b'bind',)
+        else:
+            extra += (b'socket', b'socketpair')
+        for name in extra + (b'connect', b'io_uring_setup', b'io_uring_enter',
                      b'io_uring_register', b'ptrace', b'process_vm_writev',
                      b'process_vm_readv', b'pidfd_getfd', b'unshare', b'setns'):
             nr = lib.seccomp_syscall_resolve_name(name)
@@ -32,7 +40,25 @@ def offline(*, private_uid=False, address_mb=1024):
             raise OSError
     finally:
         lib.seccomp_release(ctx)
-    resource.setrlimit(resource.RLIMIT_AS, (address_mb << 20, address_mb << 20))
+    if address_mb is not None:
+        resource.setrlimit(resource.RLIMIT_AS, (address_mb << 20, address_mb << 20))
+
+
+def _unix_streams(lib, ctx):
+    class Compare(c.Structure):
+        _fields_ = [('arg', c.c_uint), ('op', c.c_int), ('a', c.c_uint64), ('b', c.c_uint64)]
+
+    add = lib.seccomp_rule_add_array
+    add.argtypes = [c.c_void_p, c.c_uint32, c.c_int, c.c_uint, c.POINTER(Compare)]
+    # SCMP_CMP_NE, SCMP_CMP_MASKED_EQ. Ignore SOCK_NONBLOCK / SOCK_CLOEXEC.
+    # Require bit zero (STREAM) and reject every other socket type bit.
+    comparisons = (Compare(0, 1, socket.AF_UNIX, 0), Compare(1, 7, 1, 0),
+                   Compare(1, 7, 2, 2), Compare(1, 7, 4, 4), Compare(1, 7, 8, 8))
+    for name in (b'socket', b'socketpair'):
+        nr = lib.seccomp_syscall_resolve_name(name)
+        for rule in comparisons:
+            if nr < 0 or add(ctx, 0x50000 | errno.EPERM, nr, 1, c.byref(rule)):
+                raise OSError('seccomp socket rule')
 
 
 def single_file(source, out):
@@ -40,12 +66,15 @@ def single_file(source, out):
     _restrict(source, (out,), tree=False)
 
 
-def workshop(root, writable, *, testing=False):
-    offline(private_uid=True, address_mb=8192 if testing else 1024)
-    _restrict(root, writable, tree=True)
+def workshop(root, writable, *, testing=False, node=False):
+    # V8 reserves virtual address space, including in Python tests spawning
+    # Node. The broker measures resident memory for the entire UID instead.
+    address = (None if node else 8192) if testing else 1024
+    offline(private_uid=True, address_mb=address, testing=testing)
+    _restrict(root, writable, tree=True, testing=testing)
 
 
-def _restrict(source, outputs, *, tree):
+def _restrict(source, outputs, *, tree, testing=False):
     libc = c.CDLL(None, use_errno=True)
 
     def call(nr, *args):
@@ -90,7 +119,8 @@ def _restrict(source, outputs, *, tree):
         allow(source, read | listing if tree else read)
         for out in outputs:
             symlink = 1 << 12 if tree else 0
-            allow(out, read | listing | write | create | mkdir | remove | rmdir | truncate | symlink)
+            refer = 1 << 13 if testing else 0
+            allow(out, read | listing | write | create | mkdir | remove | rmdir | truncate | symlink | refer)
         call(446, rules, 0)
     finally:
         os.close(rules)

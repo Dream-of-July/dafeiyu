@@ -1,4 +1,5 @@
 """Docker supervisor. Only private pipes and one web relay enter a workshop run."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -28,7 +29,8 @@ TOOL_SECONDS = 900
 SYNC_FILE_LIMIT = 32 * 1024 * 1024  # RLIMIT_FSIZE of the tools
 SYNC_TOTAL_LIMIT = 64 * 1024 * 1024
 GENERIC = '隔离服务拒绝了请求。'
-OFF = 'Docker 版暂不支持工具工坊和自我更新。'
+OFF = 'Docker 版暂不支持工具工坊。'
+UPDATE_OFF = 'Docker 版暂不支持自我更新。'
 MEDIA_LIMIT = 48 * 1024 * 1024  # the video limit in luo/qq_clips.py
 CODE_OPS = {v: k for k, v in OP_CODES.items()}
 
@@ -405,22 +407,23 @@ def _sync_back(box, workspace, before):
 
 
 def _chown_tree(path, uid, gid, dir_mode=0o755, file_mode=0o644):
-    for current, dirs, files in os.walk(path):
+    # Finish preparing each directory before transferring its ownership.
+    for current, dirs, files in os.walk(path, topdown=False):
         cp = Path(current)
-        if os.geteuid() == 0:
-            os.chown(cp, uid, gid)
-        os.chmod(cp, dir_mode)
         for name in files:
             item = cp / name
             if item.is_symlink():
                 continue
+            os.chmod(item, file_mode)
             if os.geteuid() == 0:
                 os.chown(item, uid, gid)
-            os.chmod(item, file_mode)
+        os.chmod(cp, dir_mode)
+        if os.geteuid() == 0:
+            os.chown(cp, uid, gid)
 
 
 class Broker:
-    def __init__(self, manager, release, *, workshop=False, single_user=False, use_bwrap=False,
+    def __init__(self, manager, release, *, workshop=False, self_update=False, single_user=False, use_bwrap=False,
                  on_restart=None, qq_status=None, base=None, setup_port=None, default_bridge=False):
         self.m = manager
         self.base = Path(base) if base is not None else manager.BASE
@@ -430,6 +433,7 @@ class Broker:
         self.setup_port = setup_port
         self.default_bridge = default_bridge
         self.workshop = workshop and not single_user
+        self.self_update = self.workshop and self_update
         self.on_restart = on_restart or (lambda: None)
         self.qq_status = qq_status or (lambda: dict(running=False, valid=True))
         self.control, self.client = socket.socketpair()
@@ -533,7 +537,9 @@ class Broker:
 
     def dispatch(self, req, fds, cancelled):
         op = req.pop('op')
-        if op in ('tool', 'test', 'install', 'rollback') and not self.workshop:
+        if op in ('test', 'install', 'rollback'):
+            require(self.self_update, UPDATE_OFF)
+        if op == 'tool' and not self.workshop:
             raise Refused(OFF)
         if op == 'tool':
             require(set(req) == {'memory_mb'} and len(fds) in (4, 5))
@@ -635,7 +641,7 @@ class Broker:
             return dict(exit=child.returncode if ok else child.returncode or -9, over_memory=over)
 
     def test(self, source, cancelled):
-        require(self.workshop and not self.single_user)
+        require(self.self_update, UPDATE_OFF)
         release = self.release
         tmp_root = self.m.ROOT / 'run/tmp'
         require(not tmp_root.is_symlink())
@@ -687,6 +693,7 @@ class Broker:
         return status['connected']
 
     def install(self, ticket, patch_id, cancelled, *, require_ready=None):
+        require(self.self_update, UPDATE_OFF)
         require(type(ticket) is str and ticket in self.tickets and type(patch_id) is str
                 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}', patch_id))
         if self.m.PENDING.exists():
@@ -714,6 +721,7 @@ class Broker:
         return dict(release=name)
 
     def rollback(self, cancelled, display):
+        require(self.self_update, UPDATE_OFF)
         trial = self.m.pending()
         probation = trial and trial['to_release'] == self.release.name
         stack = self.m.stack()
@@ -747,7 +755,7 @@ def _drain_stream(command, cwd, env, deadline, cancelled, uid):
         [sys.executable, '-I', '-S', '-B', str(shim), 'test', *command],
         cwd=cwd, env=env, start_new_session=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, preexec_fn=workshop_run.preexec(uid))
+        stdin=subprocess.DEVNULL, preexec_fn=workshop_run.preexec(uid, testing=True))
     output = bytearray()
     try:
         next_check = 0
@@ -756,9 +764,10 @@ def _drain_stream(command, cwd, env, deadline, cancelled, uid):
             require(not cancelled())
             now = time.monotonic()
             if now >= deadline:
-                raise subprocess.TimeoutExpired(command[0], TEST_SECONDS)
+                raise subprocess.TimeoutExpired(command[-1], GROUP_SECONDS)
             if now >= next_check:
-                require(workshop_run.rss(uid) <= 1 << 30 and workshop_run.disk_ok(cwd.parent))
+                require(workshop_run.rss(uid) <= 1 << 30, '测试内存超过 1 GiB。')
+                require(workshop_run.disk_ok(cwd.parent), '测试目录超过限制。')
                 next_check = now + .1
             if eof:
                 if child.poll() is not None:
@@ -779,20 +788,61 @@ def _drain_stream(command, cwd, env, deadline, cancelled, uid):
     return child.returncode, output.decode('utf8', 'replace')
 
 
+# Only platform-bound suites and tests of actual TCP listeners belong here.
+TEST_EXCLUSIONS = {
+    'test_setup.py': 'macOS 设置命令与系统工具',
+    'test_install_fallback.py': 'macOS 安装器、Seatbelt 和旧版本接管',
+    'test_orphan_gateway.py': 'macOS 进程检查与孤儿网关回收',
+    'test_links_config.py': 'macOS 隧道、安装器与沙箱配置',
+    'test_file_read.py': 'macOS 文件代理、Seatbelt 和系统解码工具',
+    'test_fence.py': 'macOS Seatbelt 策略要求实际保留 96 个本机 TCP 端口',
+    'test_phones.py': '本机 TCP 端口冲突、换址和每个对端的连接上限',
+    'test_windows_phone.py': '本机 TCP 对端地址必须穿过 Windows 手机代理',
+    'test_windows_service.py': '本机 TCP 监听、拒连、复位和端口占用语义',
+    'test_profile_gateway.mjs': '本机 TCP 动态端口和真实 Node HTTP 上游',
+}
+GROUP_SECONDS = 90
+_TEST_SLOTS = threading.BoundedSemaphore(3)
+
+
+def test_groups(snapshot):
+    tests = Path(snapshot) / 'tests'
+    return sorted(p.name for ext in ('py', 'mjs') for p in tests.glob('test_*.' + ext)
+                  if p.is_file() and p.name not in TEST_EXCLUSIONS)
+
+
 def run_tests(snapshot, work, cancelled=lambda: False):
     snapshot = Path(snapshot)
-    tests = snapshot / 'tests'
-    if not any(tests.glob('test_*.py')):
-        return False, 0, 1, '这个版本里没有 tests/，无法验证补丁。'
     deadline = time.monotonic() + TEST_SECONDS
+    groups = test_groups(snapshot)
+    if not any(name.endswith('.py') for name in groups):
+        return False, 0, 1, '这个版本里没有 tests/，无法验证补丁。'
+    node = shutil.which('node')
+    # Charge at least a page per file. Reserve room for databases, git and
+    # nested release copies. An oversized candidate runs with fewer workers.
+    page = os.statvfs(work).f_frsize or 4096
+    size = sum((p.stat().st_size + page - 1) // page * page for p in snapshot.rglob('*') if p.is_file())
+    workers = min(3, max(1, workshop_run.MAX_DISK // (size + (10 << 20))))
 
-    def run(command):
-        # A fresh tree and HOME per invocation. Only root can enter the
-        # ticket's original snapshot. Never discover cases in a writable copy.
-        with tempfile.TemporaryDirectory(dir=work) as temp, workshop_run.lease() as uid:
+    def run(name):
+        if name.endswith('.py'):
+            command = [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', name]
+        elif node:
+            command = [node, 'tests/' + name]
+        else:
+            return 0, 1, '找不到 Node.js，无法完成前端测试。'
+        # Only the supervisor can enter the immutable candidate. Each process
+        # starts from it, never from a previous group's writable copy.
+        with tempfile.TemporaryDirectory(dir=work) as temp, workshop_run.lease(testing=True) as uid:
             root = Path(temp)
             root.chmod(0o711)
             tree = shutil.copytree(snapshot, root / 'run')
+            if name == 'test_bench.py' and not (tree / 'bench').exists():
+                # Only the image supplies these fixtures, never the installed release.
+                bench = Path(__file__).resolve().parents[1] / 'bench'
+                (tree / 'bench').mkdir()
+                for path in [*bench.glob('*.py'), bench / 'scenes.json']:
+                    shutil.copyfile(path, tree / 'bench' / path.name)
             scratch = root / 'scratch'
             scratch.mkdir(mode=0o700)
             _chown_tree(tree, uid, uid, dir_mode=0o700, file_mode=0o600)
@@ -800,24 +850,49 @@ def run_tests(snapshot, work, cancelled=lambda: False):
             env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': str(scratch),
                    'TMPDIR': str(scratch), 'ALUO_ROOT': str(scratch / 'ALuo'),
                    'PYTHONDONTWRITEBYTECODE': '1', 'LANG': 'C.UTF-8',
+                   'DAFEIYU_TEST_PAIRS': '1', 'MALLOC_ARENA_MAX': '2',
                    'PYTHONPATH': os.pathsep.join((str(tree), str(tree / 'tests')))}
-            return _drain_stream(command, tree, env, deadline, cancelled, uid)
+            end = min(deadline, time.monotonic() + GROUP_SECONDS)
+            rc, output = _drain_stream(command, tree, env, end, cancelled, uid)
+        if name.endswith('.py'):
+            counts = re.findall(r'^Ran (\d+) tests? in', output, re.M)
+            total = int(counts[-1]) if counts else 0
+        else:
+            total = 1
+        if rc or not total:
+            # A nested self-update check can include its own FAILED summary.
+            summaries = re.findall(r'^FAILED \((.*)\)$', output, re.M)
+            summary = summaries[-1] if summaries and name.endswith('.py') else ''
+            failed = sum(map(int, re.findall(r'(?:failures|errors|unexpected successes)=(\d+)', summary))) or 1
+            return max(0, total - failed), failed, output[-4000:]
+        return total, 0, ''
 
-    rc, text = run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py'])
-    match = re.search(r'^Ran (\d+) tests? in', text, re.M)
-    total = int(match[1]) if match else 0
-    if rc or not total:
-        failed = sum(int(n) for n in re.findall(r'(?:failures|errors|unexpected successes)=(\d+)', text)) or 1
-        return False, max(0, total - failed), failed, text
-    for test in sorted(tests.glob('test_*.mjs')):
-        node = shutil.which('node')
-        if not node:
-            return False, total, 1, '找不到 Node.js，无法完成前端测试。'
-        rc, output = run([node, str(test.relative_to(snapshot))])
-        if rc:
-            return False, total, 1, text + '\n' + test.name + ' 失败\n' + output
-        total += 1
-    return True, total, 0, text
+    def guarded(name):
+        while not cancelled() and time.monotonic() < deadline:
+            if not _TEST_SLOTS.acquire(timeout=.1):
+                continue
+            try:
+                return run(name)
+            except subprocess.TimeoutExpired:
+                return 0, 1, '测试超时，已中止。'
+            except (OSError, subprocess.SubprocessError, Refused) as exc:
+                return 0, 1, str(exc)
+            finally:
+                _TEST_SLOTS.release()
+        return 0, 1, '已取消。' if cancelled() else '整套测试超过 600 秒。'
+
+    passed = failed = 0
+    errors = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for name, (good, bad, detail) in zip(groups, pool.map(guarded, groups)):
+            passed += good
+            failed += bad
+            if bad:
+                errors.append(name + ' 失败\n' + detail)
+    if cancelled() or time.monotonic() >= deadline:
+        errors.append('测试已取消。' if cancelled() else '整套测试超过 600 秒。')
+        failed = failed or 1
+    return not failed, passed, failed, '\n'.join(errors) if errors else '\n'.join(groups)
 
 
 def _recv_exact(sock, count):

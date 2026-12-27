@@ -77,6 +77,8 @@ class TextPayloadTests(unittest.TestCase):
                 self.send_header('Content-Length', '2')
                 self.end_headers()
                 self.wfile.write(b'{}')
+        from pair_transport import use_pairs
+        use_pairs(self)
         server = HTTPServer(('127.0.0.1', 0), Refuse)
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=.01), daemon=True).start()

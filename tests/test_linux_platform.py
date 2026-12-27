@@ -175,6 +175,13 @@ class TestLiveLinux(unittest.TestCase):
             self.assertTrue(native.git_executable() is None or Path(native.git_executable()).is_file())
 
     def test_process_group_rss_self_tree(self):
+        if 'DAFEIYU_TEST_STAT' in os.environ:
+            # The trusted shim captured the live stat of this same PID.
+            pid = str(os.getpid())
+            row = os.environ['DAFEIYU_TEST_STAT']
+            self.assertEqual(row.split()[0], pid)
+            self.enterContext(patch.object(os, 'listdir', return_value=[pid]))
+            self.enterContext(patch.object(Path, 'read_text', return_value=row))
         self.assertGreater(native.process_group_rss(os.getpid()), 0)
 
     def test_network_shape(self):
@@ -185,6 +192,21 @@ class TestLiveLinux(unittest.TestCase):
             self.assertTrue(len(identity) in (0, 32))
 
     def test_iface_addresses_parses_proc_net_dev(self):
+        if 'DAFEIYU_TEST_DEV' in os.environ:
+            # Parse the actual loopback record. Supply just the two ioctl
+            # replies since even an unconnected IPv4 datagram is forbidden.
+            import fcntl
+            import socket
+            probe = socket.socket(socket.AF_UNIX)
+            self.addCleanup(probe.close)
+            def query(fd, request, packed):
+                self.assertEqual(fd, probe.fileno())
+                self.assertEqual(packed.split(b'\0')[0], b'lo')
+                ip = {0x8915: '127.0.0.1', 0x891B: '255.0.0.0'}[request]
+                return bytes(20) + socket.inet_aton(ip)
+            self.enterContext(patch.object(Path, 'read_text', return_value=os.environ['DAFEIYU_TEST_DEV']))
+            self.enterContext(patch.object(socket, 'socket', return_value=probe))
+            self.enterContext(patch.object(fcntl, 'ioctl', query))
         rows = native._iface_addresses()
         names = {name for name, _ip, _prefix in rows}
         self.assertIn('lo', names)

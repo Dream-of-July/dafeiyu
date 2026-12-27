@@ -45,6 +45,8 @@ class Chat(BaseHTTPRequestHandler):
 
 class RoutedWriter(unittest.TestCase):
     def setUp(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         self.server = self.enterContext(ThreadingHTTPServer(('127.0.0.1',0), Chat))
         self.server.requests = []
         self.server.delay = 0

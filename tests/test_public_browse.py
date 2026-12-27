@@ -265,6 +265,8 @@ class Index(unittest.TestCase):
 
 class Dripping(unittest.TestCase):
     def test_a_server_that_drips_gives_its_slot_back(self):
+        from pair_transport import use_pairs
+        use_pairs(self)
         server=socket.create_server(('127.0.0.1',0))
         self.addCleanup(server.close)
         port,halt=server.getsockname()[1],threading.Event()

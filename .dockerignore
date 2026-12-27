@@ -1,6 +1,8 @@
 # Only what the image needs. Settings and keys kept beside the code must never get into it.
 *
 !docker
+!bench/*.py
+!bench/scenes.json
 !luo
 !mac
 !platforms
