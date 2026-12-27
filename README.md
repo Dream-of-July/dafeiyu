@@ -167,7 +167,7 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 | | |
 | --- | --- |
-| **电脑** | Apple 芯片的 Mac。Windows 版还是预览，没在真实电脑上验收过，[装法和限制看这里](docs/WINDOWS-PORT.md)。Linux 和 NAS 用 Docker 装，也是预览，还没接真实的 QQ 验收过，暂时没有工具工坊和自我更新，[看这里](docs/DOCKER.md)。Mac 上用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
+| **电脑** | Apple 芯片的 Mac。Windows 版还是预览，没在真实电脑上验收过，[装法和限制看这里](docs/WINDOWS-PORT.md)。Linux 和 NAS 用 Docker 装，也是预览，还没接真实的 QQ 验收过，[看这里](docs/DOCKER.md)。Mac 上用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
 | **QQ** | 一个小号，登录在 OneBot 11 程序上，打开**正向 WebSocket** 并设好口令，[照这里做](docs/CONFIG.md#接-qq) |
 | **模型** | ChatGPT 订阅、API 密钥，或兼容 OpenAI 接口的本机地址，任选一种 |
 | **Node.js 22+** | 用 ChatGPT 订阅，或想让她改自己的代码时才需要 |

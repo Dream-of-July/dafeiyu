@@ -165,7 +165,7 @@ def import_config(manager):
     answers = dict(bot=os.environ.get('DAFEIYU_BOT_QQ', ''), owner=os.environ.get('DAFEIYU_OWNER_QQ', ''),
                    rooms=os.environ.get('DAFEIYU_ROOMS', ''))
     if not all(answers.values()):
-        log('尚未配置。请运行 docker compose run --rm dafeiyu setup。')
+        log('还没设置。请打开工作台，按提示连接 QQ。')
         return sdk
     try:
         lane = os.environ.get('DAFEIYU_MODEL_LANE', '')

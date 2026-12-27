@@ -22,7 +22,7 @@ def _request(action, source, folder, name, index, cancelled):
     try:
         _check(cancelled)
         if not capabilities.host().file_read:
-            return dict(ok=False, code='unsupported', message='请在 Mac 上启动大肥鱼再传文件。')
+            return dict(ok=False, code='unsupported', message='这台电脑上暂时不能读文件。')
         if capabilities.windows_host():
             from windows.workshop_client import file_request
             return file_request(action, source, folder, name, index, lambda: _check(cancelled))
