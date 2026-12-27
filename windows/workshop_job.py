@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import subprocess
@@ -100,7 +101,9 @@ def denied(action):
     except OSError:
         return
     raise AssertionError('isolation check failed')
-assert Path(os.environ['TEMP']) == Path.cwd()
+# Windows itself may point TEMP into the folder of this container's own profile.
+temp = Path(os.environ['TEMP'])
+assert temp == Path.cwd() or 'Packages' in temp.parts and temp.parts[-2:] == ('AC', 'Temp'), temp
 assert 'DAFEIYU_PRIVATE_PROBE' not in os.environ
 for path in sys.argv[3:]:
     denied(Path(path).read_bytes)
@@ -123,7 +126,10 @@ def probe(release, private=()):
                 str(trap.getsockname()[1]), *map(str, private)]
         code, output = bounded(container, python, args, work, time.monotonic()+10)
         if code or output.strip() != b'isolated':
-            raise PermissionError('workshop isolation probe failed')
+            raise PermissionError('workshop isolation probe failed: ' + output[-800:].decode('utf8', 'replace'))
+        # Windows drops the attempt or refuses it. Either way nothing may arrive here.
+        if select.select([trap], [], [], .2)[0]:
+            raise PermissionError('workshop reached a local service')
 
 
 def startup_checks(release):

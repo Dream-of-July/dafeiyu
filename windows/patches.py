@@ -46,7 +46,7 @@ if not native.fenced() or (tree/'.git').exists():
     raise PermissionError()
 native.set_sandbox_roots(tree, Path.cwd())
 reset_tzpath([str(tree/'runtime/tzdb')])
-os.environ.update(HOME=os.getcwd(), USERPROFILE=os.getcwd(), ALUO_ROOT=str(Path.cwd()/'ALuo'))
+os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd(), HOME=os.getcwd(), USERPROFILE=os.getcwd(), ALUO_ROOT=str(Path.cwd()/'ALuo'))
 os.chdir(tree)
 suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[2:])
 result = unittest.TextTestRunner().run(suite)
@@ -91,15 +91,17 @@ def run_suite(snapshot, cancelled):
                 args = ['-I', '-S', '-B', '-X', 'utf8', '-c', _PYTHON, str(tree), *python]
             else:
                 exe = tree/'runtime/node/node.exe'
-                args = ['-e', 'process.env.USERPROFILE=process.env.HOME=process.cwd();'
+                # The container cannot read the parents of its folder, which resolving a link would need.
+                args = ['--preserve-symlinks', '--preserve-symlinks-main', '-e',
+                        'process.env.TEMP=process.env.TMP=process.env.USERPROFILE=process.env.HOME=process.cwd();'
                         'process.env.ALUO_ROOT=require("node:path").join(process.cwd(),"ALuo");'
                         'process.chdir(process.argv[1]);'
                         'import(require("node:url").pathToFileURL(process.argv[2]).href)'
-                        '.catch(()=>process.exitCode=1)', str(tree), str(tree/'tests'/case)]
+                        '.catch(error=>{console.error(error);process.exitCode=1})', str(tree), str(tree/'tests'/case)]
             with native.directory(tree), native.directory(work):
                 code, output = bounded(container, exe, args, work, end, cancelled=cancelled)
             if code:
-                raise ValueError(f'failed acceptance: {case or "unittest"}')
+                raise ValueError(f'failed acceptance: {case or "unittest"}\n' + output[-1500:].decode('utf8', 'replace'))
             if case is None:
                 match = re.search(rb'(?:^|\n)passed ([1-9][0-9]*)\s*\Z', output)
                 if not match:

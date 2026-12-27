@@ -1923,7 +1923,7 @@ class Worker(TestCase):
     def test_a_long_lookup_is_not_looked_at_a_second_time(self):
         held = threading.Event()
         self.addCleanup(held.set)
-        self.tools(lambda *args, **kw: held.wait(10) and self.found(text='结果'))
+        self.tools(lambda *args, **kw: held.wait(120) and self.found(text='结果'))
         self.add('大肥鱼，查甲')
         self.script.extend([dict(need='甲'), *(dict(say=[f'答复{i}']) for i in range(4))])
         self.step()

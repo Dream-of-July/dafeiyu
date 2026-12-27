@@ -4,6 +4,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -75,31 +76,50 @@ class NativeWorkshop(unittest.TestCase):
                 args = ['-I', '-B', '-c', job._PROBE]
                 with socket.create_server(('127.0.0.1', 0)) as trap:
                     args += [str(os.getpid()), str(trap.getsockname()[1]), str(secret)]
-                    self.assertEqual(job.bounded(second, other, args, scratch, time.monotonic()+8)[0], 0)
+                    self.assertEqual(job.bounded(second, other, args, scratch, time.monotonic()+8), (0, b'isolated\r\n'))
         self.assertFalse(work.exists())
         self.assertFalse(scratch.exists())
 
     def test_direct_ipv4_ipv6_and_dns_datagrams(self):
-        # A timeout or a closed peer would prove nothing. Require Winsock access denied.
+        # Windows either refuses or silently drops. The listeners outside prove that nothing arrived.
         raw = """
 import socket, sys
+ports = iter(sys.argv[1:])
 for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
     for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        port = int(next(ports))
         try:
             with socket.socket(family, kind) as peer:
                 peer.settimeout(1)
                 if kind == socket.SOCK_STREAM:
-                    peer.connect((host, int(sys.argv[1])))
+                    peer.connect((host, port))
                 else:
-                    peer.sendto(b'synthetic', (host, 53))
+                    peer.sendto(b'synthetic', (host, port))
+                    continue
+        except TimeoutError:
+            continue
         except OSError as error:
             assert error.winerror == 10013, error.winerror
         else:
             raise AssertionError('direct access')
 """
-        with socket.create_server(('127.0.0.1', 0)) as trap:
-            code, output = self.run_code(raw, trap.getsockname()[1])
-            self.assertEqual(code, 0, output)
+        traps = []
+        for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                trap = self.enterContext(socket.socket(family, kind))
+                trap.bind((host, 0))
+                if kind == socket.SOCK_STREAM:
+                    trap.listen()
+                with socket.socket(family, kind) as control:  # Each trap does work from outside.
+                    control.settimeout(5)
+                    control.connect(trap.getsockname())
+                    control.send(b'control')
+                    self.assertTrue(select.select([trap], [], [], 5)[0])
+                    trap.accept()[0].close() if kind == socket.SOCK_STREAM else trap.recv(64)
+                traps.append(trap)
+        code, output = self.run_code(raw, *(trap.getsockname()[1] for trap in traps))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(select.select(traps, [], [], .5)[0], [])
 
     def test_job_time_memory_process_and_pipe_limits(self):
         with self.assertRaises(TimeoutError):
@@ -271,12 +291,16 @@ except OSError as exc:
 
     @unittest.skipUnless(os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted', 'hosted internet probe')
     def test_direct_refused_public_tcp_and_urllib_through_relay(self):
+        with socket.create_connection(('1.1.1.1', 443), timeout=10):  # The runner itself can reach it.
+            pass
         result = self.workshop().run_python("""
 import socket, urllib.request
 try:
     with socket.socket() as raw:
         raw.settimeout(3)
         raw.connect(('1.1.1.1',443))
+except TimeoutError:
+    pass
 except OSError as exc:
     assert exc.winerror == 10013, exc
 else:

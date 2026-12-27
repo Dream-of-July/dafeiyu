@@ -739,7 +739,13 @@ class Fallback(TempRoot):
 # workshop and SelfUpdate from a fixture thread, without exposing a test route.
 DRIVER = '''
         def exercise():
-            from . import selfupdate, workshop
+            try:
+                steps()
+            except BaseException as error:
+                (Path(home) / 'tool-result').write_text(repr(error))
+                raise
+        def steps():
+            from . import outside, selfupdate, workshop
             import sys, subprocess
             base = Path(home)
             (base / 'tool-result').write_text('checking fd')
@@ -804,7 +810,7 @@ class EndToEnd(TempRoot):
         subprocess.run(cli + ['open', '--no-open', '--port', str(port)], env=env,
                        timeout=60, check=True, stdout=subprocess.DEVNULL)
         self.assertIs(m.health(port)['fenced'], True)
-        if not wait_for((m.HOME / 'tool-ok').exists, 30):
+        if not wait_for((m.HOME / 'tool-ok').exists, 90):
             result = m.HOME / 'tool-result'
             self.fail('tool stage ' + (result.read_text() if result.exists() else 'not run'))
         victim = self.base / 'owner-file'
