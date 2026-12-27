@@ -174,11 +174,11 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 **三步入群**
 
-1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.5.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
+1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.6.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
 2. 双击 `Install.command`，等工作台自动打开。
 3. 照着网页走完三步：填 OneBot 的地址和口令，点选主人和群聊，连上模型。中间她会重启一两次，页面自己接着往下走。
 
-以后有新版本，工作台首页会提示。在「设置 → 维护 → 软件更新」里点「更新」，下载、安装和重启都自动完成，新版起不来就退回原来的。1.4 和更早的版本没有这个按钮，要再下载安装一次。
+以后有新版本，工作台首页会提示。在「设置 → 维护 → 软件更新」里点「更新」，下载、安装和重启都自动完成，新版起不来就退回原来的。Mac 上 1.4 和更早的版本没有这个按钮，要再下载安装一次。Windows 从 1.6 起也能这样更新。Docker 版[按这里的命令升级](docs/DOCKER.md#升级和退回)。
 
 <details>
 <summary><b>macOS 拦下来了，或者想停下、退回、卸载</b></summary>
