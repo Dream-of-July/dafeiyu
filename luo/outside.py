@@ -31,9 +31,9 @@ def _read(sock, count):
     return data
 
 
-def _reply(sock):
+def _reply(sock, limit=65536):
     size, = struct.unpack('!I', _read(sock, 4))
-    if not 0 < size <= 65536:
+    if not 0 < size <= limit:
         raise OSError('隔离服务响应过长。')
     value = json.loads(_read(sock, size))
     if 'error' in value:
@@ -76,7 +76,7 @@ def _channel(op, fds, fields):
 
 def call(op, **fields):
     with channel(op, **fields) as sock:
-        return _reply(sock)
+        return _reply(sock, 131072 if op == 'update_check' else 65536)
 
 
 class Tool:

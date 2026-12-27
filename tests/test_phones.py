@@ -184,7 +184,8 @@ class Code(unittest.TestCase):
 LAN = ('127.0.0.1', 8, 'a'*32)
 OTHER = ('127.0.0.1', 8, 'b'*32)
 MAC_ONLY = {'ws-hear', 'authorize', 'chat-owner', 'api-profile', 'profile-models', 'profile-test',
-            'ws-update-request', 'ws-update-deploy'}
+            'ws-update-request', 'ws-update-deploy',
+            'setup-state', 'setup-connect', 'setup-probe', 'setup-save', 'setup-finish', 'setup-reset'}
 NEW = {'phone-state', 'phone-pair', 'phone-remove', 'phone-switch', 'phone-leave'}
 REAL_WEB = studio.ROOT/'web'
 

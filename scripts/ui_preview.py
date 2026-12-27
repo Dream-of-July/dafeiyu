@@ -31,6 +31,10 @@ def scenario(state, name):
             state["schedulePhase"] = "sleep"
             state["now"] += 6 * 3600
             state["paused"] = False
+    if name == "setup":
+        state.update(wiring="missing", connected=False, rooms=[], recent=[], current=None, groups=0, enabled=0, paused=False, modelLink=None, setup=True)
+    if name == "update":
+        state["news"] = True
     if name == "phone":
         state["viewer"] = "phone"
     ws = state["responses"]["ws-state"]
@@ -124,7 +128,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", nargs="?", type=int, default=18790)
     parser.add_argument("--port", type=int, dest="port_override")
-    parser.add_argument("--scenario", choices=("full", "live", "asleep", "quiet", "many", "empty", "phone"), default="full")
+    parser.add_argument("--scenario", choices=("full", "live", "asleep", "quiet", "many", "empty", "phone", "setup", "update"), default="full")
     args = parser.parse_args()
     port = args.port if args.port_override is None else args.port_override
     try:

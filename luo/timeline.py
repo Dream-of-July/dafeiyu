@@ -22,6 +22,10 @@ def reactions(event):
     likes=event.get('likes')
     ids=[str(x.get('emoji_id','')) for x in likes[:8] if type(x) is dict] if type(likes) is list else []
     return [i for i in ids if re.fullmatch('[0-9]{1,6}',i)]
+def patted(event):
+    """The words of a poke, such as 拍了拍 and 的脑袋. People choose them, so only a few plain characters pass."""
+    act,tail=(str(event.get(k) or '').strip() for k in ('action','suffix'))
+    return (act if re.fullmatch('[\u4e00-\u9fff]{1,6}',act) else '戳了戳',tail if re.fullmatch('[\u4e00-\u9fff]{1,10}',tail) else '')
 def said(part):
     if 'faces' not in part:return part.get('detail','')
     faces=' '.join(filter(None,map(qq_faces.shown,part['faces'])))
@@ -210,7 +214,8 @@ class Timeline:
         if p.get('post_type')!='notice' or str(p.get('self_id'))!=self.app.bot or 'echo' in p:return
         t=p.get('notice_type')
         if t=='notify':t=p.get('sub_type')
-        who=peer(p.get('user_id') or p.get('sender_id'));other=peer(p.get('target_id'))
+        # In a private chat user_id is always the other person, and sender_id the one who poked.
+        who=peer(not p.get('group_id') and t=='poke' and p.get('sender_id') or p.get('user_id') or p.get('sender_id'));other=peer(p.get('target_id'))
         group=peer(p.get('group_id'))
         shown=True
         if group:
@@ -241,7 +246,7 @@ class Timeline:
                 self.media={k:v for k,v in self.media.items() if k[0]!=h}
                 self.rows[h]=dict(scope=scope,ts=ts,parts=[],deleted=True)
                 self._dirty=True
-        elif t=='poke' and who and other:row=dict(kind='poke',actor=key(scope,who),target=key(scope,other))
+        elif t=='poke' and who and other:row=dict(kind='poke',actor=key(scope,who),target=key(scope,other),words=patted(p))
         elif t in SYSTEM:
             row=dict(kind='other',actor=key(scope,who),detail=SYSTEM[t])
             if t=='group_msg_emoji_like':row.update(faces=reactions(p),gone=p.get('sub_type')=='remove')
@@ -320,7 +325,8 @@ class Timeline:
             if p['kind']=='recall' and p['ref'] in byref and p['ref'] in removed:
                 byref[p['ref']]['parts'][0]['label']=a+' 撤回了一条消息'
                 continue
-            label=(a+' 戳了戳 '+names.get(p['target'],'群成员') if p['kind']=='poke' else a+' 撤回了一条消息' if p['kind']=='recall' else a+said(p))
+            act,tail=p.get('words') or ('戳了戳','')
+            label=(f"{a} {act} {names.get(p['target'],'对方' if private else '群成员')}{tail}" if p['kind']=='poke' else a+' 撤回了一条消息' if p['kind']=='recall' else a+said(p))
             lines.append(dict(side='system',kind='notice',status='notice',mid='notice'+h[:16],seq=h[:16],ts=z['ts'],body='',text='',images=[],basis=[],
                     parts=[dict(kind=p['kind'],label=label)]))
         lines.sort(key=lambda x:x['ts'])

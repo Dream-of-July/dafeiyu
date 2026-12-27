@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from catalog_mode import requires_sdk
 from luo import (harness, mate_text, mate_tools, memory, public_reader, qq_broker, qq_policy,
-                 research, search_policy, web_lookup, workshop_tools)
+                 research, sdk_shapes, search_policy, web_lookup, workshop_tools)
 from luo.model import ModelError
 
 
@@ -149,6 +149,7 @@ class ToolTurn(unittest.TestCase):
         self.assertIn('先读', routes['get_image']['notice'])
         self.wire.policy_call.assert_not_called()
 
+    @patch.dict(sdk_shapes.SHAPES, get_record=({'file': 'string', 'out_format?': 'string'}, {'file': 'string'}))  # The same in every catalog.
     def test_media_bound_to_the_current_message_and_verified_quote(self):
         body = [dict(type='image', data=dict(file='a.image')),
                 dict(type='record', data=dict(file='0123456789abcdef.amr'))]

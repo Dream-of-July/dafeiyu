@@ -473,6 +473,9 @@ await check('requests carry the token, stay on this machine and fail in Chinese'
     writing = false;
     await busy('state');
     assert.equal(reloads, 2, 'afterwards the page catches up');
+    // The first setup restarts her twice in a row: the page goes on instead of waiting for its next reload.
+    assert.deepEqual(await transport('old', {held: () => writing})('setup-state'), {fine: true});
+    assert.equal(reloads, 2);
   } finally {
     globalThis.fetch = real;
     delete globalThis.sessionStorage;
@@ -1305,7 +1308,7 @@ await check('calendar days follow the chosen zone', async () => {
 
 await check('small files, real imports, no outside addresses', () => {
   // The SVG name, the sign-in page she may be sent to, and the examples in the form for her own model address.
-  const allowed = new Set(['http://www.w3.org/2000/svg', 'https://auth.openai.com', 'https://api.example.com/v1', 'http://127.0.0.1:端口']);
+  const allowed = new Set(['http://www.w3.org/2000/svg', 'https://auth.openai.com', 'https://api.example.com/v1', 'https://github.com/Dream-of-July/dafeiyu/blob/main/docs/CONFIG.md#接-qq', 'http://127.0.0.1:端口']);
   const file = path => assert(existsSync(new URL('.' + path, new URL('../web/', import.meta.url))), path + ' does not exist');
   for (const name of served) {
     const text = read(name);

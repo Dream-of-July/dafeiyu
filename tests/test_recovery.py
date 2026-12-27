@@ -157,6 +157,43 @@ class Connection(TestCase):
             self.assertTrue(restored.withdrawn(ROOM, None, '5'))
             self.assertTrue(restored.is_recalled(PEER, '6'))
 
+    def test_a_poke_arrives_with_its_words(self):
+        # SnowLuma puts the words of a poke in `action`, the field that marks a reply to a call everywhere else.
+        now = int(time.time())
+        got = []
+        with tempfile.TemporaryDirectory() as home:
+            bot = onebot.OneBot('ws://127.0.0.1:1/', 'token', BOT, [ROOM], got.append, threading.Event(), lambda s: None)
+            app = NS(bot=BOT, rooms=[ROOM], home=Path(home), live_allowed=lambda r: True,
+                     private_allowed=lambda u: True, inbox=NS(contacts={PEER: {}}))
+            log = bot.timeline = timeline.Timeline(app)
+            self.addCleanup(log.clips.clear)
+            friend = []
+            bot.inbox = app.inbox
+            bot._incoming_friend = lambda wire, event: friend.append(event) or True
+            wire = NS(deadline=0, since=now, closed=False, sendall=lambda data: None,
+                      lock=threading.RLock(), references={}, files={})
+            poke = dict(post_type='notice', notice_type='notify', sub_type='poke', group_id=int(ROOM), self_id=int(BOT),
+                        user_id=int(PEER), target_id=int(BOT), time=now, action='拍了拍', suffix='的脑袋', action_img_url='')
+            private = dict(poke, sender_id=int(PEER), action='戳了戳', suffix='')
+            private.pop('group_id')
+            packets = [dict(status='ok', retcode=0, echo='e', data=dict(user_id=int(BOT))),
+                       poke, dict(poke, user_id=int(PEER)+1, target_id=int(PEER), suffix='<b>x</b>'),
+                       dict(poke, notice_type='group_card', sub_type=''),
+                       private, dict(private, sender_id=int(BOT), target_id=int(PEER))]
+            with (patch.object(bridge, '_handshake'), patch.object(onebot.secrets, 'token_hex', return_value='e'),
+                  patch.object(bot, '_refresh_qq_faces'), patch.object(bridge, '_events', return_value=iter(packets))):
+                bot._read(wire)
+            self.assertEqual([(e['_notice'], str(e['user_id']), e['message'][0]['data']['text']) for e in got],
+                             [('poke', PEER, '[拍了拍你的脑袋]')])
+            self.assertEqual([e['message'][0]['data']['text'] for e in friend], ['[戳了戳你]'])
+            lines = []
+            log.enrich(timeline.channel(ROOM, None), lines, {}, False)
+            self.assertEqual(sorted(x['parts'][0]['label'] for x in lines),
+                             ['群成员 拍了拍 大肥鱼的脑袋', '群成员 拍了拍 群成员'])
+            alone = []
+            log.enrich(timeline.channel(None, PEER), alone, {}, True)
+            self.assertEqual(sorted(x['parts'][0]['label'] for x in alone), ['大肥鱼 戳了戳 对方', '对方 戳了戳 大肥鱼'])
+
     def wire(self):
         near, far = socket.socketpair()
         self.addCleanup(near.close)

@@ -15,7 +15,7 @@ import socket
 import threading
 import time
 
-from . import bili_card, bridge, limits, link_card, preview_image, qq, qq_faces, qq_media
+from . import bili_card, bridge, limits, link_card, preview_image, qq, qq_faces, qq_media, timeline
 
 
 LOGIN_TIMEOUT = 8.0
@@ -497,21 +497,27 @@ class OneBot:
         return data.get('messages') if type(data) is dict else None
 
     def _send_link(self,room,peer,card,guard):
-        wire=self._current
-        claim=link_card.Claim(wire,room,peer,card)
-        try:
-            params=card.params(room,peer)
-            self._admin_call('send_tuwen_ark',room,params,guard,extension=True,private_peer=peer,share=claim)
-        except Rejected:
-            return _UNKNOWN if claim.mid else _FAILED
-        except Exception:
-            # From the first attempted write onward, loss of the reply proves nothing.
-            return _UNKNOWN if claim.since is not None else _FAILED
-        else:
-            try:return 'sent',claim.find(self,guard)
-            except Exception:return 'sent',''
-        finally:
-            if wire:wire.shares.discard(claim)
+        """QQ may refuse a card, for its cover or for its site. A refusal is final, so another try cannot send it twice."""
+        self.card_refusal=''
+        for attempt in (card,link_card.replace(card,preview_url='')) if card.preview_url else (card,):
+            wire=self._current
+            claim=link_card.Claim(wire,room,peer,attempt)
+            try:
+                params=attempt.params(room,peer)
+                self._admin_call('send_tuwen_ark',room,params,guard,extension=True,private_peer=peer,share=claim)
+            except Rejected as error:
+                if claim.mid:return _UNKNOWN
+                self.card_refusal=link_card.plain_reason(error)
+                continue
+            except Exception:
+                # From the first attempted write onward, loss of the reply proves nothing.
+                return _UNKNOWN if claim.since is not None else _FAILED
+            else:
+                try:return 'sent',claim.find(self,guard)
+                except Exception:return 'sent',''
+            finally:
+                if wire:wire.shares.discard(claim)
+        return _FAILED
 
     def history(self,room,guard,mid='',older=True,*,share=None):
         """A group history page, or the active private share's newest page only."""
@@ -896,6 +902,7 @@ class OneBot:
             room = packet.get('group_id')
             room = bridge._account(room) if room not in (None,'',0,'0') else ''
             actor = bridge._account(packet.get('operator_id') if kind == 'group_recall' and packet.get('operator_id')
+                                    else packet['sender_id'] if kind == 'poke' and not room and packet.get('sender_id')
                                     else packet.get('user_id') or packet.get('sender_id'))
         except ValueError:
             return False
@@ -904,7 +911,7 @@ class OneBot:
         if kind == 'poke':
             if str(packet.get('target_id')) != self.bot:
                 return False
-            label, text, ref = 'poke', '[戳了戳你]', stamp
+            label, text, ref = 'poke', '[{}你{}]'.format(*timeline.patted(packet)), stamp
         else:
             ref = _mid(packet.get('message_id'))
             if not room or not ref:
@@ -1126,7 +1133,9 @@ class OneBot:
                             share.ready.set()
                 continue
             wire.since = min(wire.since,int(time.time()))  # The local clock was ahead and has been set right.
-            if packet.get('post_type')=='notice' and not any(k in packet for k in ('echo','action','retcode')):
+            # A poke carries its words in `action`. In any other notice that field means a reply to a call.
+            poke = packet.get('notice_type')=='notify' and packet.get('sub_type')=='poke'
+            if packet.get('post_type')=='notice' and not any(k in packet for k in ('echo','retcode',*(() if poke else ('action',)))):
                 if wire.deadline and packet.get('notice_type') in ('group_recall','friend_recall'):
                     # Recalls have their own bounded allowance, even when the message buffer is full.
                     if recalls >= bridge.MAX_PENDING:

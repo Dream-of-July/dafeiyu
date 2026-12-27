@@ -1,5 +1,5 @@
 """Host-only webpage shares. Metadata workers never get a sender."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 import threading
@@ -232,9 +232,16 @@ def receipt(packet, room, peer, bot):
             return None
     if packet.get('status')=='ok' and code==0:
         return (data,)
-    reason = ' '.join(str(packet.get(key,'')) for key in ('wording','message','msg','error','data'))
+    reason = ' '.join(str(packet.get(key) or '') for key in ('wording','message','msg','error','data'))
     if (packet.get('status')=='failed' and code not in (0,1) and
             not re.search(r'time[ -]?out|timed[ -]?out|disconnect|connection (?:lost|reset|closed)|'
                           r'ECONNRESET|broken pipe|socket hang up|partial write|超时|断线|断开|写入一半',reason,re.I)):
-        return Rejected('rejected')
+        return Rejected(code, reason)
     return None
+
+
+def plain_reason(error):
+    """What QQ itself said, for the log: a code and a few words, without numbers that could name anyone."""
+    code, words = (*error.args, '')[:2] if error.args else ('', '')
+    words = re.sub(r'https?://\S+|\d{5,}', '', str(words))
+    return '_'.join(re.findall(r'\w+', f'{code} {words}'))[:80]

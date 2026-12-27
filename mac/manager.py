@@ -136,6 +136,24 @@ def contents(base, version=VERSION):
     return sorted(files)
 
 
+def public_version(tree):
+    """Read a single literal assignment without importing the release."""
+    path = tree / 'luo/__init__.py'
+    try:
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            return ''
+        with path.open('rb') as source:
+            body = source.read(65537)
+        if len(body) <= 65536:
+            matches = re.findall(rb"""^__version__[ \t]*=[ \t]*(['"])([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})\1[ \t]*(?:#[^\n]*)?\r?$""",
+                                 body, re.M)
+            if len(matches) == 1:
+                return matches[0][1].decode('ascii')
+    except OSError:
+        pass
+    return ''
+
+
 def fingerprint(base, version=VERSION):
     paths = contents(base, version)
     required = COMMANDS | {'mac/manager.py', 'mac/run.sh', 'luo/studio.py',
@@ -1166,6 +1184,13 @@ def run(args):
         require(isinstance(stack, list) and all(isinstance(x, str) for x in stack),
                 '本机版本记录异常。')
         old = stack[-1] if stack else None
+        if args.action == 'install' and old and NAME.fullmatch(old):
+            installed = public_version(release(old, verify=False))
+            local = public_version(SOURCE)
+            if installed and local and tuple(map(int, installed.split('.'))) > tuple(map(int, local.split('.'))):
+                print(f'这台 Mac 上已是 {installed}，比这个文件夹里的 {local} 新')
+                entry.update(old=old, new=old)
+                args.action = 'open'
         if args.action == 'install':
             entry['old'] = old if old and NAME.fullmatch(old) else None
             warm_release(stage(fresh), entry)

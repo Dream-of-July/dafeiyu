@@ -5,12 +5,14 @@ import {lead} from './ui-settings-kit.mjs';
 import {present} from './ui-model-facts.mjs';
 import {status} from './ui-status.mjs';
 import {advanced, advancedActions} from './ui-advanced.mjs';
+import {followUpdate, lookForUpdate, updateActions, updateGroup, updating} from './ui-update.mjs';
 
 const AWAY = 45000; // ms; a restart takes about half a minute
 const ENDED = {kept: '更新成功', rolled_back: '出现问题，已恢复上一版本', aborted: '更新失败'};
 
 /** Where the update is: waits for a quiet moment, is being watched, or nothing is going on. */
 function version(app) {
+  if (updating(app)) return {tone: 'ok', head: '正在更新', line: '请勿关闭这台电脑。', busy: true};
   const r = app.S.restart, w = r?.waiting, p = r?.probation, time = ts => when(ts, app.now, app.zone), away = app.ui.away;
   if (away && Date.now() - away.at < AWAY) return {tone: 'warn', head: away.back ? '正在恢复上一版本' : '正在重新启动', line: `约需 ${away.long ? '1 分钟' : '30 秒'}，完成后此页面将自动重新连接。`, busy: true};
   if (w) return {tone: 'ok', head: '新版本已准备就绪', line: `将在空闲时安装，最晚 ${time(w.force_at)}。`, step: 0, does: 'restart', act: button('立即安装', 'restart', '', {cls: 'go', busy: app.note('restart').busy})};
@@ -66,10 +68,12 @@ async function leave(app, key, route, question, state) {
 }
 export default {
   title: '维护',
+  enter(app) { lookForUpdate(app); followUpdate(app); },
   view(app) {
     const v = version(app);
     return {body: html`<div class="page system">
       ${lead(v.tone, v.head, v.line, v.busy ? html`<i class="spin"></i>` : v.act && html`${v.act}${said(app, v.does)}`, track(v))}
+      ${updateGroup(app)}
       ${group('运行状态', health(app))}
       ${upkeep(app, v)}
       ${advanced(app)}
@@ -83,6 +87,6 @@ export default {
       return leave(app, 'rollback', 'ws-rollback', {title: '要恢复上一版本吗？', yes: '恢复', bad: true,
         text: `${app.S.restart?.busy ? '正在生成的回复将取消。' : ''}约 ${watched ? '30 秒内无法回复' : '1 分钟内无法回复，此页面将短暂断开'}。本次更新将被撤销，记忆和设置不受影响。${app.phone ? '如果上一版本不支持手机访问，请在 Mac 上操作。' : ''}`}, {back: true, long: !watched});
     },
-    ...advancedActions,
+    ...advancedActions, ...updateActions,
   },
 };

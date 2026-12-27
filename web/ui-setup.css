@@ -1,0 +1,23 @@
+/* The first visit: three steps on the open sea, in the same clear glass as the home page. */
+.setup { padding-top: clamp(40px, 9vh, 96px); }
+.setup .steps { display: flex; gap: 8px 22px; flex-wrap: wrap; margin-bottom: 26px; font-size: 13.5px; color: rgb(255 255 255/.86); text-shadow: 0 1px 10px rgb(8 22 64/.5); }
+.setup .steps li { display: flex; align-items: center; gap: 8px; }
+.setup .steps i { width: 10px; height: 10px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px currentColor; }
+.setup .steps .past i { background: currentColor; } .setup .steps .here { font-weight: 700; color: #fff; } .setup .steps .here i { background: #fff; box-shadow: 0 0 0 4px rgb(255 255 255/.28); }
+.setup .hero h2 { font-size: clamp(32px, 3.6vw, 44px); }
+.setup .hero .guide, .setup .hero .text { margin-left: 6px; font-size: inherit; color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.setup .hero + .block { margin-top: 26px; } .setup form.block { display: block; padding: 20px 22px; }
+.setup .field { display: block; } .setup .field + .field { margin-top: 14px; } .setup .field > span { display: block; margin: 0 0 6px 4px; font-weight: 600; }
+.setup .block > .field { padding: 14px 0; } .setup .block > .find { display: block; margin: 12px 0 4px; }
+.setup .foot { display: flex; justify-content: flex-end; margin-top: 20px; }
+.setup .choices { max-height: 268px; margin: 0 -20px; padding: 0 20px; overflow-y: auto; overscroll-behavior: contain; border-bottom: 1px solid var(--line); } .setup .choices:last-child { border: 0; }
+.setup .group > header { display: flex; align-items: center; justify-content: space-between; } .setup .group > header .text { color: #fff; }
+.setup .bad-text { margin-top: 14px; } .setup .quiet { padding: 18px 0; text-align: left; color: var(--label); }
+.setup > .bad-text { padding: 10px 16px; border-radius: 18px; background: var(--card, rgb(20 32 76/.7)); }
+.setup .ack { display: flex; align-items: flex-start; gap: 12px; margin-top: 26px; padding: 0 6px; font-weight: 600; text-shadow: 0 1px 10px rgb(8 22 64/.5); } .setup .ack small { display: block; font-weight: 400; color: rgb(255 255 255/.9); }
+/* 软件更新 */
+.row.col { flex-direction: column; align-items: stretch; gap: 12px; }
+.notes h3 { margin: 12px 0 4px; font-size: 14px; font-weight: 650; } .notes h3:first-child { margin-top: 0; } .notes p { margin: 3px 0; } .notes .item { padding-left: 14px; text-indent: -14px; } .notes .item::before { content: "•"; display: inline-block; width: 14px; text-indent: 0; }
+#nav .nav em:has(.dot) { background: none; min-width: 0; padding: 0; } #nav .nav .dot { margin: 0; width: 8px; min-width: 8px; height: 8px; padding: 0; border-radius: 50%; }
+/* With no room beside the steps she would stand behind their words. */
+@media (max-width: 999px) { body:has(.setup) :is(.sea-her, .sea-ripple) { display: none; } }

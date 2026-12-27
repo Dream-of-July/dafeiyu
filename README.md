@@ -172,12 +172,13 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 | **模型** | ChatGPT 订阅、API 密钥，或兼容 OpenAI 接口的本机地址，任选一种 |
 | **Node.js 22+** | 用 ChatGPT 订阅，或想让她改自己的代码时才需要 |
 
-**四步入群**
+**三步入群**
 
-1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.4.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
-2. 双击 `Setup.command`，按提示填她的 QQ、你的 QQ、要去的群、连接地址（一般是 `ws://127.0.0.1:3001/`）和刚才设的口令。问到旧机器人时，没用过就输 `y`。问到模型线路时，用 API 密钥的先选 1，密钥在第 4 步里填。
-3. 双击 `Install.command`，等工作台自动打开。
-4. 在「设置 → 模型」里连上模型，她就开始看群了。用 API 密钥的，填好密钥后，还要把「模型线路」选成「仅使用付费接口」。
+1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.5.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
+2. 双击 `Install.command`，等工作台自动打开。
+3. 照着网页走完三步：填 OneBot 的地址和口令，点选主人和群聊，连上模型。中间她会重启一两次，页面自己接着往下走。
+
+以后有新版本，工作台首页会提示。在「设置 → 维护 → 软件更新」里点「更新」，下载、安装和重启都自动完成，新版起不来就退回原来的。1.4 和更早的版本没有这个按钮，要再下载安装一次。
 
 <details>
 <summary><b>macOS 拦下来了，或者想停下、退回、卸载</b></summary>

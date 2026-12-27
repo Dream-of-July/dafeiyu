@@ -83,7 +83,7 @@ function unsent(app) {
 }
 
 export function todos(app) {
-  if (!app.S) return [];
+  if (!app.S || app.setup?.step) return []; // First things first.
   const workshop = !app.S.unavailable?.includes('工具工坊');
   const pending = app.S.unavailable?.includes('自我更新') ? [] : updates(app);
   return [...permissions(app), ...(workshop ? tools(app) : []), ...pending,

@@ -56,6 +56,7 @@ export function createApi(data) {
     ...toolRoutes(data, w, state),
     ...phoneRoutes(data),
     ...chatRoutes(data, reply),
+    ...firstRoutes(data),
   };
   return Object.assign(async (route, body = {}) => {
     (window.sent ||= []).push([route, structuredClone(body)]);
@@ -362,5 +363,25 @@ function talkRoutes(data, w) {
     'ws-chat-delete': p => { w.chats = w.chats.filter(c => c !== find(p)); return {ok: true}; },
     'ws-spend-cap': p => { Object.assign(w.spend, {cap: p.usd}); w.spend.auto.cap_usd = p.usd; w.spend.auto.left = p.usd ? Math.max(0, 1 - w.spend.auto.usd / p.usd) : 0; return {ok: true}; },
     'ws-spend-more': () => { w.spend.auto.cap_usd *= 2; w.spend.auto.left = .5; return {ok: true}; },
+  };
+}
+
+/** The first visit and official releases. Friends, groups and the release are made up. */
+function firstRoutes(data) {
+  const names = ['小满', '木棉', '星河', '青柠', '小葵', '南风', '阿禾', '一个名字特别特别长的朋友', '橘子', '冬至'], places = ['海边放映室', '周末散步社', '桌游局', '夜跑小分队', '猫片交流', '胶片摄影', '旧书交换', '拼图互助会', '城市散步'];
+  let run = 1;
+  const setup = {step: 'qq', url: '', saved_token: false, bot: null, error: null}, job = {phase: 'idle', received: 0, total: 5e6, version: '', reason: ''};
+  const news = {available: Boolean(data.news), installable: !data.unavailable?.includes('自我更新'), current: data.version, version: '9.1.0', title: '大肥鱼 9.1', url: 'https://github.com/Dream-of-July/dafeiyu/releases', size: 5e6, modified: false, error: '', checked_at: data.now,
+    notes: '## 新增\n- 在工作台里直接更新\n- 首次设置改为在网页里完成\n\n## 修复\n- 分享网页时发送卡片'};
+  let timer;
+  return {
+    'setup-state': () => ({setup: data.setup ? setup : null, run}),
+    'setup-connect': p => { if (p.token === 'wrong') throw Error('口令不正确。'); Object.assign(setup, {url: p.url, saved_token: Boolean(p.token)}); return {restarting: false}; },
+    'setup-probe': () => { Object.assign(setup, {step: 'people', bot: {name: '大肥鱼', id: '10001'}}); return {bot: setup.bot, friends: names.map((name, i) => ({id: 'friend-' + i, name, tail: String(1000 + i * 37)})), groups: places.map((name, i) => ({id: String(80001 + i), name, members: 18 + i * 23}))}; },
+    'setup-save': () => { Object.assign(setup, {step: 'model'}); setTimeout(() => { run++; }, 1500); return {restarting: true}; },
+    'setup-finish': () => { data.setup = false; return {}; }, 'setup-reset': () => { Object.assign(setup, {step: 'qq', url: '', saved_token: false, bot: null}); return {}; },
+    'update-check': () => news, 'update-state': () => job,
+    'update-start': p => { Object.assign(job, {phase: 'downloading', version: p.version, received: 0}); clearInterval(timer);
+      timer = setInterval(() => { if (job.phase === 'downloading') { job.received = Math.min(job.total, job.received + 1e6); if (job.received === job.total) job.phase = 'installing'; } else { job.phase = 'done'; clearInterval(timer); news.available = false; } }, 700); return job; },
   };
 }

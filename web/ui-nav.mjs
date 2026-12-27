@@ -7,6 +7,7 @@ import {status} from './ui-status.mjs';
 import {face} from './ui-sea.mjs';
 import {unread} from './ui-talk-log.mjs';
 import {todos} from './ui-todos.mjs';
+import {fresh} from './ui-update.mjs';
 
 export function nav(app) {
   const S = app.S, now = status(S), here = app.route, count = todos(app).length;
@@ -22,7 +23,7 @@ export function nav(app) {
     ${HER.map(([id, name]) => entry('her/' + id, name, icon(ICONS[id])))}
     ${entry('skills', '能力', icon('tool'), unread(app) || '')}
     <span class="nav-head">设置</span>
-    ${SETTINGS.map(([id, name]) => entry('settings/' + id, name, icon(ICONS[id])))}`;
+    ${SETTINGS.map(([id, name]) => entry('settings/' + id, name, icon(ICONS[id]), id === 'system' && fresh(app) ? html`<span class="vh">有新版本</span><i class="dot"></i>` : ''))}`;
 }
 
 export function tabs(app) {

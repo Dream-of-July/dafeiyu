@@ -1,5 +1,5 @@
 // The whole workbench in a real browser, on synthetic data. Run it before every release: node tests/check_ui_routes.mjs
-// Needs Playwright and Chrome (PLAYWRIGHT_MODULE, CHROMIUM_PATH). OUT=<folder> keeps pictures, ONLY=layout|actions runs one half.
+// Needs Playwright and Chrome (PLAYWRIGHT_MODULE, CHROMIUM_PATH). OUT=<folder> keeps pictures, ONLY=layout|actions|first runs one part.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createRequire} from 'node:module';
@@ -40,7 +40,7 @@ async function open(base, options = {}) {
 }
 async function visit(page, base, hash) {
   if (!page.url().startsWith(base)) { await page.goto(base + '#' + hash); await page.waitForSelector('#nav a', {state: 'attached'}); } else await page.evaluate(h => { location.hash = h; }, hash);
-  await page.waitForFunction(() => document.querySelector('#body') && !document.querySelector('#body .boot'));
+  await page.waitForFunction(() => document.querySelector('#body') && !document.querySelector('#body .boot:has(.spin)'));
   // Pages fill in as answers arrive, so wait until nothing has moved for a while.
   await page.evaluate(async () => {
     const shape = () => [...document.querySelectorAll('#app *')].reduce((sum, e) => sum + e.offsetTop * 3 + e.offsetHeight, 0) + ':' + document.querySelectorAll('.spin').length;
@@ -50,6 +50,8 @@ async function visit(page, base, hash) {
 
 /** Text against the pixels that are really behind it: glass and pictures have no background colour to read. */
 async function lowContrast(page) {
+  // What is still fading in is not there yet, and on a busy Mac that takes longer.
+  await page.waitForFunction(() => !document.getAnimations().some(a => a.playState === 'running' && a.timeline === document.timeline && a.effect.getComputedTiming().endTime !== Infinity));
   const texts = await page.evaluate(() => {
     const out = [], seen = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), top = new Map();
     for (let n; n = seen.nextNode();) {
@@ -134,7 +136,7 @@ async function layout() {
     await context.close();
   }));
   // The sky changes with her clock, and so does what is written on it.
-  await Promise.all([['live', [0, 4, 8, 10, 12, 16, 20]], ['asleep', [0]], ['quiet', [0]], ['many', [0]], ['empty', [0]]].map(async ([scenario, hours]) => {
+  await Promise.all([['live', [0, 4, 8, 10, 12, 16, 20]], ['asleep', [0]], ['quiet', [0]], ['many', [0]], ['empty', [0]], ['setup', [0]], ['update', [0]]].map(async ([scenario, hours]) => {
     const at = scenario === 'full' ? base : await serve(scenario);
     for (const [width, height] of [[1440, 900], [390, 844]]) {
       const {page, errors, context} = await open(at, {viewport: {width, height}, hasTouch: width < 800, isMobile: width < 800});
@@ -147,7 +149,7 @@ async function layout() {
           if (dim.length) fail(`${scenario} +${h}h ${route} ${width}`, 'contrast ' + dim.join('; '));
         }
       }
-      if (scenario !== 'live') for (const route of ROUTES.filter(r => scenario !== 'empty' || !r.startsWith('chat/'))) {
+      if (scenario !== 'live') for (const route of ROUTES.filter(r => !['empty', 'setup'].includes(scenario) || !r.startsWith('chat/'))) {
         await visit(page, at, route).catch(e => fail(`${scenario} ${route} ${width}`, e.message.split('\n')[0]));
         const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
         if (wide > 1) fail(`${scenario} ${route} ${width}`, `scrolls sideways by ${wide}`);
@@ -156,6 +158,58 @@ async function layout() {
       await context.close();
     }
   }));
+}
+
+/** From a workbench without settings to a finished one, and one official update. */
+async function first() {
+  const at = await serve('setup'), {page, errors, context} = await open(at, {viewport: {width: 1280, height: 860}});
+  const head = text => page.waitForFunction(t => document.querySelector('.hero h2')?.textContent === t, text);
+  const sent = route => page.evaluate(r => window.sent.filter(x => x[0] === r).map(x => x[1]), route);
+  const dim = async where => { const seen = await lowContrast(page); if (seen.length) fail(where, 'contrast ' + seen.join('; ')); };
+  try {
+    await visit(page, at, 'home');
+    await head('连接 QQ');
+    await dim('setup 1');
+    await page.fill('[name=url]', 'ws://192.168.1.2:3001/'); await page.click('.setup form .go');
+    await page.getByText('请输入以 ws://127.0.0.1: 开头的地址。').waitFor();
+    assert.deepEqual(await sent('setup-connect'), []);
+    await page.fill('[name=url]', 'ws://127.0.0.1:3001/'); await page.fill('.setup [name=token]', 'wrong'); await page.click('.setup form .go');
+    await page.getByText('口令不正确。').waitFor();
+    await page.fill('.setup [name=token]', 'secret-word'); await page.click('.setup form .go');
+    await head('选择主人和群聊');
+    assert(!(await page.content()).includes('secret-word') && !await page.evaluate(() => JSON.stringify([app.setup, app.found, app.choice]).includes('secret-word')), 'the password stays in no state');
+    await page.click('[data-do=setup-save]'); await page.getByText('请选择主人。').waitFor();
+    await page.fill('[data-input=setup-find-owner]', '星河'); await page.getByRole('radio', {name: '星河'}).check();
+    assert.equal(await page.inputValue('[name=name]'), '星河');
+    await page.click('[data-do=setup-save]'); await page.getByText('请至少选择一个群聊。').waitFor();
+    await page.getByRole('checkbox', {name: '周末散步社'}).check();
+    await page.click('[data-do=setup-save]'); await page.getByText('请确认没有其他机器人在使用这个 QQ。').waitFor();
+    await page.locator('[data-change=setup-sole]').check();
+    await dim('setup 2');
+    await page.click('[data-do=setup-save]'); await head('正在重新启动');
+    assert.deepEqual(await sent('setup-save'), [{owner: 'friend-2', name: '星河', pronoun: 'TA', groups: ['80002'], sole: true}]);
+    const ask = () => page.evaluate(async () => { (await import('/ui-setup.mjs')).setupTick(app); }); // The preview has no timers.
+    await ask(); await page.waitForTimeout(300); await head('正在重新启动'); // The old process still answers.
+    await page.waitForTimeout(1500); await ask(); await head('连接模型');
+    await dim('setup 3');
+    await page.getByRole('button', {name: '稍后再说'}).click(); await head('未连接 QQ');
+  } catch (e) { fail('first setup', e.message.split('\n').slice(0, 4).join(' ')); }
+  for (const e of errors) fail('first setup', e);
+  await context.close();
+
+  const news = await serve('update'), next = await open(news, {viewport: {width: 1280, height: 860}}), p = next.page;
+  try {
+    await visit(p, news, 'home');
+    await p.evaluate(() => { app.S.restart.probation = null; localView.restart.probation = null; app.draw(); });
+    await p.getByText('大肥鱼 9.1 可供更新').click();
+    await p.click('[data-do=update-start]'); await p.getByText('要更新到 9.1 吗？').waitFor(); await p.click('#ask .go');
+    await p.locator('[role=progressbar]').waitFor();
+    await p.getByText('更新已完成。').waitFor({timeout: 12000});
+    assert.deepEqual(await p.evaluate(() => window.sent.filter(x => x[0] === 'update-start').map(x => x[1])), [{version: '9.1.0'}]);
+    assert.equal(await p.locator('[data-do=update-start]').count(), 0);
+  } catch (e) { fail('update', e.message.split('\n').slice(0, 4).join(' ')); }
+  for (const e of next.errors) fail('update', e);
+  await next.context.close();
 }
 
 /** Real clicks and typing: what reaches the service, and what the page says when it refuses. */
@@ -558,8 +612,9 @@ async function actions() {
   await phone.context.close();
 }
 
-if (half !== 'actions') await layout();
-if (half !== 'layout') await actions();
+if (!half || half === 'layout') await layout();
+if (!half || half === 'actions') await actions();
+if (!half || half === 'first') await first();
 for (const child of running) child.kill();
 await browser.close();
 if (failures.length) { console.log(`${failures.length} workbench problems:\n- ` + failures.join('\n- ')); process.exit(1); }

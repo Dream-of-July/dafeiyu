@@ -778,7 +778,7 @@ class Turn:
                 available = stickers_on and album.available(self.box.db,self.place,now,mode)
             attached = self._attached(view,images) if collect else {}
             inputs = dict(clock=localtime.now_line(now, self.zone),
-                why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
+                why=f"对方{self.last.text.strip('[]') or '戳了戳你'}。" if self.last.notice else '对方刚发来最后几条。',
                 people=(person,
                         *([names.CHOOSING] if '也可以叫' in person else []),
                         *self.box._name_notes(self.uid, view.text)),

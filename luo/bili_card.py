@@ -289,11 +289,13 @@ def deliver(app, wire, original, guard, send, *, room=None, peer='', session=Non
         return ('sent' if first else 'unknown'), first, first, label + 'unconfirmed'
     if status == 'failed' and not mid and guard():
         # Only a definite rejection permits a text fallback. Do not repeat the prefix.
+        why = getattr(wire, 'card_refusal', '') if web else ''
+        failed = 'send_failed' + (':' + why if why else '')
         if not first:
-            return plain('send_failed')
+            return plain(failed)
         raw = text[start:stop]
         status, mid = send(raw if room is None else [dict(type='text', data=dict(text=raw))], False)
-        note = 'fallback:send_failed'
+        note = 'fallback:' + failed
     else:
         note = 'sent' if status == 'sent' and _mid(mid) else ('unconfirmed' if web else 'fallback:unconfirmed')
     if first and status != 'sent':

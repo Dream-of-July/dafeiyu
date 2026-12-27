@@ -94,12 +94,16 @@ def configure(root):
 
 
 def binding_ports(home):
-    """Project just the two numeric loopback ports. Never import candidate code here."""
+    """Project loopback ports from a binding, or only the draft QQ port before setup."""
     try:
-        doc = _read(Path(home) / 'live.json')
+        try:
+            doc = _read(Path(home) / 'live.json')
+        except FileNotFoundError:
+            doc = {'url': _read(Path(home) / 'setup.json').get('url')}
+        else:
+            if not all(doc.get(k) is True for k in ('enabled', 'send', 'old_sender_stopped')):
+                return ()
     except (OSError, ValueError, RecursionError):
-        return ()
-    if not all(doc.get(k) is True for k in ('enabled', 'send', 'old_sender_stopped')):
         return ()
     ports = []
     url = doc.get('url')

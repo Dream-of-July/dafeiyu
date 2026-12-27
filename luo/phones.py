@@ -336,7 +336,7 @@ ALLOWED = frozenset("""
     ws-submit ws-update-approve
     ws-chat ws-chat-send ws-chat-queue ws-chat-open ws-chat-stop ws-chat-delete ws-chat-rename ws-chat-line
     ws-chat-lines ws-spend-cap ws-spend-more ws-upload ws-upload-state ws-upload-drop
-    phone-state phone-leave
+    phone-state phone-leave update-check update-start update-state
 """.split())
 
 

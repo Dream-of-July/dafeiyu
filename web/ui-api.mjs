@@ -1,11 +1,12 @@
 // Requests to the local service. Errors carry words the owner can act on, never a code.
 const SLOW = {'model-options': 12000, 'browse-refresh': 45000, browse: 12000, 'chat-choices': 20000, 'chat-groups': 20000, 'chat-friend': 20000, 'chat-owner': 20000, reconnect: 20000, authorize: 20000,
-  'profile-test': 26000, 'profile-models': 26000, 'lookup-check': 26000, 'forge-qq': 3500, 'phone-pair': 25000};
+  'profile-test': 26000, 'profile-models': 26000, 'lookup-check': 26000, 'forge-qq': 3500, 'phone-pair': 25000,
+  'setup-connect': 25000, 'setup-probe': 20000, 'setup-save': 20000, 'update-check': 20000};
 const CODES = {budget: '今日额度已用完。', timeout: '模型响应超时。请重试。', transport: '无法连接模型服务。', not_configured: '尚未设置模型。'};
 
 /** Keys and sign-ins stay on the Mac. A phone's connection is not encrypted, so they are not even sent. */
 export const MAC = '请在电脑上完成此操作';
-const kept = (route, body) => ['authorize', 'api-profile', 'profile-models', 'profile-test'].includes(route) || Object.keys(body.credentials || {}).length > 0;
+const kept = (route, body) => route.startsWith('setup-') || ['authorize', 'api-profile', 'profile-models', 'profile-test'].includes(route) || Object.keys(body.credentials || {}).length > 0;
 
 export class ApiError extends Error {
   constructor(message, status = 0) { super(message); this.status = status; }
@@ -38,7 +39,7 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     if (phone && res.status === 401) location.replace('/pair'); // Removed on the Mac, or not used for a long time.
     if (out?.error === '登录已过期，请重新登录。' && !held()) location.replace('/'); // Only in Docker, see docker/console_proxy.py.
     if (res.status === 403 && out?.error === '请重新打开工作台') {
-      const next = held() ? await renew() : reopen();
+      const next = held() || !reopen() ? await renew() : '';
       if (next && next !== used) { token = next; behind = true; return api(route, body, {timeout}); }
     }
     if (!res.ok || !out) throw new ApiError(words(out?.error, res.status), res.status);
@@ -76,12 +77,13 @@ export function transport(token, {held = () => false, phone = false} = {}) {
 async function renew() {
   try { return (await (await fetch('/', {cache: 'no-store'})).text()).match(/<meta name="token" content="([^"]+)"/)?.[1]; } catch { return ''; }
 }
-/** Reload once, at most every 30 s. */
+/** Reload once, at most every 30 s. Says whether it does. */
 function reopen() {
   try {
     const key = 'dfy.lastReload';
     if (Date.now() - Number(sessionStorage.getItem(key) || 0) < 30000) return;
     sessionStorage.setItem(key, String(Date.now()));
     location.reload();
+    return true;
   } catch { /* private mode: the error text stays on screen */ }
 }

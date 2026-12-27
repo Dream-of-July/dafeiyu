@@ -65,6 +65,7 @@ export const profileActions = {
     if (!done) return;
     if (app.ui.draft === d) app.close();
     app.run('pay-' + done.id, async () => {}, '已保存');
+    return done.id;
   },
   'profile-copy'(app) {
     const d = app.ui.draft;

@@ -178,9 +178,10 @@ class Wire(unittest.TestCase):
         self.frames.append((action,params))
         if action=='send_tuwen_ark':
             self.card = params
-            if self.mode in ('echo','contradiction'):
+            if self.mode in ('echo','contradiction') or self.mode=='cover' and 'preview_url' not in params:
                 self.events.put(self.row())
-            if self.mode in ('fail','absent','contradiction','timeout','reset','async'):
+            if (self.mode in ('fail','absent','contradiction','timeout','reset','async')
+                    or self.mode=='cover' and 'preview_url' in params):
                 reply.update(status='failed',retcode=1 if self.mode=='async' else 1404,
                              wording={'absent':'Action not found','timeout':'timed out','reset':'ECONNRESET'}.get(self.mode,'error'))
             elif self.mode=='partial':
@@ -240,14 +241,23 @@ class Wire(unittest.TestCase):
         for private in (False,True):
             send = 'send_private_msg' if private else 'send_group_msg'
             for self.mode in ('absent','fail'):
-                self.assertEqual(self.deliver(private),('sent','102','102','link_card: fallback:send_failed'))
-                self.assertEqual(self.actions(),['send_tuwen_ark',send])
-                self.assertEqual(self.deliver(private,'看 '),('sent','103','101','link_card: fallback:send_failed'))
-                self.assertEqual(self.actions(),[send,'send_tuwen_ark',send])
+                # Once with the page's cover and once with QQ's own picture. Then the link as text.
+                note = 'link_card: fallback:send_failed:1404_'+('Action_not_found' if self.mode=='absent' else 'error')
+                self.assertEqual(self.deliver(private),('sent','103','103',note))
+                self.assertEqual(self.actions(),['send_tuwen_ark','send_tuwen_ark',send])
+                self.assertNotIn('preview_url',self.card)
+                self.assertEqual(self.deliver(private,'看 '),('sent','104','101',note))
+                self.assertEqual(self.actions(),[send,'send_tuwen_ark','send_tuwen_ark',send])
                 self.assertEqual(self.frames[-1][1]['message'],[dict(type='text',data=dict(text=URL))])
             for self.mode in ('timeout','lost','reset','async','contradiction'):
                 self.assertEqual(self.deliver(private,'看 '),('unknown','','101','link_card: unconfirmed'))
                 self.assertEqual(self.actions(),[send,'send_tuwen_ark'])
+
+    def test_a_refused_cover_does_not_cost_the_card(self):
+        for private in (False,True):
+            self.mode = 'cover'
+            self.assertEqual(self.deliver(private),('sent','88','88','link_card: sent'))
+            self.assertEqual(self.actions(),['send_tuwen_ark']*2)
 
     def test_partial_frame(self):
         self.mode='partial'

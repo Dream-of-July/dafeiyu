@@ -7,6 +7,7 @@ import {ICONS, HER, SETTINGS} from './ui-router.mjs';
 import {phaseText, status} from './ui-status.mjs';
 import {face} from './ui-sea.mjs';
 import {readInbox} from './ui-private.mjs';
+import {fresh, short} from './ui-update.mjs';
 
 const MODE = {mute: '已暂停', direct: '点名回复'};
 const place = (hash, pic, label, line, end = '', tail = '') => html`<a class="row" href="#${hash}" data-key="${hash}">${pic}<span class="main"><span class="line"><b class="cut">${label}</b>${end}</span>${line ? html`<small class="cut">${line}</small>` : ''}</span>${tail}</a>`;
@@ -73,6 +74,6 @@ export default {
     }
     const pages = page === 'her' ? HER : SETTINGS;
     return {body: html`<div class="page dir">${page === 'her' ? html`<div class="id">${face(104, app.look)}<b>大肥鱼</b></div>` : ''}
-      <div class="card">${pages.map(([id, name]) => place(page + '/' + id, icon(ICONS[id]), name, FACTS[id](S), '', icon('go', 'go')))}</div></div>`};
+      <div class="card">${pages.map(([id, name]) => place(page + '/' + id, icon(ICONS[id]), name, id === 'system' && fresh(app) ? `${short(app.news.version)} 可供更新` : FACTS[id](S), '', icon('go', 'go')))}</div></div>`};
   },
 };

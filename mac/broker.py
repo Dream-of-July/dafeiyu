@@ -41,9 +41,9 @@ def close_fds(fds):
         os.close(fds.pop())
 
 
-def send(sock, **value):
+def send(sock, *, limit=MAX_MESSAGE, **value):
     data = json.dumps(value, ensure_ascii=False).encode()
-    require(len(data) <= MAX_MESSAGE)
+    require(len(data) <= limit)
     sock.sendall(struct.pack('!I', len(data)) + data)
 
 
@@ -381,6 +381,8 @@ class Broker:
         self.done = threading.Event()
         self.slots = threading.BoundedSemaphore(MAX_CALLS)
         self.update = threading.Lock()
+        self.official = None
+        self.official_lock = threading.Lock()
         self.tunnel_lock = threading.Lock()
         self.tunnel = None
         self.tickets = {}
@@ -402,6 +404,8 @@ class Broker:
         # No old call may publish a ticket, restart, or tunnel into a new child.
         for _ in range(MAX_CALLS):
             self.slots.acquire()
+        if self.official:
+            self.official.close()
         for folder in self.tickets.values():
             folder.cleanup()
         self.m.links.stop(self.tunnel)
@@ -449,8 +453,9 @@ class Broker:
                     req = receive(sock, fds)
                     def cancelled():
                         return self.done.is_set() or bool(select.select([sock], [], [], 0)[0])
+                    limit = 131072 if req['op'] == 'update_check' else MAX_MESSAGE
                     result = self.dispatch(req, fds, cancelled)
-                    send(sock, **result)
+                    send(sock, limit=limit, **result)
                 except Exception as exc:
                     try:
                         send(sock, error=str(exc)[:500] if isinstance(exc, (Refused, self.m.Failure)) else GENERIC)
@@ -466,6 +471,21 @@ class Broker:
             require(set(req) == {'memory_mb'} and len(fds) in (4, 5))
             return self.tool(fds, req['memory_mb'], cancelled)
         require(not fds)
+        if op in ('update_check', 'update_start', 'update_state'):
+            require(set(req) == ({'version'} if op == 'update_start' else set()))
+            with self.official_lock:
+                if self.official is None:
+                    self.official = self.m._mac('updater').Update(self)
+            if op == 'update_check':
+                return self.official.check(cancelled)
+            if op == 'update_state':
+                return self.official.state()
+            require(self.update.acquire(False), '正在安装其他版本，请稍后再试。')
+            try:
+                require(not cancelled())
+                return self.official.start(req['version'])
+            finally:
+                self.update.release()
         if op == 'file':
             require(set(req) == {'source', 'folder', 'action', 'name', 'index'})
             return self.file(**req, cancelled=cancelled)
@@ -485,6 +505,7 @@ class Broker:
             if op == 'install':
                 require(set(req) == {'ticket', 'patch_id'})
                 return self.install(req['ticket'], req['patch_id'], cancelled)
+            require(not self.official or not self.official.busy(), '正在更新官方版本，请稍后再试。')
             if op == 'rollback':
                 display = req.pop('owner_name', '机主')
                 require(not req and type(display) is str and 1 <= len(display) <= 12 and display.isprintable())
@@ -628,7 +649,7 @@ class Broker:
         m = self.m
         require(type(ticket) is str and ticket in self.tickets and type(patch_id) is str
                 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}', patch_id))
-        if m.PENDING.exists():
+        if m.PENDING.exists() or self.official and self.official.busy():
             return dict(busy=True)
         with self.tickets.pop(ticket) as folder:
             name = m.install_tree(Path(folder) / 'files', 'selfupdate ' + patch_id, cancelled=cancelled)

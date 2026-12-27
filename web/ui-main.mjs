@@ -148,10 +148,12 @@ export async function start() {
   // Office puts a picture beside copied words. The words are what was meant.
   document.addEventListener('paste', e => { const picked = [...e.clipboardData?.files || []]; if (picked.length && page?.files && !e.clipboardData.getData('text/plain')) { e.preventDefault(); page.files(app, picked); } });
 
+  let first = true; // The page she opens on is entered too.
   async function travel() {
     const route = settle(resolve(location.hash.slice(1) || 'home'), wide(), app.room);
     if (location.hash !== '#' + route.hash) history.replaceState(null, '', '#' + route.hash);
-    const moved = app.route?.hash !== route.hash;
+    const moved = first || app.route?.hash !== route.hash;
+    first = false;
     if (moved) { app.ui = {}; fresh = true; lost.clear(); sheet.leave(); }
     app.route = route;
     if (route.page === 'chat' && route.part && route.part !== app.room) { app.room = route.part; if (app.S) app.refresh(); }

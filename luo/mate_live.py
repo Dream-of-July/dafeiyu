@@ -1000,7 +1000,7 @@ class MateLive:
                                                      bot_name=cfg.name).get(t.peer,'群友')
         n = line.n if line else ''
         if row.get('kind')=='poke':
-            why = f'{who}戳了戳你。'
+            why = f"{who}{row['body'].strip('[]') if row['body'].startswith('[') else '戳了戳你'}。"
         elif reason=='glance':
             why = '没人叫你，你就是顺手翻了翻群。'
         elif reason=='lull':

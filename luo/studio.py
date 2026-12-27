@@ -27,7 +27,7 @@ from platforms import native
 from platforms.base import atomic_write
 from . import __version__, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
-from . import outside, dev_files
+from . import outside, dev_files, official
 from . import forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
@@ -517,6 +517,9 @@ class Studio:
     def __init__(self,home,*,native_runtime=None):
         self.native_runtime=native_runtime
         self.phones=None
+        self.official=official.Official()
+        from .onboarding import Onboarding  # It needs this module.
+        self.setup=Onboarding(self)
         self.links=self.directory=self.inbox=self.browse=self.moderator=None
         self.workshop=self.dev=None  # W2: her workshop and dev agent, set by _open_dev()
         self.home=Path(home).absolute()
@@ -529,6 +532,7 @@ class Studio:
         self.meter_gate=CallGate()
         self.dev_gate=threading.Lock()
         self.csrf=secrets.token_urlsafe(32)
+        self.run_id=secrets.token_hex(8)  # Lets the first setup tell a restarted process from the old one.
         self.stop=threading.Event()
         self.halt=threading.Event()
         self.transport=self.live=self.meter=self.album=None
@@ -1598,6 +1602,30 @@ class Studio:
 
     def action(self,route,p):
         check(type(p) is dict and not self.stop.is_set(),'服务已关闭',409)
+        if route in ('update-check','update-start','update-state'):
+            try:
+                if route=='update-check':
+                    check(not p or set(p)=={'force'} and p['force'] is True)
+                    return self.official.check(force=bool(p))
+                if route=='update-start':
+                    check(set(p)=={'version'} and type(p['version']) is str)
+                    return self.official.start(p['version'])
+                check(not p)
+                return self.official.state()
+            except ValueError as error:
+                raise Problem(str(error),409) from None
+            except OSError:
+                raise Problem('更新服务已断开，请稍后重试。',503) from None
+        if route=='setup-state':return dict(setup=self.setup.state(),run=self.run_id)
+        if route=='setup-connect':
+            check(set(p)=={'url','token'})
+            return self.setup.connect(p['url'],p['token'])
+        if route=='setup-save':
+            check(set(p)=={'owner','name','pronoun','groups','sole'})
+            return self.setup.save(**p)
+        if route=='setup-probe':return self.setup.probe()
+        if route=='setup-finish':return self.setup.finish()
+        if route=='setup-reset':return self.setup.reset()
         if route=='chat-choices':return self.chats.choices(p)
         if route=='chat-groups':return self.chats.choose_groups(p)
         if route=='chat-friend':return self.chats.friend(p)
@@ -2195,7 +2223,8 @@ class Handler(BaseHTTPRequestHandler):
         if route in ('phone-state','phone-switch','phone-pair','phone-remove'):
             check(getattr(a,'phones',None),'手机访问暂时不可用',409)
             return a.phones.mac(route,p)
-        if route in ('model-options','profile-models','profile-test','lookup-check','chat-choices','authorize','reconnect',
+        if route in ('setup-state','setup-connect','setup-probe','setup-save','setup-finish','setup-reset',
+                     'update-check','update-start','update-state','model-options','profile-models','profile-test','lookup-check','chat-choices','authorize','reconnect',
                      'ws-chat-lines','ws-upload','ws-upload-state','ws-upload-drop','ws-hear'):
             # A slow catalog request must not delay live state or pause actions.
             out=a.action(route,p)
