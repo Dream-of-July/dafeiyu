@@ -42,11 +42,55 @@ _STOPS = dict(stop='对方叫停', newer='对方又说了新的', revoked='设�
 _ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
-               unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', empty='直接告诉对方结果，没查到也说一声。')
+               unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', had='那张图你早就存过了，别说刚存的。', empty='直接告诉对方结果，没查到也说一声。')
 
 
 def _pixels(uri):
     return preview_image.original(base64.b64decode(uri.split(',',1)[1],validate=True))
+
+
+def check_keep(reply,attached,album,place,trace,last):
+    """She must know before she speaks, or she says it is saved when it is not."""
+    kept, error = [], ''
+    for x in reply.keep:
+        data = _pixels(attached[x[0]][1])
+        if album.seen(place,data):
+            error, note = 'had', '这张表情包早就有了'
+        elif album.can_keep(place,data):
+            kept.append((*x,data))
+            continue
+        else:
+            error, note = 'keep', '想存一张表情包，没存成'
+        if last or not reply.say:
+            trace.append(note)
+    return tuple(kept), error if reply.say and not last else ''
+
+
+def pick_sticker(reply,view,state,direct,search,model,guard,clock):
+    words = reply.sticker
+    packet = mate.packet(reply,' '.join(reply.say) or words)
+    packet['signal'] = reply.signal or 'neutral'
+    if not chat_style.allows_sticker(packet,state,direct):
+        return None
+    try:
+        options = search()
+    except (ValueError,OSError,sqlite3.Error):
+        return None
+    if not options or not guard():
+        return None
+    labels = [x.get('note') or x['intent'] for x in options]
+    recent = [dict(who=x.who,said=x.text) for x in view.lines[-8:]]
+    payload = dict(task='挑表情',notes=labels,recent=recent,say=list(reply.say),sticker=words)
+    try:
+        images = [preview_image.glimpse(preview_image.model_image(x['uri'])) for x in options]
+        if not guard():
+            return None
+        result = model.generate(_PICK,payload,images,clock())
+    except Exception:
+        return None
+    pick = result.get('pick') if isinstance(result,dict) else None
+    if type(pick) is int and 1<=pick<=len(options) and guard():
+        return options[pick-1]['id'],labels[pick-1]
 
 
 def _stop(text, name, bot, mentions, reply, own, missing, active):
@@ -711,7 +755,7 @@ class MateLive:
             if self._withdrawn(t.room)(mid) or memory.withdrawn(self.reader,t.room,mid):
                 continue
             try:
-                saved = album.keep(t.room,_pixels(uri),note,live._now())
+                saved = album.keep('group:'+t.room,_pixels(uri),note,live._now())
                 t.trace.append('存了一张表情包' if saved else '想存一张表情包，没存成')
             except (ValueError, OSError, AttributeError):
                 continue  # The gallery must never interrupt a chat.
@@ -1119,7 +1163,7 @@ class MateLive:
         own.extend(uncertain)
         mode = e.controls['stickers']
         stickers_on = mode != 'off' and hasattr(e.album,'search')
-        available = stickers_on and e.album.available(self.db,room,now,mode)
+        available = stickers_on and e.album.available(self.db,e._sticker_place(room),now,mode)
         collect = e.controls['collect'] and hasattr(e.album,'keep')
         allow = not t.found and t.look.reason in ('addressed','talk','mention','missed') and e.controls['lookup']!='off'
         admitted,choices = self._moderation(t,e,view,now)
@@ -1212,13 +1256,10 @@ class MateLive:
         if isinstance(raw,dict) and raw.get('keep') and collect and not (reply and reply.keep):
             t.trace.append('想存表情包，但没说清是哪张')
         if reply and reply.keep:
-            # She must know before she speaks, or she says it is saved when it is not.
-            kept = tuple(x for x in reply.keep if e.album.can_keep(room,_pixels(attached[x[0]][1])))
-            if len(kept) < len(reply.keep):
-                if reply.say and not retry:
-                    return 'keep'
-                t.trace.append('想存一张表情包，没存成')
-                reply = replace(reply,keep=kept)
+            kept,wrong = check_keep(reply,attached,e.album,'group:'+room,t.trace,retry)
+            if wrong:
+                return wrong
+            reply = replace(reply,keep=tuple((tag,note) for tag,note,_ in kept))
         if not reply:
             if t.found and t.sent and err!='note':
                 reply = mate.Reply(('没查成',),None,False,'','',False,'','','')
@@ -1381,26 +1422,10 @@ class MateLive:
         state = rhythm.state(self.db,room,uid,now,e.cfg.timezone,e.online_until)
         if getattr(e,'relations',None):
             e.relations.tone(room,uid,state)
-        packet = mate.packet(t.reply,' '.join(t.reply.say) or words)
-        packet['signal'] = t.reply.signal or 'neutral'
-        if not chat_style.allows_sticker(packet,state,self._line(room,t.target)['body']):
-            return None
-        options = e.album.search(self.db,room,words,now,e.controls['stickers'])
-        if not options or not self._guard(t):
-            return None
-        labels = [x.get('note') or x['intent'] for x in options]
-        recent = [dict(who=x.who,said=x.text) for x in view.lines[-8:]]
-        payload = dict(task='挑表情',notes=labels,recent=recent,say=list(t.reply.say),sticker=words)
-        try:
-            images = [preview_image.glimpse(preview_image.model_image(x['uri'])) for x in options]
-            if not self._guard(t):
-                return None
-            result = e.model.generate(_PICK,payload,images,live._now())
-        except Exception:
-            return None
-        pick = result.get('pick') if isinstance(result,dict) else None
-        if type(pick) is int and 1<=pick<=len(options) and self._guard(t):
-            return options[pick-1]['id'],labels[pick-1]
+        def search():
+            return e.album.search(self.db,e._sticker_place(room),words,now,e.controls['stickers'])
+        return pick_sticker(t.reply,view,state,self._line(room,t.target)['body'],search,e.model,
+                            lambda:self._guard(t),live._now)
 
     def _plan(self,t,e,view=None):
         reply = t.reply

@@ -15,59 +15,52 @@ class Auto(unittest.TestCase):
         self.addCleanup(self.fx.doCleanups)
         self.gallery=self.fx.gallery
 
-    def enable(self):
-        self.gallery.enable_auto_collection()
+    def reload(self):
         self.fx.reload()
         self.gallery=self.fx.gallery
 
     def test_authorization(self):
         old,=self.fx.pending('20')
-        self.enable()
-        self.assertEqual(self.gallery.collect,set(self.fx.rooms))
-        with self.assertRaises(ValueError):self.gallery.preview('10',old)
+        self.reload()
+        self.assertTrue(self.gallery.preview(old))
         self.fx.batch()
-        self.assertFalse(self.gallery.resolve(old,'20'))
-        self.assertFalse(self.gallery.resolve(old,'10'))
-        key=self.gallery.keep('20',fixture.png(1),'无语',100)
-        self.assertTrue(self.gallery.resolve(key,'20'))
-        self.assertFalse(self.gallery.resolve(key,'30'))
-        # Posted in 30 by someone there, so it may be used in 30. Room 10 never had it.
-        self.assertEqual(self.gallery.keep('30',fixture.png(1),'无语',100),key)
-        self.assertTrue(self.gallery.resolve(key,'30'))
-        self.assertFalse(self.gallery.resolve(key,'10'))
-        self.assertTrue(self.gallery.keep('30',fixture.png(2),'无语',100))
+        self.assertTrue(self.gallery.resolve(old))
+        self.assertTrue(self.gallery.available(self.fx.db,'group:10',100,'normal',old))
+        key=self.gallery.keep('group:20',fixture.png(1),'无语',100)
+        self.assertTrue(self.gallery.resolve(key))
+        self.assertTrue(self.gallery.available(self.fx.db,'group:30',100,'normal',key))
+        self.assertEqual(self.gallery.keep('group:30',fixture.png(1),'无语',100),key)
+        self.assertEqual(self.gallery._meta(key)['from'],['group:20','group:30'])
+        self.assertTrue(self.gallery.available(self.fx.db,'group:10',100,'normal',key))
+        self.assertTrue(self.gallery.keep('group:30',fixture.png(2),'无语',100))
         subset=lib.Library(self.fx.home,self.fx.bot,['10'])
-        subset.enable_auto_collection()
-        self.assertEqual(subset.enabled,{'10'})
-        self.assertFalse(subset.resolve(key,'20'))
+        self.assertEqual(subset.stats('group:20')['total'],2)
+        self.assertTrue(subset.resolve(key))
         self.fx.reload()
-        self.assertEqual(self.fx.gallery.enabled,set(self.fx.rooms))
-        self.assertTrue(self.fx.gallery.resolve(key,'20'))
+        self.assertEqual(self.fx.gallery.stats('group:10')['total'],0)
+        self.assertTrue(self.fx.gallery.resolve(key))
 
     def test_legacy_scope_and_single_model_call(self):
         key,=self.fx.pending()
         rec=self.gallery.doc['entries'][self.gallery._keys[key]]
-        g=rec['groups']['10']
-        rec.update(source='legacy')
-        g.update(auto=False,reason='待指定情绪')
-        rec['groups']['20']=dict(g,lock=True)
-        rec['groups']['30']=dict(g,reason='核对画面内容')
+        rec.update(legacy=True,reason='待指定情绪')
+        rec['from']+=['group:20','group:30']
         self.gallery._save()
-        self.enable()
-        self.assertEqual(self.gallery.stats('10')['auto_reviewable'],1)
-        self.assertEqual(self.gallery.stats('20')['auto_reviewable'],1)
+        self.reload()
+        self.assertEqual(self.gallery.stats('group:10')['auto_reviewable'],1)
+        self.assertEqual(self.gallery.stats('group:20')['auto_reviewable'],1)
         calls=[]
         self.fx.batch(lambda images:calls.extend(images) or fixture.good(images))
         self.fx.reload()
         self.gallery=self.fx.gallery
         for r in ('10','30'):
-            self.assertTrue(self.gallery.resolve(key,r))
+            self.assertTrue(self.gallery.available(self.fx.db,'group:'+r,100,'normal',key))
         self.fx.batch(lambda images:self.fail('already reviewed'))
         self.assertEqual(len(calls),1)
-        self.assertFalse(self.gallery.resolve(key,'20'))
+        self.assertTrue(self.gallery.available(self.fx.db,'group:20',100,'normal',key))
 
     def test_qq_metadata(self):
-        self.enable()
+        self.reload()
         raw=dict(self_id=self.fx.bot,post_type='message',message_type='group',group_id='10',user_id='111',
                  message_id='330',message=[dict(type='image',data={'sub_type':0,'file':'base64://'+base64.b64encode(fixture.png()).decode()})])
         for tag in ('[图片]','聊天截图','[照片]','[动画表情]'):
@@ -78,7 +71,7 @@ class Auto(unittest.TestCase):
             self.assertFalse(hasattr(self.gallery,'observe'))
 
     def test_animation_uses_verified_grid_and_sends_original(self):
-        self.enable()
+        self.reload()
         data=fixture.gif(2)
         checked='data:image/jpeg;base64,'+base64.b64encode(fixture.png(6)).decode()
         calls=[]
@@ -87,57 +80,58 @@ class Auto(unittest.TestCase):
         self.fx.reload()
         expected='data:image/gif;base64,'+base64.b64encode(data).decode()
         self.assertEqual(calls,[checked])
-        self.assertEqual(self.fx.gallery.resolve(key,'10'),expected)
-        self.assertEqual(self.fx.gallery.offer(self.fx.db,'10','无语',100)[0]['uri'],expected)
+        self.assertEqual(self.fx.gallery.resolve(key),expected)
+        self.assertEqual(self.fx.gallery.offer(self.fx.db,'group:10','无语',100)[0]['uri'],expected)
         f=self.gallery.root/(hashlib.sha256(data).hexdigest()+'.gif')
         self.assertEqual(f.read_bytes(),data)
         f.write_bytes(fixture.gif(7))
-        self.assertFalse(self.fx.gallery.resolve(key,'10'))
+        self.assertFalse(self.fx.gallery.resolve(key))
 
     def test_removal_cannot_reactivate_or_repeat(self):
-        self.enable()
+        self.reload()
         key,=self.fx.pending()
         def remove(uri):
-            self.gallery.review('10',key,'removed')
+            self.gallery.review(key,'removed')
             return fixture.good(uri)
         self.fx.batch(remove)
-        self.assertFalse(self.gallery.resolve(key,'10'))
-        self.enable()
-        self.assertFalse(self.gallery.keep('10',fixture.png(),'无语',100))
-        self.assertFalse(self.gallery.resolve(key,'10'))
-        self.assertFalse(self.gallery.preview('10',key))
-        self.assertFalse(self.gallery.page('10')['total'])
-        with self.assertRaises(ValueError):self.gallery.review('10',key,'approved','感谢')
+        self.assertFalse(self.gallery.resolve(key))
+        self.reload()
+        self.assertFalse(self.gallery.keep('group:10',fixture.png(),'无语',100))
+        self.assertFalse(self.gallery.resolve(key))
+        self.assertFalse(self.gallery.preview(key))
+        self.assertFalse(self.gallery.page('group:10')['total'])
+        with self.assertRaises(ValueError):self.gallery.review(key,'approved','感谢')
 
     def test_only_explicit_no_deletes_and_allows_recollection(self):
-        self.enable()
+        self.reload()
         keys=[self.fx.pending(data=fixture.png(i))[0] for i in range(4)]
         self.fx.batch(lambda images:{'图A':' 不 要 ','图B':'不要紧','图C':None,'图D':False,'图E':'不要'})
         self.fx.reload()
         album=self.fx.gallery
         self.assertNotIn(keys[0],album._keys)
         self.assertFalse((album.root/(hashlib.sha256(fixture.png()).hexdigest()+'.png')).exists())
-        self.assertEqual(album._meta('10',keys[1])['note'],'不要紧')
+        self.assertEqual(album._meta(keys[1])['note'],'不要紧')
         for key in keys[2:]:
-            self.assertTrue(album.preview('10',key))
+            self.assertTrue(album.preview(key))
             self.assertEqual(album.doc['entries'][album._keys[key]]['attempts'],1)
-            self.assertFalse(album.resolve(key,'10'))
-        self.assertEqual(album.keep('10',fixture.png(),'又看中了',123),keys[0])
+            self.assertFalse(album.resolve(key))
+        self.assertEqual(album.keep('group:10',fixture.png(),'又看中了',123),keys[0])
 
     def test_manual_decisions_apply_across_rooms(self):
-        self.enable()
+        self.reload()
         for i,state in enumerate(('disabled','removed','approved',None)):
             key,=self.fx.pending(data=fixture.png(i))
             self.fx.pending('30',data=fixture.png(i))
-            self.gallery.review('30',key,state,note='保留' if i>=2 else None)
+            self.gallery.review(key,state,note='保留' if i>=2 else None)
         self.fx.reload()
-        self.assertEqual(self.fx.gallery.stats('10')['auto_reviewable'],0)
-        self.assertEqual(self.fx.gallery.page('10','auto')['total'],0)
+        self.assertEqual(self.fx.gallery.stats('group:10')['auto_reviewable'],0)
+        self.assertEqual(self.fx.gallery.page('group:10','auto')['total'],0)
         self.fx.batch(lambda images:self.fail('manual record'))
-        self.assertEqual(self.fx.gallery.stats('10')['total'],4)
+        self.assertEqual(self.fx.gallery.stats('group:10')['total'],3)
+        self.assertEqual(len(self.fx.gallery._keys),4)
 
     def worker(self):
-        self.enable()
+        self.reload()
         db=self.fx.db
         db.execute('CREATE TABLE ops(task TEXT, ts INTEGER)')
         self.calls=[]
@@ -189,17 +183,17 @@ class Auto(unittest.TestCase):
         def budget(uri):raise ModelError('budget')
         self.action=budget
         self.run_batch()
-        self.assertTrue(self.gallery.page('10','auto')['total'])
+        self.assertTrue(self.gallery.page('group:10','auto')['total'])
         self.assertNotIn('review',self.gallery.doc)
         def after(uri):
             self.app.live._pending['synthetic']=True
             return fixture.good(uri)
         self.action=after
         self.run_batch()
-        self.assertTrue(self.gallery.resolve(key,'10'))
-        self.gallery.review('10',key,'disabled')
-        self.assertFalse(self.gallery.resolve(key,'10'))
-        self.assertTrue(self.gallery.review('10',key,'approved','惊讶')['usable'])
+        self.assertTrue(self.gallery.resolve(key))
+        self.gallery.review(key,'disabled')
+        self.assertFalse(self.gallery.resolve(key))
+        self.assertTrue(self.gallery.review(key,'approved','惊讶')['usable'])
 
     def test_cancel_and_uncertain(self):
         self.worker()
@@ -209,13 +203,13 @@ class Auto(unittest.TestCase):
             return fixture.good(uri)
         self.action=pause
         self.run_batch()
-        self.assertFalse(self.gallery.resolve(key,'10'))
-        self.assertTrue(self.gallery._meta('10',key)['auto_reviewable'])
+        self.assertFalse(self.gallery.resolve(key))
+        self.assertTrue(self.gallery._meta(key)['auto_reviewable'])
         self.app.controls['review']=True
         self.action=fixture.good
         self.run_batch()
         self.assertEqual(len(self.calls),2)
-        self.assertTrue(self.gallery.resolve(key,'10'))
+        self.assertTrue(self.gallery.resolve(key))
         key,=self.fx.pending(data=fixture.png(2))
         self.fx.pending(data=fixture.png(3))
         before=deepcopy(self.gallery.doc)
@@ -226,15 +220,15 @@ class Auto(unittest.TestCase):
         self.assertEqual(len(self.calls),4)
         self.assertEqual(self.gallery.doc['entries'],before['entries'])
         self.assertFalse(self.gallery._working)
-        self.assertFalse(self.gallery.resolve(key,'10'))
-        self.gallery.review('10',key,'disabled','无语')
-        with self.assertRaises(ValueError):self.gallery.review('10',key,'approved','无语')
+        self.assertFalse(self.gallery.resolve(key))
+        self.gallery.review(key,'disabled','无语')
+        with self.assertRaises(ValueError):self.gallery.review(key,'approved','无语')
 
     def test_daily_quota_across_rooms_restarts_and_utc_midnight(self):
         self.worker()
         for i in range(12):
             key,=self.fx.pending(data=fixture.png(i))
-            self.gallery.doc['entries'][self.gallery._keys[key]]['source']='legacy'
+            self.gallery.doc['entries'][self.gallery._keys[key]]['legacy']=True
         self.fx.pending('30',data=fixture.png(0))
         self.fx.pending('30',data=fixture.gif(7))
         limits.save(self.fx.home,dict(sticker_reviews_per_day=0))
@@ -298,7 +292,7 @@ class Auto(unittest.TestCase):
         self.assertFalse(self.gallery._working)
         self.fx.reload()
         self.assertEqual(self.fx.gallery.doc,before)
-        for key in keys:self.assertTrue(self.fx.gallery.preview('10',key))
+        for key in keys:self.assertTrue(self.fx.gallery.preview(key))
 
     def test_guard_and_quota_rechecked_at_attempt(self):
         self.worker()
@@ -324,14 +318,14 @@ class Auto(unittest.TestCase):
         def disable(images):
             with patch.object(self.gallery,'_space',return_value=0):
                 self.assertEqual(self.gallery.trim(),0)
-            self.gallery.review('30',key,'disabled')
+            self.gallery.review(key,'disabled')
             self.assertFalse(self.pool.guard())
             return {'图A':'不要'}
         self.action=disable
         self.run_batch()
         self.fx.reload()
-        self.assertTrue(self.fx.gallery.preview('10',key))
-        self.assertEqual(self.fx.gallery.stats('30')['disabled'],1)
+        self.assertTrue(self.fx.gallery.preview(key))
+        self.assertEqual(self.fx.gallery.stats('group:30')['disabled'],1)
         self.assertEqual(self.fx.gallery.stats()['auto_reviewable'],0)
 
     def test_pool_and_ledger(self):
@@ -352,11 +346,11 @@ class Auto(unittest.TestCase):
             app.settings['tokens']=1
             lib.recognize_batch(app,Pool)
             self.assertFalse(mock.called)
-            self.assertEqual(self.gallery.stats('10')['auto_reviewable'],4)
+            self.assertEqual(self.gallery.stats('group:10')['auto_reviewable'],4)
             app.settings['tokens']=250000
             for _ in range(2):lib.recognize_batch(app,Pool)
             self.assertEqual(mock.call_count,1)
-            for key in keys:self.assertTrue(self.gallery.resolve(key,'10'))
+            for key in keys:self.assertTrue(self.gallery.resolve(key))
             self.assertEqual(tuple(app.meter.execute('SELECT task,outcome,charged FROM ops').fetchone()),
                              ('整理表情','ok',120))
             self.fx.pending(data=fixture.png(4))

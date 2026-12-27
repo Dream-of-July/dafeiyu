@@ -1,10 +1,10 @@
-# Windows 1.3 原生适配
+# Windows 1.4 原生适配
 
 这是测试版。自动检查都在 GitHub 的 Windows Server 2025 上跑，还没有在 Windows 10 或 11 的真实电脑上验收。后续改动请从最新的 `main` 开新分支。
 
 ## 安装和首次设置
 
-到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.3-windows-x64-preview.zip`，完整解压后运行 `Install-Dafeiyu.cmd`。开发版由 Windows CI 在原生安装检查通过后上传，名字是 `Dafeiyu-Windows-x64`。安装包自带 x64 CPython 标准库、Node.js 22 和 IANA 时区数据，普通用户无需安装 Python、WSL2、Docker 或额外的 Python 包。构建机的 Python 来自 GitHub Actions 的 `actions/setup-python`，时区文件来自构建环境已有的 `tzdata`。网关运行时来自 `actions/setup-node` 的官方 Windows Node.js 22。
+到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.4-windows-x64-preview.zip`，完整解压后运行 `Install-Dafeiyu.cmd`。开发版由 Windows CI 在原生安装检查通过后上传，名字是 `Dafeiyu-Windows-x64`。安装包自带 x64 CPython 标准库、Node.js 22 和 IANA 时区数据，普通用户无需安装 Python、WSL2、Docker 或额外的 Python 包。构建机的 Python 来自 GitHub Actions 的 `actions/setup-python`，时区文件来自构建环境已有的 `tzdata`。网关运行时来自 `actions/setup-node` 的官方 Windows Node.js 22。
 
 默认安装在 `%LOCALAPPDATA%\Dafeiyu`。在开始菜单中打开 Dafeiyu，或双击安装目录里的 `Dafeiyu.lnk`，然后按提示填写主人 QQ 号、机器人 QQ 号、授权群、OneBot 11 的本机 WebSocket 地址，以及 OpenAI、Anthropic、本机模型或兼容的 HTTPS 模型接口，或 ChatGPT 订阅。确认已停止旧端发送后再开始。填错时会说明正确的写法并重新询问。工作台使用 `http://127.0.0.1:8000/`。
 

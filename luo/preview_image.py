@@ -558,3 +558,61 @@ def model_image(uri):
                 except IndexError:pass
     return uri
 
+
+_LOOK = r"""
+ObjC.import('Foundation'); ObjC.import('ImageIO'); ObjC.import('CoreGraphics');
+function run([from]) {
+  const src = $.CGImageSourceCreateWithURL($.NSURL.fileURLWithPath(from), $());
+  const n = Number($.CGImageSourceGetCount(src)), ends = [];
+  if (!(n > 0 && n <= 3000)) return '';
+  let total = 0, w, h;
+  for (let i = 0; i < n; i++) {
+    const p = ObjC.deepUnwrap(ObjC.castRefToObject($.CGImageSourceCopyPropertiesAtIndex(src,i,$())));
+    if (!i) { w = Number(p.PixelWidth); h = Number(p.PixelHeight); }
+    if (!(w > 0 && h > 0 && w*h <= 32e6)) return '';
+    const d = p['{GIF}'] || p['{WebP}'] || p['{PNG}'] || {};
+    const wait = Number(d.UnclampedDelayTime ?? d.DelayTime ?? 0);
+    ends.push(total += wait < .011 ? .1 : wait);
+  }
+  const frames = n === 1 ? [0] : [0, ends.findIndex(end => end > total/2), n-1];
+  const ctx = $.CGBitmapContextCreate($(),17,16,8,17,$.CGColorSpaceCreateDeviceGray(),$.kCGImageAlphaNone);
+  const box = $.CGRectMake(0,0,17,16), pictures = [];
+  $.CGContextSetInterpolationQuality(ctx,$.kCGInterpolationMedium);
+  for (const index of frames) {
+    const image = $.CGImageSourceCreateImageAtIndex(src,index,$());
+    if (!(Number($.CGImageGetWidth(image)) > 0)) return '';
+    $.CGContextSetGrayFillColor(ctx,1,1);
+    $.CGContextFillRect(ctx,box);
+    $.CGContextDrawImage(ctx,box,image);
+    const data = $.NSData.dataWithBytesLength($.CGBitmapContextGetData(ctx),272);
+    pictures.push(ObjC.unwrap(data.base64EncodedStringWithOptions(0)));
+  }
+  return JSON.stringify([w,h,pictures]);
+}
+"""
+
+
+def look(data):
+    """ImageIO dimensions and one horizontal difference hash per sampled frame."""
+    if (not native.IMAGE_TOOLS or hasattr(native,'decode_media') or not isinstance(data,bytes)
+            or not 24<=len(data)<=MAX_FILE or not kind(data)):
+        return ''
+    try:
+        with tempfile.TemporaryDirectory(prefix='dfy-look-') as folder:
+            src=Path(folder)/'image'
+            src.write_bytes(data)
+            result=native.image_command('frames','-l','JavaScript','-e',_LOOK,str(src),
+                                        folder=folder,timeout=_SECONDS)
+        w,h,frames=json.loads(result.stdout)
+        if not (type(w) is type(h) is int and w>0 and h>0 and len(frames) in (1,3)):return ''
+        parts=[str(w),str(h)]
+        for frame in frames:
+            pixels=base64.b64decode(frame,validate=True)
+            if len(pixels)!=272:return ''
+            bits=0
+            for i in range(272):
+                if i%17!=16:bits=(bits<<1) | (pixels[i]>pixels[i+1])
+            parts.append(f'{bits:064x}')
+        return ':'.join(parts)
+    except (OSError,ValueError,TypeError,subprocess.SubprocessError):
+        return ''

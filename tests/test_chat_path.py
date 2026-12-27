@@ -30,7 +30,7 @@ class Pipeline(unittest.TestCase):
             time=self.now,message_type='group',post_type='message',message=parts+[dict(type='text',data=dict(text=text))]),self.now)
     def test_album_and_background(self):
         k,=self.fx.pending()
-        self.fx.gallery.review('10',k,'approved','会心一笑')
+        self.fx.gallery.review(k,'approved','会心一笑')
         biography.observe(self.db,'10','101','55','我是设计师',self.now)
         d=self.event('哈哈哈这也行')
         self.assertEqual(d.get('text'),'哈哈哈笑死',d)
@@ -39,7 +39,7 @@ class Pipeline(unittest.TestCase):
         msg=self.engine.claim(d['token'],self.now)
         self.assertEqual([x['type'] for x in msg['params']['message']],['text','image'])
         self.engine.settle(d['token'],'722',self.now)
-        self.assertFalse(self.fx.gallery.offer(self.db,'10','会心一笑',self.now+15))
+        self.assertFalse(self.fx.gallery.offer(self.db,'group:10','会心一笑',self.now+15))
         self.assertFalse(biography.context(self.db,'20','101',self.now))
     def test_closeness_shapes_the_tone_but_its_number_stays_out(self):
         self.db.execute('INSERT INTO rhythm_person(room,member,stamp,familiar) VALUES(?,?,?,?)', ('10','101',self.now,.4766666))
@@ -50,7 +50,7 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn('476',str(self.calls[-1]))
     def test_model_can_pick_unprompted_emotion(self):
         key,=self.fx.pending()
-        self.fx.gallery.review('10',key,'approved','围观')
+        self.fx.gallery.review(key,'approved','围观')
         self.response=dict(move='react',text='前排留个位',sticker_mood='围观')
         d=self.event('今天轮到我来讲那天的故事了')
         self.assertIn('围观',self.calls[-1]['sticker_moods'])
@@ -58,7 +58,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual([x['type'] for x in self.engine.claim(d['token'],self.now)['params']['message']],['text','image'])
     def test_model_can_decline_even_on_match(self):
         key,=self.fx.pending()
-        self.fx.gallery.review('10',key,'approved','会心一笑')
+        self.fx.gallery.review(key,'approved','会心一笑')
         self.response.update(sticker_mood='不用')
         self.assertFalse(self.event('哈哈哈这也行')['sticker'])
     def test_note(self):

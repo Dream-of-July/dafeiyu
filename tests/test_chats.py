@@ -162,17 +162,49 @@ class Bindings(Home):
         self.assertFalse(app.moderator._base(OLD))
         self.assertIn(PEER, app.moderator._protected)
 
+    def test_album_without_room_and_orphan_sources(self):
+        from test_emoji_library import png
+        a=self.app.album
+        key=a.keep('group:'+OLD,png(),'猫咪',10)
+        self.assertEqual(a.keep('private:'+PEER,png(),'同一张',11),key)
+        other=a.keep('private:'+EXTRA,png(1),'另一张',12)
+        self.assertEqual(a.keep('private:'+PEER,png(1),'图片',13),other)
+        a.review(other,'disabled')
+        self.assertEqual(self.post('album')['places'][1]['name'],'旧群')
+        app=self.change()
+        page=self.post('album',state='approved',offset=0,**{'from':'private:'+PEER})
+        self.assertEqual(page['total'],1)
+        self.assertEqual((page['stats']['approved'],page['stats']['disabled']),(1,1))
+        self.assertEqual(page['places'][0],dict(id='private:'+PEER,name='联系人',count=2))
+        self.assertEqual({p['name'] for p in page['places'][1:]},{'已移除的好友','已移除的群聊'})
+        item,=page['items']
+        self.assertEqual(item['from'],['group:'+OLD,'private:'+PEER])
+        self.assertTrue(item['usable'])
+        self.assertNotIn('protected',page)
+        self.assertFalse({'removed','restorable','authorized'} & item.keys())
+        token=item['url'].removeprefix('/media/')
+        self.assertEqual(app.directory.links[token][0],'')
+        self.assertEqual(app.directory.media(None,app.album,token),(png(),'image/png'))
+        self.assertEqual(self.post('album',**{'from':'group:'+OLD})['total'],1)
+        self.assertEqual(self.post('review-sticker',key=key,state='removed')['state'],'removed')
+        with self.assertRaises(ValueError):app.directory.media(None,app.album,token)
+        self.assertFalse(app.album.can_keep('private:'+PEER,png()))
+        with patch.object(liveconfig,'exists_unchanged',return_value=False):
+            self.error(403,'album',{})
+            self.error(403,'review-sticker',dict(key=other,state='removed'))
+
     def test_collection_survives(self):
-        self.assertEqual(self.app.album.enabled, {OLD, KEPT})
+        from test_emoji_library import png
+        old=self.catalog.read_bytes()
+        key=self.app.album.keep('group:'+OLD,png(),'猫',100)
         app = self.change()
-        self.assertEqual(app.album.enabled, {KEPT, NEW})
-        self.assertEqual(app.album.collect, {KEPT, NEW})
-        app.album.enable_auto_collection()
-        for key in ('rooms', 'autoRooms', 'collect'):
-            self.assertCountEqual(json.loads(self.catalog.read_text())[key], [OLD, KEPT, NEW])
+        self.assertTrue(app.album.resolve(key))
+        self.assertEqual(app.album.page('group:'+OLD)['total'],1)
+        self.assertEqual(app.album.keep('group:'+NEW,png(),'猫',101),key)
+        self.assertEqual(self.catalog.read_bytes(),old)
         self.close()
         save(self.live, self.binding)
-        self.assertEqual(self.open().album.enabled, {OLD, KEPT})
+        self.assertEqual(self.open().album._meta(key)['from'],['group:'+OLD,'group:'+NEW])
 
     def test_account_and_policy_guards_still_bind(self):
         for key in ('owner', 'bot'):
@@ -193,16 +225,16 @@ class Bindings(Home):
         self.assertFalse(app.moderator._intact())
         self.assertFalse(app.inbox.binding_current())
 
-    def test_partial_and_empty_album_do_not_opt_in(self):
+    def test_partial_and_empty_album_do_not_rewrite_v1(self):
         initial = json.loads(self.catalog.read_text())
         for previous in ([OLD, KEPT], []):
             opt = previous[:1]
             save(self.catalog, dict(initial, rooms=previous, collect=opt, autoRooms=opt))
             album = self.change().album
-            self.assertNotIn(NEW, album.collect)
-            self.assertNotIn(NEW, album.enabled)
+            self.assertNotIn('collect', album.doc)
+            self.assertNotIn('autoRooms', album.doc)
             saved = json.loads(self.catalog.read_text())
-            self.assertIn(NEW, saved['rooms'])
+            self.assertEqual(previous, saved['rooms'])
             self.assertEqual(saved['autoRooms'], opt)
             self.assertEqual(saved['collect'], opt)
 
@@ -540,7 +572,8 @@ class Groups(Home):
             app = self.open()
         self.assertTrue(app.private_allowed(PEER))
         self.assertTrue(app.moderator._base(NEW))
-        self.assertIn(NEW, app.album.enabled)
+        from test_emoji_library import png
+        self.assertTrue(app.album.keep('group:'+NEW,png(),'新图',100))
 
     def test_validate_noop_cache_and_expiry(self):
         before = self.live.stat()

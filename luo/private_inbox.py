@@ -956,6 +956,9 @@ class Inbox:
             if confirmed and result[0]=='sent' and onebot._mid(result[1]):
                 confirmed(message,str(result[1]))
             return result
+        if type(text) is onebot.PrivateSticker:
+            status,mid=send(text,False)
+            return status,mid,'',''
         return bili_card.deliver(
             self.studio,j.wire,text,guard,send,peer=j.uid,session=tools)
 

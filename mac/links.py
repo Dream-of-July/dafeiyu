@@ -143,12 +143,13 @@ def _query(args, timeout, cancelled):
         proc.stdout.close()
 
 
-def docker(service, cancelled=None):
+def docker(service, cancelled=None, *, gone=False):
     """Asks Docker alone and opens no file under REPO: in a folder such as Documents that would wait for a permission,
     asked of whatever program started this one, which may have quit long ago. More than one container, one-off runs included, is no answer."""
     labels=dict(service=service,**{'project.working_dir':REPO})
     ref=_query([DOCKER,'ps','--all','--quiet','--no-trunc',
                 *(x for k,v in labels.items() for x in ('--filter',f'label=com.docker.compose.{k}={v}'))],5,cancelled).decode().strip()
+    if gone and not ref:return None
     need(len(ref)==64 and ref.isalnum())
     fields='{{json .State.Status}} {{json .Config.Labels}} {{json .NetworkSettings.Networks}} {{json .HostConfig.RestartPolicy.Name}}'
     raw=_query([DOCKER,'inspect','--format',fields,ref],4,cancelled).decode()
@@ -162,8 +163,9 @@ def docker(service, cancelled=None):
 def check_cutover(cancelled=None):
     if REPO is None:return
     need((REPO/'runtime/supervisor.owner-stop').is_file())
-    state,_,restart=docker('core',cancelled)
-    need(state=='exited' and restart=='no')
+    old=docker('core',cancelled,gone=True)
+    # A container that was removed cannot speak either. Docker failing to answer still raises.
+    need(old is None or old[0]=='exited' and old[2]=='no')
 def port_up(port):
     with socket.socket() as sock:
         sock.settimeout(.2)

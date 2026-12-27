@@ -209,11 +209,10 @@ class Moving(unittest.TestCase):
         fx=fixture.Checks()
         fx.setUp()
         self.addCleanup(fx.doCleanups)
-        fx.gallery.doc.update(autoRooms=['10'])
         fx.gallery._save()
         fx.reload()
         key,=fx.pending(data=gif([RED,BLUE],size=120),reviewer=fixture.good)
-        self.assertEqual(size(base64.b64decode(fx.gallery.resolve(key,'10').split(',')[1])),[120,120])
+        self.assertEqual(size(base64.b64decode(fx.gallery.resolve(key).split(',')[1])),[120,120])
 
     def test_damaged_files_are_refused(self):
         good=gif([RED,BLUE])
@@ -253,8 +252,8 @@ class Library(unittest.TestCase):
         self.addCleanup(fx.doCleanups)
         gallery=fx.gallery
         grid=preview_image.grid(gif([RED,BLUE]))
-        self.assertTrue(gallery.keep('10',gif([RED,BLUE]),'动图',1780290000))
-        self.assertEqual(gallery.keep('10',grid,'格子',1780290000),'')
+        self.assertTrue(gallery.keep('group:10',gif([RED,BLUE]),'动图',1780290000))
+        self.assertEqual(gallery.keep('group:10',grid,'格子',1780290000),'')
 
 
 if __name__=='__main__':

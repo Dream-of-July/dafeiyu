@@ -10,7 +10,7 @@ import re
 import threading
 from types import SimpleNamespace
 
-from . import storage, owner as owner_info
+from . import storage, emoji_library, mate_live, owner as owner_info
 from . import bili_card, cards, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
 from .quote import request_quote
@@ -466,7 +466,7 @@ _MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现
                      r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
                      r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
 _QUESTION = re.compile(r'[?？]|怎么|什么|谁|哪|为啥|几时|几点|多少|能不能|有没有|是不是|[吗呢嘛][。！! ]*$')
-_ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
+_ERRORS = dict(keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'], note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
                unsupported='别编没试过的理由。', empty='直接告诉对方结果，没查到也说一声。')
@@ -480,6 +480,8 @@ class Turn:
         self.zone = self.app.settings.get('timezone', localtime.DEFAULT)
         self.jobs, self.waiting = jobs, waiting
         self.uid = jobs[0].uid
+        self.place = 'private:'+self.uid
+        self.saves = ()
         self.burst, self.sent, self.trace = [], [], []
         self.pictures = {}
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
@@ -634,10 +636,24 @@ class Turn:
                 self.earlier[mid], news = dict(enumerate(item.pictures)), True
         return news
 
-    def _parse(self, raw, view, own, sources, allow, question, retry):
+    def _attached(self, view, images):
+        # Letters include movie sheets. Only directly received photos may be kept.
+        jobs = {j.mid:j for j in self.burst}
+        result = {}
+        for tag, mid, _ in view.images:
+            j = jobs.get(mid)
+            pos = ord(tag)-65
+            if (not j or mid in self.opened or getattr(j,'chat','') or voice_text.FORWARD.search(j.text)
+                    or not 0 <= pos < len(images)):
+                continue
+            result['图'+tag] = (getattr(j,'prior_mid','') or mid, images[pos])
+        return result
+
+    def _parse(self, raw, view, own, sources, allow, question, retry, *, available=False, attached=()):
         if not allow and isinstance(raw, dict) and str(raw.get('need') or '').strip():
             return None, 'need'
-        options = dict(sources=f'{sources} {self.rules}', allow_need=allow, max_chars=limits.get(self.app.home, 'reply_chars'))
+        options = dict(stickers_on=available, attached=attached, sources=f'{sources} {self.rules}',
+                       allow_need=allow, max_chars=limits.get(self.app.home, 'reply_chars'))
         reply, reason = mate.parse(raw, view, own=own, **options)
         if reply and not reply.say and not reply.need and own:
             original, _ = mate.parse(raw, view, **options)
@@ -754,12 +770,20 @@ class Turn:
                      if allow and self.uid == str(self.app.july) else '')
             shared = self.box._shared(self.uid, now)
             person, relation, address = _card(self.box, self.uid, self.name, self.relationship, now, shared)
+            album = getattr(self.app,'album',None)
+            mode = self.app.controls.get('stickers','off')
+            stickers_on = mode != 'off' and isinstance(album,emoji_library.Library)
+            collect = self.app.controls.get('collect',False) and isinstance(album,emoji_library.Library)
+            with self.box._sql:
+                available = stickers_on and album.available(self.box.db,self.place,now,mode)
+            attached = self._attached(view,images) if collect else {}
             inputs = dict(clock=localtime.now_line(now, self.zone),
                 why='对方戳了戳你。' if self.last.notice else '对方刚发来最后几条。',
                 people=(person,
                         *([names.CHOOSING] if '也可以叫' in person else []),
                         *self.box._name_notes(self.uid, view.text)),
-                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,extensions.poke_hint(
+                diary=diary, facts=facts, extra='\n'.join(filter(None,(extra,
+                    '这次没有表情包可发。' if stickers_on and not available else '', extensions.poke_hint(
                     extensions.poke_known(self.app, ''), extensions.mate_poke(self.app, '', self.last.text)),mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
@@ -771,6 +795,7 @@ class Turn:
             error = ''
             try:
                 system = mate.system('大肥鱼', self.persona, self.tastes, private=True, rules=self.rules,
+                                     stickers_on=stickers_on, collect=collect,
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
                 candidate = self.prior.prepare(view, system, now, zone=self.zone, epoch=self.last.epoch,
@@ -803,15 +828,26 @@ class Turn:
                 self.trace.append('打开了一段转发')
                 continue
             else:
-                reply, reason = self._parse(raw, view, own, sources, allow, question, extra == _ERRORS['repeat'])
+                reply, reason = self._parse(raw, view, own, sources, allow, question, extra == _ERRORS['repeat'],
+                                            available=available, attached=attached)
+                if isinstance(raw,dict) and raw.get('keep') and collect and not (reply and reply.keep):
+                    self.trace.append('想存表情包，但没说清是哪张')
+                saves = []
+                if reply and reply.keep:
+                    kept,wrong = mate_live.check_keep(reply,attached,album,self.place,self.trace,failures)
+                    if wrong:
+                        reply,reason = None,wrong
+                    else:
+                        saves = [(attached[tag][0],data,note) for tag,note,data in kept]
                 if reply:
-                    if required and not reply.say and not reply.need:
+                    if required and not reply.say and not reply.need and not reply.sticker:
                         reason = 'empty'
                     else:
                         # Tool requests, opening a forward and retries all replace
                         # this tentative suffix with the final answer's request.
                         if not reply.need:
                             self._publish(candidate, view)
+                        self.saves = (self.saves+tuple(saves))[:2]
                         return reply
             failures += 1
             self.trace.append(('模型失败：' if error else '回复无效：') + reason)
@@ -857,7 +893,7 @@ class Turn:
             return target.mid
         return ''
 
-    def _confirmed(self, message, rid):
+    def _confirmed(self, message, rid, *, sticker=None):
         # A native card can have a separately receipted text prefix. Persist
         # each acknowledgement before the next send, including across crashes.
         if not isinstance(message, str):
@@ -870,6 +906,9 @@ class Turn:
             self.box.db.execute('INSERT OR REPLACE INTO inbox_receipt_times VALUES(?,?,?)', (self.uid, rid, self.sent_at))
             self.box.db.execute("""UPDATE inbox SET answer=?,sent_at=?,receipt=? WHERE uid=? AND mid=?""",
                                 (self._saved_answer(self.last.mid, self.sent+[message]), self.sent_at, self.first_id, self.uid, self.last.mid))
+            if sticker:
+                album,key = sticker
+                album.used(self.box.db,self.place,key,self.sent_at)
         self.sent.append(message)
 
     def _send(self, reply):
@@ -911,6 +950,53 @@ class Turn:
                     self.app.timeline.quoted(None, self.uid, str(quoted_id), quote)
                 except Exception:
                     pass
+
+    def _save_images(self):
+        for mid,data,note in self.saves:
+            if not self.app.controls.get('collect') or not self.guard():
+                break
+            if self.box._recalled(self.uid,mid):
+                continue
+            try:
+                saved = self.app.album.keep(self.place,data,note,base._now())
+                self.trace.append('存了一张表情包' if saved else '想存一张表情包，没存成')
+            except (ValueError,OSError,AttributeError):
+                continue
+
+    def _sticker(self,reply):
+        box,album = self.box,getattr(self.app,'album',None)
+        if not isinstance(album,emoji_library.Library):
+            return
+        mode = self.app.controls.get('stickers','off')
+        def current():
+            return (self.guard() and self.app.album is album and mode!='off'
+                    and self.app.controls.get('stickers')==mode)
+        if not current():
+            return
+        def search():
+            with box._sql:
+                return album.search(box.db,self.place,reply.sticker,base._now(),mode)
+        state = dict(tone=box._preferences(self.uid).get('style',('',))[0])
+        picked = mate_live.pick_sticker(reply,self.view,state,self.last.text or '[图]',search,
+                                        self.pool,current,base._now)
+        if not picked:
+            return
+        key,label = picked
+        def guard():
+            if not current():
+                return False
+            with box._sql:
+                return album.available(box.db,self.place,base._now(),mode,key)
+        if not guard():
+            return
+        def confirmed(message,rid):
+            self._confirmed('[表情：'+' '.join(label.splitlines())+']',rid,sticker=(album,key))
+        with box._sql,box.db:
+            box.db.execute("UPDATE inbox SET status='sending',sent_at=? WHERE uid=? AND mid=?",
+                           (base._now(),self.uid,self.last.mid))
+        status,rid,_,_ = box._deliver(self.last,onebot.PrivateSticker(key),guard,False,self.session,confirmed)
+        if status!='sent' or not onebot._mid(rid):
+            return 'failed' if status=='failed' and not rid else 'unknown'
 
     def _search(self, j, q):
         path = self.app.home / ('private-'+self.box.bot+'.sqlite')
@@ -1020,6 +1106,12 @@ class Turn:
             if status:
                 return self.finish(status)
             if not reply.need:
+                if reply.sticker:
+                    status = self._sticker(reply)
+                    if status:
+                        return self.finish(status)
+                if self.sent:
+                    self._save_images()
                 return self.finish('sent' if self.sent else 'silent')
             if self.sent:
                 self.trace.insert(0, '已应声，等待查询结果')

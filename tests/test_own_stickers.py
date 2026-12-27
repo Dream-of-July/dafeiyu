@@ -23,76 +23,75 @@ class Own(unittest.TestCase):
         self.fx.setUp()
         self.addCleanup(self.fx.doCleanups)
         self.album = self.fx.gallery
-        self.album.enable_auto_collection()
         self.db = self.fx.db
 
     def test_animation_and_grid(self):
         data = fixture.gif(6)
-        key = self.album.keep('10',data,' 猫猫翻白眼 ',100)
+        key = self.album.keep('group:10',data,' 猫猫翻白眼 ',100)
         self.assertTrue(key)
-        self.assertEqual(self.album.keep('30',data,'改写',101),key)
+        self.assertEqual(self.album.keep('group:30',data,'改写',101),key)
         self.fx.reload()
         for room in self.fx.rooms:
-            row, = self.fx.gallery.page(room)['items']
+            self.assertTrue(self.fx.gallery.available(self.db,'group:'+room,101,'lively',key))
+            row, = self.fx.gallery.page()['items']
             self.assertEqual((row['mine'],row['note']),(True,'猫猫翻白眼'))
-            self.assertEqual(base64.b64decode(self.fx.gallery.resolve(key,room).split(',')[1]),data)
+            self.assertEqual(base64.b64decode(self.fx.gallery.resolve(key).split(',')[1]),data)
         with patch.object(preview_image,'moments',return_value=3):
-            self.assertFalse(self.album.keep('10',fixture.png(),'格子',101))
+            self.assertFalse(self.album.keep('group:10',fixture.png(),'格子',101))
 
     def test_scope(self):
-        local = self.album.keep('20',fixture.png(),'围观',100)
-        self.assertTrue(self.album.resolve(local,'20'))
-        self.assertFalse(self.album.resolve(local,'10'))
-        # The same picture posted in an open room is hers to use there, and still nowhere else.
-        self.assertEqual(self.album.keep('10',fixture.png(),'围观',101),local)
-        self.assertTrue(self.album.resolve(local,'10'))
+        local = self.album.keep('group:20',fixture.png(),'围观',100)
+        self.assertTrue(self.album.resolve(local))
+        self.assertTrue(self.album.available(self.db,'group:10',100,'normal',local))
+        # A second posting adds provenance, never a second file.
+        self.assertEqual(self.album.keep('group:10',fixture.png(),'围观',101),local)
+        self.assertTrue(self.album.resolve(local))
         self.fx.reload()
-        self.assertFalse(self.fx.gallery.resolve(local,'30'))
+        self.assertTrue(self.fx.gallery.available(self.db,'group:30',101,'normal',local))
         self.album = self.fx.gallery
-        public = self.album.keep('10',fixture.png(1),'猫',101)
-        self.album.review('10',public,'disabled')
-        self.album.review('30',public,'removed')
+        public = self.album.keep('group:10',fixture.png(1),'猫',101)
+        self.album.review(public,'disabled')
+        self.album.review(public,'removed')
         for r in ('10','30'):
-            self.assertFalse(self.album.keep(r,fixture.png(1),'覆盖',102))
-            self.assertFalse(self.album.resolve(public,r))
-        self.assertTrue(self.album.resolve(public,'20'))
+            self.assertFalse(self.album.keep('group:'+r,fixture.png(1),'覆盖',102))
+            self.assertFalse(self.album.resolve(public))
+        self.assertFalse(self.album.available(self.db,'group:20',102,'normal',public))
         self.album.blocked.add(hashlib.sha256(fixture.png(2)).hexdigest())
-        self.assertFalse(self.album.keep('10',fixture.png(2),'猫',100))
-        self.assertTrue(lib.Library(self.fx.home,self.fx.bot,['40']).resolve(public,'40'))
+        self.assertFalse(self.album.keep('group:10',fixture.png(2),'猫',100))
+        self.assertFalse(lib.Library(self.fx.home,self.fx.bot,['40']).resolve(public))
 
     def test_picture_once_collected_in_a_protected_room(self):
         key, = self.fx.pending(room='20')
-        self.album.doc['entries'][self.album._keys[key]]['origin_only'] = True
-        self.assertEqual(self.album.keep('10',fixture.png(),'气鼓鼓的鱼',100),key)
-        self.assertTrue(self.album.resolve(key,'10'))
-        self.assertFalse(self.album.resolve(key,'30'))
+        self.assertEqual(self.album.keep('group:10',fixture.png(),'气鼓鼓的鱼',100),key)
+        self.assertTrue(self.album.resolve(key))
+        self.assertTrue(self.album.available(self.db,'group:30',100,'normal',key))
 
     def test_search_and_ack(self):
-        a,b,c,d = [self.album.keep('10',fixture.png(i),note,100)
+        a,b,c,d = [self.album.keep('group:10',fixture.png(i),note,100)
                    for i,note in enumerate(('小猫翻白眼','猫翻白眼','猫猫','恭喜中奖'))]
-        self.album.used(self.db,'10',a,1)
-        search = lambda words: [x['id'] for x in self.album.search(self.db,'10',words,90000,'lively')]
+        self.album.used(self.db,'group:10',a,1)
+        search = lambda words: [x['id'] for x in self.album.search(self.db,'group:10',words,90000,'lively')]
         self.assertEqual(search('猫翻白眼'),[b,a,c])
         self.assertEqual(search('庆祝'),[d])
         self.assertEqual(search('月亮'),[])
         self.assertEqual(search('哈哈哈'),[])
-        self.album.used(self.db,'10',b,89999)
+        self.album.used(self.db,'group:10',b,89999)
         self.assertEqual(search('猫翻白眼'),[a,c])
-        self.assertEqual(self.album.search(self.db,'10','猫',90000,'normal'),[])
+        self.assertEqual(self.album.search(self.db,'group:10','猫',90000,'normal'),[])
 
     def test_note_review_and_rollback_format(self):
-        key = self.album.keep('10',fixture.png(),'举手',1)
-        self.album.review('10',key,'disabled',note='  恭喜  ')
-        row = self.album.review('10',key,'approved')
+        key = self.album.keep('group:10',fixture.png(),'举手',1)
+        self.album.review(key,'disabled',note='  恭喜  ')
+        row = self.album.review(key,'approved')
         self.assertEqual((row['usable'],row['note']),(True,'恭喜'))
         with self.assertRaises(ValueError):
-            self.album.review('10',key,'approved',note='猫'*41)
+            self.album.review(key,'approved',note='猫'*41)
         doc = json.loads(self.album.catalog.read_text())
-        self.assertEqual(doc['version'],1)
+        self.assertEqual(doc['version'],2)
         for rec in doc['entries'].values():
-            for group in rec['groups'].values():
-                if group['state']=='approved':
-                    self.assertIn(group['intent'],stickers._INTENTS)
+            self.assertNotIn('groups',rec)
+            if rec['state']=='approved':
+                self.assertIn(rec['intent'],stickers._INTENTS)
 
 
     def test_pending_conversion_and_untouched_old_record(self):
@@ -102,49 +101,46 @@ class Own(unittest.TestCase):
         h = self.album._keys[other]
         self.fx.reload()
         a = self.fx.gallery
-        self.assertEqual(a.page('10')['stats']['pending'],2)
-        self.assertEqual(a.keep('10',fixture.png(),'猫咪',123),key)
-        self.assertTrue(a.resolve(key,'30'))
+        self.assertEqual(a.page('group:10')['stats']['pending'],2)
+        self.assertEqual(a.keep('group:10',fixture.png(),'猫咪',123),key)
+        self.assertTrue(a.resolve(key))
         self.assertEqual(json.loads(a.catalog.read_bytes())['entries'][h],doc['entries'][h])
         rec = a.doc['entries'][h]
-        rec['groups']['30'] = dict(rec['groups']['10'],lock=True)
-        self.assertEqual(a.keep('10',fixture.png(1),'笑死',123),other)
-        self.assertFalse(a.resolve(other,'30'))
-        self.assertFalse(a.keep('30',fixture.png(1),'重新存',125))
+        self.assertEqual(rec['from'],['group:10'])
+        self.assertEqual(a.keep('group:10',fixture.png(1),'笑死',123),other)
+        self.assertTrue(a.resolve(other))
+        self.assertEqual(a.keep('group:30',fixture.png(1),'重新存',125),other)
 
     def test_old_review_once_including_already_approved(self):
         first, = self.fx.pending()
         rec = self.album.doc['entries'][self.album._keys[first]]
-        rec.update(vision='惊讶',checked_note='惊讶')
-        rec['groups']['10'].update(state='approved',intent='惊讶',auto=False,note='惊讶',reason=lib._AUTO)
+        rec.update(vision='惊讶',state='approved',intent='惊讶',note='惊讶',reason=lib._AUTO)
         second, = self.fx.pending(data=fixture.png(1))
-        self.assertEqual(self.album.page('10','auto')['total'],2)
+        self.assertEqual(self.album.page('group:10','auto')['total'],2)
         self.fx.batch(lambda images:{'图A':'无语','图B':'不要'})
         self.fx.reload()
-        self.assertTrue(self.fx.gallery.resolve(first,'10'))
-        self.assertTrue(self.fx.gallery.resolve(first,'30'))
+        self.assertTrue(self.fx.gallery.resolve(first))
+        self.assertTrue(self.fx.gallery.available(self.db,'group:30',100,'normal',first))
         self.assertNotIn(second,self.fx.gallery._keys)
-        row, = self.fx.gallery.page('10')['items']
+        row, = self.fx.gallery.page('group:10')['items']
         self.assertEqual((row['mine'],row['note'],row['auto_reviewable']),(True,'无语',False))
         self.fx.batch(lambda images:self.fail('repeated'))
 
     def test_old_deny_and_invalid_note(self):
         key, = self.fx.pending()
         rec = self.album.doc['entries'][self.album._keys[key]]
-        rec.update(vision='deny',checked_note='')
-        rec['groups']['10'].update(state='disabled',lock=True,reason=lib._DENIED)
-        rec['groups']['30']=dict(rec['groups']['10'],reason=lib._BLOCK)
+        rec.update(vision='deny',state='disabled',reason=lib._DENIED)
         self.album._save()
-        self.assertFalse(self.album.keep('30',fixture.png(),'不能跨群重收',123))
-        self.assertTrue(self.album.page('10')['items'][0]['locked'])
+        self.assertFalse(self.album.keep('group:30',fixture.png(),'不能跨群重收',123))
+        self.assertTrue(self.album.page('group:10')['items'][0]['locked'])
         self.fx.batch()
         self.assertNotIn('vision',self.album.doc['entries'][self.album._keys[key]])
-        self.assertTrue(self.album.resolve(key,'10'))
-        self.assertFalse(self.album.resolve(key,'30'))
+        self.assertTrue(self.album.resolve(key))
+        self.assertTrue(self.album.available(self.db,'group:30',100,'normal',key))
         for i in range(1,4):self.fx.pending(data=fixture.png(i))
         for n in range(3):
             self.fx.batch(lambda images:{'图A':'空'*41,'图B':'   ','图C':1})
-            rows=self.album.page('10','pending')['items']
+            rows=self.album.page('group:10','pending')['items']
             self.assertEqual(len(rows),3)
             for row in rows:
                 self.assertFalse(row['usable'])
@@ -159,20 +155,20 @@ class Own(unittest.TestCase):
             key, = self.fx.pending(data=data)
             rec = self.album.doc['entries'][self.album._keys[key]]
             rec.update(frame=digest,frame_size=len(still),ext='png',vision='疑惑')
-            rec['groups']['10'].update(still=True,state='approved',intent='疑惑',auto=False)
+            rec.update(still=True,state='approved',intent='疑惑')
             def resolved():
-                return base64.b64decode(self.album.resolve(key,'10').split(',')[1])
+                return base64.b64decode(self.album.resolve(key).split(',')[1])
             self.assertEqual(resolved(),still)
             original = 'data:image/gif;base64,'+base64.b64encode(data).decode()
             shown = 'data:image/jpeg;base64,'+base64.b64encode(still).decode()
             with patch.object(preview_image,'model_image',return_value=shown) as render, \
                     patch.object(preview_image,'moments',return_value=frames):
                 self.fx.batch()
-                row = self.album._meta('10',key)
+                row = self.album._meta(key)
             render.assert_called_once_with(original)
             self.assertEqual((row['mine'],row['note'],row['still']),(True,'无语',not frames))
             self.assertEqual(resolved(),data if frames else still)
-            self.assertTrue(self.album.resolve(key,'30'))
+            self.assertTrue(self.album.resolve(key))
 
     def test_empty_bound_library_can_keep_first_image(self):
         from luo import studio, owner
@@ -184,12 +180,12 @@ class Own(unittest.TestCase):
         def opened(app):
             self.assertIsInstance(app.album,lib.Library)
             self.assertEqual(app.album.stats()['total'],0)
-            self.assertTrue(app.album.keep('10',fixture.png(),'小猫',100))
+            self.assertTrue(app.album.keep('group:10',fixture.png(),'小猫',100))
             raise Opened()
         with patch.object(studio.liveconfig,'load',return_value=('ready',plan)), patch.object(studio,'Pool',opened):
             with self.assertRaises(Opened):
                 studio.Studio(home)
-        self.assertEqual(lib.Library(home,'900',['10']).page('10')['items'][0]['note'],'小猫')
+        self.assertEqual(lib.Library(home,'900',['10']).page('group:10')['items'][0]['note'],'小猫')
 
     def test_review_api(self):
         import test_workbench_v4 as workbench
@@ -199,7 +195,7 @@ class Own(unittest.TestCase):
         app = wb.app
         app.directory.link = lambda *a:'local'
         app.album = lib.Library(app.home,app.bot,app.rooms)
-        key = app.album.keep(workbench.ROOM,fixture.png(),'恭喜',1)
+        key = app.album.keep('group:'+workbench.ROOM,fixture.png(),'恭喜',1)
         page = wb.post('album')
         item, = page['items']
         self.assertEqual((page['reviews'],page['stats']['space']),(10,1_000_000_000))
@@ -212,9 +208,9 @@ class Own(unittest.TestCase):
 
     def test_note_only_enables_old_entry(self):
         key, = self.fx.pending()
-        row = self.album.review('10',key,'approved',note='猫猫')
+        row = self.album.review(key,'approved',note='猫猫')
         self.assertEqual((row['intent'],row['usable'],row['mine']),('会心一笑',True,False))
-        self.assertFalse(self.album.resolve(key,'30'))
+        self.assertTrue(self.album.available(self.db,'group:30',100,'normal',key))
 
 
 class Turns(unittest.TestCase):
@@ -223,7 +219,6 @@ class Turns(unittest.TestCase):
         w.setUp()
         self.addCleanup(w.doCleanups)
         self.album = w.app.album = lib.Library(w.path.parent,'999',['10','20'])
-        self.album.enable_auto_collection()
 
     def send_images(self, *parts):
         self.w.add([dict(type='text',data=dict(text='大肥鱼，看图')),*parts])
@@ -237,7 +232,7 @@ class Turns(unittest.TestCase):
         w.script.append(dict(keep={'图Z':'没附','图B':'转发','图A':' 普通图 ','图C':'第三张'}))
         w.drain()
         self.assertEqual(len(w.calls[0][2]),3)
-        self.assertEqual({x['note'] for x in self.album.page('20')['items']},{'普通图','第三张'})
+        self.assertEqual({x['note'] for x in self.album.page()['items']},{'普通图','第三张'})
         self.assertFalse(w.sent)
 
     def test_limits_and_collect_off(self):
@@ -253,6 +248,18 @@ class Turns(unittest.TestCase):
         w.drain()
         self.assertNotIn('"keep"',w.calls[-1][0])
         self.assertEqual(self.album.stats()['total'],2)
+
+    def test_told_when_she_already_has_it(self):
+        w = self.w
+        self.send_images(image(fixture.png()))
+        w.script.append(dict(say=['存啦'],keep={'图A':'猫'}))
+        w.drain()
+        self.send_images(image(fixture.png()))
+        w.script.extend([dict(say=['又存啦'],keep={'图A':'猫'}),dict(say=['这张我早有了'])])
+        w.drain()
+        self.assertEqual(w.texts(),['存啦','这张我早有了'])
+        self.assertIn('早就存过',w.calls[-1][1].text)
+        self.assertEqual(self.album.stats()['total'],1)
 
     def test_told_before_she_says_it_is_saved(self):
         w = self.w
@@ -284,15 +291,15 @@ class Turns(unittest.TestCase):
             pictures[key] = at,(qq._image_uri({'file_id':'x'},'10',lambda *_:made),)
         w.script.append(dict(say=['存啦'],keep={'图A':'三色闪灯'+'长'*60}))
         w.drain()
-        item, = self.album.page('10')['items']
+        item, = self.album.page('group:10')['items']
         self.assertEqual(len(item['note']),40)
-        kept = self.album.resolve(item['id'],'10')
+        kept = self.album.resolve(item['id'])
         self.assertEqual(base64.b64decode(kept.split(',')[1]),data)
         part = image(data)
         self.assertEqual(onebot._segments([part],'10'),[part])
         with patch.object(preview_image,'_ORIGINALS',{}):
             self.assertEqual(preview_image.original(made),made)
-            self.assertFalse(self.album.can_keep('10',made))
+            self.assertFalse(self.album.can_keep('group:10',made))
 
     def test_failure_recall_and_cancel(self):
         w = self.w
@@ -315,7 +322,7 @@ class Turns(unittest.TestCase):
 
     def test_pick_and_claim_recheck(self):
         w = self.w
-        key = self.album.keep('10',fixture.png(),'猫咪翻白眼',1)
+        key = self.album.keep('group:10',fixture.png(),'猫咪翻白眼',1)
         def pick():
             self.thread = w.live.mate.threads['10']
             return dict(pick=1)
@@ -327,14 +334,26 @@ class Turns(unittest.TestCase):
         self.assertEqual(w.calls[-1][1]['task'],'挑表情')
         self.assertEqual(len(w.calls[-1][2]),1)
         self.assertIs(self.thread,w.live.mate.threads['10'])
-        self.album.review('10',key,'disabled')
+        self.album.review(key,'disabled')
         w.drain()
         self.assertFalse(w.sent)
         self.assertFalse(w.db.execute('SELECT 1 FROM sticker_usage').fetchone())
 
+    def test_group_sends_from_other_group_and_private(self):
+        w=self.w
+        for i,place in enumerate(('group:20','private:20')):
+            data=fixture.png(i)
+            key=self.album.keep(place,data,'猫咪'+str(i),1)
+            w.script.extend([dict(sticker='猫咪'+str(i)),dict(pick=1)])
+            w.add()
+            w.drain()
+            self.assertEqual(w.sent[-1][1][0]['data']['file'],image(data)['data']['file'])
+            self.assertEqual(w.db.execute('SELECT room FROM sticker_usage WHERE sticker=?',(key,)).fetchone()[0],'10')
+        self.assertEqual(len(w.sent),2)
+
     def test_pick_errors_preserve_speech(self):
         w = self.w
-        self.album.keep('10',fixture.png(),'小猫',1)
+        self.album.keep('group:10',fixture.png(),'小猫',1)
         def error():
             raise model.ModelError('budget')
         for i,result in enumerate((dict(pick=0),dict(pick=2),dict(pick=True),error)):
@@ -348,7 +367,7 @@ class Turns(unittest.TestCase):
     def test_animation_wire_and_history(self):
         w = self.w
         data = fixture.gif(4)
-        self.album.keep('10',data,'猫猫摇头',1)
+        self.album.keep('group:10',data,'猫猫摇头',1)
         w.script.extend([dict(sticker='摇头'),dict(pick=1)])
         w.add()
         w.drain()
@@ -375,9 +394,9 @@ class Turns(unittest.TestCase):
         w.script.append(dict(keep={'图A':'视频','图B':'原图','图C':'没有'},say=['看见啦']))
         with patch.object(video,'attach',with_video):
             w.drain()
-        item, = self.album.page('10')['items']
+        item, = self.album.page('group:10')['items']
         self.assertEqual(item['note'],'原图')
-        self.assertEqual(base64.b64decode(self.album.resolve(item['id'],'10').split(',')[1]),data)
+        self.assertEqual(base64.b64decode(self.album.resolve(item['id']).split(',')[1]),data)
         self.send_images(image(fixture.png(5)),image(fixture.png(6)),image(fixture.png(7)))
         w.script.append(dict(keep={'图A':5,'图B':' '*8,'图C':['长']},say=['也看到了']))
         w.drain()
@@ -421,7 +440,7 @@ class Turns(unittest.TestCase):
     def test_pick_second_and_recheck_cooldown(self):
         w = self.w
         for i in range(6):
-            self.album.keep('10',fixture.png(i),'小猫'+str(i),1)
+            self.album.keep('group:10',fixture.png(i),'小猫'+str(i),1)
         w.script.extend([dict(sticker='小猫'),dict(pick=2)])
         w.add()
         w.drain()
@@ -435,7 +454,7 @@ class Turns(unittest.TestCase):
         w.now += 10
         w.step()
         key = w.live.mate.outbox['10'].bubbles[0]['sticker']
-        self.album.used(w.db,'10',key,w.now)
+        self.album.used(w.db,'group:10',key,w.now)
         w.db.commit()
         w.drain()
         self.assertEqual(len(w.sent),1)
@@ -444,7 +463,7 @@ class Turns(unittest.TestCase):
     def test_picker_uses_chat_pool_and_daily_ledger(self):
         from luo.studio import Pool, CallGate
         w = self.w
-        self.album.keep('10',fixture.png(),'猫猫',1)
+        self.album.keep('group:10',fixture.png(),'猫猫',1)
         app = w.app
         app.settings.update(daily=2,tokens=250000)
         app.meter = sqlite3.connect(':memory:')

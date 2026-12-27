@@ -299,7 +299,7 @@ class Decode(unittest.TestCase):
         fx = stickers.Checks()
         fx.setUp()
         self.addCleanup(fx.doCleanups)
-        self.assertFalse(fx.gallery.keep('10',still,'截图',int(time.time())))
+        self.assertFalse(fx.gallery.keep('group:10',still,'截图',int(time.time())))
 
     def test_real_clip_to_group_and_private_model_inputs(self):
         import test_mate_live as group

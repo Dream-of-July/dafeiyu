@@ -130,9 +130,14 @@ class LinksConfig(unittest.TestCase):
                 '--filter', 'label=com.docker.compose.service=core',
                 '--filter', f'label=com.docker.compose.project.working_dir={repo}'])
             self.assertEqual((detail[0], detail[-1]), (self.config['docker'], 'a'*64))
-        for found in (b'', b'a'*64 + b'\n' + b'b'*64):  # none, or a second one left by "compose run"
-            with patch.object(links, '_query', side_effect=[found, inspect]), self.assertRaises(RuntimeError):
-                links.check_cutover()
+        with patch.object(links, '_query', side_effect=[b'a'*64 + b'\n' + b'b'*64, inspect]), self.assertRaises(RuntimeError):
+            links.check_cutover()  # a second one left by "compose run"
+        with patch.object(links, '_query', return_value=b''):
+            links.check_cutover()  # A removed sender has stopped,
+            with self.assertRaises(RuntimeError):
+                links.tunnel()  # but QQ itself must be there,
+        with patch.object(links, '_query', side_effect=OSError), self.assertRaises(OSError):
+            links.check_cutover()  # and Docker must have answered.
         for state, restart in (('running', 'no'), ('exited', 'always')):
             other = ' '.join(json.dumps(x) for x in (state, labels, {}, restart)).encode()
             with patch.object(links, '_query', side_effect=[b'a'*64, other]), self.assertRaises(RuntimeError):

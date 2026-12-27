@@ -12,9 +12,9 @@ export function createApi(data) {
   data.zones = [...new Set([...data.zones, ...Intl.supportedValuesOf('timeZone')])].sort();
   const intents = '会心一笑 得意 无语 困 惊讶 疑惑 委屈 期待 加油 赞同 害羞 围观 庆祝 打招呼 感谢 可爱'.split(' ');
   const album = Array.from({length: 57}, (_, i) => {
-    const state = i % 14 === 6 ? 'disabled' : i % 7 === 3 ? 'pending' : 'approved', waits = state === 'pending' && i % 2 > 0, locked = i === 34;
-    return {id: 's' + i, url: `/demo-icon/${i * 5 % 7}.svg`, state, intent: state === 'pending' || locked ? '' : intents[i * 3 % 16], source: i > 40 ? 'legacy' : 'learned', created: data.now - i * 9000, usable: state === 'approved', locked, note: state === 'approved' && i % 3 ? '小猫探头，凑热闹的时候发' : '', mine: i % 3 > 0,
-      reason: locked ? '不适合用作群聊表情，已停用' : waits ? '已收藏，等待识别情绪' : state === 'pending' ? '没有确认合适的情绪，仅收藏' : state === 'disabled' ? '由本人设置' : '已根据画面识别情绪，仅在本群搭配回复', still: i % 11 === 0, removed: false, restorable: state === 'disabled' && !locked, auto_reviewable: waits, authorized: !locked};
+    const state = i % 14 === 6 ? 'disabled' : i % 7 === 3 ? 'pending' : 'approved', waits = state === 'pending' && i % 2 > 0, from = [['group:synthetic-room', 'private:1'][+(i % 9 === 4)], ...(i % 5 ? [] : ['group:synthetic-second'])];
+    return {id: 's' + i, url: `/demo-icon/${i * 5 % 7}.svg`, state, intent: state === 'pending' ? '' : intents[i * 3 % 16], from, created: data.now - i * 9000, usable: state === 'approved', note: state === 'approved' && i % 3 ? '小猫探头，凑热闹的时候发' : '', mine: i % 3 > 0,
+      reason: waits ? '已收藏，等待识别情绪' : state === 'pending' ? '没有确认合适的情绪，仅收藏' : state === 'disabled' ? '由本人设置' : '已根据画面识别情绪', still: i % 11 === 0, removed: false, restorable: state === 'disabled', auto_reviewable: waits};
   });
   const count = test => album.filter(x => !x.removed && test(x)).length;
   const news = {'B 站热门': ['用一张纸折出会走路的小狗', '凌晨四点的菜市场在卖什么', '把老相机修到能拍照为止', '这只猫学会了按电梯', '六个人合奏一首下课铃'], '少数派': ['把手账搬回纸上的三个月', '给通勤包减重一公斤', '一个人的周末菜单'], '爱范儿': ['新一代折叠屏的铰链有多薄', '耳机为什么越来越像首饰'], '机核游戏文化': ['像素海面是怎么画出来的', '独立游戏里的雨声', '桌游店老板的一天'], 'IT之家': ['系统更新后续航变化实测', '开源字体新增两千个汉字']};
@@ -46,8 +46,9 @@ export function createApi(data) {
     'diary-clear': p => { data.current.notes.diary = []; return state(p.room); },
     'browse-refresh': () => reply.browse,
     'browse-toggle': p => { const c = reply.browse.channels.find(x => x.id === p.id); Object.assign(c, {enabled: p.enabled, count: 0, status: 'idle'}); reply.browse.items = reply.browse.items.filter(x => x.source !== c.name); return reply.browse; },
-    album: p => { const rows = album.filter(x => !x.removed && (p.state === 'all' || p.state === 'auto' ? p.state === 'all' || x.auto_reviewable : x.state === p.state)), at = p.offset || 0;
-      return {items: rows.slice(at, at + 24), total: rows.length, offset: at, intents, protected: false, stats: {total: count(() => true), approved: count(x => x.state === 'approved'), pending: count(x => x.state === 'pending'), disabled: count(x => x.state === 'disabled'), learned: count(x => x.source === 'learned'), legacy: count(x => x.source === 'legacy'), collecting: true, auto_reviewable: count(x => x.auto_reviewable), locked: 1, bytes: 355e6, space: w.limits.values.sticker_space_mb * 1e6}, reviews: w.limits.values.sticker_reviews_per_day}; },
+    album: p => { const here = album.filter(x => !x.removed && (!p.from || p.from === 'all' || x.from.includes(p.from))), rows = here.filter(x => p.state === 'all' || x.state === p.state), at = p.offset || 0, n = state => here.filter(x => x.state === state).length;
+      const places = [['group:synthetic-room', data.rooms[0]?.alias || '海边放映室'], ['group:synthetic-second', data.rooms[1]?.alias || '周末散步社'], ['private:1', '小满']].map(([id, name]) => ({id, name, count: album.filter(x => !x.removed && x.from.includes(id)).length}));
+      return {items: rows.slice(at, at + 24), total: rows.length, offset: at, intents, places, stats: {total: here.length, approved: n('approved'), pending: n('pending'), disabled: n('disabled'), collecting: true, auto_reviewable: count(x => x.auto_reviewable), bytes: 355e6, space: w.limits.values.sticker_space_mb * 1e6}, reviews: w.limits.values.sticker_reviews_per_day}; },
     'review-sticker': p => { const x = album.find(s => s.id === p.key); if (p.state === 'approved' && (!p.intent || !x.usable && !x.restorable)) throw Error('请检查参数格式');
       Object.assign(x, {state: p.state === 'removed' ? 'disabled' : p.state, removed: p.state === 'removed', intent: p.intent || x.intent, note: p.note ?? x.note, usable: p.state === 'approved', restorable: p.state === 'disabled' && (x.usable || x.restorable), auto_reviewable: false, reason: '由本人设置'}); const {url, ...rest} = x; return rest; },
     ...personRoutes(data, reply),

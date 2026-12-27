@@ -5,6 +5,7 @@ Identify a connection, read a referenced image or issue one bound reply. There i
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import hashlib
 from itertools import islice
 import os
@@ -75,6 +76,12 @@ def _mid(value):
                 text not in ('.', '..', '-', '0') and not re.fullmatch('-?0+', text)):
             return text
     return ''
+
+
+@dataclass(frozen=True)
+class PrivateSticker:
+    # No caller-supplied bytes, filenames or URLs.
+    key: str
 
 
 def _segments(value, room):
@@ -413,12 +420,22 @@ class OneBot:
         wire=self._current
         if (not wire or not self.connected or not self.inbox or type(uid) is not str
                 or uid not in self.inbox.contacts or uid==self.bot
-                or not (type(text) is str or type(text) is list and len(text)==1 and type(text[0]) is bili_card.CardSegment)):
+                or not (type(text) in (str,PrivateSticker) or type(text) is list and len(text)==1
+                        and type(text[0]) is bili_card.CardSegment and text[0].get('type')=='json')):
             return _FAILED
         request=_Receipt(uid)
         try:
             target=bridge._account(uid)
-            message=_segments(text,target)
+            if type(text) is PrivateSticker:
+                from .emoji_library import Library
+                album=getattr(getattr(self.inbox,'studio',None),'album',None)
+                if not isinstance(album,Library) or type(text.key) is not str:return _FAILED
+                uri=album.resolve(text.key)
+                if not uri:return _FAILED
+                message=_segments([dict(type='image',data=dict(file='base64://'+uri.split(',',1)[1],
+                                  sub_type=1,summary='[动画表情]'))],target)
+            else:
+                message=_segments(text,target)
         except (TypeError,ValueError):
             return _FAILED
         with wire.lock:

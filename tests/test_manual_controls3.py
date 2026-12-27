@@ -154,6 +154,7 @@ class ManualControls(unittest.TestCase):
             app._reviews()
         recognize.assert_not_called()
         album.trim.assert_not_called()
+        album.fill_looks.assert_not_called()
 
         # The chat engine keeps the same album and chat remains enabled.
         with closing(sqlite3.connect(app.path)) as db:
@@ -192,6 +193,7 @@ class ManualControls(unittest.TestCase):
             app._reviews()
         recognize.assert_called_once_with(app, studio.Pool)
         app.album.trim.assert_called_once_with()
+        app.album.fill_looks.assert_called_once()
 
     def test_online_override_durations_expiry_and_live_away(self):
         app = self.app

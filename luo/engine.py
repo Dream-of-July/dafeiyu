@@ -96,6 +96,9 @@ def _outside_turn_transaction(db):
 class Engine:
     """Use one instance per account and serialise ingest, claim and settle calls."""
 
+    def _sticker_place(self,room):
+        return 'group:'+room if isinstance(self.album,emoji_library.Library) else room
+
     def __init__(self, db: sqlite3.Connection, cfg: Config, model=None, *, album=None, resolve_image=None, resolve_quote=None):
         self.db, self.cfg = db, cfg
         self.controls=controls.DEFAULTS.copy()
@@ -398,7 +401,7 @@ class Engine:
         choices=[]
         if getattr(self,'public',None) and route in ('direct','follow','group_follow'):
             choices=self.public.choices(m['direct_text'])
-        options = self.album.offer(db,room,state['sticker'],now) if self.album and state['sticker'] and len(images)<4 else []
+        options = self.album.offer(db,self._sticker_place(room),state['sticker'],now) if self.album and state['sticker'] and len(images)<4 else []
         ctx = dict(task='群聊',is_july=bool(cfg.july and uid==cfg.july),route=route,now=now,speaker=peer,text=m['text'][:3000],
                    direct_text=m['direct_text'][:1600],quote=memory.projection(quote),
                    quoted_but_missing=bool(m['reply_to'] and not quote),
@@ -410,7 +413,7 @@ class Engine:
                    room_facts=room_facts(db,room,peer,history,now),
                    stickers=[dict(id=x['id'],image_index=i+1+len(images)) for i,x in enumerate(options)],**mem)
         if isinstance(self.album,emoji_library.Library) and self.controls['stickers']!='off':
-            ctx['sticker_moods']=self.album.moods(db,room,now)
+            ctx['sticker_moods']=self.album.moods(db,self._sticker_place(room),now)
         if manage and route in ('direct','follow'):
             allowed=[]
             if self.controls['moderateMute']:allowed.append('mute')
@@ -534,10 +537,10 @@ class Engine:
                 if mood!=state['sticker']:
                     state['sticker']=mood
                     packet['sticker']=''
-                    options=self.album.offer(db,room,mood,now)
+                    options=self.album.offer(db,self._sticker_place(room),mood,now)
             elif after and after!=state['sticker'] and not packet.get('sticker'):
                 state['sticker']=after
-                options=self.album.offer(db,room,after,now)
+                options=self.album.offer(db,self._sticker_place(room),after,now)
             packet['sticker']=chat_style.choose(packet,state,text,options,mode,selected=mood)
             if packet['sticker']:packet['_label']=state['sticker']
             if options:reason='语境或频率不适合'
@@ -694,12 +697,12 @@ class Engine:
             if self.album and out['sticker']:
                 room,key=draft['room'],out['sticker']
                 scoped=isinstance(self.album,emoji_library.Library)
-                uri=self.album.resolve(key,room) if scoped else self.album.resolve(key)
+                uri=self.album.resolve(key)
                 if uri and out.get('_sticker_only'):
-                    if not self.album.available(self.db,room,now,self.controls['stickers'],key):
+                    if not self.album.available(self.db,self._sticker_place(room),now,self.controls['stickers'],key):
                         uri=''
                 elif uri and scoped:
-                    candidates=self.album.offer(self.db,room,out.get('_label',''),now)
+                    candidates=self.album.offer(self.db,self._sticker_place(room),out.get('_label',''),now)
                     if not any(item['id']==key for item in candidates):
                         uri=''
                         if '_audit' in out:out['_audit']['reason']='授权或冷却发生变化'
@@ -745,10 +748,10 @@ class Engine:
             if self.cfg.adapt and d['stage']=='claimed' and now-d['ts']<=120:
                 learning.delivered(self.db,d['room'],d['peer'],str(mid),now,out.get('_style'))
             if self.album and out['sticker']:
-                self.album.used(self.db,d['room'],out['sticker'],now)
+                self.album.used(self.db,self._sticker_place(d['room']),out['sticker'],now)
                 if getattr(self,'local_media',False) and hasattr(self.album,'preview'):
                     try:
-                        image=self.album.preview(d['room'],out['sticker'])
+                        image=self.album.preview(out['sticker'])
                         if image:directory.remember(self.db,d['room'],str(mid),now,[image])
                     except (OSError,KeyError,ValueError):
                         pass

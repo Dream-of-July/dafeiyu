@@ -590,7 +590,7 @@ class Studio:
         directory=self.home/'stickers'
         # A new binding can save its first picture before a catalog exists.
         manifest=(directory/'manifest.json').exists()
-        if self.plan and (not manifest or (self.home/'emoji-library'/'catalog.json').exists()):
+        if self.plan and (not manifest or any((self.home/'emoji-library'/name).exists() for name in ('library.json','catalog.json'))):
             try:
                 self.album=emoji_library.Library(self.home,self.bot,self.rooms)
             except (ValueError,KeyError,TypeError,OSError,AttributeError):
@@ -1353,7 +1353,10 @@ class Studio:
         while not self.halt.wait(12):
             if self.manual['mediaPaused']:continue
             try:
-                if emoji_library._idle(self):self.album.trim()
+                if emoji_library._idle(self):
+                    self.album.fill_looks(lambda: not self.manual['mediaPaused'] and not self.halt.is_set()
+                                          and not self.stop.is_set() and emoji_library._idle(self))
+                    if not self.manual['mediaPaused'] and emoji_library._idle(self):self.album.trim()
                 emoji_library.recognize_batch(self,Pool)
             except (OSError,ValueError,KeyError,ModelError,sqlite3.Error):continue
 
@@ -1841,7 +1844,7 @@ class Studio:
             if not self.rooms:return []
             check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'该群不可用',403)
             return self.directory.people(self.live.reader,self.rooms,term)
-        if route in ('member','member-prefs','search-history','album','review-sticker'):
+        if route in ('member','member-prefs','search-history'):
             check(self.live and room in self.rooms and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'该群不可用',403)
             if route=='search-history':
                 return self.directory.search(self.live.reader,room,string(p.get('speaker',''),48,empty=True),
@@ -1853,19 +1856,29 @@ class Studio:
                 return profile
             if route=='member':
                 return self.directory.member(self.live.reader,room,string(p['speaker'],48),zone=self.settings['timezone'])
+        if route in ('album','review-sticker'):
+            check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'不可用',403)
             check(isinstance(self.album,emoji_library.Library),'表情库未接入，请检查本机目录',409)
             state=string(p.get('state','all'),16)
             if route=='album':
-                page=self.album.page(room,state,number(p.get('offset',0),0,10000))
+                page=self.album.page(string(p.get('from','all'),48),state,number(p.get('offset',0),0,10000))
                 for item in page['items']:
-                    item['url']=self.directory.link(room,'album',item['id'])
-                page['protected']=room in self.album.protected
+                    item['url']=self.directory.link('','album',item['id'])
+                for place in page['places']:
+                    kind,uid=place['id'].split(':')
+                    if kind=='group':
+                        roster=getattr(self.directory,'roster',{}).get(uid,{})
+                        name=presentation.clean(roster.get('name')) or presentation.clean(self.aliases.get(uid))
+                        place['name']=name if name and uid in self.rooms else '已移除的群聊'
+                    else:
+                        contact=self.inbox.contacts.get(uid,{}) if self.inbox else {}
+                        place['name']=contact.get('name') or '已移除的好友'
                 page['reviews']=emoji_library.limits.get(self.home,'sticker_reviews_per_day')
                 return page
             note=string(p['note'],40,empty=True) if 'note' in p else None
-            item=self.album.review(room,string(p['key'],48),state if 'state' in p else None,
+            item=self.album.review(string(p['key'],48),state if 'state' in p else None,
                                    string(p.get('intent',''),24,empty=True),note)
-            self.live.revoke(room)
+            self.live.revoke()
             return item
         if route in ('authorize','reconnect'):
             if route=='authorize' and getattr(self,'native_runtime',None) is not None:

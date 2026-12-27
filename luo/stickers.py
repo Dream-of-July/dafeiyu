@@ -39,6 +39,11 @@ def mate_ready(db, room, now, mode):
         return True
     if now-last < seconds:
         return False
+    if room.startswith('private:'):
+        count = db.execute("""SELECT count(*) FROM (SELECT 1 FROM inbox
+            WHERE uid=? AND mid NOT LIKE 'notice.%' AND ts>? AND ts<=? LIMIT ?)""",
+            (room.removeprefix('private:'), last, now, messages)).fetchone()[0]
+        return count >= messages
     count = db.execute("""SELECT count(*) FROM (SELECT 1 FROM lines
         WHERE room=? AND side='human' AND kind<>'history' AND ts>? AND ts<=? LIMIT ?)""",
         (room, last, now, messages)).fetchone()[0]

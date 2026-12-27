@@ -110,7 +110,7 @@ class StyleTests(unittest.TestCase):
         gallery = object.__new__(emoji_library.Library)
         from threading import RLock
         gallery._lock = RLock()
-        gallery._view = lambda room: album
+        gallery._view = lambda: album
         def choose_at(ts):
             return style.choose(self.packet,self.state,'哈哈',gallery.offer(db,'g','会心一笑',ts),'lively')
         self.assertEqual(choose_at(100), self.key)

@@ -73,6 +73,154 @@ class PrivateTurns(unittest.TestCase):
     def prompt(self, index=-1):
         return self.calls[index][1].text
 
+    def stickers(self):
+        from luo import emoji_library, mate_text
+        self.studio.controls.update(collect=True,stickers='normal')
+        self.enterContext(patch.object(mate_text,'PRIVATE',mate_text.PRIVATE+'\n"sticker": ""\n"keep": ""'))
+        self.studio.album=emoji_library.Library(self.studio.home,self.studio.bot,['10'])
+        return self.studio.album
+
+    def test_sticker_wire_receipts_and_recall(self):
+        from luo import onebot
+        from test_bili_card import Chat
+        from test_emoji_library import png
+        from test_own_stickers import image
+        album=self.stickers()
+        key=album.keep('group:10',png(),'猫咪',10)
+        wire=Chat.wire(self,fixture.BOT,[])
+        wire.inbox=self.inbox
+        self.wire.send_private=wire.send_private
+        self.script=[dict(say=['看这里','还有这张'],sticker='猫咪'),dict(pick=1)]
+        self.feed(1,'笑死我了')
+        self.assertIn('"sticker"',self.calls[0][0])
+        self.assertEqual(self.calls[1][1]['task'],'挑表情')
+        self.assertEqual(len(self.calls[1][2]),1)
+        self.assertEqual(self.rows(),[('1','sent','看这里\n还有这张\n[表情：猫咪]','8001')])
+        self.assertEqual(mate_private._receipts(self.inbox,A,'1'),['8001','8002','8003'])
+        part=image(png())
+        part['data'].update(sub_type=1,summary='[动画表情]')
+        self.assertEqual(self.frames[-1],('send_private_msg',dict(user_id=int(A),message=[part])))
+        self.assertEqual(self.inbox.db.execute('SELECT room,sticker FROM sticker_usage').fetchall(),
+                         [('private:'+A,key)])
+        for item in ([image(png())],[part],onebot.PrivateSticker(key)):
+            self.assertEqual(wire.send_private(A,item,lambda:True),('failed',''))
+        with patch.object(self.inbox,'claim_reply',return_value=True) as claim:
+            self.assertEqual(wire.send_private(A,[part],lambda:True),('failed',''))
+            claim.assert_not_called()
+        self.assertEqual(len(self.frames),3)
+        for rid,expected in [('8002','看这里\n[表情：猫咪]'),('8003','看这里')]:
+            self.removed.add((A,rid))
+            self.inbox.withdraw(A,rid)
+            answer=self.rows()[0][2]
+            self.assertEqual(mate_private.visible(self.inbox,A,'1','8001',answer),('8001',expected))
+
+    def test_only_sticker_and_recheck(self):
+        from test_bili_card import Chat
+        from test_emoji_library import png
+        album=self.stickers()
+        key=album.keep('group:10',png(),'猫咪',1)
+        wire=Chat.wire(self,fixture.BOT,[])
+        wire.inbox=self.inbox
+        self.wire.send_private=wire.send_private
+        self.script=[dict(sticker='猫咪'),dict(pick=1)]
+        self.feed(1)
+        self.assertEqual(self.rows(),[('1','sent','[表情：猫咪]','8001')])
+        self.assertEqual(len(self.frames),1)
+        self.assertFalse(album.available(self.inbox.db,'private:'+A,self.now,'lively',key))
+        self.assertTrue(album.available(self.inbox.db,'private:'+B,self.now,'normal',key))
+        def disable():
+            album.review(key,'disabled')
+            return dict(pick=1)
+        self.script=[dict(say=['收到'],sticker='猫咪'),disable]
+        self.feed(2,uid=B)
+        self.assertEqual(self.rows()[-1],('2','sent','收到','8002'))
+        self.assertEqual(len(self.frames),2)
+        self.assertEqual(self.inbox.db.execute('SELECT count(*) FROM sticker_usage').fetchone()[0],1)
+
+    def test_private_sticker_rate_counts_incoming_only(self):
+        from test_emoji_library import png
+        a=self.stickers()
+        k=a.keep('group:10',png(),'猫',1)
+        other=a.keep('private:'+A,png(1),'狗',1)
+        db=self.inbox.db
+        for mode,seconds,n in [('normal',480,6),('quiet',1800,20)]:
+            with self.subTest(mode=mode),self.inbox._sql,db:
+                stamp=self.now
+                a.used(db,'private:'+A,k,stamp)
+                def add(uid,mid):
+                    db.execute("INSERT INTO inbox(uid,mid,ts,text,status,answer) VALUES(?,?,?,'图','sent','一条回复')",
+                               (uid,mid,stamp+1))
+                for i in range(n-1):add(A,mode+str(i))
+                add(B,mode+'other')
+                add(A,'notice.'+mode)
+                def ready(t):return a.available(db,'private:'+A,stamp+t,mode,other)
+                self.assertFalse(ready(seconds))
+                add(A,mode+'last')
+                self.assertFalse(ready(seconds-1))
+                self.assertTrue(ready(seconds))
+                self.now+=seconds+1
+
+    def test_keep_labels_and_original(self):
+        from test_emoji_library import png,gif
+        from test_own_stickers import image
+        from luo import video,preview_image
+        from dataclasses import replace
+        album=self.stickers()
+        attach=video.attach
+        def with_video(*args):
+            view,images,used,missing=attach(*args)
+            view=replace(view,images=tuple(('B',mid,i) for _,mid,i in view.images))
+            return view,['data:image/png;base64,'+fixture.PNG[9:],*images],used,missing
+        self.script=[dict(say=['看到了'],keep={'图A':'视频','图B':'动画'})]
+        with patch.object(video,'attach',with_video),patch.object(preview_image,'original',return_value=gif(8)) as original:
+            self.feed(1,[image(png(3))])
+        original.assert_called_once_with(png(3))
+        self.assertIn('"keep"',self.calls[0][0])
+        row,=album.page()['items']
+        self.assertEqual((row['from'],row['note']),(['private:'+A],'动画'))
+        self.assertEqual(album.search(self.inbox.db,'group:10','动画',self.now,'normal')[0]['uri'].split(',')[1],
+                         image(gif(8))['data']['file'][9:])
+        self.studio.controls.update(collect=False,stickers='off')
+        self.script=[dict(say=['不收了'],keep={'图A':'不存'},sticker='动画')]
+        self.feed(2,[image(png())])
+        self.assertNotIn('"keep"',self.calls[-1][0])
+        self.assertNotIn('"sticker"',self.calls[-1][0])
+        self.assertEqual(album.stats()['total'],1)
+
+    def test_private_told_when_she_already_has_it(self):
+        from test_emoji_library import png
+        from test_own_stickers import image
+        a=self.stickers()
+        a.keep('group:10',png(),'猫',100)
+        self.script=[dict(say=['存啦'],keep={'图A':'猫'}),dict(say=['早有啦'])]
+        self.feed(1,[image(png())])
+        self.assertEqual(self.out,[(A,'早有啦')])
+        self.assertIn('早就存过',self.prompt())
+        self.assertEqual([x['from'] for x in a.page()['items']],[['group:10','private:'+A]])
+
+    def test_private_keep_retry_and_recall(self):
+        from test_emoji_library import png
+        from test_own_stickers import image
+        import hashlib
+        a=self.stickers()
+        a.blocked.add(hashlib.sha256(png()).hexdigest())
+        self.script=[dict(say=['存了'],keep={'图A':'猫'}),dict(say=['存不了'])]
+        self.feed(1,[image(png())])
+        self.assertEqual(len(self.calls),2)
+        self.assertIn('那张图存不进去，别说存了。',self.prompt())
+        self.assertEqual(self.out,[(A,'存不了')])
+        self.script=[dict(say=['看到啦'],keep={'图A':'猫'})]
+        self.before_send=lambda:self.removed.add((A,'2'))
+        self.feed(2,[image(png(1))])
+        self.before_send=lambda:None
+        self.script=[dict(say=['好吧'],keep={'图A':'狗'})]
+        self.receipts=[('unknown','')]
+        self.feed(3,[image(png(2))])
+        self.script=[dict(say=['嗯'],keep={'图Z':'没附'})]
+        self.feed(4,[image(png(3))])
+        self.assertIn('想存表情包，但没说清是哪张',str(self.view()))
+        self.assertEqual(a.stats()['total'],0)
+
     def test_quiet_windows_independent(self):
         self.script = [dict(say=['先答']), dict(say=['再答'])]
         self.events = [(1, lambda: self.submit(2, uid=B)), (2, lambda: self.submit(3, '接着说，')),

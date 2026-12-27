@@ -113,6 +113,7 @@ class Directory:
         return stamps
 
     def link(self,room,kind,key,idx=0):
+        if kind=='album':room=''
         token=self._hash(room,kind,key,idx)
         self.links[token]=(room,kind,key,idx)
         self.links.move_to_end(token)
@@ -295,13 +296,13 @@ class Directory:
 
     def media(self,db,album,token):
         room,kind,key,idx=self.links[token]
-        if room not in self.rooms:raise ValueError()
+        if kind!='album' and room not in self.rooms:raise ValueError()
         if kind=='received':
             row=db.execute('SELECT body FROM display_media WHERE room=? AND mid=? AND idx=? AND ts>?',
                 (room,key,idx,int(time.time())-14*86400)).fetchone()
             b=row[0] if row else b''
         elif kind=='album':
-            uri=album.preview(room,key)
+            uri=album.preview(key)
             if not uri:raise ValueError()
             return base64.b64decode(uri.split(',',1)[1],validate=True),uri[5:].split(';')[0]
         elif kind in ('avatars','history-media') and re.fullmatch('[0-9a-f]{64}',key):
