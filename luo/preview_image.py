@@ -1,7 +1,9 @@
 """Downsample large verified QQ images on the Mac, and lay an animation out as one picture. Do not edit the original."""
 import functools
+import hashlib
 import json
 import logging
+import threading
 import tempfile
 import time
 from pathlib import Path
@@ -27,6 +29,25 @@ def kind(blob):
     if blob.startswith(b'BM') and blob[6:10]==bytes(4):return 'bmp'
     return _BRANDS.get(blob[8:12],'') if blob[4:8]==b'ftyp' else ''
 
+_ORIGINALS={}  # what a grid was made from, newest last, so that she can keep the animation itself
+_ORIGINALS_LOCK=threading.Lock()
+
+def _remember(made,blob):
+    try:qq._image_uri({'file_id':'original'},'',lambda *_:blob,limit=qq.MAX_STICKER)
+    except (ValueError,IndexError):return
+    with _ORIGINALS_LOCK:
+        key=hashlib.sha256(made).digest()
+        _ORIGINALS.pop(key,None)
+        _ORIGINALS[key]=blob
+        while sum(map(len,_ORIGINALS.values()))>24_000_000:
+            _ORIGINALS.pop(next(iter(_ORIGINALS)))
+
+def original(data):
+    """The animation a grid was made from while it is still at hand, else the same bytes."""
+    if not moments(data):return data
+    with _ORIGINALS_LOCK:
+        return _ORIGINALS.get(hashlib.sha256(data).digest(),data)
+
 def readable(blob,seconds=20):
     """The picture as the models take it. Anything unusual is redrawn by the system; b'' if that fails too.
 
@@ -35,7 +56,9 @@ def readable(blob,seconds=20):
         qq._image_uri({'file_id':'verified'},'',lambda *_:blob)
         return received(blob)
     except (ValueError,IndexError):pass
-    result=grid(blob,seconds) or preview(blob)
+    made=grid(blob,seconds)
+    if made:_remember(made,blob)
+    result=made or preview(blob)
     if not result:
         # Enough to tell the format, nothing of what it shows.
         logging.getLogger(__name__).warning('图片读不了：%d 字节，开头 %s，结尾 %s',len(blob),blob[:16].hex(),blob[-4:].hex())

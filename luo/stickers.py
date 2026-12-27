@@ -9,7 +9,7 @@ import sqlite3
 import stat
 
 from platforms import native
-from .qq import _image_uri, _MAX_IMAGE
+from .qq import _image_uri, MAX_STICKER
 
 
 _INTENTS = ("会心一笑", "得意", "无语", "困", "惊讶", "疑惑", "委屈", "期待", "加油",
@@ -100,10 +100,10 @@ class Album:
             return ""
         filename, _, digest = self._items[sticker_id][:3]
         try:
-            data = self._read(filename, _MAX_IMAGE)
+            data = self._read(filename, MAX_STICKER)
             if hashlib.sha256(data).hexdigest() != digest:
                 return ""
-            return _image_uri({"file_id": sticker_id}, "", lambda room, key: data)
+            return _image_uri({"file_id": sticker_id}, "", lambda room, key: data, limit=MAX_STICKER)
         except (OSError, ValueError):
             return ""
 

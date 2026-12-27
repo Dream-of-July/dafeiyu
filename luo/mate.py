@@ -219,7 +219,7 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
 
     keep = raw.get('keep')
     saved = tuple((tag, note) for tag, value in keep.items()
-                  if tag in attached and (note := stickers.short_note(value)))[:2] if isinstance(keep, dict) else ()
+                  if tag in attached and isinstance(value, str) and (note := stickers.short_note(value.strip()[:40])))[:2] if isinstance(keep, dict) else ()
     to = raw.get('to')
     target = scene.by_n(to) if type(to) is int else None
     return Reply(tuple(bubbles), target.n if target else None, _quote(target, lines),

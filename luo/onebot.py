@@ -105,7 +105,7 @@ def _segments(value, room):
                 set(data) == {'file','sub_type','summary'} and type(data['sub_type']) is int
                 and data['sub_type'] == 1 and data['summary'] == '[动画表情]')):
             # A reviewed sticker already resolved to bytes by the local album.
-            uri = qq._image_uri(data, room, None, incoming=False)
+            uri = qq._image_uri(data, room, None, incoming=False, limit=qq.MAX_STICKER)
             clean = dict(data, file='base64://' + uri.split(',', 1)[1])
         else:
             raise ValueError('segment')

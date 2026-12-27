@@ -65,7 +65,7 @@ def _write(path, value):
 def _filename(data, digest):
     # Validate the claimed type, dimensions, actual magic bytes and byte limit
     # using the same parser as the shipping QQ sender.
-    uri = qq._image_uri({'file_id':'sticker'},'',lambda *_:data)
+    uri = qq._image_uri({'file_id':'sticker'},'',lambda *_:data,limit=qq.MAX_STICKER)
     mime = uri[5:uri.index(';')]
     return digest+'.'+_SUFFIX[mime]
 

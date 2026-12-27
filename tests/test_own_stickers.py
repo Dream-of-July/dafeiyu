@@ -3,13 +3,14 @@ import base64
 import hashlib
 import json
 import sqlite3
+import sys
 import threading
 import unittest
 from unittest.mock import patch
 
 import test_emoji_library as fixture
 import test_mate_live as worker
-from luo import emoji_library as lib, model, onebot, preview_image, stickers, video
+from luo import emoji_library as lib, model, onebot, preview_image, qq, stickers, video
 
 
 def image(data):
@@ -258,6 +259,32 @@ class Turns(unittest.TestCase):
         w.drain()
         self.assertEqual((len(w.calls),self.album.stats()['total']),(3,0))
 
+    @unittest.skipUnless(preview_image.native.IMAGE_TOOLS and sys.platform=='darwin','Uses the macOS grid tools')
+    def test_large_animation_is_kept_and_sent_whole(self):
+        import test_moving_pictures as moving
+        w = self.w
+        data = moving.gif([moving.RED,moving.GREEN,moving.BLUE]*10,size=400)
+        self.assertGreater(len(data),qq._MAX_IMAGE)
+        made = preview_image.readable(data)
+        self.assertGreater(preview_image.moments(made),1)
+        self.assertEqual(preview_image.original(made),data)
+        self.send_images(image(fixture.png()))
+        w.step()
+        pictures = w.live.mate.pictures  # as the QQ download leaves it: the grid, not the animation
+        for key,(at,_) in list(pictures.items()):
+            pictures[key] = at,(qq._image_uri({'file_id':'x'},'10',lambda *_:made),)
+        w.script.append(dict(say=['存啦'],keep={'图A':'三色闪灯'+'长'*60}))
+        w.drain()
+        item, = self.album.page('10')['items']
+        self.assertEqual(len(item['note']),40)
+        kept = self.album.resolve(item['id'],'10')
+        self.assertEqual(base64.b64decode(kept.split(',')[1]),data)
+        part = image(data)
+        self.assertEqual(onebot._segments([part],'10'),[part])
+        with patch.object(preview_image,'_ORIGINALS',{}):
+            self.assertEqual(preview_image.original(made),made)
+            self.assertFalse(self.album.can_keep('10',made))
+
     def test_failure_recall_and_cancel(self):
         w = self.w
         def fail():
@@ -343,7 +370,7 @@ class Turns(unittest.TestCase):
         self.assertEqual(item['note'],'原图')
         self.assertEqual(base64.b64decode(self.album.resolve(item['id'],'10').split(',')[1]),data)
         self.send_images(image(fixture.png(5)),image(fixture.png(6)),image(fixture.png(7)))
-        w.script.append(dict(keep={'图A':5,'图B':' '*8,'图C':'长'*41},say=['也看到了']))
+        w.script.append(dict(keep={'图A':5,'图B':' '*8,'图C':['长']},say=['也看到了']))
         w.drain()
         self.assertEqual(w.texts(),['看见啦','也看到了'])
         self.assertEqual(self.album.stats()['total'],1)

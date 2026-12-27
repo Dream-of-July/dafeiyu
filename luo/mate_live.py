@@ -46,7 +46,7 @@ _ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请�
 
 
 def _pixels(uri):
-    return base64.b64decode(uri.split(',',1)[1],validate=True)
+    return preview_image.original(base64.b64decode(uri.split(',',1)[1],validate=True))
 
 
 def _stop(text, name, bot, mentions, reply, own, missing, active):
@@ -1209,6 +1209,8 @@ class MateLive:
         reply,err = self._parse(raw,view,own,available,allow,t,images,missing,uncertain,attached)
         if not retry and not reply and (not t.look.optional or t.found or err=='note'):
             return err
+        if isinstance(raw,dict) and raw.get('keep') and collect and not (reply and reply.keep):
+            t.trace.append('想存表情包，但没说清是哪张')
         if reply and reply.keep:
             # She must know before she speaks, or she says it is saved when it is not.
             kept = tuple(x for x in reply.keep if e.album.can_keep(room,_pixels(attached[x[0]][1])))

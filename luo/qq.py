@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from . import format_learning, qq_faces
 
 _MAX_IMAGE = 2_000_000
+MAX_STICKER = 6_000_000  # an animation she keeps and sends again; models only ever get a grid of it
 _MAX_IMAGES = 3
 _MAX_SEGMENTS = 128
 _MAX_TEXT = 8192
@@ -78,7 +79,7 @@ class _ImageMiss(ValueError):
     """A fixed reason, or an empty string if the live resolver already counted it."""
 
 
-def _image_uri(data, room, resolve, *, incoming=True):
+def _image_uri(data, room, resolve, *, incoming=True, limit=_MAX_IMAGE):
     claimed = ""
     for key in ("file", "url", "base64", "data"):
         s = data.get(key)
@@ -86,7 +87,7 @@ def _image_uri(data, room, resolve, *, incoming=True):
             s='base64://'+s
         if not isinstance(s, str) or not s.startswith(("base64://", "data:")):
             continue
-        if len(s) > 4 * _MAX_IMAGE // 3 + 64:
+        if len(s) > 4 * limit // 3 + 64:
             raise _ImageMiss("over_size")
         if s.startswith("base64://"):
             encoded = s[9:]
@@ -107,7 +108,7 @@ def _image_uri(data, room, resolve, *, incoming=True):
         if not b:
             raise _ImageMiss("")
 
-    if isinstance(b, bytes) and len(b) > _MAX_IMAGE:
+    if isinstance(b, bytes) and len(b) > limit:
         raise _ImageMiss("over_size")
     if not isinstance(b, bytes) or len(b) < 24:
         raise ValueError("bad bytes")
