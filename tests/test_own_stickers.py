@@ -112,38 +112,43 @@ class Own(unittest.TestCase):
         self.assertFalse(a.resolve(other,'30'))
         self.assertFalse(a.keep('30',fixture.png(1),'重新存',125))
 
-    def test_old_review_once_and_priority(self):
+    def test_old_review_once_including_already_approved(self):
         first, = self.fx.pending()
         rec = self.album.doc['entries'][self.album._keys[first]]
-        rec.update(vision='惊讶')
-        g = rec['groups']['10']
-        g.update(state='approved',intent='惊讶',auto=False)
-        before = g.copy()
+        rec.update(vision='惊讶',checked_note='惊讶')
+        rec['groups']['10'].update(state='approved',intent='惊讶',auto=False,note='惊讶',reason=lib._AUTO)
         second, = self.fx.pending(data=fixture.png(1))
-        self.assertEqual(self.album.next_image('10'),(second,False))
-        self.album.auto_review('10',second,lambda uri:dict(fixture.good(uri),keep=False))
-        self.assertFalse(self.album.resolve(second,'10'))
-        self.assertEqual(self.album.next_image('10'),(first,False))
-        self.album.auto_review('10',first,lambda uri:dict(fixture.good(uri),keep=False))
-        self.assertEqual(g,before)
+        self.assertEqual(self.album.page('10','auto')['total'],2)
+        self.fx.batch(lambda images:{'图A':'无语','图B':'不要'})
         self.fx.reload()
         self.assertTrue(self.fx.gallery.resolve(first,'10'))
-        self.assertIsNone(self.fx.gallery.next_image('10'))
-        for key in (first,second):
-            self.fx.gallery.auto_review('10',key,lambda uri:self.fail('repeated'))
+        self.assertTrue(self.fx.gallery.resolve(first,'30'))
+        self.assertNotIn(second,self.fx.gallery._keys)
+        row, = self.fx.gallery.page('10')['items']
+        self.assertEqual((row['mine'],row['note'],row['auto_reviewable']),(True,'无语',False))
+        self.fx.batch(lambda images:self.fail('repeated'))
 
     def test_old_deny_and_invalid_note(self):
-        for i,result in enumerate((dict(safe=False),dict(note='空'*41),dict(note='   '),dict(no_person=1))):
-            key, = self.fx.pending(data=fixture.png(i))
-            row = self.album.auto_review('10',key,lambda uri:dict(fixture.good(uri),**result))
-            self.assertFalse(row['usable'])
-            self.assertFalse(row['auto_reviewable'])
-            if i==0:
-                self.assertEqual((row['locked'],row['state']),(True,'disabled'))
-                self.assertFalse(self.album.keep('30',fixture.png(),'不能跨群重收',123))
-                self.assertEqual(self.album.doc['entries'][self.album._keys[key]]['vision'],'deny')
-            else:
-                self.assertEqual(row['state'],'pending')
+        key, = self.fx.pending()
+        rec = self.album.doc['entries'][self.album._keys[key]]
+        rec.update(vision='deny',checked_note='')
+        rec['groups']['10'].update(state='disabled',lock=True,reason=lib._DENIED)
+        rec['groups']['30']=dict(rec['groups']['10'],reason=lib._BLOCK)
+        self.album._save()
+        self.assertFalse(self.album.keep('30',fixture.png(),'不能跨群重收',123))
+        self.assertTrue(self.album.page('10')['items'][0]['locked'])
+        self.fx.batch()
+        self.assertNotIn('vision',self.album.doc['entries'][self.album._keys[key]])
+        self.assertTrue(self.album.resolve(key,'10'))
+        self.assertFalse(self.album.resolve(key,'30'))
+        for i in range(1,4):self.fx.pending(data=fixture.png(i))
+        for n in range(3):
+            self.fx.batch(lambda images:{'图A':'空'*41,'图B':'   ','图C':1})
+            rows=self.album.page('10','pending')['items']
+            self.assertEqual(len(rows),3)
+            for row in rows:
+                self.assertFalse(row['usable'])
+                self.assertEqual(row['auto_reviewable'],n<2)
 
     def test_old_still_only_changes_after_grid(self):
         still = fixture.png(8)
@@ -162,11 +167,12 @@ class Own(unittest.TestCase):
             shown = 'data:image/jpeg;base64,'+base64.b64encode(still).decode()
             with patch.object(preview_image,'model_image',return_value=shown) as render, \
                     patch.object(preview_image,'moments',return_value=frames):
-                row = self.album.auto_review('10',key,fixture.good)
+                self.fx.batch()
+                row = self.album._meta('10',key)
             render.assert_called_once_with(original)
-            self.assertEqual((row['mine'],row['note'],row['still']),(False,'无语',not frames))
+            self.assertEqual((row['mine'],row['note'],row['still']),(True,'无语',not frames))
             self.assertEqual(resolved(),data if frames else still)
-            self.assertFalse(self.album.resolve(key,'30'))
+            self.assertTrue(self.album.resolve(key,'30'))
 
     def test_empty_bound_library_can_keep_first_image(self):
         from luo import studio, owner
@@ -194,7 +200,10 @@ class Own(unittest.TestCase):
         app.directory.link = lambda *a:'local'
         app.album = lib.Library(app.home,app.bot,app.rooms)
         key = app.album.keep(workbench.ROOM,fixture.png(),'恭喜',1)
-        item, = wb.post('album')['items']
+        page = wb.post('album')
+        item, = page['items']
+        self.assertEqual((page['reviews'],page['stats']['space']),(10,1_000_000_000))
+        self.assertGreater(page['stats']['bytes'],0)
         self.assertEqual((item['mine'],item['note']),(True,'恭喜'))
         wb.post('review-sticker',dict(key=key,note='猫'*41),400)
         self.assertEqual(wb.post('review-sticker',dict(key=key,note='猫'))['note'],'猫')

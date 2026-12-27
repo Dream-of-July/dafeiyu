@@ -588,6 +588,13 @@ class SelfUpdateAndLimits(Base):
         out = self.act('ws-state')['limits']
         names = [r['name'] for r in out['ranges']]
         self.assertIn('model_calls_per_turn', names)
+        for name,low,high in [('sticker_reviews_per_day',0,5000),('sticker_space_mb',100,20480)]:
+            self.assertIn(name,names)
+            for value in (low,high):
+                saved=self.act('ws-limits',patch={name:value})
+                self.assertEqual(saved['limits']['values'][name],value)
+            for value in (low-1,high+1):
+                self.refused(400,'ws-limits',patch={name:value})
         saved = self.act('ws-limits', patch={'model_calls_per_turn': 10})
         self.assertEqual(saved['limits']['values']['model_calls_per_turn'], 10)
         self.assertIn('下一轮', saved['message'])

@@ -48,7 +48,8 @@ class Files(unittest.TestCase):
         self.assertEqual(limits.load(self.home), limits.DEFAULTS)
         self.assertEqual(limits.of(None), limits.DEFAULTS)
         self.assertEqual(limits.DEFAULTS, dict(model_calls_per_turn=8, tool_steps_per_turn=24, turn_seconds=90,
-            tool_call_chars=4000, tool_results_bytes=48000, calls_per_lookup=6, message_age_seconds=180, reply_chars=560))
+            tool_call_chars=4000, tool_results_bytes=48000, calls_per_lookup=6, message_age_seconds=180, reply_chars=560,
+            sticker_reviews_per_day=10, sticker_space_mb=1000))
         self.assertEqual(limits.REPLY_CHARS_MAX, 2000)
         self.assertEqual({row['name'] for row in limits.describe()}, set(limits.DEFAULTS))
 

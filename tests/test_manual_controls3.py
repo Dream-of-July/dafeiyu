@@ -149,10 +149,11 @@ class ManualControls(unittest.TestCase):
         app.transport.thumbnail_message.assert_not_called()
         with (
             patch.object(app.halt, 'wait', side_effect=[False, True]),
-            patch.object(emoji_library, 'recognize_one') as recognize,
+            patch.object(emoji_library, 'recognize_batch') as recognize,
         ):
             app._reviews()
         recognize.assert_not_called()
+        album.trim.assert_not_called()
 
         # The chat engine keeps the same album and chat remains enabled.
         with closing(sqlite3.connect(app.path)) as db:
@@ -183,12 +184,14 @@ class ManualControls(unittest.TestCase):
 
         self.post('media-pause', {'paused': False})
         app.album = Mock(spec=emoji_library.Library)
+        app.live.last_received = 0
         with (
             patch.object(app.halt, 'wait', side_effect=[False, True]),
-            patch.object(emoji_library, 'recognize_one') as recognize,
+            patch.object(emoji_library, 'recognize_batch') as recognize,
         ):
             app._reviews()
-        recognize.assert_called_once_with(app, studio.Pool, 0)
+        recognize.assert_called_once_with(app, studio.Pool)
+        app.album.trim.assert_called_once_with()
 
     def test_online_override_durations_expiry_and_live_away(self):
         app = self.app

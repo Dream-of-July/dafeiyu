@@ -47,7 +47,7 @@ export function createApi(data) {
     'browse-refresh': () => reply.browse,
     'browse-toggle': p => { const c = reply.browse.channels.find(x => x.id === p.id); Object.assign(c, {enabled: p.enabled, count: 0, status: 'idle'}); reply.browse.items = reply.browse.items.filter(x => x.source !== c.name); return reply.browse; },
     album: p => { const rows = album.filter(x => !x.removed && (p.state === 'all' || p.state === 'auto' ? p.state === 'all' || x.auto_reviewable : x.state === p.state)), at = p.offset || 0;
-      return {items: rows.slice(at, at + 24), total: rows.length, offset: at, intents, protected: false, stats: {total: count(() => true), approved: count(x => x.state === 'approved'), pending: count(x => x.state === 'pending'), disabled: count(x => x.state === 'disabled'), learned: count(x => x.source === 'learned'), legacy: count(x => x.source === 'legacy'), collecting: true, auto_reviewable: count(x => x.auto_reviewable), locked: 1}}; },
+      return {items: rows.slice(at, at + 24), total: rows.length, offset: at, intents, protected: false, stats: {total: count(() => true), approved: count(x => x.state === 'approved'), pending: count(x => x.state === 'pending'), disabled: count(x => x.state === 'disabled'), learned: count(x => x.source === 'learned'), legacy: count(x => x.source === 'legacy'), collecting: true, auto_reviewable: count(x => x.auto_reviewable), locked: 1, bytes: 355e6, space: w.limits.values.sticker_space_mb * 1e6}, reviews: w.limits.values.sticker_reviews_per_day}; },
     'review-sticker': p => { const x = album.find(s => s.id === p.key); if (p.state === 'approved' && (!p.intent || !x.usable && !x.restorable)) throw Error('请检查参数格式');
       Object.assign(x, {state: p.state === 'removed' ? 'disabled' : p.state, removed: p.state === 'removed', intent: p.intent || x.intent, note: p.note ?? x.note, usable: p.state === 'approved', restorable: p.state === 'disabled' && (x.usable || x.restorable), auto_reviewable: false, reason: '由本人设置'}); const {url, ...rest} = x; return rest; },
     ...personRoutes(data, reply),
@@ -187,7 +187,8 @@ function settingsRoutes(data, w, state) {
   const reply = data.responses, updates = w.updates;
   const range = (name, value, minimum, maximum) => { w.limits.values[name] ??= value; return {name, default: value, minimum, maximum}; };
   w.limits.ranges = [range('model_calls_per_turn', 8, 1, 16), range('tool_steps_per_turn', 24, 1, 64), range('turn_seconds', 90, 10, 300), range('tool_call_chars', 4000, 200, 16000),
-    range('tool_results_bytes', 48000, 8000, 200000), range('calls_per_lookup', 6, 1, 8), range('message_age_seconds', 180, 30, 900), range('reply_chars', 560, 40, 2000)];
+    range('tool_results_bytes', 48000, 8000, 200000), range('calls_per_lookup', 6, 1, 8), range('message_age_seconds', 180, 30, 900), range('reply_chars', 560, 40, 2000),
+    range('sticker_reviews_per_day', 10, 0, 5000), range('sticker_space_mb', 1000, 100, 20480)];
   reply['usage-history'] ||= {resets_hour_utc: 0, days: Array.from({length: 14}, (_, i) => ({day: new Date((data.now - (13 - i) * 86400) * 1000).toISOString().slice(0, 10), calls: 0, tokens: 0, chat: 0, notes: 0, other: 0}))};
   const check = (ok, text) => { if (!ok) throw Error(text); };
   const fresh = p => check(p.version === data.controlVersion, '设置已被更新，请刷新后再改。');

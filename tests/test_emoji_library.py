@@ -2,6 +2,9 @@
 from pathlib import Path
 import hashlib,sqlite3,struct,sys,tempfile,unittest,zlib
 from unittest.mock import patch
+from types import SimpleNamespace as NS
+from threading import Event
+from copy import deepcopy
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from private_permissions import assert_private_file
@@ -21,8 +24,8 @@ def gif(c):
     return b'GIF89a'+struct.pack('<2H3B',1,1,0x80,0,0)+bytes([0,0,0,c,c,c])+frame*2+b'\x3b'
 
 
-def good(_):
-    return dict(safe=True,no_person=True,no_sensitive=True,sticker=True,keep=True,note='无语')
+def good(images):
+    return {'图'+letter:'无语' for letter in 'ABCD'[:len(images)]}
 
 
 class Checks(unittest.TestCase):
@@ -54,8 +57,19 @@ class Checks(unittest.TestCase):
         rec['groups'][room]=dict(state='pending',intent='',created=100,lock=locked,
                                  reason=lib._RESTRICT if locked else lib._PENDING,auto=not locked)
         self.gallery._save()
-        if reviewer:self.gallery.auto_review(room,key,reviewer)
+        if reviewer:self.batch(reviewer)
         return [key]
+
+    def batch(self,reviewer=good):
+        app=NS(album=self.gallery,controls=dict(collect=True,review=True),halt=Event(),stop=Event(),
+               live=NS(_pending={},last_received=0),settings=dict(auto=True,tokens=250000,daily=120),
+               transport=NS(connected=True),live_allowed=lambda r:True)
+        def generate(system,payload,images,stamp):
+            self.assertTrue(pool.guard())
+            pool.before_attempt()
+            return reviewer(images)
+        pool=NS(client=NS(),usage=lambda now:dict(calls=0,charged_tokens=0),generate=generate,billed=0)
+        lib.recognize_batch(app,lambda _:pool)
 
     def test_only_selected_rooms_and_valid_bytes(self):
         for room,data,note in [('40',png(),'图'),('10',b'junk','图'),('10',png(),' '),('10',png(),'图'*41)]:
@@ -67,11 +81,12 @@ class Checks(unittest.TestCase):
         self.assertFalse(self.gallery.resolve(key,'10'))
         self.assertTrue(self.gallery.preview('10',key).startswith('data:image/png'))
         self.assertEqual(self.gallery.page('10','auto')['total'],1)
-        self.assertTrue(self.gallery.auto_review('10',key,good)['usable'])
+        self.batch()
+        self.assertTrue(self.gallery.resolve(key,'10'))
         self.reload()
         self.assertFalse(self.gallery.resolve(key))
-        self.assertFalse(self.gallery.resolve(key,'20'))
-        with self.assertRaises(ValueError): self.gallery.preview('20',key)
+        self.assertTrue(self.gallery.resolve(key,'20'))
+        self.assertTrue(self.gallery.preview('20',key))
         self.assertEqual(self.gallery.offer(self.db,'10','无语',200)[0]['id'],key)
         self.assertFalse(self.gallery.offer(self.db,'10','困',200))
         self.gallery.used(self.db,'10',key,210)
@@ -86,16 +101,22 @@ class Checks(unittest.TestCase):
         self.assertTrue(self.gallery.review('10',key,'approved','')['usable'])
         self.assertTrue(self.gallery.review('10',key,'approved','困')['usable'])
 
-    def test_no_retry_wrong_review(self):
+    def test_no_retry_after_three_missing_answers(self):
         key,=self.pending()
-        def unsafe(uri):return {**good(uri),'no_sensitive':False}
-        self.assertFalse(self.gallery.auto_review('10',key,unsafe)['usable'])
-        self.assertEqual(self.gallery.page('10','auto')['total'],0)
-        self.assertFalse(self.gallery.auto_review('10',key,good)['usable'])
+        for attempt in range(1,4):
+            self.batch(lambda images:{'图Z':'不要'})
+            self.reload()
+            self.assertEqual(self.gallery.doc['entries'][self.gallery._keys[key]]['attempts'],attempt)
+            self.assertEqual(self.gallery.page('10','auto')['total'],int(attempt<3))
+            self.assertFalse(self.gallery.resolve(key,'10'))
+        self.batch(lambda images:self.fail('repeated'))
+        self.assertTrue(self.gallery.preview('10',key))
 
     def test_locked(self):
         key,=self.pending('20')
-        self.assertFalse(self.gallery.auto_review('20',key,good)['usable'])
+        self.batch()
+        self.assertFalse(self.gallery.resolve(key,'20'))
+        self.assertTrue(self.gallery.page('20')['items'][0]['mine'])
         with self.assertRaises(ValueError):self.gallery.review('20',key,'approved','困')
         self.assertEqual(self.gallery.stats('20')['locked'],1)
         self.assertEqual(self.gallery.stats('10')['total'],0)
@@ -126,25 +147,25 @@ class Checks(unittest.TestCase):
         def disable(uri):
             self.gallery.review('10',key,'disabled')
             return good(uri)
-        self.assertFalse(self.gallery.auto_review('10',key,disable)['usable'])
+        self.batch(disable)
+        self.assertFalse(self.gallery.resolve(key,'10'))
         self.assertEqual(self.gallery.stats()['disabled'],1)
 
     def test_removing_makes_room_in_a_full_album(self):
-        for limit in (dict(_LIMIT=2),dict(_BYTES=len(png(1))+len(png(2)))):
-            with self.subTest(limit=limit),patch.multiple(lib,**limit):
-                self.gallery.doc['entries'].clear()
-                self.gallery._save()
-                first=self.gallery.keep('10',png(1),'甲',100)
-                second=self.gallery.keep('10',png(2),'乙',100)
-                self.assertFalse(self.gallery.keep('10',png(3),'图',100))
-                self.gallery.review('10',first,'disabled')
-                self.assertFalse(self.gallery.keep('10',png(3),'图',100))
-                for room in self.rooms:self.gallery.review(room,first,'removed')
-                self.reload()
-                self.assertFalse(self.gallery.keep('10',png(1),'图',100))
-                self.assertTrue(self.gallery.keep('10',png(3),'图',100))
-                self.assertFalse(self.gallery.keep('10',png(4),'图',100))
-                self.assertTrue(self.gallery.preview('10',second))
+        with patch.object(lib.Library,'_space',return_value=len(png(1))+len(png(2))):
+            first=self.gallery.keep('10',png(1),'甲',100)
+            second=self.gallery.keep('10',png(2),'乙',100)
+            self.gallery.review('10',first,'disabled')
+            self.gallery.review('30',second,'disabled')
+            self.assertFalse(self.gallery.can_keep('10',png(3)))
+            self.assertFalse(self.gallery.keep('10',png(3),'图',100))
+            for room in self.rooms:self.gallery.review(room,first,'removed')
+            self.reload()
+            self.assertFalse(self.gallery.keep('10',png(1),'图',100))
+            self.assertTrue(self.gallery.keep('10',png(3),'图',100))
+            self.assertTrue(self.gallery.keep('10',png(4),'图',100))
+            self.assertTrue(self.gallery.preview('10',second))
+            self.assertEqual(self.gallery.stats()['total'],2)
 
     def files(self):
         return {p.name for p in self.gallery.root.iterdir()}-{'catalog.json'}
@@ -185,7 +206,11 @@ class Checks(unittest.TestCase):
 
     def test_a_refused_sticker_stays_refused_after_its_removal(self):
         self.gallery.doc.update(collect=['10','30'],autoRooms=['10','30'],protected=[]);self.gallery._save();self.reload()
-        key,=self.pending(reviewer=lambda uri:{**good(uri),'safe':False})
+        key,=self.pending()
+        rec=self.gallery.doc['entries'][self.gallery._keys[key]]
+        rec.update(vision='deny')
+        rec['groups']['10'].update(reason=lib._DENIED,state='disabled',lock=True)
+        self.gallery._save()
         self.gallery.review('10',key,'removed')
         self.assertFalse(self.gallery.keep('30',png(),'无语',100))
         self.assertFalse(self.gallery.resolve(key,'30'))
@@ -203,6 +228,140 @@ class Checks(unittest.TestCase):
         with patch.object(self.gallery,'_save',side_effect=OSError),self.assertRaises(OSError):
             self.gallery.review('10',key,'removed')
         self.assertTrue(self.gallery.preview('10',key))
+
+    def test_sent_backfill_idempotent_and_failed_save(self):
+        a=self.gallery
+        one=a.keep('10',png(1),'一',100)
+        two=a.keep('10',png(2),'二',100)
+        a.used(self.db,'10',one,120)
+        a.used(self.db,'10',one,130)
+        self.db.executemany('INSERT INTO sticker_usage VALUES (?,?,?)',
+                            [('30',one,500),('10',two,300),('20',two,200),('10','unknown',600)])
+        a.backfill(self.db)
+        with patch.object(a,'_save') as save:
+            a.backfill(self.db)
+            save.assert_not_called()
+        self.reload()
+        a=self.gallery
+        for key,last in [(one,130),(two,300)]:
+            rec=a.doc['entries'][a._keys[key]]
+            self.assertEqual((rec['sent'],rec['last']),(2,last))
+        before=deepcopy(a.doc)
+        with patch.object(a,'_save',side_effect=OSError):
+            a.used(self.db,'20',two,800)
+        self.assertEqual(a.doc,before)
+        self.assertEqual(self.db.execute('SELECT max(stamp) FROM sticker_usage').fetchone()[0],800)
+        self.reload()
+        self.assertEqual(self.gallery.doc,before)
+
+    def test_eviction_order_and_protections(self):
+        a=self.gallery
+        now=30*86400
+        old=[self.pending(data=png(i))[0] for i in range(7)]
+        mine=[a.keep('10',png(i),'图',100) for i in range(7,11)]
+        def rec(key):return a.doc['entries'][a._keys[key]]
+        rec(old[0]).update(sent=2,last=100)
+        rec(old[1]).update(sent=1,last=200)
+        rec(old[2]).update(sent=1,last=150)
+        rec(old[3])['groups']['10']['created']=now-14*86400+1
+        a.review('10',old[4],'approved','无语')
+        a.review('10',old[5],'disabled')
+        a._working.add(a._keys[old[6]])
+        rec(mine[0]).update(sent=10,last=300)
+        rec(mine[1]).update(created=now-14*86400+1)
+        a.review('30',mine[2],note='亲手写的')
+        a.review('20',mine[3],'removed')
+        with patch.object(a,'_space',return_value=0):
+            order=a._evictions(now)
+            self.assertEqual(order,[a._keys[k] for k in
+                [old[2],old[1],old[0],old[3],mine[0],mine[1],old[4],mine[2]]])
+            self.assertEqual(a.trim(),len(order))
+            self.assertEqual(set(a._keys),{old[5],old[6],mine[3]})
+            self.assertFalse(a.can_keep('10',png(11)))
+        self.reload()
+        self.assertEqual(set(self.gallery._keys),{old[5],old[6],mine[3]})
+
+    def test_space_only_and_keep_is_transactional(self):
+        a=self.gallery
+        one=a.keep('10',png(1),'甲',100)
+        two=a.keep('10',png(2),'乙',101)
+        a.used(self.db,'10',one,200)
+        before=deepcopy(a.doc)
+        files=self.files()
+        with patch.object(a,'_space',return_value=a._size()):
+            self.assertTrue(a.can_keep('10',png(3)))
+            self.assertEqual((a.doc,self.files()),(before,files))
+            with patch.object(a,'_save',side_effect=OSError):
+                self.assertEqual(a.keep('10',png(3),'丙',300),'')
+            self.assertEqual((a.doc,self.files()),(before,files))
+            three=a.keep('10',png(3),'丙',300)
+            self.assertTrue(three)
+            self.assertTrue(a.preview('10',one))
+            self.assertNotIn(two,a._keys)
+            self.assertEqual(len(self.files()),2)
+        self.reload()
+        self.assertEqual(set(self.gallery._keys),{one,three})
+
+    def test_trim_after_lowering_live_limit(self):
+        a=self.gallery
+        for i in range(3):
+            key,=self.pending(data=png(i))
+            rec=a.doc['entries'][a._keys[key]]
+            rec.update(size=40_000_000,created=i)
+        self.assertEqual(a.stats()['space'],1_000_000_000)
+        self.assertEqual(a.stats('30')['bytes'],120_000_000)
+        self.assertEqual(a.trim(),0)
+        lib.limits.save(self.home,dict(sticker_space_mb=100))
+        self.assertEqual(a.stats('30')['space'],100_000_000)
+        before=deepcopy(a.doc)
+        with patch.object(a,'_save',side_effect=OSError),self.assertRaises(OSError):a.trim()
+        self.assertEqual(a.doc,before)
+        self.assertEqual(len(self.files()),3)
+        self.assertEqual(a.trim(),1)
+        self.assertEqual(a.stats()['bytes'],80_000_000)
+        self.assertEqual(len(self.files()),2)
+        self.assertEqual(a.trim(),0)
+
+    def test_shared_frames_count_once_and_survive_batch_deletion(self):
+        a=self.gallery
+        still=png(9)
+        frame=hashlib.sha256(still).hexdigest()
+        name='still-'+frame+'.png'
+        lib._write(a.root/name,still)
+        for i in range(2):
+            key,=self.pending(data=gif(i))
+            a.doc['entries'][a._keys[key]].update(frame=frame,ext='png',frame_size=len(still))
+        self.assertEqual(a.stats()['bytes'],2*len(gif(0))+len(still))
+        with patch.object(a,'_space',return_value=len(gif(0))+len(still)-1):
+            self.assertEqual(len(a._evictions(100)),2)
+        self.batch(lambda images:{'图A':'不要'})
+        self.assertIn(name,self.files())
+        self.assertEqual(a.stats()['bytes'],len(gif(1))+len(still))
+        self.batch(lambda images:{'图A':'不要'})
+        self.assertEqual(self.files(),set())
+        self.assertEqual(a.stats()['bytes'],0)
+
+    def test_catalogue_size_limit_does_not_orphan_new_file(self):
+        a=self.gallery
+        a.doc['padding']='x'*(8388608-len(a.catalog.read_bytes())-32)
+        a._save()
+        before=a.catalog.read_bytes()
+        self.assertTrue(a.can_keep('10',png()))
+        self.assertEqual(a.keep('10',png(),'图',100),'')
+        self.assertEqual(a.catalog.read_bytes(),before)
+        self.assertEqual(a.stats()['total'],0)
+        self.assertEqual(a._keys,{})
+        self.assertEqual(self.files(),set())
+
+    def test_no_count_limit(self):
+        a=self.gallery
+        for i in range(1800):
+            h=hashlib.sha256(str(i).encode()).hexdigest()
+            g=dict(state='pending',intent='',created=100,lock=False,reason=lib._PENDING)
+            a.doc['entries'][h]=dict(source='legacy',file=h+'.png',size=100,groups={'10':g})
+        a._save()
+        self.assertTrue(a.keep('10',png(),'图',100))
+        self.assertEqual(a.stats()['total'],1801)
 
     def test_strict_tags_and_provenance(self):
         self.assertEqual(intent_for('笑，得意'),'')

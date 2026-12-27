@@ -626,6 +626,9 @@ class Studio:
         with closing(_conn(self.path)) as db:
             with db:
                 memory.init(db,self.bot)
+                if isinstance(self.album,emoji_library.Library):
+                    try:self.album.backfill(db)
+                    except (OSError,ValueError):self.alarm='album'
                 presentation.init(db)
                 biography.init(db)
                 evolution.init(db)
@@ -1347,10 +1350,11 @@ class Studio:
 
     def _reviews(self):
         if not isinstance(self.album,emoji_library.Library):return
-        cursor=0
         while not self.halt.wait(12):
             if self.manual['mediaPaused']:continue
-            try:cursor=emoji_library.recognize_one(self,Pool,cursor)
+            try:
+                if emoji_library._idle(self):self.album.trim()
+                emoji_library.recognize_batch(self,Pool)
             except (OSError,ValueError,KeyError,ModelError,sqlite3.Error):continue
 
     def _discover(self):
@@ -1856,6 +1860,7 @@ class Studio:
                 for item in page['items']:
                     item['url']=self.directory.link(room,'album',item['id'])
                 page['protected']=room in self.album.protected
+                page['reviews']=emoji_library.limits.get(self.home,'sticker_reviews_per_day')
                 return page
             note=string(p['note'],40,empty=True) if 'note' in p else None
             item=self.album.review(room,string(p['key'],48),state if 'state' in p else None,

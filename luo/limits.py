@@ -23,6 +23,8 @@ RANGES = {
     'calls_per_lookup': (6, 1, 8),
     'message_age_seconds': (180, 30, 900),
     'reply_chars': (560, 40, 2000),
+    'sticker_reviews_per_day': (10, 0, 5000),
+    'sticker_space_mb': (1000, 100, 20480),
 }
 DEFAULTS = {k: v[0] for k, v in RANGES.items()}
 REPLY_CHARS_MAX = RANGES['reply_chars'][2]

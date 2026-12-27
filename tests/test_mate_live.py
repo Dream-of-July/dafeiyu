@@ -674,7 +674,7 @@ class Worker(TestCase):
         self.addCleanup(fx.doCleanups)
         self.app.album = fx.gallery
         key, = fx.pending()
-        fx.gallery.auto_review('10',key,fixture.good)
+        fx.batch()
         for mode, seconds, messages, ready in [
                 ('off',2000,21,False), ('quiet',1799,20,False), ('quiet',1800,19,False),
                 ('quiet',1800,20,True), ('normal',479,6,False), ('normal',480,5,False),
