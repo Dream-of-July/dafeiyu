@@ -210,10 +210,14 @@ def cmd_setup():
     if os.geteuid() == 0:
         os.chown(HOME, 10001, 10001)
         os.chmod(HOME, 0o700)
-    if old:
-        _private(HOME / 'live.json.bak', (HOME / 'live.json').read_bytes())
-    for name, data in files.items():
-        _private(HOME / name, data)
+    from platforms import native
+    with native.directory(HOME) as fd:
+        native.lock_exclusive(fd)
+        if old:
+            _private(HOME / 'live.json.bak', (HOME / 'live.json').read_bytes())
+        for name, data in files.items():
+            _private(HOME / name, data)
+        (HOME / 'setup.json').unlink(missing_ok=True)
     print('已保存。运行 docker compose up -d --force-recreate 后生效。')
     return 0
 

@@ -14,8 +14,6 @@ import struct
 import sys
 from pathlib import Path
 
-OP_CODES = {'still': 0, 'video': 1, 'grid': 2}
-
 
 def _read_exact(stream, count):
     data = bytearray()
@@ -35,9 +33,10 @@ class MediaClient:
         self.control.set_inheritable(False)
 
     def decode(self, operation, data, seconds):
+        from docker.media_helper import OP_CODES
         if operation not in OP_CODES or not 24 <= len(data) <= 48 * 1024 * 1024:
             return b''
-        payload = bytes([OP_CODES[operation]]) + bytes(data)
+        payload = bytes([OP_CODES[operation] | 128, max(1, min(20, int(seconds)))]) + bytes(data)
         client, server = socket.socketpair()
         try:
             with server:
@@ -98,6 +97,8 @@ def main():
         from luo import macos_link
         macos_link.GATEWAY = Path(gateway_dir) / 'plan.mjs'
 
+    from platforms import capabilities
+    capabilities.activate_docker(packet.get('setup_port'), tier != 'docker-single-user', packet.get('files', False))
     from luo import studio
 
     # docker/broker.py says why.

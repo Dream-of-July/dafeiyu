@@ -307,7 +307,13 @@ def _remaining(deadline):
 
 
 def _run(args, deadline, folder):
-    return subprocess.run(args, capture_output=True, timeout=_remaining(deadline),
+    if Path(args[0]).name in ('ffmpeg', 'ffprobe'):
+        args = list(args)
+        if '-i' not in args:
+            args[1:1] = ['-max_pixels', '32000000', '-protocol_whitelist', 'file']
+        for i in reversed([i for i, arg in enumerate(args) if arg == '-i']):
+            args[i:i] = ['-max_pixels', '32000000', '-protocol_whitelist', 'file']
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=_remaining(deadline),
                           env=_env(folder), cwd=str(folder), stdin=subprocess.DEVNULL)
 
 
@@ -346,7 +352,7 @@ _FIT = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease
 _FILTER_THREADS = ('-filter_threads', '1', '-filter_complex_threads', '1')
 
 
-def _still(ffmpeg, folder, source_suffix, data, deadline):
+def _still(ffmpeg, folder, source_suffix, data, deadline, fit=_FIT):
     source = folder / ('input' + source_suffix)
     source.write_bytes(data)
     current = source
@@ -369,7 +375,7 @@ def _still(ffmpeg, folder, source_suffix, data, deadline):
         photo = stream.read(3) == b'\xff\xd8\xff'
     # A photo has no transparency either, and the ground at its full size takes several times the memory.
     _run([ffmpeg, '-v', 'error', *_FILTER_THREADS, '-threads', '1', '-i', str(current), '-frames:v', '1',
-          '-threads', '1', '-vf', _FIT if photo else f'{_WHITE},{_FIT}', '-q:v', '4', '-y', str(out)], deadline, folder)
+          '-threads', '1', '-vf', fit if photo else f'{_WHITE},{fit}', '-q:v', '4', '-y', str(out)], deadline, folder)
     if not _jpeg_ok(out):
         return b''
     return out.read_bytes()
@@ -536,6 +542,66 @@ def _grid(ffmpeg, folder, data, deadline):
     return len(frames).to_bytes(4, 'big') + len(jpeg).to_bytes(4, 'big') + jpeg if jpeg else b''
 
 
+def _inspect(folder, source, deadline, *, frames=False):
+    probe = shutil.which('ffprobe')
+    if not probe:
+        raise ValueError
+    entries = 'format=duration:stream=width,height,duration:stream_side_data=rotation'
+    args = [probe, '-v', 'error', '-threads', '1', '-select_streams', 'v:0']
+    if frames:
+        args += ['-read_intervals', '%+#3001']
+        entries += ':frame=duration_time,pkt_duration_time'
+    result = _run(args + ['-show_entries', entries, '-of', 'json', str(source)], deadline, folder)
+    doc = json.loads(result.stdout)
+    stream = doc['streams'][0]
+    w, h = stream['width'], stream['height']
+    if not (0 < min(w, h) and max(w, h) <= 30000 and w*h <= 32_000_000):
+        raise ValueError
+    return stream, doc
+
+
+def _look(ffmpeg, folder, source, deadline):
+    import base64
+    stream, doc = _inspect(folder, source, deadline, frames=True)
+    frames = doc['frames']
+    if not 1 <= len(frames) <= 3000:
+        return b''
+    times, total = [], 0
+    for frame in frames:
+        wait = float(frame.get('duration_time', frame.get('pkt_duration_time', 0)))
+        total += .1 if wait < .011 else wait
+        times.append(total)
+    indices = [0] if len(frames) == 1 else [
+        0, next(i for i, end in enumerate(times) if end > total/2), len(frames)-1]
+    unique = sorted(set(indices))
+    expr = '+'.join(f'eq(n\\,{idx})' for idx in unique)
+    pixels = _run([ffmpeg, '-v', 'error', *_FILTER_THREADS, '-threads', '1', '-i', str(source),
+                   '-threads', '1', '-vf', f"select='{expr}',{_WHITE},scale=17:16:flags=area,format=gray",
+                   '-fps_mode', 'passthrough', '-frames:v', str(len(unique)), '-f', 'rawvideo', 'pipe:1'],
+                  deadline, folder).stdout
+    if len(pixels) != len(unique)*272:
+        return b''
+    samples = {idx: base64.b64encode(pixels[n*272:(n+1)*272]).decode() for n, idx in enumerate(unique)}
+    return json.dumps([stream['width'], stream['height'], [samples[i] for i in indices]]).encode()
+
+
+def _extended(operation, ffmpeg, folder, data, suffix, deadline):
+    source = folder / ('input.mp4' if operation == 'film' else 'input' + suffix)
+    source.write_bytes(data)
+    if operation == 'look':
+        return _look(ffmpeg, folder, source, deadline)
+    stream, doc = _inspect(folder, source, deadline)
+    if operation == 'film':
+        from docker.film import film
+        return film(ffmpeg, folder, source, stream, float(doc['format']['duration']), deadline)
+    w, h = stream['width'], stream['height']
+    if min(w, h) <= 768 or max(w, h)*768 > min(w, h)*8192:
+        return b''
+    fit = "scale='if(lt(iw,ih),768,-1)':'if(lt(iw,ih),-1,768)'"
+    jpeg = _still(ffmpeg, folder, suffix, data, deadline, fit)
+    return len(jpeg).to_bytes(4, 'big') + jpeg if jpeg else b''
+
+
 def _local_decode(operation, data, seconds):
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
@@ -550,11 +616,15 @@ def _local_decode(operation, data, seconds):
         suffix = '.gif'
     elif data[:4] == b'RIFF' and data[8:12] == b'WEBP':
         suffix = '.webp'
+    elif data.startswith(b'\x00\x00\x00\x0cjP  \r\n\x87\n'):
+        suffix = '.jp2'
     elif _is_heic(data):
         suffix = '.heic'
     try:
         with tempfile.TemporaryDirectory(prefix='dfy-media-') as name:
             folder = Path(name)
+            if operation in ('film', 'short', 'look'):
+                return _extended(operation, ffmpeg, folder, data, suffix, deadline)
             if operation == 'still':
                 jpeg = _still(ffmpeg, folder, suffix, data, deadline)
                 return len(jpeg).to_bytes(4, 'big') + jpeg if jpeg else b''
@@ -568,7 +638,7 @@ def _local_decode(operation, data, seconds):
 
 
 def decode_media(operation, data, seconds):
-    if operation not in ('still', 'video', 'grid') or not isinstance(data, (bytes, bytearray)):
+    if operation not in ('still', 'video', 'grid', 'film', 'short', 'look') or not isinstance(data, (bytes, bytearray)):
         return b''
     data = bytes(data)
     if not 24 <= len(data) <= INPUT_LIMIT or not seconds or seconds < 1:
@@ -583,3 +653,82 @@ def decode_media(operation, data, seconds):
 
 
 IMAGE_TOOLS = bool(shutil.which('ffmpeg'))
+
+
+class Setup:
+    """The browser can only use the manager's already-bound OneBot bridge."""
+
+    def __init__(self, port):
+        self.port = port
+
+    def save_connection(self, fd, draft, data, guard):
+        from .base import atomic_write
+        from . import native
+        from luo import bridge
+        if draft != 'setup.json' or bridge.parse_url(json.loads(data)['url'])[0] != self.port:
+            raise ValueError
+        atomic_write(native, draft, data, parent=fd, before_replace=guard)
+
+    def connect(self, port, timeout):
+        import socket
+        from luo import outside
+        if port != self.port or outside.call('setup', probe=port) != {'ok': True}:
+            raise OSError
+        return socket.create_connection(('127.0.0.1', self.port), timeout=timeout)
+
+    def allow_port(self):
+        # A failed bridge is never replaced by a browser-selected listener.
+        raise OSError
+
+    def publish(self, home, fd, files, guard):
+        from luo import liveconfig, outside
+        stamp = liveconfig._stamp(fd, 'setup.json')
+        guard()
+        if outside.call('setup', stamp=list(stamp), binding=json.loads(files['live.json'])) != {'ok': True}:
+            raise OSError
+
+    def restart(self):
+        from luo import outside
+        outside.call('restart')
+
+
+class Updates:
+    """Compose builds the checked-out sources. No binary asset is installed here."""
+    command = 'git pull --ff-only && docker compose up -d --build'
+    reason = '容器内不能安装更新。请在宿主机备份数据后运行 ' + command
+
+    @staticmethod
+    def parse(data, current):
+        from . import official_release as feed
+        if not isinstance(data, dict) or data.get('draft') or data.get('prerelease'):
+            raise ValueError
+        tag = data['tag_name']
+        if not isinstance(tag, str) or not tag.startswith('v') or data['html_url'] != feed.RELEASES + 'tag/' + tag:
+            raise ValueError
+        version = tag[1:]
+        return dict(current=current, version=version, newer=feed.version_key(version) > feed.version_key(current),
+                    url=data['html_url'], title=str(data.get('name') or tag)[:512],
+                    notes=Updates.reason + '\n\n' + str(data.get('body') or '')[:20000],
+                    published_at=str(data.get('published_at') or '')[:64])
+
+    def check(self):
+        from . import official_release as feed
+        from luo import __version__
+        result = dict(installable=False, command=self.command, reason=self.reason, newer=False)
+        try:
+            body = bytearray()
+            for chunk in feed.chunks(feed.API, (), lambda: False, 60):
+                body.extend(chunk)
+                if len(body) > 2 << 20:
+                    raise ValueError
+            result.update(self.parse(json.loads(body), __version__))
+        except (ValueError, OSError, TypeError, KeyError, RecursionError):
+            result['error'] = feed.NETWORK
+        return result
+
+    def install(self, version):
+        raise ValueError(self.reason)
+
+    def state(self):
+        return dict(phase='idle', version='', received=0, total=0, installable=False,
+                    reason=self.reason, command=self.command)

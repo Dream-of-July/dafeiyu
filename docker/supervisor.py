@@ -33,6 +33,7 @@ from docker.broker import Broker, MediaServer
 from docker.console_proxy import Facade, serve as serve_facade
 from docker.manager import Manager
 from docker.netbridge import start_bridges
+from docker.setup_service import DEFAULT_BRIDGE
 from docker.setup import EXAMPLE, UPSTREAMS, binding, environment, subscription_files
 
 DATA = Path(os.environ.get('DAFEIYU_DATA') or '/data')
@@ -150,6 +151,9 @@ def import_config(manager):
             if source.name == 'live.json':
                 json.loads(doc)
             _atomic_private(home / source.name, doc)
+            if source.name == 'live.json':
+                (home / 'setup.json').unlink(missing_ok=True)
+                (home / DEFAULT_BRIDGE).unlink(missing_ok=True)
             seen[source.name] = digest
             log(f'已导入 {source.name}。')
         except (OSError, ValueError):
@@ -177,6 +181,8 @@ def import_config(manager):
         return sdk
     for name, data in files.items():
         _atomic_private(home / name, data)
+    (home / 'setup.json').unlink(missing_ok=True)
+    (home / DEFAULT_BRIDGE).unlink(missing_ok=True)
     log('已从环境变量生成配置。')
     return sdk
 
@@ -263,6 +269,8 @@ def spawn_worker(manager, release, tier, broker, media, internal_port):
         'advertise': advertise,
         'phone_mode': mode,
         'media_fd': media.client.fileno(),
+        'setup_port': broker.setup_port,
+        'files': broker.files,
     }
     env = {
         'PATH': '/usr/local/bin:/usr/bin:/bin',
@@ -419,6 +427,33 @@ def watch(proc, port, secret, manager, trial, facade, *, startup_timeout=120):
         STOP.wait(0.5 if ready else 0.25)
 
 
+def bridge_specs(home):
+    specs = [(os.environ.get(variable, ''), port) for _, variable, port in UPSTREAMS]
+    host = os.environ.get('DAFEIYU_NETWORK_MODE') == 'host'
+    # Never redirect an existing CLI/imported binding to a guessed destination.
+    default = not host and not specs[0][0] and (
+        not os.path.lexists(home / 'live.json') or (home / DEFAULT_BRIDGE).is_file())
+    if default:
+        specs[0] = ('host.docker.internal:3001', specs[0][1])
+    return specs, default
+
+
+def setup_port(specs, bridges):
+    from docker.netbridge import RESERVED, parse_upstream
+    upstream, port = specs[0]
+    if port in RESERVED or port == specs[1][1] or port in (
+            _env_port('DAFEIYU_PORT', 18765), _env_port('DAFEIYU_INTERNAL_PORT', 18770),
+            _env_port('DAFEIYU_PHONE_PORT', 18768), _env_port('DAFEIYU_OAUTH_PROXY_PORT', 18769)):
+        return None
+    if not upstream:
+        return port if os.environ.get('DAFEIYU_NETWORK_MODE') == 'host' else None
+    try:
+        target = parse_upstream(upstream, port)
+    except ValueError:
+        return None
+    return port if any(b.local_port == port and (b.host, b.port) == target for b in bridges) else None
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] in ('setup', 'status', 'show-token', 'rollback', 'smoke'):
         from docker import setup as cli
@@ -463,9 +498,13 @@ def main():
         name, variable = next(row[:2] for row in UPSTREAMS if row[2] == port)
         log(f'{name}没有接上：' + (f'{variable} 填错了。{EXAMPLE}' if isinstance(error, ValueError) else str(error)))
 
-    bridges = start_bridges([(os.environ.get(variable, ''), port) for _, variable, port in UPSTREAMS], bridge_failed)
+    specs, default = bridge_specs(manager.HOME)
+    bridges = start_bridges(specs, bridge_failed)
     broker = Broker(manager, release, single_user=single, use_bwrap=use_bwrap,
-                    on_restart=on_restart, qq_status=qq_status, base=BASE)
+                    on_restart=on_restart, qq_status=qq_status, base=BASE,
+                    setup_port=setup_port(specs, bridges), default_bridge=default)
+    from docker import file_service
+    broker.files = not single and file_service.available(manager)
     broker.start()
     media = MediaServer(release, single_user=single, use_bwrap=use_bwrap)
     media.start()

@@ -106,7 +106,9 @@ def preview(blob,short=0):
     if short and not capabilities.media().short_side:
         return b''  # A long-side limit makes a tall screenshot unreadable.
     if decode is not None:
-        pictures = _windows_jpegs(decode('still', blob, 10))
+        if short and short != 768:
+            return b''
+        pictures = _windows_jpegs(decode('short' if short else 'still', blob, 10))
         return pictures[0] if len(pictures) == 1 else b''
     try:
         with tempfile.TemporaryDirectory(prefix='dfy-preview-') as folder:
@@ -422,6 +424,29 @@ def _marked(jpeg, note):
     return result
 
 
+def _film_sheets(data):
+    import struct
+    duration = int.from_bytes(data[:4], 'big')
+    if not 0 < duration <= 3600:
+        return {}
+    pos, sheets = 4, {}
+    while pos < len(data):
+        if len(data)-pos < 7:
+            return {}
+        size, page, count, length = struct.unpack_from('!BBBI', data, pos)
+        pos += 7
+        if not (1 <= page <= size <= 3 and page == len(sheets.get(size, []))+1
+                and 1 <= count <= 12 and 24 <= length <= 1024**2 and pos+length <= len(data)):
+            return {}
+        pictures = _windows_jpegs(data[pos-4:pos+length])
+        if len(pictures) != 1:
+            return {}
+        note = _FILM_MARK + f'{count}:{duration}:{page}:{size}'.encode()
+        sheets.setdefault(size, []).append(_marked(pictures[0], note))
+        pos += length
+    return {size: pages for size, pages in sheets.items() if len(pages) == size or size == max(sheets)}
+
+
 def film(data, seconds=_FILM_SECONDS, *, alternatives=None):
     """Ordered sheets. Optionally draw shorter, full-span selections in the same decode pass."""
     from .qq_clips import _mime
@@ -438,6 +463,14 @@ def film(data, seconds=_FILM_SECONDS, *, alternatives=None):
         return []
     decode = capabilities.decoder()
     if decode is not None:
+        if frame_limit > 3:
+            sheets = _film_sheets(decode('film', data, min(seconds, _FILM_SECONDS)))
+            if not sheets:
+                log.warning('视频画面未读取：系统解码失败')
+                return []
+            if alternatives is not None:
+                alternatives.update(sheets)
+            return sheets[max(sheets)]
         result = decode('video', data, min(seconds, _FILM_SECONDS))
         length = int.from_bytes(result[:4], 'big')
         frames = _windows_jpegs(result[4:]) if 0 < length <= 3600 else []
@@ -599,12 +632,16 @@ def look(data):
             or not 24<=len(data)<=MAX_FILE or not kind(data)):
         return ''
     try:
-        with tempfile.TemporaryDirectory(prefix='dfy-look-') as folder:
-            src=Path(folder)/'image'
-            src.write_bytes(data)
-            result=native.image_command('frames','-l','JavaScript','-e',_LOOK,str(src),
-                                        folder=folder,timeout=_SECONDS)
-        w,h,frames=json.loads(result.stdout)
+        decode = capabilities.decoder()
+        if decode is not None:
+            w,h,frames=json.loads(decode('look',data,_SECONDS))
+        else:
+            with tempfile.TemporaryDirectory(prefix='dfy-look-') as folder:
+                src=Path(folder)/'image'
+                src.write_bytes(data)
+                result=native.image_command('frames','-l','JavaScript','-e',_LOOK,str(src),
+                                            folder=folder,timeout=_SECONDS)
+            w,h,frames=json.loads(result.stdout)
         if not (type(w) is type(h) is int and w>0 and h>0 and len(frames) in (1,3)):return ''
         parts=[str(w),str(h)]
         for frame in frames:

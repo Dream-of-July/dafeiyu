@@ -13,19 +13,21 @@ ENV PYTHONUNBUFFERED=1 \
 COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates tzdata tzdata-legacy tini git ffmpeg libheif-examples webp bubblewrap \
+        ca-certificates tzdata tzdata-legacy tini git ffmpeg libheif-examples webp bubblewrap libseccomp2 poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 10001 dafeiyu && groupadd -g 10002 workshop && groupadd -g 10003 media \
+    && groupadd -g 10001 dafeiyu && groupadd -g 10002 workshop && groupadd -g 10003 media && groupadd -g 10004 document \
     && useradd -u 10001 -g 10001 -m -d /home/dafeiyu dafeiyu \
     && useradd -u 10002 -g 10002 -m -d /home/workshop workshop \
     && useradd -u 10003 -g 10003 -d /nonexistent -s /usr/sbin/nologin media \
-    && mkdir -p /data /opt/dafeiyu-base /opt/dafeiyu-media/platforms /config \
+    && useradd -u 10004 -g 10004 -d /nonexistent -s /usr/sbin/nologin document \
+    && mkdir -p /data /opt/dafeiyu-base /opt/dafeiyu-media/platforms /opt/dafeiyu-media/docker /config \
     && chmod 0711 /data
 
 WORKDIR /opt/dafeiyu-base
 COPY . /opt/dafeiyu-base
 RUN chmod -R a+rX /opt/dafeiyu-base \
     && cp /opt/dafeiyu-base/docker/media_helper.py /opt/dafeiyu-media/media_helper.py \
+    && cp docker/film.py docker/isolation.py /opt/dafeiyu-media/docker/ \
     && cp /opt/dafeiyu-base/platforms/__init__.py /opt/dafeiyu-base/platforms/base.py /opt/dafeiyu-base/platforms/linux.py /opt/dafeiyu-media/platforms/ \
     && chmod -R 0755 /opt/dafeiyu-media \
     && chmod 0644 /opt/dafeiyu-media/media_helper.py /opt/dafeiyu-media/platforms/*.py \

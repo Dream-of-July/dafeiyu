@@ -45,6 +45,17 @@ WINDOWS = Capabilities(setup=None, update=None, workshop=False, self_update=Fals
                        supervisor_binding=True)
 DOCKER = Capabilities(setup=None, update=None, workshop=False, self_update=False,
                       file_read=False, video_frames=3, animation=True, sticker_look=False, short_side=False)
+
+
+# A Linux process or a legacy edition marker alone has no private Docker services.
+def activate_docker(port, isolated, files=False):
+    global DOCKER
+    from . import linux
+    DOCKER = replace(DOCKER, setup=linux.Setup(port) if port else None, update=linux.Updates(),
+                     file_read=isolated and files, video_frames=36 if isolated else 3,
+                     short_side=isolated, sticker_look=isolated)
+
+
 _STANDALONE_MAC = replace(MACOS, setup=None, update=None, file_read=False)
 
 

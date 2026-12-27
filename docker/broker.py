@@ -30,6 +30,7 @@ import time
 
 from . import fence as fence_mod
 from .manager import Failure
+from .media_helper import OP_CODES
 
 MAX_MESSAGE = 65536
 MAX_CALLS = 8
@@ -43,7 +44,6 @@ GENERIC = '隔离服务拒绝了请求。'
 # may not start one. Only docker/tests turns this on.
 OFF = 'Docker 版暂不支持工具工坊和自我更新。'
 MEDIA_LIMIT = 48 * 1024 * 1024  # the video limit in luo/qq_clips.py
-OP_CODES = {'still': 0, 'video': 1, 'grid': 2}
 CODE_OPS = {v: k for k, v in OP_CODES.items()}
 
 # Tests that depend on macOS Seatbelt / Setup.command / Windows AppContainer.
@@ -454,11 +454,14 @@ def _chown_tree(path, uid, gid, dir_mode=0o755, file_mode=0o644):
 
 class Broker:
     def __init__(self, manager, release, *, workshop=False, single_user=False, use_bwrap=False,
-                 on_restart=None, qq_status=None, base=None):
+                 on_restart=None, qq_status=None, base=None, setup_port=None, default_bridge=False):
         self.m = manager
         self.base = Path(base) if base is not None else manager.BASE
         self.release = Path(release)
         self.single_user = single_user
+        self.files = False
+        self.setup_port = setup_port
+        self.default_bridge = default_bridge
         self.workshop = workshop and not single_user
         self.use_bwrap = use_bwrap and not single_user
         self.bwrap = shutil.which('bwrap') if self.use_bwrap else None
@@ -575,6 +578,10 @@ class Broker:
         if op == 'test':
             require(set(req) == {'folder'})
             return self.test(req['folder'], cancelled)
+        if op == 'file':
+            from . import file_service
+            require(self.files and not self.single_user and set(req) == {'source', 'folder', 'action', 'index', 'name'})
+            return file_service.convert(self.m, cancelled, **req)
         if op == 'qq':
             require(set(req) == {'action'})
             return self.qq(req['action'])
@@ -585,6 +592,16 @@ class Broker:
                         marker=self.m.pending(), ports=())
         with self.update:
             require(not cancelled())
+            if op == 'setup':
+                require(self.setup_port and not self.m.pending())
+                command = [sys.executable, '-I', '-B', str(self.base / 'docker/setup_service.py'),
+                           str(self.m.HOME), str(self.setup_port), str(int(self.default_bridge))]
+                result = subprocess.run(command, input=json.dumps(req).encode(), timeout=10,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        env={'PATH': '/usr/local/bin:/usr/bin:/bin'}, umask=0o077,
+                                        preexec_fn=None if self.single_user else fence_mod.preexec_for('dafeiyu', with_limits=False))
+                require(result.returncode == 0)
+                return dict(ok=True)
             if op == 'install':
                 require(set(req) == {'ticket', 'patch_id'} or set(req) == {'ticket', 'patch_id', 'require_ready'})
                 return self.install(req['ticket'], req['patch_id'], cancelled,
@@ -956,23 +973,29 @@ class MediaServer:
             with sock:
                 sock.settimeout(25)
                 size = struct.unpack('!I', _recv_exact(sock, 4))[0]
-                if not 1 < size <= MEDIA_LIMIT + 1:
+                if not 1 < size <= MEDIA_LIMIT + 2:
                     return
                 payload = _recv_exact(sock, size)
-                operation = CODE_OPS.get(payload[0])
-                result = self.decode(operation, payload[1:]) if operation else b''
+                extended = bool(payload[0] & 128)
+                operation = CODE_OPS.get(payload[0] & 127)
+                seconds = payload[1] if extended else 20
+                result = self.decode(operation, payload[2 if extended else 1:], seconds)
                 sock.sendall(struct.pack('!I', len(result)) + result)
         except (OSError, ValueError, struct.error):
             pass
         finally:
             self.slots.release()
 
-    def decode(self, operation, data):
+    def decode(self, operation, data, seconds=20):
+        if operation not in OP_CODES or not 1 <= seconds <= 20 or not 24 <= len(data) <= MEDIA_LIMIT:
+            return b''
         if self.single_user:
+            if operation in ('film', 'short', 'look'):
+                return b''
             sys.path.insert(0, str(self.release))
             try:
                 from platforms.linux import _local_decode
-                return _local_decode(operation, data, 20)
+                return _local_decode(operation, data, seconds)
             except Exception:
                 return b''
             finally:
@@ -984,28 +1007,34 @@ class MediaServer:
             if os.geteuid() == 0:
                 os.chown(temp_dir, 10003, 10003)
             os.chmod(temp_dir, 0o700)
-            command = [sys.executable, '-I', '-B', str(self.helper), operation]
+            command = [sys.executable, '-I', '-B', str(self.helper), operation, str(seconds)]
             if self.bwrap:
                 ro_root = self.media_root or self.helper.parent
                 command = fence_mod.bwrap_wrap(
                     self.bwrap, network=False, media=True,
                     extra_ro_binds=(ro_root,),
                 ) + command
-            child = None
-            try:
-                child = subprocess.Popen(
-                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    cwd=temp_dir, start_new_session=True,
-                    env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent',
-                         'TMPDIR': temp_dir, 'LANG': 'C'},
-                    preexec_fn=fence_mod.preexec_for('media', with_limits=False, media_limits=True),
-                )
-                out, _ = child.communicate(input=data, timeout=25)
-                if child.returncode != 0 or len(out) > 16 * 1024 * 1024:
-                    return b''
-                return out
-            except (OSError, subprocess.SubprocessError):
+            with tempfile.TemporaryFile() as output:
+                return self._run_media(command, temp_dir, data, seconds, output)
+
+    def _run_media(self, command, temp_dir, data, seconds, output):
+        child = None
+        try:
+            child = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL,
+                cwd=temp_dir, start_new_session=True,
+                env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent',
+                     'TMPDIR': temp_dir, 'LANG': 'C'},
+                preexec_fn=fence_mod.preexec_for('media', with_limits=False, media_limits=True),
+            )
+            child.communicate(input=data, timeout=seconds+2)
+            output.seek(0)
+            out = output.read((16 << 20)+1)
+            if child.returncode != 0 or len(out) > 16 * 1024 * 1024:
                 return b''
-            finally:
-                if child is not None:
-                    fence_mod.kill_group(child)
+            return out
+        except (OSError, subprocess.SubprocessError):
+            return b''
+        finally:
+            if child is not None:
+                fence_mod.kill_group(child)

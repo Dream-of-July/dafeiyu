@@ -12,7 +12,8 @@ import signal
 import subprocess
 import time
 
-USERS = {'dafeiyu': (10001, 10001), 'workshop': (10002, 10002), 'media': (10003, 10003)}
+USERS = {'dafeiyu': (10001, 10001), 'workshop': (10002, 10002), 'media': (10003, 10003),
+         'document': (10004, 10004)}
 PROTECTED = ('.git', '.runtime', 'published', 'active.json', 'incidents.jsonl', 'prompt_overlay.md')
 WRITABLE_DIRS = ('tools', 'tests', 'hooks', 'notes', 'state')
 _PR_SET_NO_NEW_PRIVS = 38
