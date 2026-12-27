@@ -31,7 +31,8 @@ jobs:
           rm -r config console.token .env luo/live.json found
       - name: Repeat the animated picture step  # TEMPORARY, remove before merging
         continue-on-error: true
-        run: docker run --rm --entrypoint python3 $CAPS -v "$PWD/diag.py:/diag.py:ro" dafeiyu:local -B /diag.py
+        run: |
+          for n in $(seq 12); do docker run --rm --entrypoint python3 $CAPS dafeiyu:local -B -m unittest discover -s docker/tests -p 'test_container_integration.py' -k test_03 2>&1 | grep -E '^(OK|FAILED|Assert|  File|Ran)'; done
       - name: Unit and live container isolation tests
         run: |
           docker run --rm --entrypoint python3 $CAPS dafeiyu:local \
