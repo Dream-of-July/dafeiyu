@@ -1,0 +1,157 @@
+"""Only the installation owner reads GitHub and selects files for an upgrade."""
+from hashlib import sha256
+import os
+from pathlib import Path
+import stat
+import tempfile
+import threading
+import zipfile
+
+from platforms import official_release as feed
+from . import package
+
+
+class Updates:
+    def __init__(self, client):
+        self.client = client
+
+    def check(self):
+        return self.client.manage('update', 'check')
+
+    def install(self, version):
+        return self.client.manage('update', 'install', version)
+
+    def state(self):
+        return self.client.manage('update', 'state')
+
+
+def _download(info, folder, progress, cancelled):
+    archive = folder / 'download.zip'
+    digest = sha256()
+    received = 0
+    with archive.open('xb') as stream:
+        for block in feed.chunks(info['download'], (), cancelled, 180):
+            received += len(block)
+            if received > info['size']:
+                raise feed.Invalid('安装包大小不符。')
+            stream.write(block)
+            digest.update(block)
+            progress(received)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if received != info['size'] or 'sha256:' + digest.hexdigest() != info['digest']:
+        raise feed.Invalid('安装包大小或校验信息不符。')
+    return archive, digest.hexdigest()
+
+
+def _package(archive, digest):
+    # Official installer bundles contain another ZIP. Never unpack or run the outer scripts.
+    with zipfile.ZipFile(archive) as bundle:
+        if package.MANIFEST in bundle.namelist():
+            return archive, digest
+        items = [i for i in bundle.infolist() if i.filename.split('/')[-1] == 'release.zip']
+        if len(items) != 1:
+            raise ValueError()
+        item = items[0]
+        if (not 0 < item.file_size <= package.MAX_TOTAL or item.orig_filename != item.filename
+                or stat.S_ISLNK(item.external_attr >> 16) or '\\' in item.filename
+                or any(p in ('', '.', '..') or ':' in p for p in item.filename.split('/'))):
+            raise ValueError()
+        inner = archive.with_name('release.zip')
+        checksum = sha256()
+        with bundle.open(item) as source, inner.open('xb') as output:
+            while block := source.read(65536):
+                output.write(block)
+                checksum.update(block)
+        if inner.stat().st_size != item.file_size:
+            raise ValueError()
+        return inner, checksum.hexdigest()
+
+
+class Manager:
+    """Retained by Installation across worker restarts, including the probation period."""
+    def __init__(self, installation):
+        self.app = installation
+        self.lock = threading.Lock()
+        self.status = dict(phase='idle', version='', received=0, total=0, reason='')
+        self.job = None
+        self.cancel = threading.Event()
+
+    def attach(self, restart):
+        self.restart = restart
+        self.cancel = threading.Event()
+
+    def close(self):
+        self.cancel.set()
+        if self.job:
+            self.job.join()
+
+    def state(self):
+        with self.lock:
+            return self.status.copy()
+
+    def _save(self, **values):
+        with self.lock:
+            self.status.update(values)
+
+    def _latest(self, cancelled):
+        current = self.app._state()['active']['version']
+        if current.startswith('1.0.'):
+            raise feed.Invalid('没有找到正式发布的版本。')
+        return feed.latest(current, cancelled=cancelled, windows=True)
+
+    def check(self):
+        try:
+            return feed.public(self._latest(self.cancel.is_set))
+        except feed.Invalid:
+            raise
+        except Exception:
+            raise feed.Invalid(feed.NETWORK) from None
+
+    def install(self, version):
+        feed.version_key(version)
+        with self.lock:
+            if (self.cancel.is_set() or self.status['phase'] in ('checking', 'downloading', 'installing')
+                    or self.job and self.job.is_alive() or version.startswith('1.0.')):
+                raise ValueError()
+            self.status.update(phase='checking', version=version, received=0, total=0, reason='')
+            self.job = threading.Thread(target=self._run, args=(version,), daemon=True)
+            self.job.start()
+            return self.status.copy()
+
+    def _run(self, version):
+        from .lifecycle import locked
+        cancelled = self.cancel.is_set
+        try:
+            info = self._latest(cancelled)
+            if not info['newer'] or info['version'] != version:
+                raise feed.Invalid('版本信息有变化，请重新检查更新。')
+            with locked(self.app.operation), tempfile.TemporaryDirectory(
+                    dir=self.app.root, ignore_cleanup_errors=True) as temp:
+                if self.app._on_trial(self.app._state()):
+                    raise feed.Invalid('正在更新，请稍后再试。')
+                self._save(phase='downloading', total=info['size'])
+                archive, digest = _download(info, Path(temp), lambda n: self._save(received=n), cancelled)
+                self._save(phase='checking')
+                inner, checksum = _package(archive, digest)
+                if cancelled():
+                    raise feed.Invalid('更新已取消。')
+                self._save(phase='installing')
+                self.app._install_locked(inner, checksum, upgrade=True, expected=version, cancelled=cancelled)
+                self.restart()
+        except feed.Invalid as error:
+            self._save(phase='failed', reason=str(error))
+        except OSError:
+            self._save(phase='failed', reason='更新未完成，请检查磁盘空间、权限和试运行日志。')
+        except Exception:
+            self._save(phase='failed', reason='安装包校验或试运行失败。')
+
+    def confirm(self, version):
+        with self.lock:
+            if self.status['phase'] == 'installing' and self.status['version'] == version:
+                self.status.update(phase='done')
+
+    def rollback(self, version):
+        with self.lock:
+            if self.status['version'] == version:
+                self.status.update(phase='failed', reason='新版未能启动，已恢复原版本。')

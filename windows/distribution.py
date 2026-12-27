@@ -48,7 +48,8 @@ def build_decoder(source, destination, temporary):
     script = source / 'windows' / 'build-media.cmd'
     subprocess.run(f'cmd.exe /d /s /c ""{script}""', executable=system, cwd=temporary,
                    check=True, timeout=100)
-    (Path(temporary) / 'decode.exe').replace(destination / 'decode.exe')
+    for executable in ('decode.exe', 'pdf.exe'):
+        (Path(temporary) / executable).replace(destination / executable)
 
 
 def build(source, version, destination):

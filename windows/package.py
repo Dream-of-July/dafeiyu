@@ -21,7 +21,7 @@ MAX_FILE = 64 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
 MAX_FILES = 4096
 # Virus scanners distrust this small program that few PCs have seen. Without it only some pictures are missing.
-OPTIONAL = {'runtime/media/decode.exe'}
+OPTIONAL = {'runtime/media/decode.exe', 'runtime/media/pdf.exe'}
 REQUIRED = {'windows/worker.py', 'platforms/windows.py', 'luo/studio.py', 'web/index.html', 'LICENSE'}
 INSTALLED_TESTS = ('test_backup_route', 'test_image_reason', 'test_qq_clips')
 TEST_FILES = frozenset(f'tests/{name}.py' for name in INSTALLED_TESTS)

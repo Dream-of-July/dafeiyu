@@ -1526,7 +1526,7 @@ class Studio:
             if paid:
                 model_link.update(available=True,selected='api',activeModel=paid[0]['model'])
         # The installer compares /health with the prefix of its releases, so only the page gets the public number.
-        return dict(self.health(),version=__version__,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
+        result = dict(self.health(),version=__version__,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
                     forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
                     providers=controls.configured(self.home,self.controls),hearing=hearing.choices(self),apiProfiles=controls.public_profiles(self.home,self.controls),
                     controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
@@ -1537,6 +1537,9 @@ class Studio:
                     stickers=len(self.album._items) if self.album else 0,restart=self._restart_info(),
                     selfVoice=self_voice.view(self,voice.visible_persona(self.settings['persona'])),
                     phones=self.phones.summary() if getattr(self,'phones',None) else dict(on=False,state='off',count=0))
+
+        setup = capabilities.for_app(self).setup
+        return setup.public(self, result) if hasattr(setup, 'public') else result
 
     def _usage_history(self,count):
         end=(int(time.time())//86400+1)*86400
@@ -1636,6 +1639,11 @@ class Studio:
         elif name and (route.startswith('ws-') or route.startswith('forge-')):
             raise Problem(name+' 暂不支持工具工坊和自我更新', 409)
         if capabilities.for_app(self).supervisor_binding:
+            setup = capabilities.for_app(self).setup
+            if getattr(setup, 'pending', False) and (route=='api-profile' or route=='controls' and (
+                    p.get('credentials') or setup.choice and type(p.get('controls')) is dict
+                    and p['controls'].get('route')=='api')):
+                return setup.model(self,p,own_service=route=='api-profile')
             if route in ('api-profile','profile-models','profile-test') or route=='model-options' and not self.links:
                 raise Problem('请在 Windows 安装目录的设置命令中更换模型线路', 409)
             if route == 'controls' and p.get('credentials'):

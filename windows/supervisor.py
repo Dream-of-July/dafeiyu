@@ -250,7 +250,17 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
             services.enter_context(keep_open(lambda: gateway.serve(
                 node, folder, folder, profile, installation.vault(create=True), log, grant_read=grant_read, key=key),
                 stopping=stop_requested))
-        payload = json.dumps([binding, credentials, routes, port], ensure_ascii=False).encode('utf-8')
+        from .first_run import Manager as FirstRun
+        features = [] if probe else ['updates']
+        if decode is not None:
+            features.append('sheets')
+        if not probe and not routes and not os.path.lexists(installation.root / 'binding.json'):
+            features.append('first')
+        if not probe and routes:
+            with suppress(OSError, ValueError):
+                if FirstRun(installation, None).pending():
+                    features.append('model')
+        payload = json.dumps([binding, credentials, routes, port, features], ensure_ascii=False).encode('utf-8')
         errors = installation.root / ('probe.log' if probe else 'startup.log')
         if errors.exists():
             previous = errors.with_suffix('.previous.log')
@@ -275,6 +285,15 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                     child_output.close()
                     stopping = threading.Event()
                     process = Process(wait)
+                    setup = (FirstRun(installation, process.ask_restart)
+                             if 'first' in features or 'model' in features else None)
+                    updates = None
+                    if not probe:
+                        from .updater import Manager as UpdateManager
+                        if not hasattr(installation, 'updates'):
+                            installation.updates = UpdateManager(installation)
+                        updates = installation.updates
+                        updates.attach(process.ask_restart)
 
                     def choose(argument):
                         """Groups or the owner from the workbench. Without them it asks for the restart."""
@@ -296,7 +315,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                                                             or stop_requested()),
                                           choose=choose if routes else None,
                                           http=network_http if routes else None, media=media, decode=decode,
-                                          phones=phones)
+                                          phones=phones, setup=setup, updates=updates)
                         except (OSError, KeyError):
                             pass
                         finally:
@@ -311,6 +330,8 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                         yield process, f'http://127.0.0.1:{port}/'
                     finally:
                         stopping.set()
+                        if updates is not None:
+                            updates.close()
                         try:
                             wait(12)
                         except subprocess.TimeoutExpired:

@@ -13,7 +13,7 @@ import time
 NAMES = ('qq', 'model')
 MAX_SECRET = 4096
 MAX_BLOB = 16384
-DOCUMENTS = {'subscription.json', 'subscription-host.json'}
+DOCUMENTS = {'first-run.json', 'subscription.json', 'subscription-host.json'}
 MAX_DOCUMENT = 131072
 
 

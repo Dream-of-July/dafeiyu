@@ -374,6 +374,74 @@ raise SystemExit(0 if window and user.PostMessageW(window, 0x10, 0, 0) else 3)
         for file in (self.root / 'Dafeiyu.lnk', self.menu / 'Dafeiyu.lnk'):
             self.assertIn(f'"{self.root / lifecycle.MANAGER}" start', self.shortcut(file)['args'])
 
+    def test_first_run_through_installed_page_and_current_user_vault(self):
+        from test_windows_first_run import serve, TOKEN
+        from windows.first_run import Manager
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        installation = lifecycle.Installation(self.root)
+        with socket.create_server(('127.0.0.1', 0)) as onebot, ThreadPoolExecutor(1) as pool:
+            onebot.settimeout(15)
+            url = f'ws://127.0.0.1:{onebot.getsockname()[1]}/'
+            with installation.running():
+                self.assertEqual(self.press('setup-state')['setup']['step'], 'qq')
+                peer = pool.submit(serve, onebot)
+                found = self.press('setup-connect', url=url, token=TOKEN)
+                peer.result(10)
+                self.assertNotIn(TOKEN, str([found, self.press('setup-state')]))
+                self.assertNotIn(TOKEN.encode(), (self.root/'data-live/setup.json').read_bytes())
+                self.assertTrue(self.press('setup-save', owner=found['friends'][0]['id'], name='', pronoun='',
+                                           groups=['123'], sole=True)['restarting'])
+        self.assertEqual(installation.binding()['rooms'], ['123'])
+        self.assertEqual(installation.vault().get('qq'), TOKEN)
+        manager = Manager(installation, lambda: None)
+        key = 'synthetic-model-key'
+        row = dict(id='a'*32, slot='b'*32, name='demo', base='https://example.com/v1', format='openai',
+                   style='chat', model='sample')
+        manager.command('stage', dict(row=row, key=key))
+        manager.command('apply', row['id'])
+        self.assertEqual(installation.vault().get('model'), key)
+        for path in [self.root/'binding.json', *installation.vault().folder.glob('*.dpapi')]:
+            for value in (TOKEN, key):
+                self.assertNotIn(value.encode(), path.read_bytes())
+                self.assertNotIn(value, self.logs())
+
+    def test_manager_update_trials_the_inner_release_and_keeps_the_old_one(self):
+        from platforms import official_release as feed
+        from test_windows_updates import release
+        installation = lifecycle.Installation(self.root, create=True)
+        old, new = self.root.parent/'old.zip', self.root.parent/'new.zip'
+        installation.install(old, fixture_package(self.initial, old, '1.5.0'))
+        fixture_package(self.initial, new, '1.6.0')
+        data = new.read_bytes()
+        def chunks(url, *args):
+            yield json.dumps(release(data)).encode() if url == feed.API else data
+
+        with patch.object(feed, 'chunks', chunks), installation.running():
+            self.assertTrue(self.press('update-check')['available'])
+            self.assertEqual(self.press('update-start', version='1.6.0')['phase'], 'checking')
+            installation.updates.job.join(120)
+            self.assertEqual(installation.updates.state()['phase'], 'installing', installation.updates.state())
+        self.state('1.6.0', '1.5.0')
+        self.assertEqual(installation.rollback(), '1.5.0')
+
+    def test_single_document_and_pdf_page_in_separate_jobs(self):
+        from windows.file_service import Files
+        from test_windows_files import package as archive, pdf_data
+        release = self.root.parent / 'release'
+        release.mkdir()
+        package.extract(self.initial, self.checksum, release)
+        files = Files(release)
+        for action, data in [('convert', b'synthetic'), ('member', archive({'note.txt': 'synthetic'}))]:
+            result, outputs = files.request(action, data, 'file.txt')
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(outputs, {'0001.txt': b'synthetic'})
+        result, _ = files.request('convert', pdf_data(), 'file.pdf')
+        self.assertEqual(result['kind'], 'pdf')
+        result, outputs = files.request('render', pdf_data(), index=1)
+        self.assertEqual(result['images'], ['0001-1.jpg'])
+        self.assertTrue(outputs['0001-1.jpg'].startswith(b'\xff\xd8\xff'))
+        self.assertFalse(files.request('render', pdf_data(), index=2)[0]['ok'])
+
     def test_dpapi_rejects_swapped_and_corrupt_values(self):
         vault = lifecycle.Installation(self.root, create=True).vault(create=True)
         token = 'synthetic-model-key'
@@ -517,6 +585,22 @@ $p.Dispose()
                 if len(frames) != 3:
                     self.fail(self.decoder_answer(container, decoder, 'video', clip))
                 return [self.seen(frame) for frame in frames]
+
+            from test_moving_pictures import gif, RED, BLUE
+            from luo import preview_image
+            moving = gif([RED, BLUE]*5)
+            grid = media.convert(container, decoder, 'grid', moving)
+            self.assertEqual(int.from_bytes(grid[:4], 'big'), 9)
+            self.assertEqual(len(_windows_jpegs(grid[4:])), 1)
+            width, height, hashes = media.signature(media.convert(container, decoder, 'look', moving))
+            self.assertEqual((width, height, len(hashes)), (48, 48, 3))
+            long = png(1024, 4096, 2, red * 1024)
+            short, = _windows_jpegs(media.convert(container, decoder, 'short', long))
+            self.assertEqual(self.seen(short)[0], (768, 3072))
+            movie = (Path(__file__).parent / 'fixtures/one-key-frame.mp4').read_bytes()
+            pages = media.sheets(media.convert(container, decoder, 'film', movie))
+            self.assertGreaterEqual(sum(map(preview_image.moments, pages)), 3)
+            self.assertTrue(all(b'aluo-film:' in page[:30] for page in pages))
 
             plain = still(png(320, 160, 2, red * 160 + blue * 160))
             shown = self.seen(plain)

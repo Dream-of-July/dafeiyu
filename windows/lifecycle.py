@@ -323,37 +323,50 @@ class Installation:
 
     def install(self, archive, checksum, *, upgrade=False):
         with locked(self.operation), locked(self.runtime):
-            state = self._state()
-            old = state['active']
-            if upgrade and old is None:
-                raise ValueError('还没有安装大肥鱼，请运行 Install-Dafeiyu.cmd')
-            self.releases.mkdir(exist_ok=True)
-            plain(self.releases, directory=True)
-            with scratch(self.releases, '.stage-') as temporary:
-                stage = temporary / 'release'
-                stage.mkdir()
-                reference = package.extract(archive, checksum, stage)
-                package.verify(stage, reference)
-                same_release = old == reference
-                if old is not None and not upgrade and not same_release:
-                    raise ValueError(f"已经安装了版本 {old['version']}。要更新到 {reference['version']}，"
-                                     '请运行 Upgrade-Dafeiyu.cmd')
-                if old is not None and upgrade and not same_release and (
-                    package.version_parts(reference['version']) <= package.version_parts(old['version'])
-                ):
-                    raise ValueError(f"已安装的版本 {old['version']} 不比 {reference['version']} 旧。"
-                                     f'要回到之前的版本，请运行 {MANAGER} rollback')
-                destination = self.releases / reference['version']
-                self._trial(stage)
-                if not destination.exists():
-                    patiently(stage.rename, destination, seconds=PATIENCE)
-                elif not self._whole(destination, stage, reference):
-                    self._repair(stage, destination)
-                used = self._bootstrap(destination, reference)
-                if not same_release:
-                    self._activate(reference, old)
+            return self._install_locked(archive, checksum, upgrade=upgrade)
+
+    def _install_locked(self, archive, checksum, *, upgrade, expected=None, cancelled=lambda: False):
+        # The live manager already owns runtime.lock. Both paths also hold maintenance.lock.
+        state = self._state()
+        old = state['active']
+        if upgrade and old is None:
+            raise ValueError('还没有安装大肥鱼，请运行 Install-Dafeiyu.cmd')
+        self.releases.mkdir(exist_ok=True)
+        plain(self.releases, directory=True)
+        with scratch(self.releases, '.stage-') as temporary:
+            stage = temporary / 'release'
+            stage.mkdir()
+            reference = package.extract(archive, checksum, stage)
+            if expected is not None and reference['version'] != expected:
+                raise ValueError('Unexpected package version')
+            package.verify(stage, reference)
+            same_release = old == reference
+            if old is not None and not upgrade and not same_release:
+                raise ValueError(f"已经安装了版本 {old['version']}。要更新到 {reference['version']}，"
+                                 '请运行 Upgrade-Dafeiyu.cmd')
+            if old is not None and upgrade and not same_release and (
+                package.version_parts(reference['version']) <= package.version_parts(old['version'])
+            ):
+                raise ValueError(f"已安装的版本 {old['version']} 不比 {reference['version']} 旧。"
+                                 f'要回到之前的版本，请运行 {MANAGER} rollback')
+            destination = self.releases / reference['version']
+            self._trial(stage)
+            if cancelled():
+                raise OSError('update cancelled')
+            if not destination.exists():
+                patiently(stage.rename, destination, seconds=PATIENCE)
+            elif not self._whole(destination, stage, reference):
+                self._repair(stage, destination)
+            used = self._bootstrap(destination, reference)
+            if not same_release:
+                self._activate(reference, old)
+        try:
             self._tidy(used)
-            return reference['version']
+        except OSError:
+            if expected is None:
+                raise
+            # The live upgrade has already switched. Cleanup can wait for the next upgrade.
+        return reference['version']
 
     @staticmethod
     def _whole(folder, stage, reference):
@@ -393,6 +406,8 @@ class Installation:
         """Select the version before. The one just left stays, so that the next rollback leads forward again."""
         previous = state['previous']
         self._activate(previous, state['active'])
+        if hasattr(self, 'updates'):
+            self.updates.rollback(state['active']['version'])
         try:
             return self._bootstrap(self.releases / previous['version'], previous)
         except (OSError, ValueError) as error:  # The present manager can start it too.
@@ -483,11 +498,14 @@ class Installation:
 
     def _follow(self, process, stopping):
         """Wait for the worker to end, or for a reason to end it. Report its exit code in the first case."""
+        running = self._state()['active']
         until = time.monotonic() + PROBATION
         while not stopping() and not process.restarting():
             if until and time.monotonic() >= until:
                 with suppress(OSError):
-                    atomic_write(self.confirmed, self._state()['active']['manifest'].encode('ascii'))
+                    atomic_write(self.confirmed, running['manifest'].encode('ascii'))
+                    if hasattr(self, 'updates'):
+                        self.updates.confirm(running['version'])
                 until = None
             try:
                 return process.wait(1)
@@ -515,6 +533,7 @@ class Installation:
                         served = True
                         reason = f'代码 {self._follow(process, stopping)}'
                     if process.restarting() and not stopping():
+                        crashed = False
                         continue
                     failed = time.monotonic() - began < PROBATION
                 except (OSError, ValueError) as error:
@@ -686,9 +705,6 @@ def workbench_open():
 
 def launch(installation, *, browser):
     try:
-        if browser and desktop.interactive() and not installation.binding()['enabled']:
-            if not installation.setup():
-                return 0
         return installation.start(browser=browser)
     except Busy:
         if not browser or not workbench_open():

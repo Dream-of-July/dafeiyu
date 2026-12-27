@@ -464,13 +464,21 @@ def film(data, seconds=_FILM_SECONDS, *, alternatives=None):
     decode = capabilities.decoder()
     if decode is not None:
         if frame_limit > 3:
-            sheets = _film_sheets(decode('film', data, min(seconds, _FILM_SECONDS)))
-            if not sheets:
-                log.warning('视频画面未读取：系统解码失败')
-                return []
-            if alternatives is not None:
-                alternatives.update(sheets)
-            return sheets[max(sheets)]
+            if capabilities.media().supervisor_binding:
+                from windows.media import sheets
+                pictures = sheets(decode('film', data, min(seconds, _FILM_SECONDS)), alternatives)
+                if pictures:
+                    return pictures
+                seconds = max(0, until - time.monotonic())
+                frame_limit = 3
+            else:
+                sheets = _film_sheets(decode('film', data, min(seconds, _FILM_SECONDS)))
+                if not sheets:
+                    log.warning('视频画面未读取：系统解码失败')
+                    return []
+                if alternatives is not None:
+                    alternatives.update(sheets)
+                return sheets[max(sheets)]
         result = decode('video', data, min(seconds, _FILM_SECONDS))
         length = int.from_bytes(result[:4], 'big')
         frames = _windows_jpegs(result[4:]) if 0 < length <= 3600 else []
@@ -634,7 +642,11 @@ def look(data):
     try:
         decode = capabilities.decoder()
         if decode is not None:
-            w,h,frames=json.loads(decode('look',data,_SECONDS))
+            if capabilities.media().supervisor_binding:
+                from windows.media import signature
+                w,h,frames = signature(decode('look',data,_SECONDS))
+            else:
+                w,h,frames=json.loads(decode('look',data,_SECONDS))
         else:
             with tempfile.TemporaryDirectory(prefix='dfy-look-') as folder:
                 src=Path(folder)/'image'

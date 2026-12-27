@@ -40,9 +40,11 @@ class Capabilities:
 BROKER_UPDATE = macos.Updates()
 MACOS = Capabilities(setup=macos.Setup(), update=BROKER_UPDATE, workshop=True, self_update=True,
                      file_read=True, video_frames=36, animation=True, sticker_look=True, short_side=True)
+# Bind the two services only after the Windows supervisor's startup handshake.
 WINDOWS = Capabilities(setup=None, update=None, workshop=False, self_update=False,
-                       file_read=False, video_frames=3, animation=False, sticker_look=False, short_side=False,
+                       file_read=False, video_frames=36, animation=True, sticker_look=True, short_side=True,
                        supervisor_binding=True)
+_WINDOWS_LEGACY = replace(WINDOWS, video_frames=3, animation=False, sticker_look=False, short_side=False)
 DOCKER = Capabilities(setup=None, update=None, workshop=False, self_update=False,
                       file_read=False, video_frames=3, animation=True, sticker_look=False, short_side=False)
 
@@ -59,6 +61,14 @@ def activate_docker(port, isolated, files=False):
 _STANDALONE_MAC = replace(MACOS, setup=None, update=None, file_read=False)
 
 
+def _windows():
+    broker = getattr(native, 'network_broker', lambda: None)()
+    if broker is None:
+        return _WINDOWS_LEGACY
+    profile = WINDOWS if getattr(broker, 'sheets', False) else _WINDOWS_LEGACY
+    return replace(profile, setup=getattr(broker, 'setup', None), update=getattr(broker, 'updates', None))
+
+
 def windows_host():
     return sys.platform == 'win32'
 
@@ -70,7 +80,7 @@ def standalone_mac():
 def host():
     if sys.platform == 'darwin':
         return MACOS if outside.enabled() else _STANDALONE_MAC
-    return WINDOWS if windows_host() else DOCKER
+    return _windows() if windows_host() else DOCKER
 
 
 def media():
@@ -90,7 +100,7 @@ def runtime(app):
 
 def for_app(app):
     if runtime(app) is not None:
-        return WINDOWS
+        return _windows()
     if getattr(app, 'edition', None) is not None:
         return DOCKER
     # Unmarked development/test Studios have always opened the workshop on every OS.
@@ -109,7 +119,7 @@ def limits(app):
     if runtime(app) is None:
         return getattr(app, 'edition', None)
     return 'Windows', ['工具工坊', '自我更新'] + ([] if app.phones else ['手机访问']) + (
-        ['JP2 和缺少系统解码器的 HEIC 或 AVIF', '动图多帧预览'] if native.IMAGE_TOOLS
+        ['JP2 和缺少系统解码器的 HEIC 或 AVIF'] + ([] if _windows().animation else ['动图多帧预览']) if native.IMAGE_TOOLS
         else ['特殊图片格式', '视频画面'])
 
 

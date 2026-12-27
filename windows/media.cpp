@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "picture.h"
+#include "sheets.h"
 
 using Microsoft::WRL::ComPtr;
 constexpr DWORD MaxInput = 48 * 1024 * 1024;
@@ -60,7 +61,7 @@ static ComPtr<IStream> input() {
     return stream;
 }
 
-static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source, UINT orientation) {
+static Picture raster(IWICImagingFactory* factory, IWICBitmapSource* source, UINT orientation, UINT limit, bool shortSide = false) {
     UINT width, height;
     check(source->GetSize(&width, &height));
     // As on macOS, see luo/preview_image.py.
@@ -81,10 +82,11 @@ static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source, UINT ori
         picture = converter;
     };
     if (!opaque) convert();
-    const UINT edge = (std::max)(width, height);
-    if (edge > 1280) {
-        width = (std::max)(1u, width * 1280 / edge);
-        height = (std::max)(1u, height * 1280 / edge);
+    const UINT edge = shortSide ? std::min(width,height) : std::max(width,height);
+    require(!shortSide || edge > limit);
+    if (edge > limit) {
+        width = (std::max)(1u, width * limit / edge);
+        height = (std::max)(1u, height * limit / edge);
         ComPtr<IWICBitmapScaler> scaler;
         check(factory->CreateBitmapScaler(&scaler));
         check(scaler->Initialize(picture.Get(), width, height, WICBitmapInterpolationModeFant));
@@ -96,6 +98,11 @@ static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source, UINT ori
     pixels = upright(pixels, width, height, channels, orientation);
     if (orientation > 4) std::swap(width, height);
 
+    return {width,height,std::move(pixels)};
+}
+
+static void jpeg(IWICImagingFactory* factory, const Picture& image) {
+    const auto& [width,height,pixels] = image;
     ComPtr<IStream> output;
     check(CreateStreamOnHGlobal(nullptr, TRUE, &output));
     ComPtr<IWICBitmapEncoder> encoder;
@@ -109,7 +116,7 @@ static void jpeg(IWICImagingFactory* factory, IWICBitmapSource* source, UINT ori
     WICPixelFormatGUID target = GUID_WICPixelFormat24bppBGR;
     check(frame->SetPixelFormat(&target));
     require(target == GUID_WICPixelFormat24bppBGR);
-    check(frame->WritePixels(height, width * 3, UINT(pixels.size()), pixels.data()));
+    check(frame->WritePixels(height, width * 3, UINT(pixels.size()), const_cast<BYTE*>(pixels.data())));
     check(frame->Commit());
     check(encoder->Commit());
 
@@ -140,12 +147,121 @@ static UINT photo_orientation(IWICBitmapDecoder* decoder, IWICBitmapFrameDecode*
     return orientation;
 }
 
-static void still(IWICImagingFactory* factory, IStream* stream) {
+static Picture resize(IWICImagingFactory* factory, const Picture& src, UINT w, UINT h) {
+    ComPtr<IWICBitmap> bitmap;
+    check(factory->CreateBitmapFromMemory(src.w,src.h,GUID_WICPixelFormat24bppBGR,
+        src.w*3,UINT(src.bgr.size()),const_cast<BYTE*>(src.bgr.data()),&bitmap));
+    ComPtr<IWICBitmapScaler> scaler;
+    check(factory->CreateBitmapScaler(&scaler));
+    check(scaler->Initialize(bitmap.Get(),w,h,WICBitmapInterpolationModeFant));
+    Picture result{w,h,std::vector<BYTE>(size_t(w)*h*3)};
+    check(scaler->CopyPixels(nullptr,w*3,UINT(result.bgr.size()),result.bgr.data()));
+    return result;
+}
+
+static UINT field(IWICMetadataQueryReader* reader, LPCWSTR key, UINT fallback) {
+    if (!reader) return fallback;
+    PROPVARIANT v{};
+    if (SUCCEEDED(reader->GetMetadataByName(key,&v))) {
+        if (v.vt == VT_UI1) fallback = v.bVal;
+        if (v.vt == VT_UI2) fallback = v.uiVal;
+    }
+    PropVariantClear(&v);
+    return fallback;
+}
+
+static void animation(IWICImagingFactory* factory, IWICBitmapDecoder* decoder, bool look) {
+    UINT n, w, h;
+    check(decoder->GetFrameCount(&n));
+    require(n && n <= 3000 && (look || n > 1));
+    GUID type;
+    check(decoder->GetContainerFormat(&type));
+    bool gif = type == GUID_ContainerFormatGif;
+    ComPtr<IWICBitmapFrameDecode> first;
+    check(decoder->GetFrame(0,&first));
+    check(first->GetSize(&w,&h));
+    if (gif) {
+        ComPtr<IWICMetadataQueryReader> meta;
+        check(decoder->GetMetadataQueryReader(&meta));
+        w = field(meta.Get(),L"/logscrdesc/Width",w);
+        h = field(meta.Get(),L"/logscrdesc/Height",h);
+    }
+    require(w && h && w <= 30000 && h <= 30000 && uint64_t(w)*h <= 32'000'000);
+    std::vector<uint64_t> ends;
+    uint64_t total = 0;
+    for (UINT i = 0; i < n; ++i) {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        check(decoder->GetFrame(i,&frame));
+        ComPtr<IWICMetadataQueryReader> meta;
+        frame->GetMetadataQueryReader(&meta);
+        UINT delay = field(meta.Get(),L"/grctlext/Delay",10);
+        ends.push_back(total += delay < 2 ? 10 : delay);
+    }
+    auto picks = animationPicks(ends,look);
+    Sheet sheet(UINT(picks.size()),w,h,false);
+    if (look) { number(w); number(h); } else number(UINT(picks.size()));
+    Picture canvas{w,h,std::vector<BYTE>(size_t(w)*h*3,255)};
+    size_t shown = 0;
+    uint64_t decoded = 0;
+    for (UINT i = 0; i < n; ++i) {
+        if (!gif && i != picks[shown]) continue;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        check(decoder->GetFrame(i,&frame));
+        ComPtr<IWICMetadataQueryReader> meta;
+        frame->GetMetadataQueryReader(&meta);
+        UINT fw, fh;
+        check(frame->GetSize(&fw,&fh));
+        const UINT x = gif ? field(meta.Get(),L"/imgdesc/Left",0) : 0;
+        const UINT y = gif ? field(meta.Get(),L"/imgdesc/Top",0) : 0;
+        const UINT disposal = gif ? field(meta.Get(),L"/grctlext/Disposal",0) : 2;
+        require(fw && fh && fw <= w && fh <= h && x <= w-fw && y <= h-fh);
+        decoded += uint64_t(fw)*fh;
+        require(decoded <= 256'000'000);
+        auto previous = disposal == 3 ? canvas.bgr : std::vector<BYTE>{};
+        ComPtr<IWICFormatConverter> converter;
+        check(factory->CreateFormatConverter(&converter));
+        check(converter->Initialize(frame.Get(),GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom));
+        std::vector<BYTE> pixels(size_t(fw)*fh*4);
+        check(converter->CopyPixels(nullptr,fw*4,UINT(pixels.size()),pixels.data()));
+        for (UINT r = 0; r < fh; ++r) for (UINT c = 0; c < fw; ++c) {
+            auto src = pixels.data()+(size_t(r)*fw+c)*4;
+            auto dst = canvas.bgr.data()+(size_t(y+r)*w+x+c)*3;
+            for (int k = 0; k < 3; ++k) dst[k] = BYTE(std::min(255,src[k]+dst[k]*(255-src[3])/255));
+        }
+        while (shown < picks.size() && picks[shown] == i) {
+            if (look) {
+                const auto small = resize(factory,canvas,17,16);
+                BYTE gray[272];
+                for (UINT j = 0; j < 272; ++j) {
+                    const auto p = small.bgr.data()+j*3;
+                    gray[j] = BYTE((29*p[0]+150*p[1]+77*p[2]+128)/256);
+                }
+                write(gray,sizeof gray);
+            } else {
+                sheet.put(UINT(shown),resize(factory,canvas,sheet.cw,sheet.ch));
+            }
+            ++shown;
+        }
+        if (shown == picks.size()) break;
+        if (disposal == 3) canvas.bgr.swap(previous);
+        if (disposal == 2) {
+            for (UINT r = 0; r < fh; ++r)
+                std::fill_n(canvas.bgr.data()+(size_t(y+r)*w+x)*3,fw*3,255);
+        }
+    }
+    if (!look) jpeg(factory,sheet.image);
+}
+
+static void still(IWICImagingFactory* factory, IStream* stream, const wchar_t* operation) {
     ComPtr<IWICBitmapDecoder> decoder;
     check(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
     ComPtr<IWICBitmapFrameDecode> frame;
+    if (!wcscmp(operation,L"grid") || !wcscmp(operation,L"look"))
+        return animation(factory,decoder.Get(),!wcscmp(operation,L"look"));
     check(decoder->GetFrame(0, &frame));
-    jpeg(factory, frame.Get(), photo_orientation(decoder.Get(), frame.Get()));
+    const bool narrow = !wcscmp(operation,L"short");
+    jpeg(factory, raster(factory,frame.Get(),photo_orientation(decoder.Get(),frame.Get()),narrow ? 768 : 1280,narrow));
 }
 
 static ComPtr<IMFSample> sample_at(IMFSourceReader* reader, LONGLONG tick, ULONGLONG until) {
@@ -190,8 +306,8 @@ static MFVideoArea shown_area(IMFSourceReader* reader, IMFMediaType* type, UINT3
     return area;
 }
 
-static void video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 width, UINT32 height, LONG stride,
-                        const MFVideoArea& area, UINT orientation) {
+static Picture video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 width, UINT32 height, LONG stride,
+                        const MFVideoArea& area, UINT orientation, UINT limit) {
     stage = "read bitmap layout";
     ComPtr<IMFMediaBuffer> buffer;
     check(sample->ConvertToContiguousBuffer(&buffer));
@@ -219,7 +335,7 @@ static void video_frame(IWICImagingFactory* factory, IMFSample* sample, UINT32 w
     stage = "convert video frame";
     check(factory->CreateBitmapFromMemory(across, down, GUID_WICPixelFormat32bppBGR, across * 4,
         DWORD(pixels.size()), pixels.data(), &bitmap));
-    jpeg(factory, bitmap.Get(), orientation);
+    return raster(factory,bitmap.Get(),orientation,limit);
 }
 
 // Phones store an upright clip lying on its side and note the turn, counted against the clock.
@@ -236,7 +352,7 @@ static UINT video_orientation(IMFSourceReader* reader, UINT32 width, UINT32 heig
     return turn == MFVideoRotationFormat_90 ? 6 : 8;
 }
 
-static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG started) {
+static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG started, bool film) {
     stage = "create media reader";
     ComPtr<IMFByteStream> inputBytes;
     check(MFCreateMFByteStreamOnStream(stream, &inputBytes));
@@ -269,11 +385,7 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG
     ULONGLONG ticks = duration.vt == VT_UI8 ? duration.uhVal.QuadPart : 0;
     PropVariantClear(&duration);
     require(ticks > 0 && ticks <= 3'600ULL * 10'000'000);
-    number(DWORD((ticks + 9'999'999) / 10'000'000));
-    unsigned taken = 0;
-    for (const unsigned position : {10, 50, 85}) {
-        // What one picture leaves of its share is there for the next.
-        auto sample = sample_at(reader.Get(), LONGLONG(ticks * position / 100), started + ReadTime * ++taken / 3);
+    auto extract = [&](IMFSample* sample, UINT edge) {
         stage = "read frame format";
         type.Reset();
         check(reader->GetCurrentMediaType(FirstVideo, &type));
@@ -290,9 +402,59 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG
             check(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, width, &stride));
         }
         const MFVideoArea area = shown_area(reader.Get(), type.Get(), width, height);
-        video_frame(factory, sample.Get(), width, height, stride, area,
-                    video_orientation(reader.Get(), UINT32(area.Area.cx), UINT32(area.Area.cy)));
+        return video_frame(factory, sample, width, height, stride, area,
+                    video_orientation(reader.Get(), UINT32(area.Area.cx), UINT32(area.Area.cy)),edge);
+    };
+    if (!film) {
+        number(DWORD((ticks + 9'999'999) / 10'000'000));
+        unsigned taken = 0;
+        for (const unsigned position : {10, 50, 85}) {
+            auto sample = sample_at(reader.Get(), LONGLONG(ticks * position / 100), started + ReadTime * ++taken / 3);
+            jpeg(factory, extract(sample.Get(),1280));
+        }
+        return;
     }
+    const double seconds = double(ticks)/10'000'000;
+    const unsigned limit = ceiling(seconds);
+    const unsigned scans = std::min(144u,std::max(limit*3,unsigned(std::ceil(seconds*3))));
+    std::vector<Moment> samples;
+    const auto until = started + ReadTime - 1000;
+    for (unsigned i : scanOrder(scans)) {
+        if (GetTickCount64() >= until) break;
+        const LONGLONG wanted = i ? LONGLONG(ticks*(2*i+1)/(2*scans)) : 0;
+        try {
+            auto sample = sample_at(reader.Get(),wanted,until);
+            LONGLONG actual;
+            check(sample->GetSampleTime(&actual));
+            if (actual < 0 || ULONGLONG(actual) >= ticks) continue;
+            auto picture = extract(sample.Get(),scans > 36 ? 640 : 1280);
+            auto tiny = resize(factory,picture,8,8);
+            samples.push_back({actual,std::move(picture),std::move(tiny),0});
+        } catch (HRESULT) {
+            // Some codecs cannot seek to the final fraction of a second.
+        }
+    }
+    require(!samples.empty());
+    auto picked = selectMoments(samples,limit);
+    const unsigned pages = (unsigned(picked.size())+11)/12;
+    number(std::max(1u,unsigned(std::round(seconds))));
+    number(pages);
+    for (unsigned size = pages; size; --size) {
+        const auto list = choose(picked,size*12);
+        for (unsigned page = 0; page < size; ++page) {
+            const unsigned start = page*unsigned(list.size())/size;
+            const unsigned count = (page+1)*unsigned(list.size())/size-start;
+            require(count && count <= 12);
+            Sheet sheet(count,list[start]->image.w,list[start]->image.h,true);
+            for (unsigned i = 0; i < count; ++i) {
+                auto f = list[start+i];
+                sheet.put(i,resize(factory,f->image,sheet.cw,sheet.ch),int(f->at/10'000'000));
+            }
+            number(count);
+            jpeg(factory,sheet.image);
+        }
+    }
+
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -305,12 +467,13 @@ int wmain(int argc, wchar_t** argv) {
         check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(factory.GetAddressOf())));
         auto stream = input();
-        if (!wcscmp(argv[1], L"still")) {
-            still(factory.Get(), stream.Get());
-        } else if (!wcscmp(argv[1], L"video")) {
+        if (!wcscmp(argv[1], L"still") || !wcscmp(argv[1],L"short")
+                || !wcscmp(argv[1],L"grid") || !wcscmp(argv[1],L"look")) {
+            still(factory.Get(), stream.Get(),argv[1]);
+        } else if (!wcscmp(argv[1], L"video") || !wcscmp(argv[1],L"film")) {
             check(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
             try {
-                video_frames(factory.Get(), stream.Get(), started);
+                video_frames(factory.Get(), stream.Get(), started, !wcscmp(argv[1],L"film"));
             } catch (...) {
                 MFShutdown();
                 throw;

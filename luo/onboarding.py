@@ -64,6 +64,9 @@ def _draft(fd):
         return {}, None
     doc = chats._read(fd, _DRAFT, 65536)
     if doc != _MODEL:
+        read = getattr(capabilities.host().setup, 'read_draft', None)
+        if read:
+            doc = read(doc)
         if type(doc) is not dict or doc.keys() != {'url', 'token'}:
             raise ValueError
         bridge._token(doc['token'], optional=True)
@@ -227,7 +230,8 @@ class Onboarding:
 
     def _pending(self, fd):
         a = self.app
-        return (self._managed() and a.wiring == 'ready' and getattr(a, 'plan', None)
+        return (self._managed() and getattr(capabilities.for_app(a).setup, 'pending', True)
+                and a.wiring == 'ready' and getattr(a, 'plan', None)
                 and _draft(fd)[0] == _MODEL and liveconfig.exists_unchanged(a.home, a.plan))
 
     def _model_ready(self, status):
@@ -255,6 +259,9 @@ class Onboarding:
                         status = a.links.status() if getattr(a, 'links', None) else None
                         if self._model_ready(status):
                             if self._pending(fd):
+                                finish = getattr(capabilities.for_app(a).setup, 'finish', None)
+                                if finish:
+                                    finish()
                                 native.unlink(_DRAFT, parent=fd)
                             return None
                         return dict(step='model', url=a.plan['url'], saved_token=False,
@@ -384,11 +391,17 @@ class Onboarding:
 
     def finish(self):
         with self._operation(model=True) as fd:
+            finish = getattr(capabilities.for_app(self.app).setup, 'finish', None)
+            if finish:
+                finish()
             native.unlink(_DRAFT, parent=fd)
             return dict(finished=True)
 
     def reset(self):
         with self._operation() as fd:
+            reset = getattr(capabilities.for_app(self.app).setup, 'reset', None)
+            if reset:
+                reset()
             if _stamp(fd, _DRAFT):
                 native.unlink(_DRAFT, parent=fd)
             self._forget()

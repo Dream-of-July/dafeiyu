@@ -25,7 +25,7 @@ def version_key(version):
     return tuple(map(int, version.split('.')))
 
 
-def parse(data, current):
+def parse(data, current, *, windows=False):
     if not isinstance(data, dict) or data.get('draft') or data.get('prerelease'):
         raise Invalid('没有找到正式发布的版本。')
     tag = data.get('tag_name')
@@ -34,16 +34,25 @@ def parse(data, current):
     version = tag[1:]
     newer = version_key(version) > version_key(current)
     names = {f'dafeiyu-{version}.zip', f'dafeiyu-{version.removesuffix(".0")}.zip'}
+    if windows:
+        if (data.get('draft') is not False or data.get('prerelease') is not False
+                or version.startswith('1.0.') or current.startswith('1.0.')):
+            raise Invalid('没有找到正式发布的版本。')
+        names = {name[:-4] + '-windows-x64-preview.zip' for name in names}
     assets = [a for a in data.get('assets') or [] if isinstance(a, dict) and isinstance(a.get('name'), str)
               and a['name'] in names]
     if len(assets) != 1:
-        raise Invalid('找不到对应的 Mac 安装包。')
+        raise Invalid('找不到对应的 Windows 安装包。' if windows else '找不到对应的 Mac 安装包。')
     asset, url = assets[0], RELEASES + 'tag/' + tag
     download = RELEASES + 'download/' + tag + '/' + asset['name']
     if asset.get('browser_download_url') != download or data.get('html_url') != url:
         raise Invalid('发布地址不正确，请稍后重试。')
     size, digest = asset.get('size'), asset.get('digest')
-    if type(size) is not int or not 0 < size <= LIMIT:
+    if windows:
+        from windows.package import MAX_TOTAL
+        if type(size) is not int or not 0 < size <= MAX_TOTAL:
+            raise Invalid('安装包大小异常或超过 256 MB。')
+    elif type(size) is not int or not 0 < size <= LIMIT:
         raise Invalid('安装包大小异常或超过 64 MB。')
     if not isinstance(digest, str) or not re.fullmatch('sha256:[0-9a-fA-F]{64}', digest):
         raise Invalid('安装包缺少有效的校验信息。')
@@ -161,12 +170,14 @@ def chunks(url, certificates, cancelled, seconds):
         stop.set()
 
 
-def latest(current, certificates=(), cancelled=lambda: False):
+def latest(current, certificates=(), cancelled=lambda: False, *, windows=False):
     body = bytearray()
-    for chunk in chunks(API, certificates, cancelled, 60):
+    for chunk in chunks(API, certificates, cancelled, 15 if windows else 60):
         body.extend(chunk)
         if len(body) > 2 << 20:
             raise Invalid('发布信息过大，请稍后重试。')
+    if windows:
+        return parse(json.loads(body), current, windows=True)
     return parse(json.loads(body), current)
 
 

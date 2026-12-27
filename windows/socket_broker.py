@@ -16,7 +16,7 @@ import time
 
 
 # 'W' once handed out the listener itself. Nothing answers to it any more.
-_ROUTES = {'qq': b'Q', 'model': b'M', 'workbench': b'B', 'media': b'I', 'decode': b'D', 'phone': b'P'}
+_ROUTES = {'probe': b'T', 'qq': b'Q', 'model': b'M', 'workbench': b'B', 'media': b'I', 'decode': b'D', 'phone': b'P'}
 _MAX_SHARE = 4096
 _LONG = 20 * 86400  # Python cannot wait longer on every system.
 _MAX_REPLY = 2 * 1024 * 1024
@@ -169,6 +169,18 @@ class SocketClient:
     def stopping(self):
         with self._request(b'S') as (_, payload):
             return payload == b'1'
+
+    def manage(self, service, action, value=None):
+        data = json.dumps([service, action, value], ensure_ascii=False).encode()
+        if len(data) > 65535:
+            raise ValueError()
+        with self._request(b'R', data, 18) as (_, payload):
+            if not payload:
+                raise ConnectionError('the supervisor refused the request')
+            result = json.loads(payload)
+            if 'error' in result:
+                raise ValueError(result['error'])
+            return result['value']
 
     def choose(self, fields=None):
         """Have the supervisor store the chosen groups or owner. Without fields it restarts this process."""
@@ -323,7 +335,7 @@ def keep_roots(addresses, stopping):
 
 
 def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, stopping=None, http=None,
-                  media=(), decode=None, phones=None, choose=None):
+                  media=(), decode=None, phones=None, choose=None, setup=None, updates=None):
     """Keep each route's connection attempts independent and bound pending sockets.
 
     Every socket that leaves here is the far end of a pair from relays, never one that knows an address."""
@@ -443,6 +455,40 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
         finally:
             phone_commands.release()
 
+    checking = threading.BoundedSemaphore(1)
+
+    def check_release(number):
+        try:
+            send(number, json.dumps(dict(value=updates.check())).encode())
+        except ValueError as error:
+            send(number, json.dumps(dict(error=str(error))).encode())
+        except Exception:
+            send(number, b'')
+        finally:
+            checking.release()
+
+    def manage(number, argument):
+        try:
+            service, action, value = json.loads(argument)
+            if service == 'setup' and setup is not None:
+                result = setup.command(action, value)
+            elif service == 'update' and updates is not None:
+                if action == 'check' and checking.acquire(False):
+                    threading.Thread(target=check_release, args=(number,), daemon=True).start()
+                    return
+                if action == 'state':
+                    result = updates.state()
+                elif action == 'install':
+                    result = updates.install(value)
+                else:
+                    raise ValueError()
+            else:
+                raise ValueError()
+            response = json.dumps(dict(value=result)).encode()
+        except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError):
+            response = b''
+        send(number, response)
+
     accepting = {}
     if listener is not None:
         listener.settimeout(.5)
@@ -455,7 +501,7 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
         while (code := requests.read(1)):
             number = _read(requests, 4)
             size = int.from_bytes(_read(requests, 2), 'big')
-            if size > _MAX_REQUEST and code != b'C':  # The names of 128 groups take more.
+            if size > _MAX_REQUEST and code not in (b'C', b'R'):  # The names of 128 groups take more.
                 raise ConnectionError('oversized supervisor request')
             argument = _read(requests, size)
             if code == b'A':
@@ -466,6 +512,9 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
                 continue
             if code == b'S':
                 send(number, b'1' if stopping is not None and stopping() else b'0')
+                continue
+            if code == b'R':
+                manage(number, argument)
                 continue
             if code == b'C':
                 send(number, b'1' if choose is not None and choose(argument) else b'')
@@ -499,8 +548,9 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
                 continue
             host = argument.decode('ascii', errors='replace')
             if code == _ROUTES['decode']:
+                from .media import OPERATIONS
                 with state:
-                    allowed = (decode is not None and host in ('still', 'video') and number not in pending
+                    allowed = (decode is not None and host in OPERATIONS and number not in pending
                                and sum(entry[:1] == code for entry in active) < _MAX_DECODES)
                     if allowed:
                         active.add(code + number)
@@ -510,6 +560,11 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
                     send(number, b'')
                 continue
             address = (host, 443) if code == b'I' and host in media else addresses.get(code)
+            if code == _ROUTES['probe'] and setup is not None:
+                try:
+                    address = setup.address(host)
+                except (OSError, ValueError, KeyError, TypeError):
+                    address = None
             # Several pictures and clips may load from one host at the same time. A status check or a
             # member card may reach the model while a chat turn is still dialing.
             limit = {b'I': _MAX_MEDIA, b'M': _MAX_MODEL}.get(code)

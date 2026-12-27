@@ -27,7 +27,7 @@ def main():
     if not 0 < size <= 73728:
         raise ValueError('invalid startup configuration')
     # A later release may send more when it goes back to this one.
-    binding, credentials, routes, port, *_ = json.loads(_read(responses, size))
+    binding, credentials, routes, port, *extra = json.loads(_read(responses, size))
     reset_tzpath([str(root / 'runtime' / 'tzdb')])
     from zoneinfo import ZoneInfo
     ZoneInfo('Asia/Shanghai')
@@ -35,6 +35,14 @@ def main():
 
     binding = liveconfig.with_own_model(binding)
     client = SocketClient(requests, responses)
+    features = extra[0] if extra else []
+    if 'first' in features or 'model' in features:
+        from windows.first_run import Setup
+        client.setup = Setup(client, pending='model' in features)
+    if 'updates' in features:
+        from windows.updater import Updates
+        client.updates = Updates(client)
+    client.sheets = 'sheets' in features
     native.set_network_broker(client)
     native.enable_image_tools((root / 'runtime' / 'media' / 'decode.exe').is_file() and binding['enabled'])
     gateway_link = (Link(client.connector('model', tuple(routes['model'])), credentials['gateway'])
@@ -55,7 +63,15 @@ def main():
             name = {'model.secret': 'model', 'snowluma.secret': 'qq', 'gateway.secret': 'gateway'}[reference]
             return credentials[name]
 
-    atomic_write(native, home / 'live.json', json.dumps(binding, ensure_ascii=False).encode('utf-8'))
+    if 'first' not in features:
+        atomic_write(native, home / 'live.json', json.dumps(binding, ensure_ascii=False).encode('utf-8'))
+    elif (home / 'live.json').exists():
+        # Older workers wrote a disabled placeholder even on a fresh install.
+        from luo.chats import _read
+        with native.directory(home) as fd:
+            if _read(fd, 'live.json', 65536) != {'enabled': False}:
+                raise ValueError('orphaned worker configuration')
+            native.unlink('live.json', parent=fd)
     with studio.start(home, 0, listener=partial(BrowserServer, client, port), native_runtime=Runtime()) as server:
         def monitor():
             while True:
