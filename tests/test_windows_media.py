@@ -61,6 +61,7 @@ class Media(unittest.TestCase):
         self.assertEqual(preview.preview(JPEG,768), b'')
         self.assertEqual([c.args[0] for c in self.decode.call_args_list], ['grid','short','look','look','look','short'])
 
+    @unittest.skipUnless((Path(media.__file__).parent / 'sheets.h').exists(), 'an installed release has no C++ sources')
     @unittest.skipUnless(compiler(), 'portable C++ checks require clang++ or c++')
     def test_portable_layout_order_dedup_and_stamps(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

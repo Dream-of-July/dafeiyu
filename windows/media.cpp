@@ -231,10 +231,10 @@ static void animation(IWICImagingFactory* factory, IWICBitmapDecoder* decoder, b
         }
         while (shown < picks.size() && picks[shown] == i) {
             if (look) {
-                const auto small = resize(factory,canvas,17,16);
+                const auto reduced = resize(factory,canvas,17,16);
                 BYTE gray[272];
                 for (UINT j = 0; j < 272; ++j) {
-                    const auto p = small.bgr.data()+j*3;
+                    const auto p = reduced.bgr.data()+j*3;
                     gray[j] = BYTE((29*p[0]+150*p[1]+77*p[2]+128)/256);
                 }
                 write(gray,sizeof gray);
