@@ -58,11 +58,15 @@ export const trouble = x => TROUBLE[x.category] || {401: '登录或密钥已失�
   || (x.http >= 500 ? '服务商出错' : x.reason === 'transport' ? '无法连接服务商' : x.stage === 'incomplete' ? '响应中断' : '未收到有效响应');
 export const SIGNIN = {pending: '请在浏览器中完成登录，此处将自动更新', expired: '登录已过期，请重新登录', denied: '上次登录未获授权，请重新登录', unsupported: '当前订阅不包含所需的模型', failed: '上次登录未完成，请重试'};
 
+/** Lines the workbench talks to by itself. They have no gateway that could report how they are. */
+export const direct = S => !S.modelLink && ['local', 'terra', 'claude', 'custom'].includes(S.session?.lane);
+
 /** Which line answers right now and whether it works. fix: what the owner can do about it. */
 export function present(app) {
   const S = app.S, m = S.modelLink, c = S.controls, p = paid(S), last = m?.last;
   const ago = last?.at ? when(last.at, app.now, app.zone) : '', good = last?.http === 200 && last.parsed !== false && !last.category;
   const recent = !last?.at ? '暂无调用记录。' : good ? `最近调用：${ago}，运行正常。` : `最近调用失败：${trouble(last)}（${ago}）。`;
+  if (direct(S)) return {tone: 'ok', head: `正在使用 ${S.session.model}`, line: ''};
   if (!m) return {tone: 'bad', head: '无法获取模型状态', line: '模型服务未启动。请重新启动后再试。', fix: 'restart'};
   if (m.status === 'node_missing' && m.selected === 'api') return {tone: 'warn', head: `正在使用 ${p.name}`, line: '未找到 Node.js，ChatGPT 订阅不可用。', on: 'paid'};
   if (m.status === 'node_missing') return {tone: 'bad', head: 'ChatGPT 订阅不可用', line: m.message};

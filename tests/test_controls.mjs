@@ -796,3 +796,10 @@ await check('advanced reply limit has an exact route and usage limits confirm be
 const passed = total - failures.length;
 console.log('Controls ' + passed + '/' + total + ' passed' + (failures.length ? ' | FAILED: ' + failures.join(', ') : '.'));
 process.exit(failures.length ? 1 : 0);
+
+{ // A line without a gateway has nothing to report. Only a missing gateway is a fault.
+  const {present} = await import('../web/ui-model-facts.mjs');
+  const at = lane => present({S: {modelLink: null, session: {lane, model: 'home-model'}, controls: {route: 'api', apiProvider: 'openai'}, providers: {}}, now: 0});
+  for (const lane of ['local', 'terra', 'claude', 'custom']) assert.deepEqual([at(lane).tone, at(lane).head], ['ok', '正在使用 home-model']);
+  assert.equal(at('plan').tone, 'bad');
+}

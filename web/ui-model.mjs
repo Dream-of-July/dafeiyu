@@ -2,7 +2,7 @@
 import {html, attr, when} from './ui-dom.mjs';
 import {button, choose, empty, fold, group, row, said, tech, text} from './ui-kit.mjs';
 import {flip, lead, pick, safe} from './ui-settings-kit.mjs';
-import {COOLDOWNS, SIGNIN, catalog, choices, consequence, fits, paid, present, trouble} from './ui-model-facts.mjs';
+import {COOLDOWNS, SIGNIN, catalog, choices, consequence, direct, fits, paid, present, trouble} from './ui-model-facts.mjs';
 import {change, officialActions} from './ui-connection.mjs';
 import {profileActions, profiles} from './ui-profiles.mjs';
 import {hearing, hearingActions} from './ui-hearing.mjs';
@@ -84,7 +84,7 @@ export default {
   enter: app => { if (!app.catalog && app.S?.modelLink?.available && app.S.modelLink.status !== 'node_missing') load(app); },
   view(app) {
     const S = app.S;
-    if (!S.modelLink && ['local', 'terra', 'claude', 'custom'].includes(S.session?.lane)) {
+    if (direct(S)) {
       return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: SETUP[S.platform] || '要更换线路，请先停止工作台，再运行 Setup.command。'}))}${hearing(app)}</div>`};
     }
     if (!S.controls) return {body: html`<div class="page model">${empty('无法载入模型设置', '请重新启动后再试。', html`<a class="btn" href="#settings/system">打开“维护”</a>`)}</div>`};
