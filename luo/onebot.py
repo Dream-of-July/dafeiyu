@@ -15,7 +15,7 @@ import socket
 import threading
 import time
 
-from . import bili_card, bridge, limits, preview_image, qq, qq_faces, qq_media
+from . import bili_card, bridge, limits, link_card, preview_image, qq, qq_faces, qq_media
 
 
 LOGIN_TIMEOUT = 8.0
@@ -255,6 +255,7 @@ class _Wire:
         self.pending = None
         self.admin=None
         self.extension_pending=None
+        self.shares=set()
         self.slow={}
         self.private_pending = None
         self.friend_fetch = None
@@ -383,6 +384,8 @@ class OneBot:
             room = bridge._account(room)
             if room not in self.rooms:
                 return _FAILED
+            if type(segments) is link_card.Card:
+                return self._send_link(room,'',segments,guard)
             request = _Receipt(room)
             params = {'group_id':int(room), 'message':_segments(segments,room)}
             frame = _frame(bridge._encode(dict(action='send_group_msg',
@@ -417,6 +420,8 @@ class OneBot:
 
     def send_private(self,uid,text,guard):
         """Only the inbox's single-use grant can supply a native reply target."""
+        if type(text) is link_card.Card:
+            return self._send_link(None,uid,text,guard)
         wire=self._current
         if (not wire or not self.connected or not self.inbox or type(uid) is not str
                 or uid not in self.inbox.contacts or uid==self.bot
@@ -491,11 +496,30 @@ class OneBot:
         data=self._admin_call('get_forward_msg',room,dict(id=res),guard,private_peer='' if room else uid,extension=True)
         return data.get('messages') if type(data) is dict else None
 
-    def history(self,room,guard,mid='',older=True):
-        """One page of a group's own messages, oldest first. Without a message it is the newest page."""
-        params=dict(group_id=int(room),count=100)
+    def _send_link(self,room,peer,card,guard):
+        wire=self._current
+        claim=link_card.Claim(wire,room,peer,card)
+        try:
+            params=card.params(room,peer)
+            self._admin_call('send_tuwen_ark',room,params,guard,extension=True,private_peer=peer,share=claim)
+        except Rejected:
+            return _UNKNOWN if claim.mid else _FAILED
+        except Exception:
+            # From the first attempted write onward, loss of the reply proves nothing.
+            return _UNKNOWN if claim.since is not None else _FAILED
+        else:
+            try:return 'sent',claim.find(self,guard)
+            except Exception:return 'sent',''
+        finally:
+            if wire:wire.shares.discard(claim)
+
+    def history(self,room,guard,mid='',older=True,*,share=None):
+        """A group history page, or the active private share's newest page only."""
+        peer=share.peer if share else ''
+        params=dict(user_id=int(peer),count=100) if peer else dict(group_id=int(room),count=100)
         if mid:params.update(message_id=int(mid),reverse_order=older)
-        data=self._admin_call('get_group_msg_history',room,params,guard,extension=True)
+        action='get_friend_msg_history' if peer else 'get_group_msg_history'
+        data=self._admin_call(action,room,params,guard,extension=True,private_peer=peer,share=share)
         rows=data.get('messages') if type(data) is dict else None
         if type(rows) is not list:raise ValueError('history')
         return rows
@@ -523,7 +547,7 @@ class OneBot:
         return self._admin_call(ticket.action,t.room,params,ticket.valid,extension=True,
                                 private_peer=t.uid if t.room is None else '',approval=ticket)
 
-    def _admin_call(self,action,room,params,guard,*,private_peer='',extension=False,approval=None,patience=None):
+    def _admin_call(self,action,room,params,guard,*,private_peer='',extension=False,approval=None,patience=None,share=None):
         wire=self._current
         if not wire or not self.connected or not callable(guard):raise ValueError('inactive')
         if approval is not None:
@@ -535,6 +559,18 @@ class OneBot:
                 if approval.broker.issued.get(approval)!='claimed':raise ValueError('invalid approval')
                 approval.broker.issued[approval]='used'
             guard=approval.valid
+        sending=action=='send_tuwen_ark'
+        if sending or share is not None:
+            if (type(share) is not link_card.Claim or share.wire is not wire or not extension or approval
+                    or (room,private_peer)!=(share.room,share.peer) or type(share.card) is not link_card.Card):
+                raise ValueError('invalid share')
+            if sending:
+                if share.since is not None or type(params) is not dict or params!=share.card.params(room,private_peer):
+                    raise ValueError('invalid card request')
+            elif (share not in wire.shares or (action,params)!=(
+                    ('get_friend_msg_history',dict(user_id=int(private_peer),count=100)) if private_peer else
+                    ('get_group_msg_history',dict(group_id=int(room),count=100)))):
+                raise ValueError('invalid history')
         card=action=='send_packet'
         if card and (not extension or set(params)!={'cmd','data','rsp'} or params['cmd']!=bili_card.CMD or params['rsp'] is not True):
             raise ValueError('invalid card request')
@@ -542,18 +578,20 @@ class OneBot:
             from .snow_tools import frame
             if room is not None or private_peer==self.bot:raise ValueError('private')
             hearing=(action,*sorted(params)) in (('fetch_ptt_text','message_id'),('get_forward_msg','id'),('get_record','file','out_format'))
-            if approval is None and not card and not hearing:frame(action,None,private_peer,params)
+            if approval is None and not card and not hearing and share is None:frame(action,None,private_peer,params)
             elif not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts:
                 raise ValueError('private')
         elif room not in self.rooms:raise ValueError('inactive')
         req=_Receipt(room)
         req.result=None
         req.peer=private_peer
+        req.share=sending
         slot='extension_pending' if extension else 'admin'
         frame=_frame(bridge._encode(dict(action=action,params=params,echo=req.echo)))
         wait=_admin_wait(action,extension)
         # A gesture is made on the one thread for all groups. It waits no longer for its turn than for its answer.
         until=time.monotonic()+(wait if extension and wait<RECEIPT_TIMEOUT else ADMIN_WAIT)
+        if share and not sending:until=share.deadline
         slow=wait>RECEIPT_TIMEOUT
         while True:
             with wire.lock:
@@ -564,6 +602,20 @@ class OneBot:
                     if not guard():raise ValueError('revoked')
                     if self._current is not wire or wire.closed or self.halt.is_set():
                         raise ValueError('changed')
+                    if share is not None:
+                        if private_peer:
+                            if (not self.inbox._accepting or private_peer not in self.inbox.contacts
+                                    or not self.inbox.studio.private_allowed(private_peer)):
+                                raise ValueError('private')
+                            if sending:
+                                grant=self.inbox.claim_reply(private_peer,share.card,guard)
+                                if grant is not True and not (type(grant) is str and _mid(grant)):
+                                    raise ValueError('private')
+                        if not guard() or self._current is not wire or not self.connected:
+                            raise ValueError('revoked')
+                        if sending:
+                            share.since=time.time()
+                            wire.shares.add(share)
                     if slow:wire.slow[req.echo]=req
                     else:setattr(wire,slot,req)
                     try:wire.sendall(frame)
@@ -578,6 +630,7 @@ class OneBot:
             # Another conversation is waiting for its answer. Its slot is freed just after ready is set.
             if other.ready.wait(min(.25,left)):time.sleep(.005)
         try:
+            if share and not sending:patience=max(.001,until-time.monotonic())
             if not req.ready.wait(patience or wait):raise TimeoutError('unconfirmed')
             result=req.result
             if isinstance(result,Rejected):raise result
@@ -1034,7 +1087,9 @@ class OneBot:
                             req.ready.set()
                         for admin in (wire.admin,getattr(wire,'extension_pending',None),*list(wire.slow.values())):
                             if not admin or packet['echo']!=admin.echo or admin.ready.is_set():continue
-                            if (packet.get('status')=='ok' and type(packet.get('retcode')) is int
+                            if getattr(admin,'share',False):
+                                admin.result=link_card.receipt(packet,admin.room,admin.peer,self.bot)
+                            elif (packet.get('status')=='ok' and type(packet.get('retcode')) is int
                                     and packet['retcode']==0 and str(packet.get('self_id',self.bot))==self.bot
                                     and (str(packet.get('group_id',admin.room))==admin.room if admin.room else
                                          'group_id' not in packet and str(packet.get('user_id',admin.peer))==admin.peer)):
@@ -1062,6 +1117,13 @@ class OneBot:
                         if photo and packet['echo'] == photo.echo and not photo.ready.is_set():
                             photo.result = _image(packet,photo.room,self.bot)
                             photo.ready.set()
+                continue
+            if packet.get('post_type')=='message_sent':
+                if not wire.deadline and self._current is wire and self.connected:
+                    for share in tuple(wire.shares):
+                        if not share.ready.is_set() and (mid:=share.match(packet,self.bot)):
+                            share.mid=mid
+                            share.ready.set()
                 continue
             wire.since = min(wire.since,int(time.time()))  # The local clock was ahead and has been set right.
             if packet.get('post_type')=='notice' and not any(k in packet for k in ('echo','action','retcode')):

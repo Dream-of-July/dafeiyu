@@ -315,7 +315,7 @@ class _Page(HTMLParser):
         if tag=='meta':
             a=dict(attrs)
             key=(a.get('property') or a.get('name') or '').lower()
-            if key in ('og:title','twitter:title','description','og:description','twitter:description',
+            if key in ('og:image','og:title','twitter:title','description','og:description','twitter:description',
                        'author','og:site_name','article:published_time','og:type','keywords'):
                 self.meta.setdefault(key,(a.get('content') or '')[:2048])
 
@@ -394,7 +394,7 @@ def _json_page(data):
                  obj.get('body') or obj.get('text') or obj.get('content') or obj.get('articleBody'),extra)
 
 
-def _page(content_type,data,*,url='',links_out=None):
+def _page(content_type,data,*,url='',links_out=None,card_out=None):
     if not data or len(data)>_MAX:
         return ''
     mime=content_type.partition(';')[0].strip().lower()
@@ -429,7 +429,13 @@ def _page(content_type,data,*,url='',links_out=None):
     parser.feed(raw)
     if len(data)<_MAX:parser.close()
     if links_out is not None:links_out.extend(parser.links)
-    return parser.result()
+    result=parser.result()
+    if card_out is not None and result:
+        meta=parser.meta
+        card_out.update(title=_clean(meta.get('og:title'),100) or ' '.join(parser.pieces['title']),
+                        description=_clean(meta.get('og:description'),100) or _clean(meta.get('description'),100),
+                        site=_clean(meta.get('og:site_name'),100),image=meta.get('og:image',''))
+    return result
 
 
 def _video(url,end,guard,video=None):
@@ -466,7 +472,7 @@ def _video(url,end,guard,video=None):
                  row.get('duration'),row.get('desc'),extra={'category':row.get('tname'),'pages':row.get('videos')})
 
 
-def _read(item,end,guard,video=None,links_out=None):
+def _read(item,end,guard,video=None,links_out=None,card_out=None):
     host,url=item['host'],item['url']
     if host==_BILI:
         return _video(url,end,guard,video)
@@ -475,7 +481,12 @@ def _read(item,end,guard,video=None,links_out=None):
         status,header,data=_request(url,end,guard)
         _check(guard,end)
         if status==200:
-            return _page(header,data,url=url if links_out is not None else '',links_out=links_out)
+            if card_out is not None:
+                card_out['url']=url
+                if header.partition(';')[0].strip().lower() not in ('text/html','application/xhtml+xml'):
+                    card_out['non_html']=True
+                    return ''
+            return _page(header,data,url=url if links_out is not None else '',links_out=links_out,card_out=card_out)
         if (attempt or status not in _STATUS or header.startswith('//') or
                 re.search(r'[\s\\\x00-\x1f\x7f?#]',header)):
             return ''

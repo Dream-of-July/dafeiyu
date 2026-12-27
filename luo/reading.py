@@ -130,7 +130,12 @@ def prepare(lab,session,scope,epoch,used,body):
                 video={}
                 input_text=web.fetch(item,fresh,video=video)
                 if input_text and video:session.bili_video=video
-            else:input_text=web.fetch(item,fresh)
+            else:
+                input_text=web.fetch(item,fresh)
+                fields=input_text.split('|')
+                if len(fields)==8 and fields[1]=='html':
+                    if not hasattr(session,'read_pages'):session.read_pages={}
+                    session.read_pages[item['url']]=dict(title=fields[2],description=fields[5])
         if not input_text:
             session.trace.append(j['title']+' · 未取得公开内容')
             continue

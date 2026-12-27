@@ -236,26 +236,40 @@ def deliver(app, wire, original, guard, send, *, room=None, peer='', session=Non
     The original draft stays intact until a complete, validated card exists.
     """
     from .onebot import _mid
+    from . import link_card
+    label = 'bili_card: '
 
     def plain(reason=''):
         status, mid = send(original, True)
-        return status, mid, mid, 'bili_card: fallback:' + reason if reason else ''
+        return status, mid, mid, label + 'fallback:' + reason if reason else ''
 
     if not getattr(app, 'controls', {}).get('bili_card', True):
         return plain()
     text = original if room is None else next(
         (s['data']['text'] for s in original if s['type'] == 'text'), '')
     link = video_link(text)
-    if not link:
+    web = not link
+    if web:
+        link = link_card.page_link(text)
+        if not link:
+            return plain()
+        label = 'link_card: '
+        if not callable(getattr(wire,'_admin_call',None)):
+            return plain('unsupported')
+    elif re.search(r'://|www\.', text[:link[1]]+text[link[2]:], re.I):
         return plain()
     url, start, stop = link
     try:
-        params = card_params(url, known_items(app, session, items))
-        segment, reason = _build(wire, room, peer, guard, params) if params else (None, 'missing_metadata')
+        known = known_items(app, session, items)
+        if web:
+            segment, reason = link_card.prepare(url, known, session, guard, _TIMEOUT)
+        else:
+            params = card_params(url, known)
+            segment, reason = _build(wire, room, peer, guard, params) if params else (None, 'missing_metadata')
     except Exception:
         segment, reason = None, 'adapter_error'
     if not guard():
-        return 'failed', '', '', 'bili_card: fallback:revoked'
+        return 'failed', '', '', label + 'fallback:revoked'
     if not segment:
         return plain(reason)
     words = (text[:start] + text[stop:]).strip()
@@ -265,11 +279,14 @@ def deliver(app, wire, original, guard, send, *, room=None, peer='', session=Non
         prefix = words if room is None else [*quote, dict(type='text', data=dict(text=words))]
         status, first = send(prefix, True)
         if status != 'sent' or not _mid(first):
-            return status, first, first, 'bili_card: fallback:prefix_unconfirmed'
+            note = 'unconfirmed' if web and status != 'failed' else 'fallback:prefix_unconfirmed'
+            return status, first, first, label + note
         if not guard():
-            return 'unknown', '', first, 'bili_card: fallback:revoked'
-    card = [segment] if words else [*quote, segment]
+            return 'unknown', '', first, label + 'fallback:revoked'
+    card = segment if web else ([segment] if words else [*quote, segment])
     status, mid = send(card, not words)
+    if web and status == 'sent' and not _mid(mid):
+        return ('sent' if first else 'unknown'), first, first, label + 'unconfirmed'
     if status == 'failed' and not mid and guard():
         # Only a definite rejection permits a text fallback. Do not repeat the prefix.
         if not first:
@@ -278,7 +295,7 @@ def deliver(app, wire, original, guard, send, *, room=None, peer='', session=Non
         status, mid = send(raw if room is None else [dict(type='text', data=dict(text=raw))], False)
         note = 'fallback:send_failed'
     else:
-        note = 'sent' if status == 'sent' and _mid(mid) else 'fallback:unconfirmed'
+        note = 'sent' if status == 'sent' and _mid(mid) else ('unconfirmed' if web else 'fallback:unconfirmed')
     if first and status != 'sent':
         status, mid = 'unknown', ''
-    return status, mid, first or mid, 'bili_card: ' + note
+    return status, mid, first or mid, label + note

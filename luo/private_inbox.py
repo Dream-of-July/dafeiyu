@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 from platforms import native
 from . import storage, owner as owner_info
-from . import agent_loop, bili_card, commands, research, bridge, limits, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
+from . import agent_loop, bili_card, commands, research, bridge, limits, link_card, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
 from . import cards, forwarded, localtime, person, rhythm, timeline, tone, names, voice_text
 
@@ -953,8 +953,11 @@ class Inbox:
             try:
                 result=j.wire.send_private(j.uid,message,guard)
             finally:self._reply=None
-            if confirmed and result[0]=='sent' and onebot._mid(result[1]):
-                confirmed(message,str(result[1]))
+            if confirmed and result[0]=='sent':
+                if onebot._mid(result[1]):
+                    confirmed(message.jump_url if type(message) is link_card.Card else message,str(result[1]))
+                elif type(message) is link_card.Card and not first:
+                    confirmed(text,'')  # The prefix is the only receipt for this whole share.
             return result
         if type(text) is onebot.PrivateSticker:
             status,mid=send(text,False)

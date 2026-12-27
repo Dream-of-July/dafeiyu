@@ -896,6 +896,13 @@ class Turn:
     def _confirmed(self, message, rid, *, sticker=None):
         # A native card can have a separately receipted text prefix. Persist
         # each acknowledgement before the next send, including across crashes.
+        if not rid:
+            # QQ accepted the card without a usable ID. Keep one bubble per receipt.
+            self.sent[-1] = message
+            with self.box._sql, self.box.db:
+                self.box.db.execute('UPDATE inbox SET answer=? WHERE uid=? AND mid=?',
+                                    (self._saved_answer(self.last.mid, self.sent), self.uid, self.last.mid))
+            return
         if not isinstance(message, str):
             message = self.card_url
         if not self.sent:

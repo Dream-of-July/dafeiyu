@@ -794,7 +794,7 @@ class Live:
                         db.execute('DELETE FROM lookup_log WHERE ts<?',(_now()-14*86400,))
         self._deliver(db, job, engine, result, blocked)
 
-    def _deliver(self, db, job, engine, result, blocked):
+    def _deliver(self, db, job, engine, result, blocked, *, trace=None):
         room, token = job.key[0], result['token']
         claim = None if blocked else engine.claim(token, _now())
         if not claim:
@@ -839,6 +839,8 @@ class Live:
         except Exception:
             status, out_id, card_note = 'unknown', '', ''
         if card_note:
+            if trace is not None and card_note.startswith('link_card: '):
+                trace.append(card_note)  # The mate turn replaces the trigger log when it finishes.
             try:
                 row=db.execute('SELECT summary FROM lookup_log WHERE room=? AND mid=?',job.key).fetchone()
                 trail=json.loads(row[0]) if row else []

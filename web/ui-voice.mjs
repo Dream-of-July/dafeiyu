@@ -13,7 +13,7 @@ function sharing(app) {
     ${toggle(app, 'settings.share', '主动分享到群聊')}
     ${on ? stepper(app, 'settings.shareDaily', '每个群聊每天最多', {min: 1, max: 20, unit: '条'}) : ''}
     ${on && wait ? row('分享已暂停', html`${said(app, 'share-now')}${button('立即恢复', 'share-now')}`, {sub: `${S.current.alias}刚刚分享过，将在 ${clock(wait.until, app.zone)} 后恢复。`, key: 'wait'}) : ''}
-    ${toggle(app, 'controls.bili_card', '以卡片形式发送 B 站视频')}
+    ${toggle(app, 'controls.bili_card', '以卡片形式发送链接')}
     ${link('her/interests', '内容来源')}`);
 }
 

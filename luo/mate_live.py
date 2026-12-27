@@ -1581,7 +1581,7 @@ class MateLive:
             return self._finish(t,'blocked')
         result = self._stage(t,e,packet)
         e.research = getattr(t.found,'session',None)
-        if not self.live._deliver(self.db,t.row,e,result,self.live._blocked(t.row)):
+        if not self.live._deliver(self.db,t.row,e,result,self.live._blocked(t.row),trace=t.trace):
             status = memory.first(self.db,'SELECT reason FROM live_turns WHERE room=? AND mid=?',*t.row.key)
             return self._finish(t,status.get('reason') or 'receipt')
         t.sent += 1

@@ -104,6 +104,8 @@ def attach(lab,s,epoch,used,policy):
         result=public_reader.read_article(item,connected)
         if not active():return None
         if not result['available']:return result,'未取得公开内容'
+        if not hasattr(s,'read_pages'):s.read_pages={}
+        s.read_pages[item['url']]=dict(title=result.get('title'),description=result.get('description'))
         result['ref']=ref
         result['links']=[dict(url=x['url'],ref=register(x,False)) for x in result['links']] if item['url'] in roots else []
         return result,'已取得公开节选'

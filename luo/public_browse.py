@@ -311,13 +311,13 @@ def _feed(channel,end):
     return list(items.values())
 
 
-def _bounded(fn,default):
+def _bounded(fn,default,*,timeout=None):
     # DNS resolution and response headers can outlive a socket timeout.
     # Cap both synchronous wait and total outstanding workers.
     if not _SLOTS.acquire(blocking=False):
         return default
     result=[]
-    end=time.monotonic()+_TIME
+    end=time.monotonic()+(_TIME if timeout is None else timeout)
     def work():
         try:
             result.append(fn(end))
@@ -331,7 +331,8 @@ def _bounded(fn,default):
     except RuntimeError:
         _SLOTS.release()
         return default
-    worker.join(_TIME)
+    worker.join(_TIME if timeout is None else max(0,end-time.monotonic()))
+    if timeout is not None and time.monotonic()>=end:return default
     return result[0] if result and not worker.is_alive() else default
 
 
