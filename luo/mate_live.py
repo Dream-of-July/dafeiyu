@@ -42,7 +42,11 @@ _STOPS = dict(stop='对方叫停', newer='对方又说了新的', revoked='设�
 _ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
-               unsupported='别编没试过的理由。', empty='直接告诉对方结果，没查到也说一声。')
+               unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', empty='直接告诉对方结果，没查到也说一声。')
+
+
+def _pixels(uri):
+    return base64.b64decode(uri.split(',',1)[1],validate=True)
 
 
 def _stop(text, name, bot, mentions, reply, own, missing, active):
@@ -707,7 +711,7 @@ class MateLive:
             if self._withdrawn(t.room)(mid) or memory.withdrawn(self.reader,t.room,mid):
                 continue
             try:
-                saved = album.keep(t.room,base64.b64decode(uri.split(',',1)[1],validate=True),note,live._now())
+                saved = album.keep(t.room,_pixels(uri),note,live._now())
                 t.trace.append('存了一张表情包' if saved else '想存一张表情包，没存成')
             except (ValueError, OSError, AttributeError):
                 continue  # The gallery must never interrupt a chat.
@@ -1205,6 +1209,14 @@ class MateLive:
         reply,err = self._parse(raw,view,own,available,allow,t,images,missing,uncertain,attached)
         if not retry and not reply and (not t.look.optional or t.found or err=='note'):
             return err
+        if reply and reply.keep:
+            # She must know before she speaks, or she says it is saved when it is not.
+            kept = tuple(x for x in reply.keep if e.album.can_keep(room,_pixels(attached[x[0]][1])))
+            if len(kept) < len(reply.keep):
+                if reply.say and not retry:
+                    return 'keep'
+                t.trace.append('想存一张表情包，没存成')
+                reply = replace(reply,keep=kept)
         if not reply:
             if t.found and t.sent and err!='note':
                 reply = mate.Reply(('没查成',),None,False,'','',False,'','','')

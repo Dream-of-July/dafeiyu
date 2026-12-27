@@ -244,6 +244,20 @@ class Turns(unittest.TestCase):
         self.assertNotIn('"keep"',w.calls[-1][0])
         self.assertEqual(self.album.stats()['total'],2)
 
+    def test_told_before_she_says_it_is_saved(self):
+        w = self.w
+        self.album.blocked.add(hashlib.sha256(fixture.png()).hexdigest())
+        self.send_images(image(fixture.png()))
+        w.script.extend([dict(say=['存啦'],keep={'图A':'猫'}),dict(say=['这张存不了诶'])])
+        w.drain()
+        self.assertEqual(w.texts(),['这张存不了诶'])
+        self.assertIn('存不进去',w.calls[-1][1].text)
+        # Nothing to say means nothing to correct.
+        self.send_images(image(fixture.png()))
+        w.script.append(dict(keep={'图A':'猫'}))
+        w.drain()
+        self.assertEqual((len(w.calls),self.album.stats()['total']),(3,0))
+
     def test_failure_recall_and_cancel(self):
         w = self.w
         def fail():

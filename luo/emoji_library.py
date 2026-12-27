@@ -348,29 +348,41 @@ class Library:
             g.update(state='approved',intent=intent,reason=_MANUAL,auto=False)
             g.pop('note',None)
 
-    def keep(self,room,data,note,now):
-        note=stickers.short_note(note)
-        if not note or room not in self.rooms or not isinstance(data,bytes) or preview_image.moments(data):
-            return ''
+    def can_keep(self,room,data):
+        if room not in self.rooms or not isinstance(data,bytes) or preview_image.moments(data):
+            return False
         digest=hashlib.sha256(data).hexdigest()
-        key='s'+digest[:16]
         with self._lock:
-            entries=self.doc['entries']
-            old=entries.get(digest)
-            if digest in self.blocked or self._keys.get(key,digest)!=digest:
-                return ''
+            old=self.doc['entries'].get(digest)
+            if digest in self.blocked or self._keys.get('s'+digest[:16],digest)!=digest:
+                return False
             if old:
                 g=old['groups'].get(room)
                 if (old.get('vision')=='deny' or old.get('frame') in self.blocked
                         or g and (g['state']=='disabled' or g['lock'] or g.get('removed'))):
-                    return ''
+                    return False
                 if old.get('mine') and g:
-                    return key
-            fresh=not old or not self._in_use(old)
-            if fresh and (len(self._kept())>=_LIMIT or self._size()+len(data)>_BYTES):
+                    return True
+            if (not old or not self._in_use(old)) and (
+                    len(self._kept())>=_LIMIT or self._size()+len(data)>_BYTES):
+                return False
+            try:_filename(data,digest)
+            except (ValueError,KeyError):return False
+            return True
+
+    def keep(self,room,data,note,now):
+        note=stickers.short_note(note)
+        with self._lock:
+            if not note or not self.can_keep(room,data):
                 return ''
-            try:name=_filename(data,digest)
-            except (ValueError,KeyError):return ''
+            digest=hashlib.sha256(data).hexdigest()
+            key='s'+digest[:16]
+            entries=self.doc['entries']
+            old=entries.get(digest)
+            if old and old.get('mine') and room in old['groups']:
+                return key
+            fresh=not old or not self._in_use(old)
+            name=_filename(data,digest)
             rec=deepcopy(old) if old else dict(source='learned',file=name,size=len(data),groups={})
             if fresh or not (self.root/name).exists():
                 _write(self.root/name,data)
