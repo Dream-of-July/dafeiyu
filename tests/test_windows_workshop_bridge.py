@@ -268,6 +268,23 @@ class Streams(unittest.TestCase):
 
 
 class Limits(unittest.TestCase):
+    def test_a_folder_on_its_way_out_is_not_a_failure_but_a_locked_one_is(self):
+        import os
+        from windows import workspace
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (base/'going').mkdir()
+        scan = os.scandir
+        answers = [PermissionError(13, 'going'), FileNotFoundError(2, 'gone')]
+        with patch.object(workspace.os, 'scandir', side_effect=lambda path: scan(path) if path == base else self.fail_with(answers)):
+            workspace.disk_check(base)
+        self.assertEqual(answers, [])
+        with patch.object(workspace.os, 'scandir', side_effect=PermissionError(13, 'locked')):
+            self.assertRaises(PermissionError, workspace.disk_check, base)
+
+    @staticmethod
+    def fail_with(answers):
+        raise answers.pop(0)
+
     def test_polling_and_final_size_and_count(self):
         import subprocess
         import threading

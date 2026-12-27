@@ -276,6 +276,31 @@ def run(args, host):
         with self.assertRaisesRegex(ValueError, 'disk limit'):
             self.run_code("open('full','wb').truncate((64<<20)+1)")
 
+    def test_the_disk_is_measured_past_a_folder_that_is_being_deleted(self):
+        from windows import workspace
+        box = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        going = box/'going'
+        going.mkdir()
+        kernel = C.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateFileW.argtypes = W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p, W.DWORD, W.DWORD, W.HANDLE
+        kernel.CreateFileW.restype = W.HANDLE
+        kernel.SetFileInformationByHandle.argtypes = W.HANDLE, C.c_int, C.c_void_p, W.DWORD
+        kernel.CloseHandle.argtypes = W.HANDLE,
+        # The right to delete an existing folder, shared with everybody.
+        handle = kernel.CreateFileW(str(going), 0x10001, 7, None, 3, 0x02000000, None)
+        self.assertNotEqual(handle, W.HANDLE(-1).value, C.get_last_error())
+        closing = threading.Timer(.5, kernel.CloseHandle, (handle,))
+        try:
+            delete = W.BOOL(True)
+            self.assertTrue(kernel.SetFileInformationByHandle(handle, 4, C.byref(delete), C.sizeof(delete)))
+            with self.assertRaises(PermissionError):  # What Windows says until the last handle closes
+                os.scandir(going)
+        finally:
+            closing.start()
+        workspace.disk_check(box)
+        closing.join()
+        self.assertFalse(going.exists())
+
     def test_timeout_memory_and_output_through_workshop(self):
         shop = self.workshop()
         for action in ('import time; time.sleep(60)', 'bytearray(256<<20)', 'print("x"*65537)'):

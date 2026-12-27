@@ -6,6 +6,7 @@ import re
 import stat
 
 from platforms import native
+from platforms.base import patiently
 from .package import RESERVED
 
 SIZE = 64 << 20
@@ -81,7 +82,8 @@ def disk_check(work):
         if depth > 32:
             raise ValueError('workspace too deep')
         try:
-            with os.scandir(path) as children:
+            # Windows refuses a folder that is being deleted until the last handle to it closes.
+            with patiently(os.scandir, path, seconds=2) as children:
                 for child in children:
                     try:
                         info = child.stat(follow_symlinks=False)
@@ -97,6 +99,3 @@ def disk_check(work):
                         folders.append((Path(child.path), depth+1))
         except (FileNotFoundError, NotADirectoryError):
             continue
-        except PermissionError:
-            if path == Path(work) or path.exists():
-                raise
