@@ -23,7 +23,7 @@ from .sandbox import AppContainer
 from .socket_broker import fetch_root, keep_roots, open_workbench, serve_sockets
 
 
-SELF_UPDATE = False
+SELF_UPDATE = True
 PORT = 8000
 ADDRESS = f'http://127.0.0.1:{PORT}/'
 

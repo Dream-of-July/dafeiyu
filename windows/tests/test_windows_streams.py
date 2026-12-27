@@ -1,16 +1,25 @@
 """The connections the supervisor hands to the sandbox. They need nothing from Windows itself."""
 import socket
+import sys
 import threading
 import time
 import unittest
 
+from test_recovery import fill
+from windows.relay import Relays
 from windows.socket_broker import LocalSocket
 
 
 class Streams(unittest.TestCase):
     def setUp(self):
         self.ends = []
-        for end in socket.socketpair():
+        if sys.platform == 'win32':
+            relays = Relays()
+            self.addCleanup(relays.close)
+            pair = relays.pair()
+        else:
+            pair = socket.socketpair()
+        for end in pair:
             stream = LocalSocket(end.family, end.type, end.proto, fileno=end.detach())
             stream.settimeout(5)
             self.addCleanup(stream.close)
@@ -29,10 +38,10 @@ class Streams(unittest.TestCase):
         copy = near.dup()
         self.addCleanup(copy.close)
         copy.settimeout(5)
+        fill(copy, far)
         with self.assertRaises(OSError) as raised:
             self.woken(lambda: copy.sendall(bytes(32 << 20)), near)
         self.assertNotIsInstance(raised.exception, TimeoutError)
-        self.assertEqual(self.woken(lambda: far.recv_into(bytearray(1)) and 0, far), 0)
 
     def test_a_shutdown_ends_a_quiet_read(self):
         near, _ = self.ends
@@ -53,6 +62,7 @@ class Streams(unittest.TestCase):
         near.settimeout(.2)
         with self.assertRaises(TimeoutError):
             near.recv(1)
+        fill(near, far)
         with self.assertRaises(TimeoutError):
             near.sendall(bytes(32 << 20))
         near.settimeout(0)

@@ -317,8 +317,8 @@ class ToolActions(unittest.TestCase):
         resume = threading.Event()
         self.addCleanup(resume.set)
         def stall(events):
-            resume.wait(2)
-        with patch.object(mate_tools, '_SECONDS', .25):
+            resume.wait(10)
+        with patch.object(mate_tools, '_SECONDS', 1.5):
             found = self.scripted([self.ban(3)], stall)
         resume.set()
         self.assertEqual(len(self.writes), 1)

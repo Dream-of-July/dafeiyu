@@ -72,8 +72,11 @@ def link(*args, **options):
         raise unittest.SkipTest('this account may not make symbolic links')
 os.symlink = link
 connect = sqlite3.connect
-def quick(*args, **options):  # thousands of throwaway databases need no flush to the disk
-    db = connect(*args, **options)
+class Quick(sqlite3.Connection):  # thousands of throwaway databases need no flush to the disk
+    def execute(self, sql, *values):
+        return super().execute('PRAGMA synchronous=OFF' if sql == 'PRAGMA synchronous=FULL' else sql, *values)
+def quick(*args, **options):
+    db = connect(*args, **dict(factory=Quick) | options)
     try:
         db.execute('PRAGMA synchronous=OFF')
     except sqlite3.Error:

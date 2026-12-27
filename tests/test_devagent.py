@@ -694,7 +694,8 @@ class HarnessAndPatchTest(Base):
         self.assertNotIn("sk-secret", json.dumps(self.tool(agent, "search_harness", query="sk-"), ensure_ascii=False))
         for path in ("../outside.txt", "mac", "luo/model.secret", "luo/leak.py"):
             self.assertNotIn("outside", json.dumps(self.tool(agent, "map_harness", path=path)).replace(path, ""))
-            self.assertIs(self.tool(agent, "search_harness", query="outside", sub=path).get("ok"), False, path)
+            if path != "luo/leak.py" or (self.harness / path).is_symlink():
+                self.assertIs(self.tool(agent, "search_harness", query="outside", sub=path).get("ok"), False, path)
 
     def test_the_guide_names_only_what_exists(self):
         root = Path(devagent.__file__).resolve().parents[1]

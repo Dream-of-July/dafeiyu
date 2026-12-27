@@ -424,6 +424,53 @@ raise SystemExit(0 if window and user.PostMessageW(window, 0x10, 0, 0) else 3)
         self.state('1.6.0', '1.5.0')
         self.assertEqual(installation.rollback(), '1.5.0')
 
+    def test_a_patch_is_tested_tried_installed_and_taken_back(self):
+        from windows import patches
+        self.cli('install', self.initial, '--sha256', self.checksum)
+        installation = lifecycle.Installation(self.root)
+        release = self.root/'releases'/'1.0.0'
+        page = (release/'web/index.html').read_bytes().decode('utf-8')
+        files = {'tests/test_added.py': 'import unittest\n\nclass Added(unittest.TestCase):\n'
+                                        '    def test_added(self):\n        self.assertTrue(True)\n',
+                 'web/index.html': page + '<!-- patched -->\n'}
+        digest = patches.digest(files)
+        home = self.root/'data-live'
+
+        @contextmanager
+        def serving(folder):
+            with installation.running() as (process, _), closing(patches.Manager(installation, folder, process)) as service:
+                self.assertTrue(self.health()['fenced'])
+                yield process, lambda op, **fields: service.command(dict(op=op, **fields), lambda: False)
+
+        with serving(release) as (process, call):
+            proposal = home/'dev/patches/p1'
+            for name, text in files.items():
+                file = proposal/'files'/name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(text.encode())
+            (proposal/'meta.json').write_text(json.dumps(dict(id='p1', files=[dict(path=name) for name in files])))
+            record = dict(id='p1', state='waiting_owner', digest=digest, approved=digest, check_digest=digest,
+                          check={'pass': True}, check_retry=time.time() + 3600)
+            (home/'selfupdate.json').write_text(json.dumps(dict(patches=dict(p1=record))))
+            with patch.object(patches, 'cases', return_value=(['test_added'], [])):
+                tested = call('test', patch_id='p1')
+            self.assertEqual(tested['passed'], 1)
+            with self.assertRaises(PermissionError):
+                call('install', patch_id='p1', ticket=tested['ticket'])
+            (home/'selfupdate.json').write_text(json.dumps(dict(patches=dict(p1=dict(record, state='ready')))))
+            changed = call('install', patch_id='p1', ticket=tested['ticket'])['release']
+            self.assertTrue(changed.startswith('patch-'))
+            self.assertNotIn(b'<!-- patched -->', self.page(path='/'))
+            call('restart')
+            time.sleep(1)
+            self.assertTrue(process.restarting())
+        with serving(self.root/'releases'/changed) as (process, call):
+            self.assertIn(b'<!-- patched -->', self.page(path='/'))
+            self.assertEqual(call('state')['marker']['patch_id'], 'p1')
+            self.assertEqual(call('rollback'), dict(mode='probation', to='1.0.0'))
+        with serving(release):
+            self.assertNotIn(b'<!-- patched -->', self.page(path='/'))
+
     def test_single_document_and_pdf_page_in_separate_jobs(self):
         from windows.file_service import Files
         from test_windows_files import package as archive, pdf_data
