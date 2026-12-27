@@ -44,7 +44,7 @@ class Official:
 
     def start(self, version):
         if not self.managed:
-            raise ValueError('只有通过 Mac 安装器启动的工作台可以一键更新。')
+            raise ValueError('当前安装方式不支持一键更新。')
         feed.version_key(version)
         return self._update.install(version)
 

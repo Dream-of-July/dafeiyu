@@ -6,7 +6,7 @@
 
 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-1.5-windows-x64-preview.zip`，完整解压后运行 `Install-Dafeiyu.cmd`。开发版由 Windows CI 在原生安装检查通过后上传，名字是 `Dafeiyu-Windows-x64`。安装包自带 x64 CPython 标准库、Node.js 22 和 IANA 时区数据，普通用户无需安装 Python、WSL2、Docker 或额外的 Python 包。构建机的 Python 来自 GitHub Actions 的 `actions/setup-python`，时区文件来自构建环境已有的 `tzdata`。网关运行时来自 `actions/setup-node` 的官方 Windows Node.js 22。
 
-默认安装在 `%LOCALAPPDATA%\Dafeiyu`。在开始菜单中打开 Dafeiyu，或双击安装目录里的 `Dafeiyu.lnk`，然后按提示填写主人 QQ 号、机器人 QQ 号、授权群、OneBot 11 的本机 WebSocket 地址，以及 OpenAI、Anthropic、本机模型或兼容的 HTTPS 模型接口，或 ChatGPT 订阅。确认已停止旧端发送后再开始。填错时会说明正确的写法并重新询问。工作台使用 `http://127.0.0.1:8000/`。
+默认安装在 `%LOCALAPPDATA%\Dafeiyu`。在开始菜单中打开 Dafeiyu，或双击安装目录里的 `Dafeiyu.lnk`。浏览器会打开工作台 `http://127.0.0.1:8000/`，照着页面填 OneBot 11 的本机 WebSocket 地址，选主人和群聊，再连 ChatGPT 订阅、OpenAI、Anthropic 或兼容的 HTTPS 模型接口。要用本机模型，或想在命令窗口里填，运行 `Manage-Dafeiyu.cmd setup`。
 
 运行时请保持黑色窗口打开，关闭窗口会停止大肥鱼。她运行时电脑不会自动睡眠，显示器仍可关闭。她意外退出时会自动重新启动。已经在运行时再次打开 Dafeiyu，会直接显示工作台。
 
@@ -14,7 +14,7 @@
 
 选择「ChatGPT 订阅」后，打开「设置 → 模型 → 登录 ChatGPT」。返回工作台后即可使用订阅线路。登录回调只在 `127.0.0.1:18766` 接收，凭据在当前用户的 DPAPI 凭据库中保存。订阅网关拥有单独的 AppContainer，通过管道向管理进程请求限定的 HTTPS 连接。订阅不可用时暂停生成回复。要改用付费接口，请停止工作台并重新运行设置命令。
 
-Windows 工作台会标明暂不支持工具工坊、自我更新、JP2 和动图多帧预览。
+Windows 工作台会标明暂不支持工具工坊、自我更新和 JP2。
 
 ## 网络和代理
 
@@ -30,7 +30,7 @@ ChatGPT 网关意外退出后会自动重新启动。重置过 Windows 密码等
 
 安装包带有 Windows SDK 构建的小型解码程序，不需要额外的 Python 包。如果安全软件删除了它，其他功能不受影响。解码器在单独的 AppContainer 里运行，只收到要转换的字节，没有聊天目录和网络权限。TIFF 和较大的照片用 Windows Imaging Component 转成 JPEG，按拍摄方向摆正，透明部分显示为白色，最大 1.2 亿像素。HEIC 和 AVIF 由系统上可用的 Windows 解码器处理，缺少系统扩展时无法预览。标准安装没有 JP2 解码器。
 
-支持的 MP4 等视频通过 Windows Media Foundation 取开头、中段和结尾附近的三张静帧供模型查看，竖拍的视频也会摆正。Windows 需要相应的系统媒体功能和解码器。视频最大 48 MiB、4096×2304，每个文件最多转换 8 秒，同时收到多个文件时依次转换。不处理声音，也不提供 Windows 上的动图多帧拼图，无法转换的动图只看第一帧。测试使用合成的图片和 MP4，检查实际安装目录里的解码程序能在 AppContainer 中工作。
+支持的 MP4 等视频通过 Windows Media Foundation 按长度和画面变化取最多 36 张静帧供模型查看，竖拍的视频也会摆正。时间不够时改取三张。Windows 需要相应的系统媒体功能和解码器。视频最大 48 MiB、4096×2304，每个文件最多转换 8 秒，同时收到多个文件时依次转换。不处理声音。动图最多看九个画面，无法转换的只看第一帧。测试使用合成的图片和 MP4，检查实际安装目录里的解码程序能在 AppContainer 中工作。
 
 ## 手机访问
 
@@ -57,7 +57,7 @@ $manager = "$env:LOCALAPPDATA\Dafeiyu\Manage-Dafeiyu.cmd"
 
 `smoke` 用空白数据目录启动工作台，检查本机 HTTP 和 AppContainer 状态，无需登录 QQ 或接入模型。`startup.log` 和 `probe.log` 在安装目录中记录启动失败的位置。
 
-升级前先停止工作台，完整解压候选版本并运行其中的 `Upgrade-Dafeiyu.cmd`。安装程序先核对文件摘要，再在临时数据目录里试运行。发生启动超时时会报告，保留当前选定版本。新版还没有连续运行满 30 秒就反复退出或无法启动时，会自动恢复上一版。满 30 秒后不再自动更换版本，只能用 `rollback` 回退。安装目录只保留当前版本和上一版。重新运行同一版本的安装包可修复损坏的文件。CI 包使用 `1.0.<运行编号>`，正式版使用 `1.2.0` 这样的版本号。装过 1.1 之前的 CI 包时，请先卸载，再安装正式版。不要在两者之间升级或回退。
+有新的正式版时，在工作台「设置 → 维护 → 软件更新」点「更新」。也可以手动升级：先停止工作台，完整解压候选版本并运行其中的 `Upgrade-Dafeiyu.cmd`。安装程序先核对文件摘要，再在临时数据目录里试运行。发生启动超时时会报告，保留当前选定版本。新版还没有连续运行满 30 秒就反复退出或无法启动时，会自动恢复上一版。满 30 秒后不再自动更换版本，只能用 `rollback` 回退。安装目录只保留当前版本和上一版。重新运行同一版本的安装包可修复损坏的文件。CI 包使用 `1.0.<运行编号>`，正式版使用 `1.2.0` 这样的版本号。装过 1.1 之前的 CI 包时，请先卸载，再安装正式版。不要在两者之间升级或回退。
 
 安装、升级和出错时，窗口会等待按键后再关闭。在脚本中使用时把 `--no-pause` 写在命令前面，例如 `& $manager --no-pause stop`。
 

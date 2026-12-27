@@ -35,7 +35,7 @@ export async function followUpdate(app) {
 export const lines = notes => String(notes || '').replace(/\r/g, '').split('\n').filter(l => !/^\s*(<|!\[|\|)/.test(l)).map(l => ({head: /^#+\s/.test(l), item: /^\s*[-*]\s/.test(l), text: l.replace(/^#+\s+|^\s*[-*]\s+/, '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*`]/g, '').trim()})).filter(l => l.text);
 const notes = n => lines(n.notes).map(l => l.head ? html`<h3>${l.text}</h3>` : html`<p class="${l.item ? 'item' : ''}">${l.text}</p>`);
 const page = n => n?.url ? html`<a class="text" href="${n.url}" target="_blank" rel="noopener">在 GitHub 上查看</a>` : '';
-const HOW = {Windows: '请下载新的 Windows 安装包，然后双击其中的 Upgrade-Dafeiyu.cmd。', Docker: '请在装有 Docker 的电脑上升级，步骤见 docs/DOCKER.md。'};
+const HOW = {Windows: '请下载新的 Windows 安装包，然后双击其中的 Upgrade-Dafeiyu.cmd。', Docker: '先备份数据，再在装有 Docker 的电脑上运行下面的命令。'};
 
 function progress(app) {
   const f = app.fetching, part = f.phase === 'downloading' && f.total ? Math.min(1, f.received / f.total) : f.phase === 'downloading' ? 0 : 1, percent = Math.round(part * 100);
@@ -50,7 +50,7 @@ export function updateGroup(app) {
   const failed = f?.phase === 'failed' && f.version === n.version;
   return group('软件更新', html`${row(`大肥鱼 ${short(n.version)}`, html`${said(app, 'update-start')}${n.installable === false ? page(n) : button(failed ? '重试' : '更新', 'update-start', n.version, {cls: 'go', busy: app.note('update-start').busy, disabled: S.restart?.probation?.running})}`,
     {sub: failed ? html`<span class="bad-text">${f.reason || '更新失败。'}</span>` : [`当前版本 ${now}`, n.installable === false ? '' : size(n.size)].filter(Boolean).join('，'), key: 'new'})}
-    ${n.installable === false ? html`<div class="row"><span class="main"><small>${HOW[S.platform] || '请从 GitHub 下载新版本，然后双击其中的 Install.command。'}</small></span></div>` : ''}
+    ${n.installable === false ? html`<div class="row"><span class="main"><small>${HOW[S.platform] || '请从 GitHub 下载新版本，然后双击其中的 Install.command。'}</small>${n.command ? html`<code class="copy">${n.command}</code>` : ''}</span></div>` : ''}
     ${n.notes ? fold('更新内容', html`<div class="notes">${notes(n)}</div>${n.installable === false ? '' : page(n)}`, {key: 'notes'}) : ''}`, {key: 'update', aside: again});
 }
 

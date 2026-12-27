@@ -106,7 +106,7 @@ class FirstRun(unittest.TestCase):
         app.wiring, app.plan = liveconfig.load(home, secret_reader=lambda fd, key: str(key))
         self.assertEqual(app.setup.state()['step'], 'model')
         app.controls = controls.load(home)
-        key = 'sk-0123456789abcdef'
+        key = 'sk-' + '0123456789abcdef'
         def send(patch, keys, version):
             return studio.Studio.action(app, 'controls', dict(controls=patch, credentials=keys, version=version))
         old = controls.version(app.controls)

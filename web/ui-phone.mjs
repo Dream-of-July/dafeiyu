@@ -4,7 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {button, group, row, said, text, waiting, empty} from './ui-kit.mjs';
 import {lead} from './ui-settings-kit.mjs';
 
-const MAC_ONLY = '添加密钥、登录 ChatGPT 和批准代码更改仅可在 Mac 上操作。';
+const MAC_ONLY = '添加密钥、登录 ChatGPT 和批准代码更改仅可在电脑上操作。';
 const FIREWALL = '如果手机无法打开工作台，请在“Windows 安全中心 → 防火墙和网络保护 → 允许应用通过防火墙”中为 Python 勾选“专用”。需要管理员权限，更新后可能需要重新勾选。';
 
 /** Rows of 0 and 1 as one path. White tile and quiet zone in every appearance: cameras need them. */

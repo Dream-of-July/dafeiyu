@@ -2,7 +2,7 @@
 
 这是预览版，在 x86-64 和 ARM64 的 Linux 上都能用。自动测试用的是合成数据，还没有接真实的 QQ 验收过。
 
-聊天、看图看视频、管群、日记和手机访问都有。看视频只看开头、中间和结尾三张画面，听不到声音。**工具工坊和自我更新暂时没有**，原因写在[最后一节](#工具工坊和自我更新为什么没有)。
+聊天、看图看视频、管群、日记和手机访问都有。看视频会按长度挑几张到几十张画面，听不到声音。**工具工坊和自我更新暂时没有**，原因写在[最后一节](#工具工坊和自我更新为什么没有)。
 
 ## 安装
 
@@ -12,14 +12,15 @@
 git clone https://github.com/Dream-of-July/dafeiyu.git
 cd dafeiyu
 docker compose build
-docker compose run --rm dafeiyu setup
 docker compose up -d
 docker compose exec dafeiyu python3 docker/setup.py show-token
 ```
 
-`setup` 会问她的 QQ 号、你的 QQ 号、要去的群、模型线路和 QQ 连接的口令。最后一条命令显示登录工作台的口令。
+最后一条命令显示登录工作台的口令。
 
-在这台机器上打开 <http://127.0.0.1:18765/>，输入口令就能进去。
+在这台机器上打开 <http://127.0.0.1:18765/>，输入口令，照着页面连 QQ、选主人和群聊、连模型。连 QQ 前先看[接 QQ](#接-qq)。
+
+习惯用终端的，也可以在 `up` 之前运行 `docker compose run --rm dafeiyu setup`，一项项填。
 
 机器在别处，比如 NAS 或云服务器，就在你自己的电脑上开一条 SSH 隧道，再打开同一个地址：
 
@@ -35,9 +36,9 @@ OneBot 类程序都不是腾讯官方提供的，用它们登录 QQ **有封号�
 
 QQ 小号要登录在 NapCat 或 SnowLuma 这类 OneBot 11 程序上，并打开**正向 WebSocket**、设好口令，[照这里做](CONFIG.md#接-qq)。监听地址要填 `0.0.0.0`，填 `127.0.0.1` 的话她连不上。能连上这个端口的人就能操作这个 QQ 号，**不要对公网开放**，云服务器要在防火墙或安全组里挡住它。
 
-然后在 `dafeiyu` 文件夹里新建一个 `.env` 文件，告诉她去哪里连：
+OneBot 直接装在这台机器上、端口是 3001 时，不用改什么，页面里填 `ws://127.0.0.1:3001/` 就行。其他情况先在 `dafeiyu` 文件夹里新建一个 `.env` 文件，告诉她去哪里连。页面里的地址不变，由它转过去：
 
-- **OneBot 直接装在这台机器上**，或者它的容器用了 `network_mode: host`：
+- **端口不是 3001**，把下面的 3001 换掉：
 
   ```ini
   DAFEIYU_ONEBOT_UPSTREAM=host.docker.internal:3001
@@ -55,7 +56,7 @@ QQ 小号要登录在 NapCat 或 SnowLuma 这类 OneBot 11 程序上，并打开
   docker network connect dafeiyu_default napcat
   ```
 
-最后运行 `docker compose up -d`。地址只写名字和端口，前面不加 `ws://`。
+最后运行 `docker compose up -d`。`.env` 里的地址只写名字和端口，前面不加 `ws://`。
 
 ## 接模型
 

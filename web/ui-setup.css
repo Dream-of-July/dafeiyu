@@ -16,6 +16,7 @@
 .setup > .bad-text { padding: 10px 16px; border-radius: 18px; background: var(--card, rgb(20 32 76/.7)); }
 .setup .ack { display: flex; align-items: flex-start; gap: 12px; margin-top: 26px; padding: 0 6px; font-weight: 600; text-shadow: 0 1px 10px rgb(8 22 64/.5); } .setup .ack small { display: block; font-weight: 400; color: rgb(255 255 255/.9); }
 /* 软件更新 */
+.main code.copy { display: block; margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: var(--fill); font-size: 12px; overflow-wrap: anywhere; -webkit-user-select: all; user-select: all; }
 .row.col { flex-direction: column; align-items: stretch; gap: 12px; }
 .notes h3 { margin: 12px 0 4px; font-size: 14px; font-weight: 650; } .notes h3:first-child { margin-top: 0; } .notes p { margin: 3px 0; } .notes .item { padding-left: 14px; text-indent: -14px; } .notes .item::before { content: "•"; display: inline-block; width: 14px; text-indent: 0; }
 #nav .nav em:has(.dot) { background: none; min-width: 0; padding: 0; } #nav .nav .dot { margin: 0; width: 8px; min-width: 8px; height: 8px; padding: 0; border-radius: 50%; }

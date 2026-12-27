@@ -48,7 +48,7 @@ const health = app => parts(app).map(x => x.to ? link(x.to, x.name, html`<span c
 function upkeep(app, v) {
   const r = app.S.restart, history = ended(app).slice(0, 8);
   if (app.S.unavailable?.includes('自我更新')) {
-    return group('重新启动与版本', html`<div class="row"><span class="main"><small>${app.S.platform === 'Windows' ? 'Windows 暂不支持自我更新。请用 Windows 安装包升级，或用管理命令重新启动、恢复上一版本。' : 'Docker 版暂不支持自我更新。升级和重新启动请在装有 Docker 的电脑上操作，步骤见 docs/DOCKER.md。'}</small></span></div>`);
+    return group('重新启动与版本', html`<div class="row"><span class="main"><small>${app.S.platform === 'Windows' ? 'Windows 暂不支持自我更新。要重新启动或恢复上一版本，请使用管理命令。' : 'Docker 版暂不支持自我更新。要重新启动或恢复上一版本，请在装有 Docker 的电脑上操作，步骤见 docs/DOCKER.md。'}</small></span></div>`);
   }
   if (!r) return group('重新启动与版本', html`<div class="row"><span class="main"><small>当前版本不支持在此重新启动，请在这台 Mac 上操作。</small></span></div>`);
   return group('重新启动与版本', html`${v.does === 'restart' ? '' : row('重新启动', html`${said(app, 'restart')}${button('重新启动', 'restart', '', {disabled: v.busy || r.probation?.running, busy: app.note('restart').busy})}`, {sub: '约 30 秒内无法接收或回复消息。', key: 'restart'})}

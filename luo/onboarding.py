@@ -43,7 +43,7 @@ def _address(url, token):
         if port in (18765, 18766, 18767, 18768):
             raise ValueError
     except ValueError:
-        raise Problem('请填写这台 Mac 上的地址，格式是 ws://127.0.0.1:端口/。') from None
+        raise Problem('请填写这台电脑上的地址，格式是 ws://127.0.0.1:端口/。') from None
     check(os.environ.get('ALUO_TUNNEL') != '1', '隧道模式请使用 Setup.command 完成设置。', 409)
     if path.rstrip('/').lower().endswith(('/api', '/event')):
         raise SetupError('wrong_type')
