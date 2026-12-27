@@ -175,8 +175,9 @@ class Routes(Base):
         self.assertEqual(saved['overlay_default'], '')
         self.assertEqual(saved['overlay'], '说话短一点 <i>')
         self.assertEqual(ws.read_file('prompt_overlay.md'), '说话短一点 <i>')
-        ok, log = ws._run_git('log', '--oneline', '-1')
-        self.assertTrue(ok and 'prompt_overlay' in log, log)
+        if ws._git:  # Windows does not bring it
+            ok, log = ws._run_git('log', '--oneline', '-1')
+            self.assertTrue(ok and 'prompt_overlay' in log, log)
         self.refused(400, 'ws-overlay', text='字' * 6001)
         self.refused(400, 'ws-overlay', text=None)
 

@@ -392,7 +392,7 @@ with disposable(Path(sys.argv[1])) as (box, python, work):
                 manager.kill()
             manager.communicate(timeout=5)
 
-    def test_real_package_acceptance_report_only(self):
+    def test_real_package_acceptance(self):
         from windows import package
         start = time.monotonic()
         groups = []
@@ -468,3 +468,4 @@ class Candidate(unittest.TestCase):
         passed = sum(bool(group.passed) for group in groups)
         print(f'Windows patch suite: {result}, {len(groups)} groups, {passed} passed, '
               f'{len(groups)-passed} failed, {time.monotonic()-start:.1f}s total', flush=True)
+        self.assertTrue(result.startswith('passed '), result)

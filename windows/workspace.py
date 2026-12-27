@@ -73,8 +73,30 @@ def entries(root, parts=(), *, skip=lambda parts: False):
 
 
 def disk_check(work):
-    total = 0
-    for count, (_, size) in enumerate(entries(work), 1):
-        total += size or 0
-        if total > SIZE or count > COUNT:
-            raise ValueError('workshop disk limit')
+    """Measure a box while its program works in it. Holding a folder open would stop the program from deleting it."""
+    total = count = 0
+    folders = [(Path(work), 0)]
+    while folders:
+        path, depth = folders.pop()
+        if depth > 32:
+            raise ValueError('workspace too deep')
+        try:
+            with os.scandir(path) as children:
+                for child in children:
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                    except (FileNotFoundError, PermissionError):
+                        continue  # deleted just now
+                    if getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise ValueError('reparse point')
+                    count += 1
+                    total += info.st_size if stat.S_ISREG(info.st_mode) else 0
+                    if total > SIZE or count > COUNT:
+                        raise ValueError('workshop disk limit')
+                    if stat.S_ISDIR(info.st_mode):
+                        folders.append((Path(child.path), depth+1))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except PermissionError:
+            if path == Path(work) or path.exists():
+                raise

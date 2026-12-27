@@ -191,6 +191,6 @@ class PatchClient:
         if op == 'rollback':
             fields.pop('owner_name', None)
         with self.client.workshop_channel('patch') as peer:
-            peer.settimeout(750)
+            peer.settimeout(1350)  # the whole suite, then the trial start
             send(peer, dict(op=op, **fields), 4096)
             return receive(peer, 65536)

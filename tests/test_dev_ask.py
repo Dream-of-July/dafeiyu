@@ -15,7 +15,6 @@ QUESTIONS = [
 ]
 
 
-@unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
 class Ask(unittest.TestCase):
     def setUp(self):
         self.f = chats.Chats()

@@ -32,7 +32,6 @@ class Priced(tuple):
     model = "test"
 
 
-@unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
 class Chats(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -167,7 +166,8 @@ class Chats(unittest.TestCase):
         self.run_steps(ModelError("timeout"))
         folder = self.home / "dev/chats" / cid
         for path, mode in [(folder, 0o700), (folder / "chat.json", 0o600), (folder / "log.jsonl", 0o600)]:
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
         with (folder / "log.jsonl").open("ab") as f:
             f.write(b'{"n":99,\xe4')
         self.restart()

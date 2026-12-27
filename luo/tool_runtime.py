@@ -494,13 +494,15 @@ def _batch(source,inputs):
     data=json.dumps([source,inputs],ensure_ascii=False,separators=(',',':')).encode('utf8')
     # Windows needs SystemRoot for side-by-side assemblies. Keep all other
     # parent environment variables out of the worker on every platform.
-    env = {}
+    env, folder = {}, os.path.abspath(os.sep)
     from platforms import capabilities
-    if capabilities.windows_host() and 'SystemRoot' in os.environ:
-        env['SystemRoot'] = os.environ['SystemRoot']
+    if capabilities.windows_host():
+        folder = os.path.dirname(sys.executable)  # an AppContainer cannot enter the root of the disk
+        if 'SystemRoot' in os.environ:
+            env['SystemRoot'] = os.environ['SystemRoot']
     try:
         completed=subprocess.run([sys.executable,'-I','-S','-B',os.path.abspath(__file__),'--worker'],
-             input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,cwd=os.path.abspath(os.sep),
+             input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,cwd=folder,  # an AppContainer has no null device
              close_fds=True,timeout=3,check=False)
     except subprocess.TimeoutExpired:
         raise RuntimeFault(_TIMEOUT) from None

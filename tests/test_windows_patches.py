@@ -129,7 +129,7 @@ class AcceptanceGroups(unittest.TestCase):
         names = ['test_a.py', 'test_b.py', 'test_c.py', 'test_d.py', 'test_e.mjs']
         for name in names:
             (self.tests/name).touch()
-        self.assertEqual((patches.GROUP_SECONDS, selfupdate.TEST_SECONDS), (90, 600))
+        self.assertEqual((patches.GROUP_SECONDS, patches.SUITE_SECONDS), (180, 1200))
         started = time.monotonic()
         barrier = threading.Barrier(3, timeout=5)
         lock = threading.Lock()
@@ -162,7 +162,7 @@ class AcceptanceGroups(unittest.TestCase):
         self.assertEqual(len({work for _, work, _ in seen.values()}), len(names))
         for _, work, end in seen.values():
             self.assertFalse(work.parent.exists())
-            self.assertTrue(started+89 <= end <= time.monotonic()+90)
+            self.assertTrue(started+179 <= end <= time.monotonic()+180)
         self.assertCountEqual([r.name for r in reports], names)
         self.assertCountEqual([r.name for r in reports if r.passed], names[3:])
         for r in reports:
@@ -179,7 +179,7 @@ class AcceptanceGroups(unittest.TestCase):
             (self.tests/name).touch()
         for stopped, seconds in ((True, 600), (False, 0)):
             groups = []
-            with (self.subTest(stopped=stopped), patch.object(selfupdate, 'TEST_SECONDS', seconds),
+            with (self.subTest(stopped=stopped), patch.object(patches, 'SUITE_SECONDS', seconds),
                   patch.object(patches, 'AppContainer') as start, self.assertRaises(TimeoutError) as error):
                 patches.run_suite(self.snapshot, lambda: stopped, report=groups.append)
             start.assert_not_called()

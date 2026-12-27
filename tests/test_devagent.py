@@ -134,7 +134,6 @@ DIV_TEST_ZERO = DIV_TEST + '''
 '''
 
 
-@unittest.skipIf(sys.platform == 'win32', 'The dev agent fixture starts the POSIX tool workshop')
 class Base(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="dev test "))
@@ -145,13 +144,17 @@ class Base(unittest.TestCase):
         (self.harness / "luo").mkdir(parents=True)
         (self.harness / "web").mkdir()
         (self.harness / "mac").mkdir()
-        (self.harness / "luo" / "engine.py").write_text("LIMIT = 4\n")
+        (self.harness / "luo" / "engine.py").write_text("LIMIT = 4\n", newline="\n")
         (self.harness / "luo" / "model.secret").write_text("sk-secret")
-        (self.harness / "web" / "app.js").write_text("let x=1\n")
+        (self.harness / "web" / "app.js").write_text("let x=1\n", newline="\n")
         (self.harness / "mac" / "manager.py").write_text("# updater\n")
-        (self.harness / "README.md").write_text("# readme\n")
+        (self.harness / "README.md").write_text("# readme\n", newline="\n")
         (self.root / "outside.txt").write_text("outside")
-        os.symlink(self.root / "outside.txt", self.harness / "luo" / "leak.py")
+        try:
+            os.symlink(self.root / "outside.txt", self.harness / "luo" / "leak.py")
+        except (OSError, unittest.SkipTest):
+            if os.name != "nt":  # Windows asks for a privilege to make links
+                raise
         self.clock = Clock()
         self.shop = Workshop(self.home, wall=20)
         self.qq_calls = []
@@ -676,8 +679,8 @@ class HarnessAndPatchTest(Base):
 
     def test_the_map_finds_one_function_without_reading_files(self):
         (self.harness / "luo" / "greet.py").write_text(
-            '"""Says hello."""\nLIMIT = 3\n\nclass Hello:\n    """A greeting."""\n    @property\n    def word(self):\n        return "hello"\n\ndef other():\n    return 1\n')
-        (self.harness / "web" / "ui-greet.mjs").write_text("// The greeting page.\n/** Draws it. */\nexport function draw(app) {\n  return 'hello';\n}\nconst last = 1;\n")
+            '"""Says hello."""\nLIMIT = 3\n\nclass Hello:\n    """A greeting."""\n    @property\n    def word(self):\n        return "hello"\n\ndef other():\n    return 1\n', newline="\n")
+        (self.harness / "web" / "ui-greet.mjs").write_text("// The greeting page.\n/** Draws it. */\nexport function draw(app) {\n  return 'hello';\n}\nconst last = 1;\n", newline="\n")
         agent = self.agent()
         self.assertIn("greet.py：Says hello.", self.tool(agent, "map_harness")["files"])
         self.assertIn("ui-greet.mjs：The greeting page.", self.tool(agent, "map_harness", path="web")["files"])

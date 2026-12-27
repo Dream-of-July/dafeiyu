@@ -1,5 +1,6 @@
 """Exercise the chat path with an isolated workshop and a recording QQ wire."""
 import inspect
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
@@ -121,7 +122,8 @@ class Check(unittest.TestCase):
         self.assertEqual(set(row['qq'][0]), {'action', 'status', 'message'})
         self.assertTrue(self.shop.list_tools()[0]['last_run']['failed'])
         self.assertFalse(runs.path.is_relative_to(self.shop.workspace))
-        self.assertEqual(runs.path.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(runs.path.stat().st_mode & 0o777, 0o600)
         with patch('luo.workshop_runs.time.time', return_value=row['at'] + 3 * 86400):
             self.assertEqual(runs.recent('forward'), [])
 
@@ -321,7 +323,7 @@ def other():
             self.assertTrue(out['ok'], out)
             self.assertEqual(out['verify']['resolved'], [incident['id']])
             self.assertEqual([item[0] for item in seen], [original] * 3)
-            self.assertIn('published/', seen[-1][1])
+            self.assertIn('published/', seen[-1][1].replace(os.sep, '/'))
             self.assertFalse(self.fx.qq_calls or self.shop.runs.recent(label))
 
     def test_repair_uses_incident_inputs_without_trial_controls_or_live_writes(self):

@@ -312,7 +312,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                   os.fdopen(error_fd, 'wb') as log,
                   native.directory(folder), native.directory(home)):
                 flags = ['-I', '-S', '-B', '-X', 'utf8', str(folder / 'windows' / 'worker.py')]
-                with container.start(executable, flags, directory=home, service=True,
+                with container.start(executable, flags, directory=home, service=True, processes=4,  # small tools run in children
                                      stdio=(child_input, child_output, log)) as (pid, wait):
                     child_input.close()
                     child_output.close()

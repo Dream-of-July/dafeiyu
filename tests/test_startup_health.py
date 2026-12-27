@@ -2,6 +2,7 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 import unittest
 import urllib.request
 from unittest import mock
@@ -68,6 +69,7 @@ class StartupHealthTest(unittest.TestCase):
                         quiet.sendall(said)
                     self.assertEqual(quiet.recv(1), b'')
 
+    @unittest.skipUnless((Path(__file__).resolve().parents[1]/'mac/links.py').is_file(), 'mac/ is not shipped')
     def test_a_tunnel_that_is_late_once_does_not_stop_the_start(self):
         import test_chats
         home = test_chats.Home('setUp')

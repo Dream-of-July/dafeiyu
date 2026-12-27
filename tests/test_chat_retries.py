@@ -9,7 +9,6 @@ import test_dev_files as files
 from luo.studio import Problem
 
 
-@unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
 class Retries(unittest.TestCase):
     def setUp(self):
         self.f = chats.Chats()

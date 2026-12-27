@@ -11,7 +11,6 @@ from luo.phones import PHONE_VIEWER
 import test_dev_files as files
 
 
-@unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
 class Queue(unittest.TestCase):
     def setUp(self):
         self.f = chats.Chats()
@@ -240,7 +239,6 @@ class Queue(unittest.TestCase):
             f.act("chat-delete", id=cid)
 
 
-@unittest.skipIf(os.name == "nt", "The workshop needs POSIX folders")
 class QueueFiles(unittest.TestCase):
     def test_queued_attachment_recovery_and_origin(self):
         f = files.Files()

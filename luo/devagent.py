@@ -2410,7 +2410,7 @@ class DevAgent:
             raise DevError("只能读 luo/、web/ 和 README.md")
         real = os.path.realpath(self.harness_root.joinpath(*parts))
         allowed = os.path.realpath(self.harness_root / parts[0])
-        if real != allowed and not real.startswith(allowed.rstrip("/") + "/"):
+        if real != allowed and not real.startswith(os.path.join(allowed, "")):
             raise DevError("路径不能离开 harness 目录")
         if real.endswith(".secret"):
             raise DevError("这个文件不开放")
@@ -2435,7 +2435,7 @@ class DevAgent:
                     path = Path(folder) / name
                     if path.is_symlink() or not path.is_file():
                         continue
-                    files.append({"path": clean + "/" + str(path.relative_to(real)), "size": path.stat().st_size})
+                    files.append({"path": clean + "/" + path.relative_to(real).as_posix(), "size": path.stat().st_size})
         return {"count": len(files), "files": files[:600]}
 
     def _tool_read_harness(self, run, args):

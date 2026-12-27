@@ -7,6 +7,7 @@ import json
 from ipaddress import ip_address, ip_network
 from itertools import zip_longest
 from queue import Empty, Queue
+import select
 import selectors
 import socket
 import ssl
@@ -65,21 +66,73 @@ class _Local:
         # Windows can forget to end a plain recv() of this family when the other side closes at that moment.
         super().settimeout(_LONG if seconds is None and self.family == 1 else seconds)
 
+    @property
+    def _ended(self):
+        return self.__dict__.setdefault('_ended_ways', set())
+
+    def _wait(self, writing=False):
+        """False once this side was shut down. Windows leaves whoever already waits on this family waiting."""
+        seconds = self.gettimeout()
+        if self.family != 1 or not seconds:
+            return True
+        end = time.monotonic() + seconds
+        while writing not in self._ended:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError('timed out')
+            ways = ([], [self]) if writing else ([self], [])
+            if any(select.select(*ways, [], min(.1, left))):
+                return True
+        return False
+
     def shutdown(self, how):
+        self._ended.update({socket.SHUT_RD: {False}, socket.SHUT_WR: {True}}.get(how, {False, True}))
         super().shutdown(how)
-        if self.family == 1 and how == socket.SHUT_WR:
-            # The server classes close next. Windows can drop the answer when a part of the request is unread then.
+
+    def close(self):
+        if self.family == 1 and self._ended == {True} and self.fileno() >= 0:
+            # So the server classes end a request. Windows can drop the answer when a part of the request is unread.
             with suppress(OSError):
                 self.settimeout(0)
                 self.recv(65536)
+        super().close()
 
 
 class LocalSocket(_Local, socket.socket):
-    pass
+    def dup(self):
+        copy = super().dup()
+        copy.__dict__['_ended_ways'] = self._ended  # Both names are one connection.
+        return copy
+
+    def recv(self, *args):
+        return super().recv(*args) if self._wait() else b''
+
+    def recv_into(self, *args):
+        return super().recv_into(*args) if self._wait() else 0
+
+    def send(self, *args):
+        if not self._wait(writing=True):
+            raise BrokenPipeError('the connection was shut down')
+        return super().send(*args)
+
+    def sendall(self, data, *flags):
+        seconds = self.gettimeout()
+        if self.family != 1 or not seconds:
+            return super().sendall(data, *flags)
+        end = time.monotonic() + seconds
+        with memoryview(data) as view, view.cast('B') as rest:
+            sent = 0
+            while sent < len(rest):
+                if time.monotonic() >= end:
+                    raise TimeoutError('timed out')
+                sent += self.send(rest[sent:], *flags)
 
 
 class LocalTLS(_Local, ssl.SSLSocket):
-    pass
+    def read(self, len=1024, buffer=None):
+        if self._sslobj is not None and not self.pending() and not self._wait():
+            return b'' if buffer is None else 0
+        return super().read(len, buffer)
 
 
 class SocketClient:

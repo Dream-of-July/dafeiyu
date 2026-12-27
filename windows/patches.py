@@ -22,6 +22,7 @@ from .workshop_job import bounded
 
 # Whole platform or host-only groups. Keep mixed suites, including service and selfupdate.
 EXCLUDED = {
+    'test_capability_check.py': 'checks scripts/, which is not shipped',
     'test_fence.py': 'Seatbelt profiles and SCM_RIGHTS',
     'test_file_read.py': 'macOS file broker and sandbox-exec',
     'test_install_fallback.py': 'POSIX fcntl and macOS launcher',
@@ -53,12 +54,32 @@ if not native.fenced() or (tree/'.git').exists():
 native.private_folders()
 native.set_sandbox_roots(tree, Path.cwd())
 reset_tzpath([str(tree/'runtime/tzdb')])
-os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd(), HOME=os.getcwd(), USERPROFILE=os.getcwd(), ALUO_ROOT=str(Path.cwd()/'ALuo'),
+os.environ.update(NODE_OPTIONS='--preserve-symlinks --preserve-symlinks-main', TEMP=os.getcwd(), TMP=os.getcwd(), HOME=os.getcwd(), USERPROFILE=os.getcwd(), ALUO_ROOT=str(Path.cwd()/'ALuo'),
                   PATH=str(tree/'runtime/node')+os.pathsep+os.environ['PATH'])
 os.chdir(tree)
 from pair_transport import install_windows_pairs
 install_windows_pairs(sys.stdout.buffer, sys.stdin.buffer)
 sys.stdout = sys.stderr
+import ctypes, sqlite3
+ctypes.WinDLL('winmm').timeBeginPeriod(1)
+symlink = os.symlink
+def link(*args, **options):
+    try:
+        symlink(*args, **options)
+    except OSError as error:
+        if error.winerror != 1314:
+            raise
+        raise unittest.SkipTest('this account may not make symbolic links')
+os.symlink = link
+connect = sqlite3.connect
+def quick(*args, **options):  # thousands of throwaway databases need no flush to the disk
+    db = connect(*args, **options)
+    try:
+        db.execute('PRAGMA synchronous=OFF')
+    except sqlite3.Error:
+        pass  # a broken file is for the test itself
+    return db
+sqlite3.connect = quick
 suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[2:])
 result = unittest.TextTestRunner().run(suite)
 if not result.wasSuccessful() or result.testsRun <= len(result.skipped):
@@ -128,7 +149,8 @@ def _serve_pairs(source, sink, pid):
             command = source.read(1)
 
 
-GROUP_SECONDS = 90
+GROUP_SECONDS = 180
+SUITE_SECONDS = 1200  # every group gets a container and a copy of its own
 _SLOTS = threading.BoundedSemaphore(3)
 
 
@@ -210,7 +232,7 @@ def _group(snapshot, name, deadline, cancelled):
 
 
 def run_suite(snapshot, cancelled, *, report=None):
-    deadline = time.monotonic() + selfupdate.TEST_SECONDS
+    deadline = time.monotonic() + SUITE_SECONDS
     python, node = cases(snapshot)
     names = sorted([*(case+'.py' for case in python), *node])
 
