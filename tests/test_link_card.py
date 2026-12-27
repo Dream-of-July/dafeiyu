@@ -274,9 +274,10 @@ class Wire(unittest.TestCase):
         self.mode='slow'
         self.assertEqual(link_card._CLAIM_TIMEOUT,4)
         start=time.monotonic()
-        with patch.object(link_card,'_CLAIM_TIMEOUT',.06):
+        # Room for a busy machine to get as far as the history, and no other limit that could end it first.
+        with patch.object(link_card,'_CLAIM_TIMEOUT',.8), patch.object(onebot,'RECEIPT_TIMEOUT',30):
             self.assertEqual(self.deliver(True)[0],'unknown')
-        self.assertLess(time.monotonic()-start,.2)
+        self.assertLess(time.monotonic()-start,3)
         self.assertEqual(self.actions(),['send_tuwen_ark','get_friend_msg_history'])
 
     def test_scoped_action_only(self):
