@@ -1493,6 +1493,7 @@ class Choosing(unittest.TestCase):
                 (worker.Path, 'cwd', lambda: self.app.root), (worker, 'reset_tzpath', lambda _: None),
                 (sys, 'path', list(sys.path)), (sys, 'stdin', NS(buffer=responses)), (sys, 'stdout', NS(buffer=sent)),
                 (native, 'fenced', lambda: True), (native, 'set_sandbox_roots', lambda *_: None),
+                (native, 'private_folders', lambda: None),
                 (native, 'set_network_broker', lambda _: None), (native, 'enable_image_tools', lambda _: None),
                 (studio, 'start', start),
             ):
