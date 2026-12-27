@@ -6,5 +6,5 @@ if not defined DAFEIYU_VS exit /b 1
 call "%DAFEIYU_VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
 cl /nologo /std:c++17 /O2 /MT /EHsc /W4 /D_WIN32_WINNT=0x0A00 /Fe:decode.exe "%~dp0media.cpp" /link ole32.lib windowscodecs.lib shlwapi.lib mfplat.lib mfreadwrite.lib mfuuid.lib delayimp.lib /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /O2 /MT /EHsc /W4 /D_WIN32_WINNT=0x0A00 /Fe:pdf.exe "%~dp0pdf.cpp" /link windowsapp.lib
+cl /nologo /std:c++20 /O2 /MT /EHsc /W4 /D_WIN32_WINNT=0x0A00 /Fe:pdf.exe "%~dp0pdf.cpp" /link windowsapp.lib
 exit /b %errorlevel%

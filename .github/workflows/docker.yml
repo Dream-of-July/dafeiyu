@@ -29,6 +29,9 @@ jobs:
             '(' -name '*.secret' -o -name '*.token' -o -name '.env' -o -name live.json -o -name config ')' | tee found
           test ! -s found
           rm -r config console.token .env luo/live.json found
+      - name: Repeat the animated picture step  # TEMPORARY, remove before merging
+        continue-on-error: true
+        run: docker run --rm --entrypoint python3 $CAPS -v "$PWD/diag.py:/diag.py:ro" dafeiyu:local -B /diag.py
       - name: Unit and live container isolation tests
         run: |
           docker run --rm --entrypoint python3 $CAPS dafeiyu:local \

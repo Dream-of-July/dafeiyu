@@ -36,7 +36,7 @@ jobs:
         run: python -m pip install tzdata
       - name: Native installer and AppContainer
         run: |
-          $tests = @("test_windows_install", "test_windows_sandbox", "test_platform_files", "test_windows_gateway")
+          $tests = @("test_windows_install", "test_windows_sandbox", "test_platform_files", "test_windows_gateway", "test_windows_workshop")
           python -B -m unittest -v @tests 2>&1 | Tee-Object -Variable output
           $code = $LASTEXITCODE
           if ($code -ne 0) {
@@ -104,7 +104,7 @@ jobs:
             $index++
             if ($index % 3 -ne ${{ matrix.shard }}) { continue }
             $module = $test.BaseName
-            if ($module -in @("test_windows_install", "test_windows_sandbox", "test_platform_files", "test_windows_gateway")) { continue }
+            if ($module -in @("test_windows_install", "test_windows_sandbox", "test_platform_files", "test_windows_gateway", "test_windows_workshop")) { continue }
             if ($excluded.ContainsKey($module)) {
               Write-Output "::notice title=Windows skip::$module - $($excluded[$module])"
               continue
