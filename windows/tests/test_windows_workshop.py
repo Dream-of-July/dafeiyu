@@ -150,6 +150,10 @@ else:
         distribution.copy_node(sample/'runtime/node')
         cases = sample/patches.CATALOG/'tests'
         cases.mkdir(parents=True)
+        root = Path(__file__).resolve().parents[2]
+        shutil.copyfile(root/'tests/pair_transport.py', cases/'pair_transport.py')
+        (sample/'windows').mkdir()
+        shutil.copyfile(root/'windows/socket_broker.py', sample/'windows/socket_broker.py')
         (cases/'test_probe.py').write_text("""
 from pathlib import Path
 import os, unittest
@@ -386,6 +390,17 @@ with disposable(Path(sys.argv[1])) as (box, python, work):
     def test_real_package_acceptance_report_only(self):
         from windows import package
         start = time.monotonic()
+        groups = []
+
+        def report(group):
+            groups.append(group)
+            status = 'PASS' if group.passed else 'FAIL'
+            print(f'Windows acceptance {group.name} {status} {group.seconds:.2f}s '
+                  f'(copy {group.copied:.2f}s)', flush=True)
+            if not group.passed:
+                # Keep test output on one quoted line, including GitHub workflow commands.
+                print(f'  tail {group.tail!r}', flush=True)
+
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()
@@ -397,12 +412,43 @@ with disposable(Path(sys.argv[1])) as (box, python, work):
                 package.verify(tree, ref)
                 tickets = patches.Tickets(tree, ref)
                 try:
-                    tickets.test('probe', {'tests/test_windows_candidate.py':
-                        'import unittest\nfrom platforms import native\nclass Candidate(unittest.TestCase):\n'
-                        '    def test_added(self): self.assertTrue(native.fenced())\n'})
+                    candidate = """
+import unittest
+from platforms import native
+
+class Candidate(unittest.TestCase):
+    def test_added(self):
+        self.assertTrue(native.fenced())
+
+    def test_private_streams(self):
+        import asyncio, socket
+        from pair_transport import use_pairs
+        async def wake():
+            loop = asyncio.get_running_loop()
+            ready = loop.create_future()
+            loop.call_soon_threadsafe(ready.set_result, True)
+            return await asyncio.wait_for(ready, 3)
+        self.assertTrue(asyncio.run(wake()))
+        for _ in range(8):
+            a, b = socket.socketpair()
+            with a, b:
+                self.assertEqual((a.family, b.family), (1, 1))
+                self.assertFalse(a.get_inheritable() or b.get_inheritable())
+                b.sendall(b'x')
+                self.assertEqual(a.recv(1), b'x')
+        use_pairs(self)
+        with socket.create_server(('127.0.0.1', 0)) as listener:
+            with socket.create_connection(listener.getsockname(), 3) as client, listener.accept()[0] as server:
+                self.assertEqual((client.family, server.family), (1, 1))
+                client.sendall(b'y')
+                self.assertEqual(server.recv(1), b'y')
+"""
+                    tickets.test('probe', {'tests/test_windows_candidate.py': candidate}, report=report)
                     result = f'passed {tickets.passed}'
                 finally:
                     tickets.close()
         except Exception as exc:
-            result = f'failed {type(exc).__name__}: {str(exc)[-3000:]}'
-        print(f'Windows patch suite: {result}, {time.monotonic()-start:.1f}s', flush=True)
+            result = f'failed {type(exc).__name__}: {str(exc).splitlines()[:1]!r}'[:240]
+        passed = sum(bool(group.passed) for group in groups)
+        print(f'Windows patch suite: {result}, {len(groups)} groups, {passed} passed, '
+              f'{len(groups)-passed} failed, {time.monotonic()-start:.1f}s total', flush=True)

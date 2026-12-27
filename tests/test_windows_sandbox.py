@@ -31,6 +31,24 @@ from windows.supervisor import grant_read
 from test_local_connection import FIXTURE_PNG, websocket_read, websocket_send, websocket_upgrade
 
 
+# Discover the real listener, reset and host socket-directory cases on Windows
+# alongside the other unrestricted probes, outside the nested acceptance job.
+if sys.platform == 'win32':
+    import test_windows_service as service
+
+    class Relaying(service.Relaying, unittest.TestCase):
+        pass
+
+    class LocalPairs(service.LocalPairs, unittest.TestCase):
+        pass
+
+    class TcpChannel(service.TcpChannel, unittest.TestCase):
+        pass
+
+    class TcpAddresses(service.TcpAddresses, unittest.TestCase):
+        pass
+
+
 ROOT = Path(__file__).resolve().parents[1]
 # A disposable machine of GitHub with the internet. Never a developer's own PC.
 HOSTED = os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'

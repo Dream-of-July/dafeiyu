@@ -57,6 +57,9 @@ def channel(routes={'qq': ('127.0.0.1', 1)}, **options):
             stack.enter_context(patch.object(socket, 'fromshare', lambda data: socket.socket(fileno=int(data)),
                                              create=True))
         stack.enter_context(patch.object(relay, '_TICK', .05))
+        if os.name == 'nt' and os.environ.get('DAFEIYU_TEST_PAIRS') == '1':
+            # The containing test already gets its private streams from the real supervisor.
+            stack.enter_context(patch.object(relay.Relays, '_place', return_value=None))
         relays = stack.enter_context(closing(relay.Relays()))
         with os.fdopen(write_request, 'wb') as sent, ExitStack() as opened:
             broker = threads.submit(socket_broker.serve_sockets, requests, responses, os.getpid(), routes, relays,
@@ -92,7 +95,12 @@ def read_all(peer):
     return bytes(data)
 
 
-class Relaying(unittest.TestCase):
+# On Windows these cases belong to the unrestricted native sandbox probes.
+# Keep the same test classes in this module on the other platforms.
+_HostCase = object if sys.platform == 'win32' else unittest.TestCase
+
+
+class Relaying(_HostCase):
     """The supervisor's copies between a real TCP connection and the worker's end of a local pair."""
 
     def setUp(self):
@@ -280,7 +288,7 @@ def winsock():
     return NS(**{name: call(name) for name in ('bind', 'connect', 'accept')})
 
 
-class LocalPairs(unittest.TestCase):
+class LocalPairs(_HostCase):
     """How Windows makes a pair. The runner uses the real calls, other systems the same steps."""
 
     def setUp(self):
@@ -398,7 +406,7 @@ class LocalPairs(unittest.TestCase):
             self.works(relays)
 
 
-class Channel(unittest.TestCase):
+class TcpChannel(_HostCase):
     @contextmanager
     def watching(self, shared):
         real = socket.socket.share
@@ -637,6 +645,8 @@ class Channel(unittest.TestCase):
             calls = [threads.submit(client.connect, 'model') for _ in range(3)]
             self.assertTrue(all(call.result(timeout=5) for call in calls))
 
+
+class Channel(unittest.TestCase):
     def decoding(self, decode, **limits):
         for name, value in limits.items():
             self.enterContext(patch.object(socket_broker, name, value))
@@ -829,6 +839,8 @@ class Addresses(unittest.TestCase):
                     self.assertRaises((ValueError, OSError)):
                 supervisor.network_http(operation, 'https://www.example.com/', 5)
 
+
+class TcpAddresses(_HostCase):
     def test_silent_and_refused_addresses_hardly_delay_the_one_that_answers(self):
         server = socket.create_server(('127.0.0.1', 0))
         self.addCleanup(server.close)

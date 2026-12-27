@@ -1,5 +1,5 @@
 """One-shot Windows jobs. Only trusted probes run at startup, never a submitted program."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import select
@@ -34,40 +34,72 @@ def disposable(release, *, tool=False):
             yield container, code/'python.exe', work
 
 
-def bounded(container, executable, args, work, end, *, proxy=None, memory=512, cancelled=lambda: False):
+def bounded(container, executable, args, work, end, *, proxy=None, memory=512, cancelled=lambda: False,
+            pair_server=None):
     """Limit stdout + stderr at the pipe, including programs which never exit or read a reply."""
-    request, stdout = os.pipe()
-    stdin, response = os.pipe()
     output = bytearray()
     failed = threading.Event()
+    readers = []
 
-    def drain():
+    def collect(source):
+        output.extend(source.read(MAX_OUTPUT+1))
+        if len(output) > MAX_OUTPUT:
+            failed.set()
+
+    def read(action, *args):
         try:
-            with os.fdopen(request, 'rb') as source, os.fdopen(response, 'wb') as sink:
-                if proxy is not None:
-                    serve(source, sink, proxy)
-                else:
-                    sink.close()
-                    output.extend(source.read(MAX_OUTPUT+1))
-                    if len(output) > MAX_OUTPUT:
-                        failed.set()
+            action(*args)
         except Exception:
             failed.set()
 
-    reader = threading.Thread(target=drain, daemon=True)
-    with os.fdopen(stdin, 'rb') as child_in, os.fdopen(stdout, 'wb') as child_out:
+    def start(action, *args):
+        reader = threading.Thread(target=read, args=(action, *args), daemon=True)
         reader.start()
+        readers.append(reader)
+
+    def join_readers():
+        for reader in readers:
+            reader.join(1)
+
+    with ExitStack() as files:
+        def pipe():
+            r, w = os.pipe()
+            return files.enter_context(os.fdopen(r, 'rb')), files.enter_context(os.fdopen(w, 'wb'))
+
+        child_in, sink = pipe()
+        source, child_out = pipe()
+        if pair_server is not None:
+            # Only the test bootstrap owns stdout. All ordinary prints and unittest go to stderr.
+            errors, child_err = pipe()
+        else:
+            child_err = child_out
         if cancelled() or time.monotonic() >= end:
             raise TimeoutError()
-        with container.start(executable, args, directory=work, memory=memory, service=True,
-                             stdio=(child_in, child_out, child_out)) as (_, wait):
-            child_in.close()
-            child_out.close()
-            code = watch(wait, work, end, cancelled, failed)
-    reader.join(1)
-    if reader.is_alive() or failed.is_set():
-        raise ValueError('incomplete or excessive output')
-    return code, bytes(output)
+        try:
+            with ExitStack() as running:
+                # Close the Job Object before joining readers, even when a test hangs.
+                running.callback(join_readers)
+                pid, wait = running.enter_context(container.start(
+                    executable, args, directory=work, memory=memory, service=True,
+                    stdio=(child_in, child_out, child_err)))
+                child_in.close()
+                child_out.close()
+                if pair_server is not None:
+                    child_err.close()
+                    start(collect, errors)
+                    start(pair_server, source, sink, pid)
+                elif proxy is not None:
+                    start(serve, source, sink, proxy)
+                else:
+                    sink.close()
+                    start(collect, source)
+                code = watch(wait, work, end, cancelled, failed)
+            if any(reader.is_alive() for reader in readers) or failed.is_set():
+                raise ValueError('incomplete or excessive output')
+        except (OSError, ValueError) as error:
+            error.output = bytes(output)
+            raise
+        return code, bytes(output)
 
 
 def watch(wait, work, end, cancelled, failed):

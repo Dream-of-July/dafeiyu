@@ -1,5 +1,7 @@
 """Manager-private patch verification. No Studio operation may select a directory or an executable."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -18,8 +20,12 @@ from .supervisor import grant_read
 from .workshop_job import bounded
 
 
-# Only whole modules which depend on another platform. Keep mixed suites, including selfupdate.
+# Whole platform or host-only groups. Keep mixed suites, including service and selfupdate.
 EXCLUDED = {
+    'test_chat_retries.py': 'replays conversations in the POSIX workshop',
+    'test_dev_ask.py': 'restarts the POSIX workshop chat fixture',
+    'test_dev_chats.py': 'POSIX workshop conversation files and permissions',
+    'test_dev_queue.py': 'POSIX workshop queue and recovery files',
     'test_fence.py': 'Seatbelt profiles and SCM_RIGHTS',
     'test_file_read.py': 'macOS file broker and sandbox-exec',
     'test_install_fallback.py': 'POSIX fcntl and macOS launcher',
@@ -27,12 +33,16 @@ EXCLUDED = {
     'test_manager_start.py': 'macOS manager, caffeinate and sandbox-exec',
     'test_onboarding.py': 'macOS setup and links port rules',
     'test_orphan_gateway.py': 'macOS process inspection and signals',
+    'test_phones.py': 'real TCP listener lifecycle, port conflicts and per-peer limits',
     'test_setup.py': 'POSIX fcntl and Setup.command',
-    'test_dev_gateway.mjs': 'plan.mjs with POSIX private gateway credentials',
-    'test_model_providers.mjs': 'plan.mjs with POSIX provider credentials',
-    'test_plan_controls.mjs': 'plan.mjs with POSIX control files',
-    'test_plan_socket_gateway.mjs': 'POSIX plan socket and private credentials',
-    'test_profile_gateway.mjs': 'POSIX private profile credentials',
+    'test_ui_preview.py': 'starts two preview processes to check real TCP port conflicts',
+    'test_windows_phone.py': 'real TCP client addresses through the phone relay and host PowerShell',
+    'test_windows_sandbox.py': 'unrestricted supervisor must create children and real TCP control listeners',
+    'test_dev_gateway.mjs': 'development gateway needs the POSIX plan.mjs serve entry point',
+    'test_model_providers.mjs': 'provider routing reads owner-only POSIX credentials in plan.mjs serve',
+    'test_plan_controls.mjs': 'plan.mjs serve checks POSIX ownership of control files',
+    'test_plan_socket_gateway.mjs': 'subscription socket fixture starts POSIX plan.mjs serve',
+    'test_profile_gateway.mjs': 'real TCP upstream and POSIX private profile credentials',
 }
 CATALOG = 'runtime/acceptance/'
 _PYTHON = """
@@ -48,6 +58,9 @@ native.set_sandbox_roots(tree, Path.cwd())
 reset_tzpath([str(tree/'runtime/tzdb')])
 os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd(), HOME=os.getcwd(), USERPROFILE=os.getcwd(), ALUO_ROOT=str(Path.cwd()/'ALuo'))
 os.chdir(tree)
+from pair_transport import install_windows_pairs
+install_windows_pairs(sys.stdout.buffer, sys.stdin.buffer)
+sys.stdout = sys.stderr
 suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[2:])
 result = unittest.TextTestRunner().run(suite)
 if not result.wasSuccessful() or result.testsRun <= len(result.skipped):
@@ -58,57 +71,170 @@ print('passed', result.testsRun - len(result.skipped))
 
 def cases(snapshot):
     tests = snapshot / CATALOG / 'tests'
-    python = sorted(p.stem for p in tests.glob('test_*.py') if p.name not in EXCLUDED)
-    node = sorted(p.name for p in tests.glob('test_*.mjs') if p.name not in EXCLUDED)
+    python = sorted(p.stem for p in tests.glob('test_*.py') if p.is_file() and p.name not in EXCLUDED)
+    node = sorted(p.name for p in tests.glob('test_*.mjs') if p.is_file() and p.name not in EXCLUDED)
     if not python or not node:
         raise ValueError('missing Windows acceptance suite')
     return python, node
 
 
 @contextmanager
-def trial_copy(snapshot):
+def trial_copy(snapshot, *, end=None, cancelled=lambda: False):
+    class _CopyStopped(Exception):
+        pass
+
+    def copy(source, target):
+        if end is not None and (time.monotonic() >= end or cancelled()):
+            # copytree collects OSErrors and would keep copying after a TimeoutError.
+            raise _CopyStopped()
+        return shutil.copy2(source, target)
+
     with tempfile.TemporaryDirectory() as tmp:
         tree = Path(tmp).resolve()/'run'
-        shutil.copytree(snapshot, tree)
-        shutil.copytree(snapshot/CATALOG, tree, dirs_exist_ok=True)
+        try:
+            shutil.copytree(snapshot, tree, copy_function=copy)
+            shutil.copytree(snapshot/CATALOG, tree, dirs_exist_ok=True, copy_function=copy)
+        except _CopyStopped:
+            raise TimeoutError() from None
         yield tree
 
 
-def run_suite(snapshot, cancelled):
-    python, node = cases(snapshot)
-    end = time.monotonic() + selfupdate.TEST_SECONDS
-    count = 0
-    for case in [None, *node]:
+def _serve_pairs(source, sink, pid):
+    """The only request is for both ends of a fresh local stream. Never accept an address or PID."""
+    from contextlib import closing
+    from .relay import Relays
+    from .workshop import MAX_OUTPUT
+    command = source.read(1)
+    if not command:
+        return
+    with closing(Relays()) as relays:
+        remaining = MAX_OUTPUT
+        while command:
+            remaining -= 2  # one-byte request and acknowledgement
+            if remaining < 0:
+                raise ValueError('excessive test pair requests')
+            if command != b'P':
+                raise ValueError('invalid test pair request')
+            left, right = relays.pair()
+            with left, right:
+                for peer in (left, right):
+                    if peer.family != 1:
+                        raise PermissionError('only local streams can be shared')
+                    handle = peer.share(pid)
+                    if not 0 < len(handle) <= 4096:
+                        raise ValueError('invalid test pair')
+                    sink.write(len(handle).to_bytes(2, 'big') + handle)
+                sink.flush()
+                if source.read(1) != b'A':
+                    raise ConnectionError('incomplete test pair transfer')
+            command = source.read(1)
+
+
+GROUP_SECONDS = 90
+_SLOTS = threading.BoundedSemaphore(3)
+
+
+@dataclass(frozen=True)
+class GroupResult:
+    name: str
+    passed: int
+    seconds: float
+    copied: float
+    tail: str
+
+
+def _tail(raw):
+    # A truncated code point or arbitrary binary output can expand on decoding.
+    return raw[-1500:].decode('utf8', 'replace').encode()[-1500:].decode('utf8', 'ignore')
+
+
+def _command(tree, name):
+    python = name.endswith('.py')
+    if python:
+        exe = tree/'runtime/python.exe'
+        args = ['-I', '-S', '-B', '-u', '-X', 'utf8', '-c', _PYTHON, str(tree), name[:-3]]
+    else:
+        exe = tree/'runtime/node/node.exe'
+        # The container cannot read the parents needed to resolve a link.
+        args = ['--preserve-symlinks', '--preserve-symlinks-main', '-e',
+                'process.env.TEMP=process.env.TMP=process.env.USERPROFILE=process.env.HOME=process.cwd();'
+                'process.env.ALUO_ROOT=require("node:path").join(process.cwd(),"ALuo");'
+                'process.chdir(process.argv[1]);'
+                'import(require("node:url").pathToFileURL(process.argv[2]).href)'
+                '.catch(error=>{console.error(error);process.exitCode=1})', str(tree), str(tree/'tests'/name)]
+    return exe, args, _serve_pairs if python else None
+
+
+def _group(snapshot, name, deadline, cancelled):
+    started = time.monotonic()
+    end = min(deadline, started + GROUP_SECONDS)
+    copied = 0
+    output = b''
+    try:
+        with trial_copy(snapshot, end=end, cancelled=cancelled) as tree:
+            copied = time.monotonic() - started
+            if cancelled() or time.monotonic() >= end:
+                raise TimeoutError()
+            with AppContainer() as container:
+                sid = container.sid_string()
+                work = tree.parent/'scratch'
+                native.private_mkdir(work, app_sid=sid)
+                grant_read(tree, sid)
+                exe, args, server = _command(tree, name)
+                with native.directory(tree), native.directory(work):
+                    code, output = bounded(container, exe, args, work, end, cancelled=cancelled,
+                                           pair_server=server)
         if cancelled() or time.monotonic() >= end:
             raise TimeoutError()
-        with trial_copy(snapshot) as tree, AppContainer() as container:
-            sid = container.sid_string()
-            work = tree.parent/'scratch'
-            native.private_mkdir(work, app_sid=sid)
-            grant_read(tree, sid)
-            if case is None:
-                exe = tree/'runtime/python.exe'
-                args = ['-I', '-S', '-B', '-X', 'utf8', '-c', _PYTHON, str(tree), *python]
-            else:
-                exe = tree/'runtime/node/node.exe'
-                # The container cannot read the parents of its folder, which resolving a link would need.
-                args = ['--preserve-symlinks', '--preserve-symlinks-main', '-e',
-                        'process.env.TEMP=process.env.TMP=process.env.USERPROFILE=process.env.HOME=process.cwd();'
-                        'process.env.ALUO_ROOT=require("node:path").join(process.cwd(),"ALuo");'
-                        'process.chdir(process.argv[1]);'
-                        'import(require("node:url").pathToFileURL(process.argv[2]).href)'
-                        '.catch(error=>{console.error(error);process.exitCode=1})', str(tree), str(tree/'tests'/case)]
-            with native.directory(tree), native.directory(work):
-                code, output = bounded(container, exe, args, work, end, cancelled=cancelled)
-            if code:
-                raise ValueError(f'failed acceptance: {case or "unittest"}\n' + output[-1500:].decode('utf8', 'replace'))
-            if case is None:
-                match = re.search(rb'(?:^|\n)passed ([1-9][0-9]*)\s*\Z', output)
-                if not match:
-                    raise ValueError('no Python test result')
-                count += int(match[1])
-            else:
-                count += 1
+        if code:
+            raise ValueError(f'exit {code}')
+        count = 1
+        if name.endswith('.py'):
+            match = re.search(rb'(?:^|\n)passed ([1-9][0-9]*)\s*\Z', output)
+            if not match:
+                raise ValueError('no Python test result')
+            count = int(match[1])
+        return GroupResult(name, count, time.monotonic()-started, copied, '')
+    except Exception as exc:
+        if isinstance(exc, TimeoutError):
+            reason = 'cancelled' if cancelled() else ('suite timeout' if end == deadline else 'group timeout')
+        else:
+            reason = f'{type(exc).__name__}: {exc}'
+        detail = getattr(exc, 'output', output) or b''
+        if isinstance(detail, str):
+            detail = detail.encode()
+        tail = _tail((detail + b'\n' if detail else b'') + reason.encode('utf8', 'replace'))
+        return GroupResult(name, 0, time.monotonic()-started, copied, tail)
+
+
+def run_suite(snapshot, cancelled, *, report=None):
+    deadline = time.monotonic() + selfupdate.TEST_SECONDS
+    python, node = cases(snapshot)
+    names = sorted([*(case+'.py' for case in python), *node])
+
+    def guarded(name):
+        while not cancelled() and time.monotonic() < deadline:
+            if _SLOTS.acquire(timeout=.1):
+                try:
+                    if not cancelled() and time.monotonic() < deadline:
+                        return _group(snapshot, name, deadline, cancelled)
+                finally:
+                    _SLOTS.release()
+        return GroupResult(name, 0, 0, 0, 'cancelled' if cancelled() else 'suite timeout')
+
+    count, errors = 0, []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for future in as_completed([pool.submit(guarded, name) for name in names]):
+            result = future.result()
+            if report is not None:
+                report(result)
+            count += result.passed
+            if not result.passed:
+                errors.append(f'{result.name}\n{result.tail}')
+    if cancelled() or time.monotonic() >= deadline:
+        raise TimeoutError('acceptance cancelled or timed out\n' + '\n'.join(errors))
+    if errors:
+        raise ValueError('failed acceptance: ' + '\n'.join(errors))
     return count
 
 
@@ -178,7 +304,7 @@ class Tickets:
         self.pending = {}
         self.lock = threading.Lock()
 
-    def test(self, patch_id, files, *, approved=None, ask=False, cancelled=lambda: False):
+    def test(self, patch_id, files, *, approved=None, ask=False, cancelled=lambda: False, report=None):
         if type(patch_id) is not str or not selfupdate.PATCH_ID.fullmatch(patch_id):
             raise ValueError('invalid patch id')
         files = files.copy()
@@ -187,7 +313,8 @@ class Tickets:
             tree = Path(folder.name).resolve()/'snapshot'
             try:
                 tested = _snapshot(self.release, self.reference, tree, files, approved, ask)
-                self.passed = run_suite(tree, cancelled)
+                options = {} if report is None else {'report': report}
+                self.passed = run_suite(tree, cancelled, **options)
                 if self.passed <= 0 or cancelled():
                     raise ValueError('incomplete acceptance')
                 package.verify(tree, tested)

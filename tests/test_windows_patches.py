@@ -96,3 +96,144 @@ class Patches(unittest.TestCase):
         self.assertEqual(patches.digest(files), selfupdate.load_patch(self.root, 'p1')[1])
         self.tickets.test('p1', files)
         self.assertIn('test_added', patches.cases(self.run.call_args.args[0])[0])
+
+
+class AcceptanceGroups(unittest.TestCase):
+    def setUp(self):
+        self.snapshot = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.tests = self.snapshot/patches.CATALOG/'tests'
+        self.tests.mkdir(parents=True)
+
+    def test_discovery_runs_every_nonexcluded_file_including_new_groups(self):
+        folder = Path(__file__).resolve().parent
+        files = {p.name for p in folder.iterdir()
+                 if p.is_file() and p.name.startswith('test_') and p.suffix in ('.py', '.mjs')}
+        self.assertLessEqual(patches.EXCLUDED.keys(), files)
+        self.assertTrue(all(package.acceptance_file('tests/'+name) for name in files))
+        self.assertTrue(package.acceptance_file('bench/scenes.json'))
+        self.assertFalse(package.acceptance_file('bench/results/report.json'))
+        for reason in patches.EXCLUDED.values():
+            self.assertTrue(reason.strip())
+        files.update(('test_future_group.py', 'test_future_group.mjs'))
+        for name in files:
+            (self.tests/name).touch()
+        (self.tests/'test_directory.py').mkdir()
+        python, node = patches.cases(self.snapshot)
+        self.assertCountEqual([*(name+'.py' for name in python), *node], files - patches.EXCLUDED.keys())
+
+    def test_isolated_parallel_groups_collect_failures_and_timeouts(self):
+        import threading
+        import time
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+        names = ['test_a.py', 'test_b.py', 'test_c.py', 'test_d.py', 'test_e.mjs']
+        for name in names:
+            (self.tests/name).touch()
+        self.assertEqual((patches.GROUP_SECONDS, selfupdate.TEST_SECONDS), (90, 600))
+        started = time.monotonic()
+        barrier = threading.Barrier(3, timeout=5)
+        lock = threading.Lock()
+        seen, reports = {}, []
+
+        def run(container, executable, args, work, end, **options):
+            python = executable.name == 'python.exe'
+            self.assertIs(options['pair_server'], patches._serve_pairs if python else None)
+            name = args[-1]+'.py' if python else Path(args[-1]).name
+            with lock:
+                seen[name] = (container, work, end)
+                first = len(seen) <= 3
+            if first:
+                barrier.wait()
+            if name == 'test_a.py':
+                return 1, ('x'*1600+'中文出错').encode()
+            if name == 'test_b.py':
+                raise TimeoutError()
+            if name == 'test_c.py':
+                return 0, b'no count'
+            return 0, b'passed 4\r\n'
+
+        with (patch.object(patches, 'AppContainer', side_effect=lambda: MagicMock()),
+              patch.object(patches, 'grant_read'), patch.object(patches.native, 'private_mkdir'),
+              patch.object(patches.native, 'directory', side_effect=lambda _: nullcontext()),
+              patch.object(patches, 'bounded', run), self.assertRaises(ValueError) as failed):
+            patches.run_suite(self.snapshot, lambda: False, report=reports.append)
+        self.assertCountEqual(seen, names)
+        self.assertEqual(len({id(container) for container, _, _ in seen.values()}), len(names))
+        self.assertEqual(len({work for _, work, _ in seen.values()}), len(names))
+        for _, work, end in seen.values():
+            self.assertFalse(work.parent.exists())
+            self.assertTrue(started+89 <= end <= time.monotonic()+90)
+        self.assertCountEqual([r.name for r in reports], names)
+        self.assertCountEqual([r.name for r in reports if r.passed], names[3:])
+        for r in reports:
+            self.assertGreaterEqual(r.seconds, 0)
+            self.assertLessEqual(len(r.tail.encode()), 1500)
+            if not r.passed:
+                self.assertIn(r.name, str(failed.exception))
+        self.assertIn('中文出错', str(failed.exception))
+        self.assertIn('timeout', str(failed.exception))
+        self.assertIn('no Python test result', str(failed.exception))
+
+    def test_cancelled_and_expired_suites_do_not_start_or_issue_success(self):
+        for name in ('test_next.py', 'test_last.mjs'):
+            (self.tests/name).touch()
+        for stopped, seconds in ((True, 600), (False, 0)):
+            groups = []
+            with (self.subTest(stopped=stopped), patch.object(selfupdate, 'TEST_SECONDS', seconds),
+                  patch.object(patches, 'AppContainer') as start, self.assertRaises(TimeoutError) as error):
+                patches.run_suite(self.snapshot, lambda: stopped, report=groups.append)
+            start.assert_not_called()
+            self.assertEqual(len(groups), 2)
+            for group in groups:
+                self.assertFalse(group.passed)
+                self.assertIn(group.name, str(error.exception))
+
+    def test_timeout_closes_job_and_keeps_last_output(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        import time
+
+        closed = []
+
+        @contextmanager
+        def start(*args, stdio, **kwargs):
+            stdio[2].write(b'last message before hang')
+            stdio[2].flush()
+
+            def wait(delay):
+                raise TimeoutError()
+
+            try:
+                yield 123, wait
+            finally:
+                closed.append(True)
+
+        with self.assertRaises(TimeoutError) as error:
+            patches.bounded(SimpleNamespace(start=start), 'fixture', [], self.snapshot,
+                            time.monotonic()+5, pair_server=patches._serve_pairs)
+        self.assertEqual(closed, [True])
+        self.assertEqual(error.exception.output, b'last message before hang')
+
+    def test_pairs_accept_no_route_or_pid_and_wait_for_ack(self):
+        from io import BytesIO
+        from unittest.mock import MagicMock
+        from windows import relay
+        with patch.object(relay, 'Relays') as make:
+            pairs = make.return_value
+            a, b = MagicMock(family=1), MagicMock(family=1)
+            a.share.return_value, b.share.return_value = b'left', b'right'
+            pairs.pair.return_value = a, b
+            with self.assertRaises(ValueError):
+                patches._serve_pairs(BytesIO(b'Q127.0.0.1'), BytesIO(), 123)
+            pairs.pair.assert_not_called()
+            sink = BytesIO()
+            patches._serve_pairs(BytesIO(b'PA'), sink, 123)
+            self.assertEqual(sink.getvalue(), b'\0\4left\0\5right')
+            for peer in (a, b):
+                peer.share.assert_called_once_with(123)
+                peer.__exit__.assert_called_once()
+            with self.assertRaises(ConnectionError):
+                patches._serve_pairs(BytesIO(b'P'), BytesIO(), 123)
+            a.family = 2
+            with self.assertRaises(PermissionError):
+                patches._serve_pairs(BytesIO(b'PA'), BytesIO(), 123)

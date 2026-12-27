@@ -39,7 +39,10 @@ def version_parts(version):
 def acceptance_file(name):
     # Keep the full shared suite separate from the three installed smoke tests. Older managers
     # accept runtime data, but reject additional top-level tests in a new release.
-    return (name == 'mac/fence.py' or
+    # Only the offline benchmark's code and synthetic scenes, never saved results.
+    return (name in {'mac/fence.py', 'bench/gateway.py', 'bench/proxy.py', 'bench/run_all.py',
+                     'bench/run_dafeiyu.py', 'bench/run_dsh.py', 'bench/run_maibot.py',
+                     'bench/score.py', 'bench/scenes.json'} or
             re.fullmatch(r'tests/(?:[a-zA-Z0-9_]+\.(?:py|cjs|mjs)|fixtures/[a-zA-Z0-9_-]+\.(?:json|svg|mjs|mov))',
                          name) is not None)
 
