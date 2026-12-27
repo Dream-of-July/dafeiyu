@@ -157,7 +157,7 @@ def rss(uid):
 
 # Separate image release gates. Both still require the startup isolation probes.
 WORKSHOP_VERIFIED = True
-SELF_UPDATE_VERIFIED = False
+SELF_UPDATE_VERIFIED = True
 
 
 def available(base):
