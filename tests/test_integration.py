@@ -8,7 +8,11 @@ class More(TestCase):
         c=album.Checks()
         c.setUp()
         try:
-            self.assertEqual(len(c.observe(message='[CQ:image,file=base64://'+base64.b64encode(png()).decode()+',sub_type=1]')),1)
+            part,=qq._cq('[CQ:image,file=base64://'+base64.b64encode(png()).decode()+',sub_type=1]')
+            data=base64.b64decode(qq._image_uri(part['data'],'10',None).split(',',1)[1])
+            self.assertEqual(data,png())
+            key=c.gallery.keep('10',data,'举手',1)
+            self.assertTrue(key and c.gallery.resolve(key,'10'))
         finally:c.doCleanups()
     def test_only_qq(self):
         for bad in ('file:///etc/file','http://127.0.0.1/download','https://gchat.qpic.cn.bad.net/gchatpic_new/a','https://multimedia.nt.qq.com.cn@other.invalid/download','https://multimedia.nt.qq.com.cn:443/download','https://gchat.qpic.cn/other'):
