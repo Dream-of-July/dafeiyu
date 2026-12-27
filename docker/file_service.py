@@ -132,7 +132,7 @@ def run(base, source, out, action, index, name, check):
            str(source), str(out), action, str(index), Path(name).suffix[:20]]
     child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, cwd=out, start_new_session=True,
-                             env=dict(PATH='/usr/bin:/bin', HOME=str(out), TMPDIR=str(out), LANG='C.UTF-8'),
+                             env=dict(PATH='/usr/bin:/bin', HOME=str(out), TMPDIR=str(out), LANG='C.UTF-8', MALLOC_ARENA_MAX='2'),
                              preexec_fn=fence.preexec_for('document', media_limits=True))
     try:
         while child.poll() is None:

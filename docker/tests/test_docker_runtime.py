@@ -467,6 +467,20 @@ class TestConsoleProxyMethods(unittest.TestCase):
                     self.assertEqual(body, b'')
             connect.assert_not_called()
 
+    def test_an_upload_keeps_its_file_name(self):
+        backend = Mock(status=200, headers=Message())
+        backend.getheaders.return_value = []
+        backend.read.return_value = b'{}'
+        with patch('docker.console_proxy.http.client.HTTPConnection') as connect:
+            connect.return_value.getresponse.return_value = backend
+            handler = self.request('POST', '/api/ws-upload')
+            handler.headers['X-File-Name'] = 'note.txt'
+            handler.headers['Content-Length'] = '3'
+            handler.rfile = io.BytesIO(b'one')
+            handler.do_POST()
+        sent = connect.return_value.request.call_args.kwargs
+        self.assertEqual((sent['headers']['X-File-Name'], sent['body']), ('note.txt', b'one'))
+
     def test_no_body_statuses_do_not_stream(self):
         for status in (101, 204, 304):
             with self.subTest(status=status):

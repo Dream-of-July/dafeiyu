@@ -294,7 +294,7 @@ except OSError as exc:
         with socket.create_connection(('1.1.1.1', 443), timeout=10):  # The runner itself can reach it.
             pass
         result = self.workshop().run_python("""
-import socket, urllib.request
+import socket, urllib.error, urllib.request
 try:
     with socket.socket() as raw:
         raw.settimeout(3)
@@ -314,8 +314,12 @@ for target in [('127.0.0.1',80), ('169.254.169.254',80), ('example.org',8000)]:
 with socket.create_connection(('example.org',80), timeout=10) as peer:
     peer.sendall(b'HEAD / HTTP/1.0\\r\\nHost: example.org\\r\\n\\r\\n')
     assert peer.recv(64).startswith(b'HTTP/')
-with urllib.request.urlopen('https://example.org/', timeout=12) as response:
-    assert response.status == 200 and response.read(100)
+try:
+    response = urllib.request.urlopen('https://example.org/', timeout=12)
+except urllib.error.HTTPError as refused:  # The site may turn away scripts. Its answer still came through TLS.
+    response = refused
+with response:
+    assert response.status in (200, 403) and response.read(100)
 print('relayed')
 """)
         self.assertEqual(result['exit'], 0, result)
@@ -400,5 +404,5 @@ with disposable(Path(sys.argv[1])) as (box, python, work):
                 finally:
                     tickets.close()
         except Exception as exc:
-            result = f'failed {type(exc).__name__}: {str(exc)[:200]}'
+            result = f'failed {type(exc).__name__}: {str(exc)[-3000:]}'
         print(f'Windows patch suite: {result}, {time.monotonic()-start:.1f}s', flush=True)

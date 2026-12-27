@@ -296,7 +296,8 @@ def image_command(kind, *args, folder, timeout):
 
 def _env(folder):
     return {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(folder), 'TMPDIR': str(folder),
-            'LC_ALL': 'C'}
+            # The decoders run below a cap on address space. Each thread's own heap would reserve 64 MB of it.
+            'MALLOC_ARENA_MAX': '2', 'LC_ALL': 'C'}
 
 
 def _remaining(deadline):

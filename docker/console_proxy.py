@@ -281,7 +281,7 @@ def make_handler(facade, public_port, internal_secret=None):
                 return self._reply(503, '工作台还没准备好，请稍后再试。'.encode())
             body = self.rfile.read(length) if length else b''
             headers = {}
-            for name in ('X-ALuo', 'Range', 'Content-Type', 'Authorization'):
+            for name in ('X-ALuo', 'Range', 'Content-Type', 'Authorization', 'X-File-Name'):
                 if self.headers.get(name):
                     headers[name] = self.headers[name]
             headers['Host'] = f'127.0.0.1:{facade.internal_port}'
