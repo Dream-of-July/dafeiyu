@@ -205,6 +205,11 @@ assert base64.b64decode(sys.stdin.buffer.readline()) == b'page'
         shop = self.workshop()
         result = shop.run_python("from pathlib import Path; p=Path('notes/sub'); p.mkdir(); "
                                  "(p/'one').write_text(input()); print('ok')", stdin='written')
+        folder = shop.run_python("import tempfile; from pathlib import Path\n"
+                                 "with tempfile.TemporaryDirectory() as t:\n"
+                                 "    p = Path(t)/'deep'; p.mkdir(0o700); (p/'one').write_text('ok'); print((p/'one').read_text())\n"
+                                 "assert not Path(t).exists()")
+        self.assertEqual((folder['exit'], folder['stdout'].strip()), (0, 'ok'), folder)
         self.assertEqual(result['exit'], 0, result)
         self.assertEqual(shop.read_file('notes/sub/one'), 'written')
         shop.write_file('hooks/watch.py', """LISTEN = {'title':'fixture','groups':['123']}
@@ -419,6 +424,17 @@ from platforms import native
 class Candidate(unittest.TestCase):
     def test_added(self):
         self.assertTrue(native.fenced())
+
+    def test_private_folders(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as t:
+            self.assertTrue(native.private_directory(Path(t)))
+            inner = Path(t)/'a'/'b'
+            inner.mkdir(mode=0o700, parents=True)
+            (inner/'one').write_text('x')
+            with self.assertRaises(FileExistsError):
+                inner.mkdir(mode=0o700)
 
     def test_private_streams(self):
         import asyncio, socket

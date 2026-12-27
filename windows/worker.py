@@ -19,6 +19,7 @@ def main():
 
     if not native.fenced():
         raise PermissionError('AppContainer is required')
+    native.private_folders()
     home = Path.cwd()
     native.set_sandbox_roots(root, home)
     requests, responses = sys.stdout.buffer, sys.stdin.buffer

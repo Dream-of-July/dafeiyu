@@ -366,7 +366,7 @@ def _rss():
 
 
 @contextmanager
-def _windows_job(process=None, *, kill_on_close=False, service=False, memory=None):
+def _windows_job(process=None, *, kill_on_close=False, service=False, memory=None, processes=1):
     import ctypes
     from ctypes import wintypes
 
@@ -419,7 +419,7 @@ def _windows_job(process=None, *, kill_on_close=False, service=False, memory=Non
         limits.BasicLimitInformation.PerProcessUserTimeLimit = 20_000_000  # 2 seconds in 100 ns units
     if kill_on_close:
         limits.BasicLimitInformation.LimitFlags |= 0x2000
-    limits.BasicLimitInformation.ActiveProcessLimit = 1
+    limits.BasicLimitInformation.ActiveProcessLimit = processes
     limits.ProcessMemoryLimit = (memory or (512 if service else 96)) * 1024 * 1024
     job = kernel.CreateJobObjectW(None, None)
     _require(job, _LIMIT)

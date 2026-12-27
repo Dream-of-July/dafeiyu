@@ -35,7 +35,7 @@ def disposable(release, *, tool=False):
 
 
 def bounded(container, executable, args, work, end, *, proxy=None, memory=512, cancelled=lambda: False,
-            pair_server=None):
+            pair_server=None, processes=1):
     """Limit stdout + stderr at the pipe, including programs which never exit or read a reply."""
     output = bytearray()
     failed = threading.Event()
@@ -80,7 +80,7 @@ def bounded(container, executable, args, work, end, *, proxy=None, memory=512, c
                 # Close the Job Object before joining readers, even when a test hangs.
                 running.callback(join_readers)
                 pid, wait = running.enter_context(container.start(
-                    executable, args, directory=work, memory=memory, service=True,
+                    executable, args, directory=work, memory=memory, service=True, processes=processes,
                     stdio=(child_in, child_out, child_err)))
                 child_in.close()
                 child_out.close()

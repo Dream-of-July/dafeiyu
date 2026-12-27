@@ -22,10 +22,6 @@ from .workshop_job import bounded
 
 # Whole platform or host-only groups. Keep mixed suites, including service and selfupdate.
 EXCLUDED = {
-    'test_chat_retries.py': 'replays conversations in the POSIX workshop',
-    'test_dev_ask.py': 'restarts the POSIX workshop chat fixture',
-    'test_dev_chats.py': 'POSIX workshop conversation files and permissions',
-    'test_dev_queue.py': 'POSIX workshop queue and recovery files',
     'test_fence.py': 'Seatbelt profiles and SCM_RIGHTS',
     'test_file_read.py': 'macOS file broker and sandbox-exec',
     'test_install_fallback.py': 'POSIX fcntl and macOS launcher',
@@ -54,9 +50,11 @@ sys.path[:0] = [str(tree), str(tree/'tests')]
 from platforms import native
 if not native.fenced() or (tree/'.git').exists():
     raise PermissionError()
+native.private_folders()
 native.set_sandbox_roots(tree, Path.cwd())
 reset_tzpath([str(tree/'runtime/tzdb')])
-os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd(), HOME=os.getcwd(), USERPROFILE=os.getcwd(), ALUO_ROOT=str(Path.cwd()/'ALuo'))
+os.environ.update(TEMP=os.getcwd(), TMP=os.getcwd(), HOME=os.getcwd(), USERPROFILE=os.getcwd(), ALUO_ROOT=str(Path.cwd()/'ALuo'),
+                  PATH=str(tree/'runtime/node')+os.pathsep+os.environ['PATH'])
 os.chdir(tree)
 from pair_transport import install_windows_pairs
 install_windows_pairs(sys.stdout.buffer, sys.stdin.buffer)
@@ -144,6 +142,10 @@ class GroupResult:
 
 
 def _tail(raw):
+    """Which tests failed, then the end of the output."""
+    failed = b'\n'.join(sorted(set(re.findall(rb'^(?:ERROR|FAIL): \w+', raw, re.M))))[:600]
+    if failed:
+        raw = failed + b'\n...\n' + raw[-(1490-len(failed)):]
     # A truncated code point or arbitrary binary output can expand on decoding.
     return raw[-1500:].decode('utf8', 'replace').encode()[-1500:].decode('utf8', 'ignore')
 
@@ -183,7 +185,7 @@ def _group(snapshot, name, deadline, cancelled):
                 exe, args, server = _command(tree, name)
                 with native.directory(tree), native.directory(work):
                     code, output = bounded(container, exe, args, work, end, cancelled=cancelled,
-                                           pair_server=server)
+                                           pair_server=server, processes=16)
         if cancelled() or time.monotonic() >= end:
             raise TimeoutError()
         if code:

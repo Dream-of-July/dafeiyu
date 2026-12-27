@@ -19,6 +19,7 @@ def main():
     sys.path.pop(0)
     if not native.fenced():
         raise PermissionError()
+    native.private_folders()
     root = Path.cwd()
     os.environ.update(HOME=str(root), TMP=str(root/'state/tmp'), TEMP=str(root/'state/tmp'))
     control = socket.fromshare(base64.b64decode(sys.stdin.buffer.readline(8192), validate=False))

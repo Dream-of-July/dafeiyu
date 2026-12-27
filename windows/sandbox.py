@@ -154,7 +154,7 @@ class AppContainer:
             delete(attributes)
 
     @contextmanager
-    def start(self, executable, args, *, directory, stdio=None, service=False, memory=None):
+    def start(self, executable, args, *, directory, stdio=None, service=False, memory=None, processes=1):
         executable = Path(executable)
         directory = Path(directory)
         if not executable.is_absolute() or not directory.is_absolute():
@@ -200,7 +200,8 @@ class AppContainer:
         try:
             from luo.tool_runtime import _windows_job
             # Assign while suspended so no child code can run before the process limit.
-            with _windows_job(proc.process, kill_on_close=True, service=service, memory=memory):
+            with _windows_job(proc.process, kill_on_close=True, service=service, memory=memory,
+                              processes=processes):
                 _check(resume(proc.thread) != 0xffffffff)
 
                 def wait_for_exit(timeout):

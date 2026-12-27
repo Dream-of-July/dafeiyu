@@ -273,6 +273,22 @@ def private_mkdir(path, *, parents=False, app_sid=None):
         raise PermissionError('directory is not private to the Windows account')
 
 
+def private_folders():
+    """Python makes a folder of mode 0700 for the account, which leaves out the AppContainer that asked for it."""
+    plain = os.mkdir
+
+    def mkdir(path, mode=0o777, *, dir_fd=None):
+        if mode != 0o700 or dir_fd is not None:
+            return plain(path, mode, dir_fd=dir_fd)
+        name = os.path.abspath(os.fsdecode(path))
+        with _private_attributes(True) as attributes:
+            if not _mkdir(name, attributes):
+                error = C.get_last_error()
+                raise OSError(0, C.FormatError(error), name, error)
+
+    os.mkdir = mkdir
+
+
 def prepare_database(path):
     fd = open_file(path, os.O_RDWR | os.O_CREAT)
     try:
