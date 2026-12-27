@@ -86,7 +86,7 @@ def _pdf(raw, page):
     return dict(ok=True, kind='pdf', parts=parts, notes=[], summary=f'共 {count} 页'), {}
 
 
-def _runtime(release, code):
+def python_runtime(release, code):
     # Copy only trusted code into a disposable read-only tree. No lasting per-job ACE on the release.
     runtime = release/'runtime'
     for name in ('Lib', 'DLLs'):
@@ -96,6 +96,10 @@ def _runtime(release, code):
     (code/'platforms').mkdir()
     for name in ('__init__.py', 'base.py', 'windows.py'):
         shutil.copyfile(release/'platforms'/name, code/'platforms'/name)
+
+
+def _runtime(release, code):
+    python_runtime(release, code)
     shutil.copyfile(release/'luo/file_formats.py', code/'file_formats.py')
     shutil.copyfile(release/'windows/file_worker.py', code/'file_worker.py')
 

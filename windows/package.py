@@ -36,6 +36,14 @@ def version_parts(version):
     return tuple(map(int, version.split('.')))
 
 
+def acceptance_file(name):
+    # Keep the full shared suite separate from the three installed smoke tests. Older managers
+    # accept runtime data, but reject additional top-level tests in a new release.
+    return (name == 'mac/fence.py' or
+            re.fullmatch(r'tests/(?:[a-zA-Z0-9_]+\.(?:py|cjs|mjs)|fixtures/[a-zA-Z0-9_-]+\.(?:json|svg|mjs|mov))',
+                         name) is not None)
+
+
 def included(name):
     return (
         name in {'LICENSE', 'NOTICE.md', 'windows/plan-worker.mjs'} or name in TEST_FILES
@@ -58,7 +66,10 @@ def safe_name(name):
 
 
 def source_file(root, name):
-    parts = safe_name(name)
+    return _source(root, safe_name(name))
+
+
+def _source(root, parts):
     current = root
     for directory in parts[:-1]:
         current /= directory
@@ -81,11 +92,15 @@ def build(source, version, output, *, runtime=None):
     files = {}
     with zipfile.ZipFile(output, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
         sources = {name: source_file(source, name) for name in set(filter(included, entries))}
+        for name in filter(acceptance_file, entries):
+            sources['runtime/acceptance/' + name] = _source(source, name.split('/'))
         if runtime is not None:
             for file in runtime.rglob('*'):
                 if file.is_file():
                     name = 'runtime/' + file.relative_to(runtime).as_posix()
                     safe_name(name)
+                    if name.casefold().startswith('runtime/acceptance/'):
+                        raise ValueError('runtime cannot supply acceptance tests')
                     plain(file, directory=False)
                     sources[name] = file
         for name, file in sorted(sources.items()):

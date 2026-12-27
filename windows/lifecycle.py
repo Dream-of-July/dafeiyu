@@ -58,6 +58,10 @@ def bootstrap_files(source):
                  for folder in ('windows', 'platforms', 'luo') for file in sorted((source / folder).glob('*.py')))
 
 
+class TrialFailed(OSError):
+    """The live candidate lost health or never recovered its QQ connection."""
+
+
 class Busy(OSError):
     """Another process holds the lock."""
 
@@ -149,7 +153,38 @@ class Installation:
             raise ValueError('Invalid rollback reference')
         return state
 
-    def _activate(self, active, previous):
+    def _baseline(self, state):
+        # Keep active.json compatible with managers from earlier releases.
+        path = self.root / 'probation.json'
+        try:
+            try:
+                plain(path, directory=False)
+            except FileNotFoundError:
+                try:
+                    plain(self.confirmed, directory=False)
+                except FileNotFoundError:
+                    return None
+                with self.confirmed.open('rb') as stream:
+                    if stream.read(80) == b'pending:' + state['active']['manifest'].encode('ascii'):
+                        raise ValueError('missing baseline')
+                return None
+            with path.open('rb') as stream:
+                trial = json.loads(stream.read(4097))
+            if not isinstance(trial, dict) or type(trial.get('connected')) is not bool:
+                raise ValueError('invalid baseline')
+            if trial.get('state') == state:
+                return trial['connected']
+            if self.confirmed.read_bytes() == b'pending:' + state['active']['manifest'].encode('ascii'):
+                raise ValueError('mismatched baseline')
+        except (OSError, ValueError, RecursionError) as error:
+            raise TrialFailed('无法核实更新前的 QQ 连接状态') from error
+        return None
+
+    def _activate(self, active, previous, *, before=None):
+        if before is not None:
+            trial = dict(state=dict(active=active, previous=previous), connected=before)
+            atomic_write(self.root / 'probation.json', json.dumps(trial).encode())
+            atomic_write(self.confirmed, b'pending:' + active['manifest'].encode('ascii'))
         document = json.dumps({'active': active, 'previous': previous}, separators=(',', ':'))
         atomic_write(self.state_path, document.encode('utf-8'))
 
@@ -168,7 +203,7 @@ class Installation:
         plain(bootstrap, directory=True)
         manifest = package.read_manifest((folder / package.MANIFEST).read_bytes())['files']
         runtime = {name: manifest[name]['sha256'] for name in sorted(manifest) if name.startswith('runtime/')
-                   and not name.startswith(('runtime/node/', 'runtime/media/', 'runtime/tzdb/'))}
+                   and not name.startswith(('runtime/node/', 'runtime/media/', 'runtime/tzdb/', 'runtime/acceptance/'))}
         # Firewall rules name the full path of python.exe, so it only changes together with Python itself.
         python = 'python-' + sha256(json.dumps(runtime).encode('ascii')).hexdigest()[:16]
         python = self._place(bootstrap, python, {name.removeprefix('runtime/'): folder / name for name in runtime})
@@ -357,9 +392,12 @@ class Installation:
                 patiently(stage.rename, destination, seconds=PATIENCE)
             elif not self._whole(destination, stage, reference):
                 self._repair(stage, destination)
+            before = self.updates.baseline() if expected is not None and not same_release else None
+            if cancelled():
+                raise OSError('update cancelled')
             used = self._bootstrap(destination, reference)
             if not same_release:
-                self._activate(reference, old)
+                self._activate(reference, old, before=before)
         try:
             self._tidy(used)
         except OSError:
@@ -467,7 +505,7 @@ class Installation:
                     if not rest(2, stopping):
                         raise
                     ready = enter(state['active'])
-            except supervisor.FailedStart:
+            except (supervisor.FailedStart, supervisor.SlowStart):
                 if stopping() or not self._on_trial(state):
                     raise
                 print('当前版本无法启动，正在恢复上一版本', file=sys.stderr, flush=True)
@@ -498,15 +536,32 @@ class Installation:
 
     def _follow(self, process, stopping):
         """Wait for the worker to end, or for a reason to end it. Report its exit code in the first case."""
-        running = self._state()['active']
-        until = time.monotonic() + PROBATION
+        state = self._state()
+        running = state['active']
+        required = self._baseline(state) if self._on_trial(state) else None
+        began = time.monotonic()
+        until = began + (600 if required is not None else PROBATION)
+        silent = None
+        connected = False
         while not stopping() and not process.restarting():
-            if until and time.monotonic() >= until:
+            now = time.monotonic()
+            if until and required is not None:
+                current = supervisor.connection(process.health())
+                if current is None:
+                    silent = now if silent is None else silent
+                    if now - silent >= 60:
+                        raise TrialFailed('新版本健康检查超时')
+                else:
+                    silent = None
+                    connected |= current
+                if required and not connected and now - began >= 120:
+                    raise TrialFailed('新版本未恢复 QQ 连接')
+            if until and now >= until and silent is None:
                 with suppress(OSError):
                     atomic_write(self.confirmed, running['manifest'].encode('ascii'))
                     if hasattr(self, 'updates'):
                         self.updates.confirm(running['version'])
-                until = None
+                    until = None
             try:
                 return process.wait(1)
             except subprocess.TimeoutExpired:
@@ -535,7 +590,16 @@ class Installation:
                     if process.restarting() and not stopping():
                         crashed = False
                         continue
-                    failed = time.monotonic() - began < PROBATION
+                    state = self._state()
+                    failed = time.monotonic() - began < PROBATION or (
+                        self._on_trial(state) and self._baseline(state) is not None)
+                except TrialFailed as error:
+                    if stopping():
+                        return 0
+                    print(f'{error}，正在恢复上一版本', file=sys.stderr, flush=True)
+                    self._go_back(self._state())
+                    crashed = False
+                    continue
                 except (OSError, ValueError) as error:
                     if not served and not stopping():
                         raise
@@ -579,7 +643,7 @@ class Installation:
     def uninstall(self, *, launcher_cleanup=False):
         with locked(self.operation), locked(self.runtime):
             self._state()
-            for file in (self.state_path, self.confirmed):
+            for file in (self.state_path, self.confirmed, self.root / 'probation.json'):
                 patiently(lambda: file.unlink(missing_ok=True), seconds=PATIENCE)
             # A profile's data and vault deliberately stay available for a reinstall.
             bootstrap = self.root / 'bootstrap'

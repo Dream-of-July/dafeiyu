@@ -77,9 +77,23 @@ class Manager:
         self.job = None
         self.cancel = threading.Event()
 
-    def attach(self, restart):
+    def attach(self, restart, *, health=None):
+        self.health = health
         self.restart = restart
         self.cancel = threading.Event()
+
+    def baseline(self):
+        from .supervisor import connection
+        if self.health is None:
+            # An unbound installation has no transport. Never infer offline for a live binding.
+            if self.app.binding() == {'enabled': False}:
+                return False
+            value = None
+        else:
+            value = connection(self.health())
+        if value is None:
+            raise feed.Invalid('无法确认更新前的 QQ 连接状态，已保留原版本。')
+        return value
 
     def close(self):
         self.cancel.set()

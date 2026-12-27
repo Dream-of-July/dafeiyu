@@ -114,14 +114,36 @@ def _network_http(operation, value, end):
     raise ValueError('network operation is not approved')
 
 
-def _fetch(port, path):
+def _fetch(port, path, *, readiness=True):
     client = HTTPConnection('127.0.0.1', port, timeout=.6)
     try:
-        client.request('GET', path, headers={'X-ALuo-Probe': 'readiness'})
+        client.request('GET', path, headers={'X-ALuo-Probe': 'readiness'} if readiness else {})
         response = client.getresponse()
         return response.status, response.read(2 * 1024 * 1024)
     finally:
         client.close()
+
+
+def health(port):
+    """Readiness deliberately reports connected=False. Never use it to decide a rollback."""
+    try:
+        status, raw = _fetch(port, '/health', readiness=False)
+        if status == 200:
+            return json.loads(raw)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        pass
+    return None
+
+
+def connection(data):
+    if (not isinstance(data, dict) or data.get('app') != 'ALuo' or data.get('fenced') is not True
+            or data.get('starting') or type(data.get('connected')) is not bool):
+        return None
+    if data.get('wiring') == 'ready':
+        return data['connected']
+    if data.get('wiring') in ('disabled', 'missing') and not data['connected']:
+        return False
+    return None
 
 
 def _ready(port, wait, *, offline, stopping=lambda: False):
@@ -252,6 +274,9 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                 stopping=stop_requested))
         from .first_run import Manager as FirstRun
         features = [] if probe else ['updates']
+        if not probe:
+            from .workshop_job import startup_checks
+            installation.workshop_limits = startup_checks(folder)
         if decode is not None:
             features.append('sheets')
         if not probe and not routes and not os.path.lexists(installation.root / 'binding.json'):
@@ -285,6 +310,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                     child_output.close()
                     stopping = threading.Event()
                     process = Process(wait)
+                    process.health = lambda: health(port)
                     setup = (FirstRun(installation, process.ask_restart)
                              if 'first' in features or 'model' in features else None)
                     updates = None
@@ -293,7 +319,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                         if not hasattr(installation, 'updates'):
                             installation.updates = UpdateManager(installation)
                         updates = installation.updates
-                        updates.attach(process.ask_restart)
+                        updates.attach(process.ask_restart, health=process.health)
 
                     def choose(argument):
                         """Groups or the owner from the workbench. Without them it asks for the restart."""

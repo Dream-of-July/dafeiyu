@@ -118,8 +118,10 @@ def edition_name(app):
 def limits(app):
     if runtime(app) is None:
         return getattr(app, 'edition', None)
-    return 'Windows', ['工具工坊', '自我更新'] + ([] if app.phones else ['手机访问']) + (
-        ['JP2 和缺少系统解码器的 HEIC 或 AVIF'] + ([] if _windows().animation else ['动图多帧预览']) if native.IMAGE_TOOLS
+    profile = _windows()
+    unavailable = ([] if profile.workshop else ['工具工坊']) + ([] if profile.self_update else ['自我更新'])
+    return 'Windows', unavailable + ([] if app.phones else ['手机访问']) + (
+        ['JP2 和缺少系统解码器的 HEIC 或 AVIF'] + ([] if profile.animation else ['动图多帧预览']) if native.IMAGE_TOOLS
         else ['特殊图片格式', '视频画面'])
 
 
