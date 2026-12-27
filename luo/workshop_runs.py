@@ -50,13 +50,14 @@ class Runs:
 
     @contextmanager
     def _db(self):
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        from platforms import native
+        fd = native.open_file(self.path, os.O_CREAT | os.O_RDWR, nonblocking=False)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError('invalid run log')
             if stat.S_IMODE(info.st_mode) != 0o600:
-                os.fchmod(fd, 0o600)
+                native.enforce_private(fd)
         finally:
             os.close(fd)
         with closing(storage.connect(self.path, timeout=.15)) as db, db:

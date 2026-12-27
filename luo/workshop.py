@@ -1063,16 +1063,13 @@ class Workshop:
                 raise WorkshopError("单个资料文件最多 8 MB") from None
             raise
 
-    def _working_data(self, kind, name):
-        folder = self._data_dir(kind, name)
-        if not self._exists("data"):
-            return {}
+    def _data_names(self, folder):
         root = self._open_dir(["data"])
         try:
             try:
                 os.stat(folder.split("/")[-1], dir_fd=root, follow_symlinks=False)
             except FileNotFoundError:
-                return {}
+                return []
         finally:
             os.close(root)
         fd = self._open_dir(self._parts(folder))
@@ -1080,6 +1077,13 @@ class Workshop:
             names = sorted(os.listdir(fd))
         finally:
             os.close(fd)
+        return names
+
+    def _working_data(self, kind, name):
+        folder = self._data_dir(kind, name)
+        if not self._exists("data"):
+            return {}
+        names = self._data_names(folder)
         if len(names) > MAX_DATA_FILES:
             raise WorkshopError("每项能力最多保留 20 个资料文件")
         files = {}
@@ -1706,3 +1710,10 @@ class Workshop:
             if hit:
                 self._save_incidents(items)
             return hit
+
+
+if capabilities.windows_host():
+    from windows.workshop_client import WindowsFiles
+
+    class Workshop(WindowsFiles, Workshop):
+        pass

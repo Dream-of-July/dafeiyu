@@ -1,11 +1,14 @@
-"""Disposable native probes. Never read a real installation or contact a public endpoint."""
+"""Disposable native probes. Only the hosted network check contacts a public endpoint."""
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as C
 from ctypes import wintypes as W
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -161,3 +164,217 @@ assert base64.b64decode(sys.stdin.buffer.readline()) == b'page'
             with self.assertRaises(ValueError):
                 job.bounded(container, python, args, work, time.monotonic()+10, proxy=proxy)
             proxy.fetch.assert_called_once()
+
+    def workshop(self):
+        from types import SimpleNamespace
+        from luo.workshop import Workshop
+        from test_windows_service import channel
+        from windows.workshop_service import Service
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        worker, _ = self.enterContext(channel(routes={}, workshop=Service(self.release, home, {})))
+        broker = SimpleNamespace(workshop_channel=lambda action='tool': worker.connect('workshop', action))
+        self.enterContext(patch.object(native, 'network_broker', return_value=broker))
+        self.enterContext(patch.object(native, 'git_executable', return_value=None))
+        return Workshop(home, memory_mb=128)
+
+    def test_real_stub_and_listener(self):
+        shop = self.workshop()
+        result = shop.run_python("from pathlib import Path; p=Path('notes/sub'); p.mkdir(); "
+                                 "(p/'one').write_text(input()); print('ok')", stdin='written')
+        self.assertEqual(result['exit'], 0, result)
+        self.assertEqual(shop.read_file('notes/sub/one'), 'written')
+        shop.write_file('hooks/watch.py', """LISTEN = {'title':'fixture','groups':['123']}
+def run(payload, host):
+    from pathlib import Path
+    Path('state/seen').write_text(host.ask_model(payload['body']))
+""")
+        shop.write_file('tests/test_hook_watch.py', """import unittest
+from workshop_testkit import load_hook
+class Test(unittest.TestCase):
+    def test_declaration(self):
+        self.assertEqual(load_hook('watch').LISTEN['groups'], ['123'])
+""")
+        result = shop.publish_hook('watch')
+        self.assertTrue(result['ok'], result)
+        entry = shop.listener_entries['watch']
+        service = Mock(return_value='observed')
+        shop.run_hook('watch', {'body': 'synthetic'}, listener_entry=entry, listener_guard=lambda: True,
+                      services={'ask_model': service})
+        service.assert_called_once_with('synthetic', 800)
+        self.assertEqual(shop.read_file('state/seen'), 'observed')
+        self.assertEqual(shop.incidents(), [])
+
+    def test_simultaneous_tools_cannot_read_each_others_working_files(self):
+        shop = self.workshop()
+        shop.write_file('tools/pair.py', """TOOL={'title':'pair','description':'isolation'}
+def run(args, host):
+    from pathlib import Path
+    secret = Path('state/tmp')/args
+    secret.write_text('private')
+    other = host.ask_model(str(secret.resolve()))
+    try:
+        Path(other).read_bytes()
+    except PermissionError:
+        return 'denied'
+    return 'read'
+""")
+        paths = []
+        barrier = threading.Barrier(2, timeout=25)
+
+        def exchange(path, _):
+            paths.append(path)
+            barrier.wait()
+            return next(p for p in paths if p != path)
+
+        def call(name):
+            return shop.call('pair', name, None, preview=True, services={'ask_model': exchange})
+
+        with ThreadPoolExecutor(2) as pool:
+            answers = list(pool.map(call, ('first', 'second')))
+        self.assertEqual([row['result'] for row in answers], ['denied', 'denied'], answers)
+        self.assertEqual(len({Path(path).parent for path in paths}), 2)
+
+    def test_disk_limits_while_running_and_at_exit_no_writeback(self):
+        shop = self.workshop()
+        for action in ("open('state/huge','wb').truncate((64<<20)+1)",
+                       "for i in range(8193): open('state/'+str(i),'wb').close()"):
+            with self.subTest(action=action):
+                result = shop.run_python("open('state/marker','w').close()\n"+action+"\nimport time; time.sleep(60)",
+                                         timeout=30)
+                self.assertNotEqual(result['exit'], 0)
+                self.assertFalse(result['timed_out'])
+                self.assertFalse((shop.workspace/'state/marker').exists())
+        with self.assertRaisesRegex(ValueError, 'disk limit'):
+            self.run_code("open('full','wb').truncate((64<<20)+1)")
+
+    def test_timeout_memory_and_output_through_workshop(self):
+        shop = self.workshop()
+        for action in ('import time; time.sleep(60)', 'bytearray(256<<20)', 'print("x"*65537)'):
+            with self.subTest(action=action):
+                result = shop.run_python("open('state/marker','w').close()\n"+action, timeout=8)
+                self.assertNotEqual(result['exit'], 0, result)
+                self.assertEqual(result['timed_out'], 'sleep' in action)
+                self.assertFalse((shop.workspace/'state/marker').exists())
+
+    def test_dns_observation(self):
+        try:
+            code, output = self.run_code("""
+import socket
+try:
+    print('resolved', len(socket.getaddrinfo('example.org.', 443, socket.AF_INET)))
+except OSError as exc:
+    print('unresolved', exc.errno)
+""")
+        except TimeoutError:
+            code, output = None, b'timeout'
+        print('AppContainer DNS observation:', code, output[:120].decode('ascii', 'replace'), flush=True)
+
+    @unittest.skipUnless(os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted', 'hosted internet probe')
+    def test_direct_refused_public_tcp_and_urllib_through_relay(self):
+        result = self.workshop().run_python("""
+import socket, urllib.request
+try:
+    with socket.socket() as raw:
+        raw.settimeout(3)
+        raw.connect(('1.1.1.1',443))
+except OSError as exc:
+    assert exc.winerror == 10013, exc
+else:
+    raise AssertionError('direct TCP')
+for target in [('127.0.0.1',80), ('169.254.169.254',80), ('example.org',8000)]:
+    try:
+        socket.create_connection(target, timeout=5)
+    except PermissionError:
+        continue
+    raise AssertionError(target)
+with socket.create_connection(('example.org',80), timeout=10) as peer:
+    peer.sendall(b'HEAD / HTTP/1.0\\r\\nHost: example.org\\r\\n\\r\\n')
+    assert peer.recv(64).startswith(b'HTTP/')
+with urllib.request.urlopen('https://example.org/', timeout=12) as response:
+    assert response.status == 200 and response.read(100)
+print('relayed')
+""")
+        self.assertEqual(result['exit'], 0, result)
+        self.assertEqual(result['stdout'].strip(), 'relayed')
+
+    def test_breakaway_process_is_denied(self):
+        code, output = self.run_code("""
+import subprocess, sys
+try:
+    subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'],
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+except OSError:
+    pass
+else:
+    raise AssertionError('escaped Job')
+""")
+        self.assertEqual(code, 0, output)
+
+    def test_detached_tool_dies_with_supervisor(self):
+        # The Job admits only one process. Kill its parent while the detached tool sleeps.
+        program = """
+import sys
+from pathlib import Path
+from windows.workshop_job import disposable
+with disposable(Path(sys.argv[1])) as (box, python, work):
+    with box.start(python, ['-I','-S','-c','import time; time.sleep(90)'],
+                   directory=work, service=True) as (pid,wait):
+        print(pid, box.name, work.parent, sep='|', flush=True)
+        wait(100)
+"""
+        import shutil
+        manager = subprocess.Popen([sys.executable, '-B', '-c', program, str(self.release)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   creationflags=subprocess.DETACHED_PROCESS)
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                line = pool.submit(manager.stdout.readline)
+                try:
+                    pid, profile, root = line.result(timeout=30).strip().split('|')
+                finally:
+                    if not line.done():
+                        manager.kill()
+            kernel = C.WinDLL('kernel32', use_last_error=True)
+            kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+            kernel.OpenProcess.restype = W.HANDLE
+            kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+            kernel.CloseHandle.argtypes = [W.HANDLE]
+            handle = kernel.OpenProcess(0x100000, False, int(pid))
+            self.assertTrue(handle)
+            try:
+                self.assertEqual(kernel.WaitForSingleObject(handle, 0), 0x102)
+                manager.kill()
+                manager.wait(timeout=5)
+                self.assertEqual(kernel.WaitForSingleObject(handle, 5000), 0)
+            finally:
+                kernel.CloseHandle(handle)
+                C.WinDLL('userenv').DeleteAppContainerProfile(C.c_wchar_p(profile))
+                shutil.rmtree(root, ignore_errors=True)
+        finally:
+            if manager.poll() is None:
+                manager.kill()
+            manager.communicate(timeout=5)
+
+    def test_real_package_acceptance_report_only(self):
+        from windows import package
+        start = time.monotonic()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                distribution.build(Path(__file__).resolve().parents[2], '1.0.0', base/'bundle')
+                archive = base/'bundle/release.zip'
+                tree = base/'release'
+                tree.mkdir()
+                ref = package.extract(archive, package.digest_file(archive), tree)
+                package.verify(tree, ref)
+                tickets = patches.Tickets(tree, ref)
+                try:
+                    tickets.test('probe', {'tests/test_windows_candidate.py':
+                        'import unittest\nfrom platforms import native\nclass Candidate(unittest.TestCase):\n'
+                        '    def test_added(self): self.assertTrue(native.fenced())\n'})
+                    result = f'passed {tickets.passed}'
+                finally:
+                    tickets.close()
+        except Exception as exc:
+            result = f'failed {type(exc).__name__}: {str(exc)[:200]}'
+        print(f'Windows patch suite: {result}, {time.monotonic()-start:.1f}s', flush=True)

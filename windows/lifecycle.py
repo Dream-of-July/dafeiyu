@@ -20,12 +20,13 @@ import zipfile
 
 def complete(manager):
     """Bring the files of this manager that are missing. Versions before 1.1 only copy those that they know."""
-    last = manager / 'windows/desktop.py'
+    last = manager / 'windows/patch_state.py'
     if manager.parent.name != 'bootstrap' or last.exists():
         return
     for manifest in (manager.parent.parent / 'releases').glob('*/release.json'):
         # The folder of a manager has the name of the release that it belongs to.
-        if sha256(manifest.read_bytes()).hexdigest() != manager.name.partition('-')[0]:
+        if (not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', manifest.parent.name)
+                or sha256(manifest.read_bytes()).hexdigest() != manager.name.partition('-')[0]):
             continue
         release = manifest.parent
         files = {file.relative_to(release) for folder in ('windows', 'platforms', 'luo')
@@ -36,7 +37,7 @@ def complete(manager):
 
 
 complete(Path(__file__).resolve().parent.parent)
-from . import desktop, package, supervisor
+from . import desktop, package, patch_state, supervisor
 from .credentials import CredentialVault, MAX_SECRET, NAMES, atomic_write, plain
 from platforms import native
 from platforms.base import patiently
@@ -53,7 +54,9 @@ ENTRY = (b'from pathlib import Path\nimport sys\nsys.path.insert(0, str(Path(__f
 
 
 def bootstrap_files(source):
-    """What the manager needs of a release. Taken from the release itself, so that an older one can be restored."""
+    """Only the official installer supplies the manager's private Python packages."""
+    if source.name.startswith('patch-'):
+        raise PermissionError('worker snapshot cannot supply a manager')
     return tuple(file.relative_to(source).as_posix()
                  for folder in ('windows', 'platforms', 'luo') for file in sorted((source / folder).glob('*.py')))
 
@@ -145,13 +148,29 @@ class Installation:
         for entry in state.values():
             if entry is None:
                 continue
-            if (not isinstance(entry, dict) or entry.keys() != {'version', 'manifest'}
+            if (not isinstance(entry, dict) or entry.keys() not in (
+                    {'version', 'manifest'}, {'version', 'manifest', 'patch', 'at'})
                     or not isinstance(entry['manifest'], str) or not package.DIGEST.fullmatch(entry['manifest'])):
                 raise ValueError('Invalid release reference')
             package.version_parts(entry['version'])
+            if 'patch' in entry and (not isinstance(entry['patch'], str)
+                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}', entry['patch'])
+                    or type(entry['at']) not in (float, int)):
+                raise ValueError('invalid worker reference')
         if state['previous'] == state['active']:
             raise ValueError('Invalid rollback reference')
         return state
+
+    def _adopt_official(self):
+        """An older updater may have installed this manager without writing official.json."""
+        manager = Path(__file__).resolve().parents[1]
+        if manager.parent != self.root/'bootstrap' or patch_state.official(self):
+            return
+        for ref in self._state().values():
+            if ref and 'patch' not in ref and ref['manifest'] == manager.name.partition('-')[0]:
+                self._release(ref)
+                atomic_write(self.root/'official.json', json.dumps(ref).encode())
+                return
 
     def _baseline(self, state):
         # Keep active.json compatible with managers from earlier releases.
@@ -192,12 +211,15 @@ class Installation:
         if reference is None:
             raise ValueError('还没有安装大肥鱼')
         plain(self.releases, directory=True)
-        folder = self.releases / reference['version']
+        folder = self.releases / patch_state.name(reference)
         package.verify(folder, reference)
         return folder
 
     def _bootstrap(self, folder, reference):
-        """Give a release its manager and return the folders in use below bootstrap."""
+        """Only verified official packages at their canonical version path may supply code."""
+        if 'patch' in reference or folder != self.releases / reference['version']:
+            raise PermissionError('invalid manager source')
+        package.verify(folder, reference)
         bootstrap = self.root / 'bootstrap'
         bootstrap.mkdir(exist_ok=True)
         plain(bootstrap, directory=True)
@@ -265,6 +287,8 @@ class Installation:
     def _intact(folder, files):
         try:
             plain(folder, directory=True)
+            if {file.relative_to(folder).as_posix() for file in folder.rglob('*') if file.is_file()} != set(files):
+                return False
             for name, source in files.items():
                 plain(folder / name, directory=False)
                 expected = sha256(source).hexdigest() if isinstance(source, bytes) else package.digest_file(source)
@@ -276,7 +300,9 @@ class Installation:
 
     def _tidy(self, used):
         """Remove versions and managers that neither a start nor a rollback can use. Both locks are held."""
-        versions = {entry['version'] for entry in self._state().values() if entry}
+        versions = {patch_state.name(entry) for entry in self._state().values() if entry}
+        if official := patch_state.official(self):
+            versions.add(official['version'])
         # This program still loads parts of itself, and Windows keeps a running python.exe.
         mine = Path(__file__).resolve(), Path(sys.executable).resolve()
         for folder in (*self.releases.iterdir(), *(self.root / 'bootstrap').iterdir(), *self.root.glob('.probe-*')):
@@ -375,7 +401,9 @@ class Installation:
             if expected is not None and reference['version'] != expected:
                 raise ValueError('Unexpected package version')
             package.verify(stage, reference)
-            same_release = old == reference
+            installed = patch_state.official(self)
+            repairing = bool(old and 'patch' in old and reference == installed)
+            same_release = old == reference or repairing
             if old is not None and not upgrade and not same_release:
                 raise ValueError(f"已经安装了版本 {old['version']}。要更新到 {reference['version']}，"
                                  '请运行 Upgrade-Dafeiyu.cmd')
@@ -396,6 +424,9 @@ class Installation:
             if cancelled():
                 raise OSError('update cancelled')
             used = self._bootstrap(destination, reference)
+            # Legacy packages did not have worker snapshots and used a per-version launcher.
+            if (destination/'windows/patch_state.py').is_file():
+                atomic_write(self.root/'official.json', json.dumps(reference).encode())
             if not same_release:
                 self._activate(reference, old, before=before)
         try:
@@ -430,7 +461,7 @@ class Installation:
         """Whether an automatic return leads back. After a manual rollback it would lead to the version just left."""
         active, previous = state['active'], state['previous']
         return (active is not None and previous is not None and
-                package.version_parts(previous['version']) < package.version_parts(active['version']))
+                ('patch' in active or package.version_parts(previous['version']) < package.version_parts(active['version'])))
 
     def _on_trial(self, state):
         """Whether the selected version may still give way by itself: it never ran for long and an older one exists."""
@@ -443,9 +474,16 @@ class Installation:
     def _go_back(self, state):
         """Select the version before. The one just left stays, so that the next rollback leads forward again."""
         previous = state['previous']
+        if 'patch' in state['active']:
+            with suppress(OSError, ValueError):  # A broken worker ledger must not prevent recovery.
+                patch_state.report(self, state, 'rolled_back')
         self._activate(previous, state['active'])
-        if hasattr(self, 'updates'):
+        if 'patch' in previous:
+            atomic_write(self.confirmed, previous['manifest'].encode('ascii'))
+        if hasattr(self, 'updates') and 'patch' not in state['active']:
             self.updates.rollback(state['active']['version'])
+        if patch_state.official(self) or 'patch' in previous or 'patch' in state['active']:
+            return
         try:
             return self._bootstrap(self.releases / previous['version'], previous)
         except (OSError, ValueError) as error:  # The present manager can start it too.
@@ -453,6 +491,7 @@ class Installation:
 
     def rollback(self):
         with locked(self.operation), locked(self.runtime):
+            self._adopt_official()
             state = self._state()
             if state['previous'] is None:
                 raise ValueError('没有可以恢复的旧版本')
@@ -473,6 +512,7 @@ class Installation:
         """Hold the installation for one run. The stop command finds it by its id, also between two workers."""
         # Keep startup selection and lock acquisition atomic relative to an upgrade.
         with locked(self.runtime):
+            self._adopt_official()
             run_id = uuid.uuid4().hex.encode('ascii')
             if not probe:
                 atomic_write(self.running_id, run_id)
@@ -546,6 +586,8 @@ class Installation:
         while not stopping() and not process.restarting():
             now = time.monotonic()
             if until and required is not None:
+                if 'patch' in running and patch_state.unhealthy(self, running):
+                    raise TrialFailed('unhealthy worker')
                 current = supervisor.connection(process.health())
                 if current is None:
                     silent = now if silent is None else silent
@@ -558,6 +600,8 @@ class Installation:
                     raise TrialFailed('新版本未恢复 QQ 连接')
             if until and now >= until and silent is None:
                 with suppress(OSError):
+                    if 'patch' in running and required is not None:
+                        patch_state.report(self, state, 'kept')
                     atomic_write(self.confirmed, running['manifest'].encode('ascii'))
                     if hasattr(self, 'updates'):
                         self.updates.confirm(running['version'])
@@ -643,7 +687,7 @@ class Installation:
     def uninstall(self, *, launcher_cleanup=False):
         with locked(self.operation), locked(self.runtime):
             self._state()
-            for file in (self.state_path, self.confirmed, self.root / 'probation.json'):
+            for file in (self.state_path, self.confirmed, self.root / 'probation.json', self.root / 'official.json'):
                 patiently(lambda: file.unlink(missing_ok=True), seconds=PATIENCE)
             # A profile's data and vault deliberately stay available for a reinstall.
             bootstrap = self.root / 'bootstrap'

@@ -318,7 +318,8 @@ def original(root, fid, limit):
     if meta.get("id") != fid or meta.get("state") != "ready" or not isinstance(meta.get("name"), str):
         raise ValueError("只能保留本段对话中已成功转换的附件")
     try:
-        fd = os.open(folder / "source", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        from platforms import native
+        fd = native.open_file(folder / "source")
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

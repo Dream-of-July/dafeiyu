@@ -23,6 +23,7 @@ from .sandbox import AppContainer
 from .socket_broker import fetch_root, keep_roots, open_workbench, serve_sockets
 
 
+SELF_UPDATE = False
 PORT = 8000
 ADDRESS = f'http://127.0.0.1:{PORT}/'
 
@@ -238,6 +239,8 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
 
         media = (*qq_media._FRIEND, *avatars.HOSTS)
     executable = folder / 'runtime' / 'python.exe'
+    from . import patch_state
+    helpers = folder if probe else patch_state.helpers(installation, folder)
     profile = installation.profile
     with ExitStack() as services, AppContainer(profile) as container, open_workbench(0 if probe else port) as listener:
         port = listener.getsockname()[1]
@@ -250,10 +253,10 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
 
             phones = services.enter_context(closing(Coordinator()))
         decode = None
-        if not probe and (folder / 'runtime' / 'media' / 'decode.exe').is_file():
+        if not probe and (helpers / 'runtime' / 'media' / 'decode.exe').is_file():
             from . import media as native_media
 
-            decode = services.enter_context(native_media.serve(folder, profile, grant_read))
+            decode = services.enter_context(native_media.serve(helpers, profile, grant_read))
         if routes:
             hosts = [(host, 443) for host in media]
             if binding['provider']['lane'] == 'subscription':
@@ -264,19 +267,24 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
             services.callback(finished.set)
             threading.Thread(target=keep_roots, args=(dict.fromkeys(hosts), finished), daemon=True).start()
         if routes and binding['provider']['lane'] == 'subscription':
-            node = folder / 'runtime' / 'node' / 'node.exe'
+            node = helpers / 'runtime' / 'node' / 'node.exe'
             if not node.is_file():
                 raise FailedStart('此安装包缺少订阅网关运行时，请重新安装')
             log = services.enter_context(tempfile.TemporaryFile())
             key = credentials['gateway'] = secrets.token_urlsafe(32)
             services.enter_context(keep_open(lambda: gateway.serve(
-                node, folder, folder, profile, installation.vault(create=True), log, grant_read=grant_read, key=key),
+                node, helpers, helpers, profile, installation.vault(create=True), log, grant_read=grant_read, key=key),
                 stopping=stop_requested))
         from .first_run import Manager as FirstRun
         features = [] if probe else ['updates']
+        workshop = None
         if not probe:
-            from .workshop_job import startup_checks
-            installation.workshop_limits = startup_checks(folder)
+            from .workshop_job import available, startup_checks
+            installation.workshop_limits = startup_checks(helpers)
+            if available(installation.workshop_limits):
+                features.append('workshop')
+                if SELF_UPDATE:
+                    features.append('patches')
         if decode is not None:
             features.append('sheets')
         if not probe and not routes and not os.path.lexists(installation.root / 'binding.json'):
@@ -321,6 +329,17 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                         updates = installation.updates
                         updates.attach(process.ask_restart, health=process.health)
 
+                    if 'workshop' in features:
+                        from .workshop_service import Service
+                        patches = None
+                        if 'patches' in features:
+                            from .patches import Manager
+                            patches = services.enter_context(closing(Manager(installation, folder, process)))
+                        denied = dict(routes)
+                        if 'gateway' in credentials:
+                            denied.update({host: (host, 443) for host, _ in gateway.ENDPOINTS})
+                        workshop = Service(helpers, home, denied, patches)
+
                     def choose(argument):
                         """Groups or the owner from the workbench. Without them it asks for the restart."""
                         try:
@@ -341,7 +360,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                                                             or stop_requested()),
                                           choose=choose if routes else None,
                                           http=network_http if routes else None, media=media, decode=decode,
-                                          phones=phones, setup=setup, updates=updates)
+                                          phones=phones, setup=setup, updates=updates, workshop=workshop)
                         except (OSError, KeyError):
                             pass
                         finally:

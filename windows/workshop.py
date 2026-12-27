@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import ssl
 import stat
@@ -15,9 +16,10 @@ import threading
 import time
 from urllib.parse import urljoin, urlsplit
 
-from luo.public_reader import _public_ip, valid_host
-from platforms import native
+from luo.public_reader import valid_host
+from platforms import native, workshop_net
 from platforms.base import atomic_write
+from . import workspace as tree
 from .credentials import plain
 from .package import RESERVED
 
@@ -41,7 +43,10 @@ def _local_networks():
     if not count or 4 + count * 24 > len(data):
         raise ValueError('invalid IPv4 interface inventory')
     for offset in range(4, 4 + count * 24, 24):  # MIB_IPADDRROW
-        yield socket.inet_ntoa(data[offset:offset+4]) + '/' + socket.inet_ntoa(data[offset+8:offset+12])
+        address = socket.inet_ntoa(data[offset:offset+4])
+        mask = socket.inet_ntoa(data[offset+8:offset+12])
+        if address != '0.0.0.0':
+            yield address + '/' + ('32' if mask == '0.0.0.0' else mask)
 
 
 def _resolve(host, port):
@@ -68,10 +73,39 @@ def _get(host, address, port, path, end):
 
 
 class Proxy:
-    """Only exact hostnames selected by the manager may ever reach the resolver."""
+    """TCP for tools. The legacy GET probe can still restrict its own host list."""
     def __init__(self, hosts, routes):
-        self.hosts = frozenset(hosts)
+        self.hosts = None if hosts is None else frozenset(hosts)
         self.routes = tuple(routes.values())
+
+    def target(self, host, port):
+        blocked = set()
+        for other, service_port in self.routes:
+            other = other.lower().rstrip('.')
+            blocked.add(other)
+            try:
+                ipaddress.ip_address(other)
+            except ValueError:
+                if not valid_host(other):
+                    raise PermissionError
+                blocked.update(map(str, _resolve(other, service_port)))
+        local = tuple(ipaddress.IPv4Network(value, strict=False) for value in _local_networks())
+        if not local:
+            raise PermissionError
+        return workshop_net.target(host, port, blocked, local=local)
+
+    def dial(self, host, port):
+        address = self.target(host, port)
+        peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        try:
+            peer.settimeout(5)
+            peer.connect(address)
+            if peer.getpeername() != address or peer.getsockname()[0] == address[0]:
+                raise PermissionError
+            return peer
+        except BaseException:
+            peer.close()
+            raise
 
     def fetch(self, url):
         end = time.monotonic() + 8
@@ -82,26 +116,15 @@ class Proxy:
             parts = urlsplit(url)
             port = {'http': 80, 'https': 443}.get(parts.scheme)
             host = parts.hostname
-            if (not port or host not in self.hosts or not valid_host(host) or parts.fragment
+            if (not port or (self.hosts is not None and host not in self.hosts) or not valid_host(host) or parts.fragment
                     or parts.netloc not in (host, f'{host}:{port}') or parts.path.startswith('//')):
                 raise ValueError('unapproved URL')
-            blocked = set()
-            for other, service_port in self.routes:
-                if other == host or service_port == port and other == '127.0.0.1':
-                    raise ValueError('reserved service')
-                try:
-                    blocked.add(ipaddress.IPv4Address(other))
-                except ValueError:
-                    if not valid_host(other):
-                        raise ValueError('unknown service')
-                    blocked.update(_resolve(other, service_port))
-            ips = _resolve(host, port)
-            local = [ipaddress.IPv4Network(value, strict=False) for value in _local_networks()]
-            if (not local or ips & blocked or time.monotonic() >= end
-                    or any(not _public_ip(ip) or any(ip in subnet for subnet in local) for ip in ips)):
-                raise ValueError('non-public or reserved destination')
+            try:
+                address, _ = self.target(host, port)
+            except PermissionError:
+                raise ValueError('non-public or reserved destination') from None
             path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
-            status, location, body = _get(host, str(min(ips)), port, path, end)
+            status, location, body = _get(host, address, port, path, end)
             if status in (301, 302, 303, 307, 308) and location:
                 url = urljoin(url, location)
                 continue
@@ -175,3 +198,96 @@ class State:
                 if count + (expected is None) > 2000 or size > MAX_DISK:
                     raise ValueError('state directory limit')
             atomic_write(native, name, body, parent=parent, before_replace=check)
+
+
+_SYNC_FILE = 32 << 20
+
+
+def _skip(parts):
+    key = '/'.join(parts).casefold()
+    return key in ('.git', 'incidents.jsonl', 'state/tmp') or key.endswith(('.secret', '.token', '.dpapi'))
+
+
+def _stamp(body):
+    return len(body), hashlib.sha256(body).digest()
+
+
+def stage(workspace, box):
+    before = {}
+    remaining = tree.SIZE
+    with _WRITE:
+        for count, (parts, size) in enumerate(tree.entries(workspace, skip=_skip), 1):
+            if count > tree.COUNT:
+                raise ValueError('workspace too large')
+            dest = box.joinpath(*parts)
+            if size is None:
+                dest.mkdir()
+                continue
+            body = tree.read(workspace, parts, remaining)
+            remaining -= len(body)
+            with dest.open('xb') as stream:
+                stream.write(body)
+            if len(parts) > 1 and parts[0] in tree.WRITABLE:
+                before[parts] = _stamp(body)
+        for name in (*tree.WRITABLE, 'state/tmp'):
+            (box/name).mkdir(exist_ok=True)
+    return before
+
+
+def _current(root, parts):
+    try:
+        return _stamp(tree.read(root, parts, tree.SIZE))
+    except FileNotFoundError:
+        return None
+
+
+def sync_back(box, workspace, before, cancelled=lambda: False):
+    """The Job is gone. Validate all creates, changes and deletes before any mutation."""
+    with _WRITE:
+        tree.disk_check(box)
+        after = {}
+        for parts, size in tree.entries(box, skip=lambda p: p[0] not in tree.WRITABLE or '/'.join(p).casefold() == 'state/tmp'):
+            if size is None:
+                continue
+            if len(parts) < 2 or _skip(parts) or any(_skip((p,)) for p in parts):
+                raise ValueError('protected output')
+            if size > _SYNC_FILE:
+                after[parts] = None
+                continue
+            after[parts] = _stamp(tree.read(box, parts, _SYNC_FILE))
+        changes = []
+        seen = set()
+        for parts in sorted(before.keys() | after.keys()):
+            key = '/'.join(parts).casefold()
+            if key in seen:
+                raise ValueError('ambiguous output')
+            seen.add(key)
+            original, stamp = before.get(parts), after.get(parts)
+            if original == stamp or (parts in after and stamp is None):
+                continue
+            if any(parts[:i] in after for i in range(1, len(parts))):
+                raise ValueError('directory replaced')
+            if _current(workspace, parts) != original:
+                raise FileExistsError('workspace changed')
+            changes.append((parts, original, stamp))
+        if cancelled():
+            raise TimeoutError
+        for parts, original, stamp in changes:
+            with tree.parent(workspace, parts[:-1], create=bool(stamp)) as parent:
+                if _current(workspace, parts) != original:
+                    raise FileExistsError('workspace changed')
+                if not stamp:
+                    native.unlink(parts[-1], parent=parent)
+                    continue
+                # Inherit the Studio SID and low integrity label from the pinned directory.
+                pending = '.sync-' + secrets.token_hex(12)
+                path = workspace.joinpath(*parts[:-1], pending)
+                stream = path.open('xb')
+                try:
+                    with stream:
+                        stream.write(tree.read(box, parts, _SYNC_FILE))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    native.replace(pending, parts[-1], parent=parent)
+                finally:
+                    path.unlink(missing_ok=True)

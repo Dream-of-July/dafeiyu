@@ -23,6 +23,9 @@ def _request(action, source, folder, name, index, cancelled):
         _check(cancelled)
         if not capabilities.host().file_read:
             return dict(ok=False, code='unsupported', message='请在 Mac 上启动大肥鱼再传文件。')
+        if capabilities.windows_host():
+            from windows.workshop_client import file_request
+            return file_request(action, source, folder, name, index, lambda: _check(cancelled))
         with outside.channel('file', action=action, source=str(source), folder=str(folder),
                              name=name, index=index) as sock:
             while not select.select([sock], [], [], .05)[0]:

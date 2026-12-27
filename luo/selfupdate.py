@@ -32,6 +32,11 @@ from . import owner as owner_info
 from . import dev_check, outside
 
 
+def _broker():
+    client = getattr(native, 'network_broker', lambda: None)()
+    return getattr(client, 'patch_service', None) or outside
+
+
 # The platform implementations and tool process limits are install-only.
 _INSTALL_DIRS = ('mac/', 'platforms/', 'windows/', 'docker/')
 _INSTALL_FILES = {'luo/tool_runtime.py'}
@@ -443,9 +448,10 @@ class SelfUpdate:
         problems = self._syntax(staging, patch['files'])
         if problems:
             ok, passed, failed, output = False, 0, 0, problems
-        elif outside.enabled():
+        elif _broker().enabled():
             try:
-                result = outside.call('test', folder=str(staging))
+                result = (outside.call('test', folder=str(staging)) if _broker() is outside
+                          else _broker().call('test', patch_id=patch['id']))
                 ok, passed, failed = result['ok'], result['passed'], result['failed']
                 output = result['output_tail']
                 if ok:
@@ -622,7 +628,7 @@ class SelfUpdate:
             return self.request(patch_id, ask=digest is not None)
 
     def _busy(self):
-        if outside.enabled():
+        if _broker().enabled():
             return self._marker() is not None
         return (Path(self.manager.ROOT) / 'pending_update.json').exists()
 
@@ -750,9 +756,9 @@ class SelfUpdate:
                 return self._set(patch_id, state='tests_failed', staging_dir=None,
                                  reason='补丁在测试之后又变了，需要重新提交')
             try:
-                if outside.enabled():
+                if _broker().enabled():
                     current = self.release_root.name
-                    result = outside.call('install', ticket=self._tickets.get(str(staging)), patch_id=patch_id)
+                    result = _broker().call('install', ticket=self._tickets.get(str(staging)), patch_id=patch_id)
                     if result.get('busy'):
                         return dict(record, busy='另一个更新还在观察期')
                     name = result['release']
@@ -767,7 +773,7 @@ class SelfUpdate:
                 self._drop_staging(record)
                 return self._set(patch_id, state='kept', staging_dir=None, release=name,
                                  reason='补丁没有改变任何发布文件')
-            if not outside.enabled():
+            if not _broker().enabled():
                 marker = Path(manager.ROOT) / 'pending_update.json'
                 before = self.health() if self.health else None
                 wired = not isinstance(before, dict) or (
@@ -826,7 +832,7 @@ class SelfUpdate:
 
     def previous_release(self):
         """The release a manual rollback would go back to, or None."""
-        if outside.enabled():
+        if _broker().enabled():
             return self._outside('previous')
         try:
             stack = json.loads((Path(self.manager.ROOT) / 'releases.json').read_text(encoding='utf8'))
@@ -840,8 +846,8 @@ class SelfUpdate:
         """The owner's rollback button. On probation the watchdog rolls back right away
         and records it; otherwise the installed Rollback action runs detached (it stops
         this process, so it must not be our child) and goes back one release."""
-        if outside.enabled():
-            return outside.call('rollback', owner_name=owner_info.name)
+        if _broker().enabled():
+            return _broker().call('rollback', owner_name=owner_info.name)
         if self.on_probation():
             self.report_unhealthy(f'{owner_info.name}手动回滚')
             return dict(mode='probation', to=(self._marker() or {}).get('from_release', ''))
@@ -865,8 +871,8 @@ class SelfUpdate:
 
     def restart(self):
         """Ask the supervisor to restart the app (into a waiting update, if any)."""
-        if outside.enabled():
-            outside.call('restart')
+        if _broker().enabled():
+            _broker().call('restart')
         else:
             self._write(Path(self.manager.ROOT) / 'restart.request', dict(at=self.now()))
 
@@ -875,12 +881,12 @@ class SelfUpdate:
     @staticmethod
     def _outside(key):
         try:
-            return outside.call('state')[key]
+            return _broker().call('state')[key]
         except (OSError, ValueError):
             return None
 
     def _marker(self):
-        if outside.enabled():
+        if _broker().enabled():
             return self._outside('marker')
         try:
             value = json.loads((Path(self.manager.ROOT) / 'pending_update.json')
@@ -940,9 +946,9 @@ class SelfUpdate:
                         if record.get('state') == 'restarting']
             if not stranded:
                 return
-            if outside.enabled():
+            if _broker().enabled():
                 # A failed broker request is not evidence that the marker is absent.
-                if outside.call('state')['marker'] is not None:
+                if _broker().call('state')['marker'] is not None:
                     return
             else:
                 try:

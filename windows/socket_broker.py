@@ -16,7 +16,8 @@ import time
 
 
 # 'W' once handed out the listener itself. Nothing answers to it any more.
-_ROUTES = {'probe': b'T', 'qq': b'Q', 'model': b'M', 'workbench': b'B', 'media': b'I', 'decode': b'D', 'phone': b'P'}
+_ROUTES = {'probe': b'T', 'qq': b'Q', 'model': b'M', 'workbench': b'B', 'media': b'I', 'decode': b'D', 'phone': b'P',
+           'workshop': b'J'}
 _MAX_SHARE = 4096
 _LONG = 20 * 86400  # Python cannot wait longer on every system.
 _MAX_REPLY = 2 * 1024 * 1024
@@ -335,7 +336,7 @@ def keep_roots(addresses, stopping):
 
 
 def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, stopping=None, http=None,
-                  media=(), decode=None, phones=None, choose=None, setup=None, updates=None):
+                  media=(), decode=None, phones=None, choose=None, setup=None, updates=None, workshop=None):
     """Keep each route's connection attempts independent and bound pending sockets.
 
     Every socket that leaves here is the far end of a pair from relays, never one that knows an address."""
@@ -423,6 +424,31 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
         finally:
             with state:
                 in_flight.discard(number)
+
+    jobs = threading.BoundedSemaphore(8)
+
+    def workshop_job(number, action):
+        route = b'J' + number
+        try:
+            try:
+                local, peer = relays.pair()
+            except OSError:
+                with state:
+                    active.discard(route)
+                send(number, b'')
+                return
+            with local:
+                connect(route, number, lambda: (peer, None))
+                try:
+                    workshop.serve(local, action, lambda: closed or bool(stopping and stopping()))
+                finally:
+                    with suppress(OSError):
+                        local.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            # Only the private stream fails. Never return filesystem or credential errors.
+            pass
+        finally:
+            jobs.release()
 
     def decode_job(number, operation):
         route = _ROUTES['decode'] + number
@@ -547,6 +573,18 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
                     send(number, b'')
                 continue
             host = argument.decode('ascii', errors='replace')
+            if code == _ROUTES['workshop']:
+                with state:
+                    allowed = (workshop is not None and (host in ('tool', 'file')
+                               or host == 'patch' and workshop.patches is not None)
+                               and number not in pending and code + number not in active and jobs.acquire(False))
+                    if allowed:
+                        active.add(code + number)
+                if allowed:
+                    threading.Thread(target=workshop_job, args=(number, host), daemon=True).start()
+                else:
+                    send(number, b'')
+                continue
             if code == _ROUTES['decode']:
                 from .media import OPERATIONS
                 with state:

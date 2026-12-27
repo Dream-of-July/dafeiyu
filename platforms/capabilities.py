@@ -67,7 +67,10 @@ def _windows():
     if broker is None:
         return _WINDOWS_LEGACY
     profile = WINDOWS if getattr(broker, 'sheets', False) else _WINDOWS_LEGACY
-    return replace(profile, setup=getattr(broker, 'setup', None), update=getattr(broker, 'updates', None))
+    ready = callable(getattr(broker, 'workshop_channel', None))
+    return replace(profile, setup=getattr(broker, 'setup', None), update=getattr(broker, 'updates', None),
+                   workshop=ready, file_read=ready,
+                   self_update=ready and getattr(broker, 'patch_service', None) is not None)
 
 
 def windows_host():

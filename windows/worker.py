@@ -42,6 +42,11 @@ def main():
     if 'updates' in features:
         from windows.updater import Updates
         client.updates = Updates(client)
+    if 'workshop' in features:
+        client.workshop_channel = lambda action='tool': client.connect('workshop', action)
+        if 'patches' in features:
+            from windows.workshop_client import PatchClient
+            client.patch_service = PatchClient(client)
     client.sheets = 'sheets' in features
     native.set_network_broker(client)
     native.enable_image_tools((root / 'runtime' / 'media' / 'decode.exe').is_file() and binding['enabled'])

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -16,13 +17,16 @@ from .workshop import MAX_OUTPUT, serve
 
 
 @contextmanager
-def disposable(release):
+def disposable(release, *, tool=False):
     with tempfile.TemporaryDirectory() as tmp, AppContainer() as container:
         root = Path(tmp).resolve()
         code, work = root/'code', root/'work'
         sid = container.sid_string()
         code.mkdir()
         python_runtime(release, code)
+        if tool:
+            for name in ('workshop_shim.py', 'workshop_wire.py', 'socket_broker.py'):
+                shutil.copyfile(Path(__file__).with_name(name), code/name)
         grant_read(code, sid)
         native.private_mkdir(work, app_sid=sid)
         with native.directory(work), native.directory(code):
@@ -58,21 +62,30 @@ def bounded(container, executable, args, work, end, *, proxy=None, memory=512, c
                              stdio=(child_in, child_out, child_out)) as (_, wait):
             child_in.close()
             child_out.close()
-            while not failed.is_set():
-                remaining = end - time.monotonic()
-                if remaining <= 0 or cancelled():
-                    raise TimeoutError()
-                try:
-                    code = wait(min(.1, remaining))
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-            else:
-                raise ValueError('invalid or excessive output')
+            code = watch(wait, work, end, cancelled, failed)
     reader.join(1)
     if reader.is_alive() or failed.is_set():
         raise ValueError('incomplete or excessive output')
     return code, bytes(output)
+
+
+def watch(wait, work, end, cancelled, failed):
+    from .workspace import disk_check
+    while not failed.is_set():
+        began = time.monotonic()
+        disk_check(work)
+        remaining = min(end, began+.1) - time.monotonic()
+        if time.monotonic() >= end or cancelled():
+            raise TimeoutError()
+        try:
+            code = wait(max(.001, remaining))
+        except subprocess.TimeoutExpired:
+            continue
+        disk_check(work)
+        if cancelled() or time.monotonic() >= end:
+            raise TimeoutError()
+        return code
+    raise ValueError('invalid or excessive output')
 
 
 _PROBE = r"""
@@ -114,10 +127,14 @@ def probe(release, private=()):
 
 
 def startup_checks(release):
-    """A successful AppContainer smoke test alone is insufficient to grant any capability."""
+    """Report unproven properties separately from the mandatory AppContainer probe."""
     missing = ['profile_disk_quota', 'system_dns_isolation']
     try:
         probe(release)
     except Exception:
         missing.append('appcontainer_probe')
     return tuple(missing)
+
+
+def available(findings):
+    return not set(findings).difference({'profile_disk_quota', 'system_dns_isolation'})
