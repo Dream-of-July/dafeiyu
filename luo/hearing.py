@@ -5,6 +5,7 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
+from platforms import capabilities
 from . import api_profiles, controls, model
 
 # Another OpenAI-compatible service is only offered when the saved model is one for speech.
@@ -86,7 +87,7 @@ def transcribe(app, line, sound, seconds=SECONDS, kind='ogg'):
         parts.append(f'--{mark}\r\nContent-Disposition: form-data; name="model"\r\n\r\n{route["model"]}\r\n'.encode())
     parts += [f'--{mark}\r\nContent-Disposition: form-data; name="file"; filename="voice.{kind}"\r\n'
               f'Content-Type: audio/{kind}\r\n\r\n'.encode(), sound, f'\r\n--{mark}--\r\n'.encode()]
-    runtime = getattr(app, 'native_runtime', None)
+    runtime = capabilities.runtime(app)
     if runtime is not None:
         import http.client
         connection = http.client.HTTPSConnection(url.hostname, port=url.port, timeout=seconds)

@@ -23,11 +23,11 @@ import time
 import webbrowser
 from zoneinfo import ZoneInfo, available_timezones
 
-from platforms import native
+from platforms import capabilities, native
 from platforms.base import atomic_write
 from . import __version__, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
-from . import outside, dev_files, official
+from . import dev_files, official
 from . import forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
@@ -189,7 +189,7 @@ class Pool:
         self.reported=None
         self.billed=0
         self.guard=None
-        runtime=getattr(studio,'native_runtime',None)
+        runtime=capabilities.runtime(studio)
         if runtime is not None and self.lane=='custom':
             route={name: studio.session[name] for name in ('base','model','style')}
             route['id']='windows'  # Reuse the existing compatible-provider response handling.
@@ -264,7 +264,7 @@ class Pool:
             return self.client
         api_profiles.check_line(line)
         if self._gateway():
-            if getattr(self.studio,'native_runtime',None) and line['route']!='subscription':
+            if capabilities.runtime(self.studio) and line['route']!='subscription':
                 raise ModelError('not_configured')
             return self.client
         client=copy.copy(self.client)
@@ -342,7 +342,7 @@ class Pool:
         c=getattr(self.studio,'controls',controls.DEFAULTS)
         if self._gateway() or getattr(self.studio,'without_node',False):
             if self._gateway() and (c['route']=='subscription' or c['route']=='auto' and
-                    status.get('subscription',getattr(self.studio,'native_runtime',None) is not None)):
+                    status.get('subscription',capabilities.for_app(self.studio).supervisor_binding)):
                 return 'subscription',None,c['channelModel']
             if c['apiProfile']:
                 row=next((p for p in c['apiProfiles'] if p['id']==c['apiProfile']),None)
@@ -367,7 +367,7 @@ class Pool:
         app=self.studio
         c=getattr(app,'controls',controls.DEFAULTS)
         gateway,paid=self._gateway(),getattr(app,'without_node',False)
-        native=getattr(app,'native_runtime',None) is not None
+        native=capabilities.for_app(app).supervisor_binding
         status,options=old['status'],{}
         if gateway and getattr(app,'links',None):
             try:
@@ -552,7 +552,8 @@ class Studio:
         from .chats import Chats
         self.chats=Chats(self)
         display={}
-        read=getattr(self.native_runtime,'secret',None)
+        runtime=capabilities.runtime(self)
+        read=getattr(runtime,'secret',None)
         self.wiring,self.plan=liveconfig.load(self.home,display=display,secret_reader=read)
         p=self.plan or {}
         display=self.plan or display
@@ -607,9 +608,9 @@ class Studio:
                 self.alarm='album'
         # Initialise metering even if the console has no QQ binding yet.
         Pool(self)
-        if self.native_runtime is not None:
-            self.links=getattr(self.native_runtime,'gateway',None)
-        if self.native_runtime is None and self.plan and (outside.enabled() or self.home.name == 'data-live'):
+        if runtime is not None:
+            self.links=getattr(runtime,'gateway',None)
+        if capabilities.local_gateway(self):
             from . import macos_link as platform
 
             self.links=platform.for_binding(self.home,self.session)
@@ -650,7 +651,7 @@ class Studio:
         from . import qq_faces
         qq_faces.configure(self.home/'qq-faces.json')
         qq_faces.load()
-        connect={'connect': self.native_runtime.qq} if self.native_runtime is not None else {}
+        connect={'connect': runtime.qq} if runtime is not None else {}
         self.transport=onebot.OneBot(p['url'],p['access'],self.bot,self.rooms,
                                       self.live.submit,self.halt,self._status,**connect)
         self.live.transport=self.transport
@@ -677,7 +678,7 @@ class Studio:
                 self.timeline.forget(uid,ts)
         self.inbox.start()
         self.live.start()
-        if self.native_runtime is None and self.edition is None:
+        if capabilities.for_app(self).workshop:
             self._open_dev()
         from . import avatars
         for target in (self._listen,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run,lambda:avatars.worker(self)):
@@ -737,6 +738,7 @@ class Studio:
         except Exception:
             pass
         self.updates=None
+        if not capabilities.for_app(self).self_update:return
         try:
             from . import selfupdate
             self.updates=selfupdate.SelfUpdate(self.home,ROOT,idle=self._ws_idle,health=self.health,
@@ -1345,7 +1347,7 @@ class Studio:
                     pass
             changed=changed+1 if liveconfig.binding(self.home,self.plan) is False else 0
             # On Windows other programs can disturb a single look at the file.
-            if changed>(2 if getattr(self,'native_runtime',None) else 0) or (self.links and not self.links.handover_valid()):
+            if changed>(2 if capabilities.runtime(self) else 0) or (self.links and not self.links.handover_valid()):
                 self.halt.set()
                 self._bio_wake.set()
                 self.live.revoke()
@@ -1422,11 +1424,7 @@ class Studio:
 
     def limits(self):
         """The platform's name and the abilities it lacks. None on a Mac, which has them all."""
-        if self.native_runtime is None:
-            return self.edition
-        return 'Windows',['工具工坊','自我更新']+([] if self.phones else ['手机访问'])+(
-            ['JP2 和缺少系统解码器的 HEIC 或 AVIF','动图多帧预览'] if native.IMAGE_TOOLS
-            else ['特殊图片格式','视频画面'])
+        return capabilities.limits(self)
 
     def health(self, *, readiness=False):
         code=self.wiring
@@ -1435,7 +1433,7 @@ class Studio:
         connected=bool(self.transport and self.transport.connected and code=='ready' and not readiness)
         limits=self.limits()
         details={} if limits is None else {'platform':limits[0],'unavailable':limits[1]}
-        return dict(app='ALuo',version=__version__ if self.native_runtime is not None else VERSION,fenced=fenced(),wiring=code,connected=connected,
+        return dict(app='ALuo',version=__version__ if capabilities.for_app(self).supervisor_binding else VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
                     enabled=sum(self.modes.get(r)!='mute' for r in self.rooms),**details)
 
@@ -1637,7 +1635,7 @@ class Studio:
             pass  # QQ permissions and web search are not part of the workshop.
         elif name and (route.startswith('ws-') or route.startswith('forge-')):
             raise Problem(name+' 暂不支持工具工坊和自我更新', 409)
-        if getattr(self, 'native_runtime', None) is not None:
+        if capabilities.for_app(self).supervisor_binding:
             if route in ('api-profile','profile-models','profile-test') or route=='model-options' and not self.links:
                 raise Problem('请在 Windows 安装目录的设置命令中更换模型线路', 409)
             if route == 'controls' and p.get('credentials'):
@@ -1909,7 +1907,7 @@ class Studio:
             self.live.revoke()
             return item
         if route in ('authorize','reconnect'):
-            if route=='authorize' and getattr(self,'native_runtime',None) is not None:
+            if route=='authorize' and capabilities.for_app(self).supervisor_binding:
                 check(self.links is not None,'请先在 Windows 设置命令中选择 ChatGPT 订阅',409)
             check(self.links and self.wiring=='ready' and not self.halt.is_set(),'请检查工作台的连接配置',409)
             try:
@@ -2109,13 +2107,13 @@ class Handler(BaseHTTPRequestHandler):
         if not post:
             if (self.path=='/subscription-return' and
                     (self.headers.get_all('Host')==['127.0.0.1:18765'] or
-                     getattr(a,'native_runtime',None) is not None and self.headers.get_all('Host')==['127.0.0.1:8000'])):
+                     capabilities.for_app(a).supervisor_binding and self.headers.get_all('Host')==['127.0.0.1:8000'])):
                 return self.send('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=/#connection"><p><a href="/#connection">返回大肥鱼工作台</a></p>'.encode(),'text/html')
             self._origin()
             if self.path=='/health':
                 # Inventory reads can outlast the supervisor's 600 ms probe.
                 if self.headers.get('X-ALuo-Probe')=='readiness':
-                    if getattr(a, 'native_runtime', None) is not None:
+                    if capabilities.for_app(a).supervisor_binding:
                         return self.send(a.health(readiness=True))
                     return self.send(a.health())
                 try:
@@ -2310,7 +2308,7 @@ def main():
     parser.add_argument('--port',type=int,default=18765)
     parser.add_argument('--open',action='store_true')
     args=parser.parse_args()
-    if sys.platform == 'win32':
+    if capabilities.windows_host():
         parser.error('请从大肥鱼 Windows 安装目录启动工作台')
     os.umask(0o077)
     if not 1024<=args.port<=65535:

@@ -1,0 +1,106 @@
+"""Deployment policy. Runtime markers belong to Studio, OS services to the host."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import sys
+from typing import Protocol
+
+from . import macos, native
+from luo import outside
+
+
+class Setup(Protocol):
+    def save_connection(self, fd, draft, data: bytes, guard) -> None: ...
+    def connect(self, port, timeout): ...
+    def allow_port(self) -> None: ...
+    def publish(self, home, fd, files, guard) -> None: ...
+    def restart(self) -> None: ...
+
+
+class Update(Protocol):
+    def check(self) -> dict: ...
+    def install(self, version: str) -> dict: ...
+    def state(self) -> dict: ...
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    setup: Setup | None
+    update: Update | None
+    workshop: bool
+    self_update: bool
+    file_read: bool
+    video_frames: int  # Upper bound, before decoder and time limits.
+    animation: bool
+    sticker_look: bool
+    short_side: bool
+    supervisor_binding: bool = False
+
+
+BROKER_UPDATE = macos.Updates()
+MACOS = Capabilities(setup=macos.Setup(), update=BROKER_UPDATE, workshop=True, self_update=True,
+                     file_read=True, video_frames=36, animation=True, sticker_look=True, short_side=True)
+WINDOWS = Capabilities(setup=None, update=None, workshop=False, self_update=False,
+                       file_read=False, video_frames=3, animation=False, sticker_look=False, short_side=False,
+                       supervisor_binding=True)
+DOCKER = Capabilities(setup=None, update=None, workshop=False, self_update=False,
+                      file_read=False, video_frames=3, animation=True, sticker_look=False, short_side=False)
+_STANDALONE_MAC = replace(MACOS, setup=None, update=None, file_read=False)
+
+
+def windows_host():
+    return sys.platform == 'win32'
+
+
+def standalone_mac():
+    return sys.platform == 'darwin' and not outside.enabled()
+
+
+def host():
+    if sys.platform == 'darwin':
+        return MACOS if outside.enabled() else _STANDALONE_MAC
+    return WINDOWS if windows_host() else DOCKER
+
+
+def media():
+    profile = host()
+    if not native.IMAGE_TOOLS:
+        return replace(profile, video_frames=0, animation=False, sticker_look=False, short_side=False)
+    return profile
+
+
+def decoder():
+    return getattr(native, 'decode_media', None)
+
+
+def runtime(app):
+    return getattr(app, 'native_runtime', None)
+
+
+def for_app(app):
+    if runtime(app) is not None:
+        return WINDOWS
+    if getattr(app, 'edition', None) is not None:
+        return DOCKER
+    # Unmarked development/test Studios have always opened the workshop on every OS.
+    profile = host()
+    return profile if profile.workshop else replace(profile, workshop=True, self_update=True, supervisor_binding=False)
+
+
+def edition_name(app):
+    if runtime(app) is not None:
+        return 'Windows'
+    edition = getattr(app, 'edition', None)
+    return edition[0] if edition is not None else None
+
+
+def limits(app):
+    if runtime(app) is None:
+        return getattr(app, 'edition', None)
+    return 'Windows', ['工具工坊', '自我更新'] + ([] if app.phones else ['手机访问']) + (
+        ['JP2 和缺少系统解码器的 HEIC 或 AVIF', '动图多帧预览'] if native.IMAGE_TOOLS
+        else ['特殊图片格式', '视频画面'])
+
+
+def local_gateway(app):
+    return runtime(app) is None and app.plan and (outside.enabled() or app.home.name == 'data-live')

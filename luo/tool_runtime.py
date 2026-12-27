@@ -13,7 +13,11 @@ import re
 import subprocess
 import sys
 
-if sys.platform != 'win32':
+# This file also runs alone under -I -S. The worker must set OS limits before
+# reading any input, without importing the application or extending sys.path.
+_JOB_OBJECT = sys.platform == 'win32'
+_DARWIN_LIMITS = sys.platform == 'darwin'
+if not _JOB_OBJECT:
     import resource
 
 GUIDE = (
@@ -353,11 +357,11 @@ class _Machine:
 
 
 def _rss():
-    if sys.platform == 'win32':
+    if _JOB_OBJECT:
         return  # The Job Object enforces the private memory limit in the kernel.
     # Darwin rejects finite DATA/AS limits. The interpreter also limits every
     # container, allocation and arithmetic operation before a large expansion.
-    unit=1 if sys.platform=='darwin' else 1024
+    unit=1 if _DARWIN_LIMITS else 1024
     _require(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*unit<=96*1024*1024,_LIMIT)
 
 
@@ -437,12 +441,12 @@ def _windows_limits():
 
 
 def _limits():
-    if sys.platform == 'win32':
+    if _JOB_OBJECT:
         _windows_limits()
         return
     limits=[(resource.RLIMIT_CPU,2),(resource.RLIMIT_FSIZE,0),
             (resource.RLIMIT_CORE,0),(resource.RLIMIT_NOFILE,16)]
-    if sys.platform!='darwin':
+    if not _DARWIN_LIMITS:
         limits.extend(((resource.RLIMIT_DATA,128*1024*1024),(resource.RLIMIT_AS,384*1024*1024)))
     for category,limit in limits:
         hard=resource.getrlimit(category)[1]
@@ -491,7 +495,8 @@ def _batch(source,inputs):
     # Windows needs SystemRoot for side-by-side assemblies. Keep all other
     # parent environment variables out of the worker on every platform.
     env = {}
-    if sys.platform == 'win32' and 'SystemRoot' in os.environ:
+    from platforms import capabilities
+    if capabilities.windows_host() and 'SystemRoot' in os.environ:
         env['SystemRoot'] = os.environ['SystemRoot']
     try:
         completed=subprocess.run([sys.executable,'-I','-S','-B',os.path.abspath(__file__),'--worker'],

@@ -11,7 +11,7 @@ import subprocess
 import base64
 import re
 import os
-from platforms import native
+from platforms import capabilities, native
 from . import qq
 
 MAX_FILE=32*1024*1024  # A photo straight from a phone, before it is made smaller.
@@ -102,10 +102,10 @@ def preview(blob,short=0):
     """A JPEG of at most 1280 px. With `short`, one whose short side is that long, or b'' if it is not longer now."""
     if not native.IMAGE_TOOLS or not isinstance(blob,bytes) or not 24<=len(blob)<=MAX_FILE or not kind(blob):
         return b''
-    decode = getattr(native, 'decode_media', None)
+    decode = capabilities.decoder()
+    if short and not capabilities.media().short_side:
+        return b''  # A long-side limit makes a tall screenshot unreadable.
     if decode is not None:
-        if short:
-            return b''  # The Windows decoder limits the long side, which makes a tall screenshot unreadable.
         pictures = _windows_jpegs(decode('still', blob, 10))
         return pictures[0] if len(pictures) == 1 else b''
     try:
@@ -193,12 +193,12 @@ def moving(data):
 def grid(data,seconds=_SECONDS):
     """An animation as one JPEG of up to nine moments in order, or nothing. The file itself says that it is one."""
     seconds=min(seconds,_SECONDS)
-    if not native.IMAGE_TOOLS or seconds<2 or not isinstance(data,bytes) or not 24<=len(data)<=MAX_FILE or not moving(data):return b''
-    if hasattr(native, 'decode_media'):
-        # Windows answers b'' here and keeps its first-frame preview. Linux may
-        # return [4B cells][4B len][jpeg]; anything else falls back the same way.
+    if not capabilities.media().animation or seconds<2 or not isinstance(data,bytes) or not 24<=len(data)<=MAX_FILE or not moving(data):return b''
+    decode = capabilities.decoder()
+    if decode is not None:
+        # [4B cells][4B len][jpeg]; anything else falls back to one frame.
         try:
-            result = native.decode_media('grid', data, int(seconds))
+            result = decode('grid', data, int(seconds))
         except Exception:
             return b''
         if not result or len(result) < 8:
@@ -426,7 +426,8 @@ def film(data, seconds=_FILM_SECONDS, *, alternatives=None):
     """Ordered sheets. Optionally draw shorter, full-span selections in the same decode pass."""
     from .qq_clips import _mime
     log = logging.getLogger(__name__)
-    if not native.IMAGE_TOOLS:
+    frame_limit = capabilities.media().video_frames
+    if not frame_limit:
         log.warning('视频画面未读取：此系统暂不支持')
         return []
     until = time.monotonic() + min(seconds, _FILM_SECONDS)
@@ -435,12 +436,12 @@ def film(data, seconds=_FILM_SECONDS, *, alternatives=None):
     if not suffix:
         log.warning('视频画面未读取：格式或大小不支持')
         return []
-    decode = getattr(native, 'decode_media', None)
+    decode = capabilities.decoder()
     if decode is not None:
         result = decode('video', data, min(seconds, _FILM_SECONDS))
         length = int.from_bytes(result[:4], 'big')
         frames = _windows_jpegs(result[4:]) if 0 < length <= 3600 else []
-        if len(frames) != 3:
+        if len(frames) != frame_limit:
             log.warning('视频画面未读取：系统解码失败')
             return []
         pictures = [_marked(frame, _VIDEO_MARK + f'{length}:{page}:3'.encode())
@@ -594,7 +595,7 @@ function run([from]) {
 
 def look(data):
     """ImageIO dimensions and one horizontal difference hash per sampled frame."""
-    if (not native.IMAGE_TOOLS or hasattr(native,'decode_media') or not isinstance(data,bytes)
+    if (not capabilities.media().sticker_look or not isinstance(data,bytes)
             or not 24<=len(data)<=MAX_FILE or not kind(data)):
         return ''
     try:

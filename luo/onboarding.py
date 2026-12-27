@@ -1,17 +1,13 @@
 """First binding in a managed Mac workbench. One instance per Studio."""
 from contextlib import contextmanager
 import os
-from pathlib import Path
 import secrets
-import socket
-import sys
-import tempfile
+import sys  # Retained for callers simulating the host platform.
 import threading
 import time
 
-from platforms import native
-from platforms.base import atomic_write
-from . import bridge, chats, controls, liveconfig, onebot, outside, owner as owner_info
+from platforms import capabilities, native
+from . import bridge, chats, controls, liveconfig, onebot, owner as owner_info
 from .studio import Problem, check, raw
 
 _DRAFT = 'setup.json'
@@ -158,7 +154,7 @@ def _probe(app, doc):
     deadline = _Deadline(app)
     try:
         deadline.is_set()
-        with socket.create_connection(('127.0.0.1', port), timeout=min(2, _TIMEOUT)) as sock:
+        with capabilities.for_app(app).setup.connect(port, timeout=min(2, _TIMEOUT)) as sock:
             deadline.sock = sock
             sock.settimeout(.1)
             deadline.is_set()
@@ -191,35 +187,6 @@ def _probe(app, doc):
         raise SetupError('invalid_response') from None
 
 
-def _publish(home, fd, files, guard):
-    """Keep rollback copies private and short-lived. Never replace live.json."""
-    with tempfile.TemporaryDirectory(dir=home, prefix='.setup-') as folder:
-        stage = Path(folder)
-        for name, data in files.items():
-            atomic_write(native, stage / name, data)
-        undo = {}
-        try:
-            for name in files:
-                guard(check_draft=name != 'live.json')
-                target = home / name
-                if name != 'live.json' and _stamp(fd, name):
-                    backup = stage / (name + '.old')
-                    os.link(target, backup, follow_symlinks=False)
-                    os.replace(stage / name, target)
-                    undo[target] = backup
-                else:
-                    os.link(stage / name, target)
-                    undo[target] = None
-                    (stage / name).unlink()  # Private readers require exactly one link.
-        except BaseException:
-            for target, backup in reversed(undo.items()):
-                if backup is None:
-                    target.unlink()
-                else:
-                    os.replace(backup, target)
-            raise
-
-
 class Onboarding:
     def __init__(self, app):
         self.app = app
@@ -233,8 +200,7 @@ class Onboarding:
 
     def _managed(self):
         a = self.app
-        return (sys.platform == 'darwin' and outside.enabled() and getattr(a, 'native_runtime', None) is None
-                and getattr(a, 'edition', None) is None and not a.stop.is_set() and not a.halt.is_set())
+        return capabilities.for_app(a).setup is not None and not a.stop.is_set() and not a.halt.is_set()
 
     def _missing(self, fd):
         check(self._managed() and self.app.wiring == 'missing' and not getattr(self.app, 'plan', None)
@@ -275,10 +241,9 @@ class Onboarding:
     def state(self):
         a = self.app
         if a.wiring == 'missing':
-            if getattr(a, 'native_runtime', None) is not None:
-                return dict(step='elsewhere', platform='Windows')
-            if getattr(a, 'edition', None) is not None:
-                return dict(step='elsewhere', platform=a.edition[0])
+            platform = capabilities.edition_name(a)
+            if platform is not None and capabilities.for_app(a).setup is None:
+                return dict(step='elsewhere', platform=platform)
         if not self._managed() or a.wiring not in ('missing', 'ready'):
             return None
         with self.lock:
@@ -323,7 +288,7 @@ class Onboarding:
             def guard():
                 self._missing(fd)
                 check(_stamp(fd, _DRAFT) == stamp, _CHANGED, 409)
-            atomic_write(native, _DRAFT, raw(dict(url=url, token=token)), parent=fd, before_replace=guard)
+            capabilities.for_app(self.app).setup.save_connection(fd, _DRAFT, raw(dict(url=url, token=token)), guard)
             return self._read(fd, restart=True)
 
     def probe(self):
@@ -341,7 +306,7 @@ class Onboarding:
             self._missing(fd)
             check(_stamp(fd, _DRAFT) == stamp, _CHANGED, 409)
             if restart:
-                return self._restart()
+                return self._restart(allow_port=True)
             raise SetupError('unreachable') from None
         self._missing(fd)
         check(_stamp(fd, _DRAFT) == stamp, _CHANGED, 409)
@@ -349,9 +314,13 @@ class Onboarding:
         self.ids, self.aliases = ids, aliases
         return result
 
-    def _restart(self):
+    def _restart(self, *, allow_port=False):
+        setup = capabilities.for_app(self.app).setup
         try:
-            outside.call('restart')
+            if allow_port:
+                setup.allow_port()
+            else:
+                setup.restart()
         except (OSError, ValueError, RuntimeError):
             raise Problem('设置已保存，请手动重新启动工作台。', 409) from None
         return dict(restarting=True)
@@ -403,7 +372,7 @@ class Onboarding:
                 files[_DRAFT] = raw(_MODEL)
                 files['live.json'] = raw(live)
                 try:
-                    _publish(self.app.home, fd, files, guard)
+                    capabilities.for_app(self.app).setup.publish(self.app.home, fd, files, guard)
                 except OSError:
                     # Linking and undoing a backup changes ctime even on a complete rollback.
                     restored, current = _draft(fd)

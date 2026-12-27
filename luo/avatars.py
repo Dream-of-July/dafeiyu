@@ -6,11 +6,10 @@ import json
 import logging
 import os
 import re
-import sys
 import threading
 import time
 
-from platforms import native
+from platforms import capabilities, native
 from platforms.base import atomic_write
 from . import liveconfig, qq, storage
 
@@ -78,7 +77,7 @@ def _folder(base, parent):
     # On POSIX anchor the child to the already checked directory descriptor.
     # Windows pins its ancestors and rejects reparse points in native.directory.
     path = base / 'avatars'
-    if sys.platform == 'win32':
+    if capabilities.windows_host():
         native.private_mkdir(path)
         with native.directory(path) as folder:
             if not native.private_directory(path, handle=folder):

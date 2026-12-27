@@ -5,7 +5,7 @@ import re
 import threading
 import time
 
-from platforms import native
+from platforms import capabilities, native
 from platforms.base import atomic_write
 from . import bridge, emoji_library, liveconfig, onebot, outside, voice
 from . import owner as owner_info
@@ -234,10 +234,10 @@ class Chats:
             return self._leave(restart, '群聊名单')
 
     def _restarter(self, what):
-        runtime = getattr(self.app, 'native_runtime', None)
+        runtime = capabilities.runtime(self.app)
         if runtime is not None:
             return runtime.choose
-        if getattr(self.app, 'edition', None) is not None:  # No self-update to ask, and none on probation.
+        if not capabilities.for_app(self.app).self_update:  # No self-update to ask, and none on probation.
             return lambda: outside.call('restart')
         updates = getattr(self.app, 'updates', None)
         restart = getattr(updates, 'restart_now', None)
@@ -263,7 +263,7 @@ class Chats:
                 old = _read(fd, liveconfig._CONFIG, liveconfig._LIMIT)
                 doc = dict(old)
                 edit(doc)
-                liveconfig._validate(doc, native_provider=getattr(self.app, 'native_runtime', None) is not None)
+                liveconfig._validate(doc, native_provider=capabilities.for_app(self.app).supervisor_binding)
                 _replace(fd, liveconfig._CONFIG, doc, liveconfig._LIMIT, ready)
             return doc, old
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -276,7 +276,7 @@ class Chats:
 
     def _hand_over(self, doc):
         """The Windows supervisor keeps the binding outside the sandbox and copies it in at every start."""
-        runtime = getattr(self.app, 'native_runtime', None)
+        runtime = capabilities.runtime(self.app)
         if runtime is not None:
             runtime.choose({k:doc[k] for k in ('rooms','aliases','owner','owner_name','owner_pronoun') if k in doc})
         return True

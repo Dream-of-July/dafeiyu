@@ -4,8 +4,8 @@ import os
 from pathlib import Path
 import select
 import stat
-import sys
 
+from platforms import capabilities
 from . import outside
 
 
@@ -21,7 +21,7 @@ def _check(cancelled):
 def _request(action, source, folder, name, index, cancelled):
     try:
         _check(cancelled)
-        if sys.platform != 'darwin' or not outside.enabled():
+        if not capabilities.host().file_read:
             return dict(ok=False, code='unsupported', message='请在 Mac 上启动大肥鱼再传文件。')
         with outside.channel('file', action=action, source=str(source), folder=str(folder),
                              name=name, index=index) as sock:

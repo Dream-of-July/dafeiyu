@@ -101,3 +101,77 @@ def network(*, run=_run, cancelled=lambda: False, rank=lambda ip, identity: ()):
         return min(found)[3:] if found else None
     except Exception:
         return None
+
+
+class Setup:
+    """The manager derives the allowed loopback port from the guarded draft at restart."""
+
+    def save_connection(self, fd, draft, data, guard):
+        from . import native
+        from .base import atomic_write
+        atomic_write(native, draft, data, parent=fd, before_replace=guard)
+
+    def connect(self, port, timeout):
+        import socket
+        return socket.create_connection(('127.0.0.1', port), timeout=timeout)
+
+    def allow_port(self):
+        # No port supplied by the client is trusted by the broker (mac/links.py:binding_ports).
+        self.restart()
+
+    def restart(self):
+        from luo import outside
+        outside.call('restart')
+
+    def publish(self, home, fd, files, guard):
+        """Keep rollback copies private and short-lived. Never replace live.json."""
+        import tempfile
+        from . import native
+        from .base import atomic_write
+        from luo.liveconfig import _stamp
+
+        with tempfile.TemporaryDirectory(dir=home, prefix='.setup-') as folder:
+            stage = Path(folder)
+            for name, data in files.items():
+                atomic_write(native, stage / name, data)
+            undo = {}
+            try:
+                for name in files:
+                    guard(check_draft=name != 'live.json')
+                    target = home / name
+                    try:
+                        exists = name != 'live.json' and _stamp(fd, name)
+                    except FileNotFoundError:
+                        exists = False
+                    if exists:
+                        backup = stage / (name + '.old')
+                        os.link(target, backup, follow_symlinks=False)
+                        os.replace(stage / name, target)
+                        undo[target] = backup
+                    else:
+                        os.link(stage / name, target)
+                        undo[target] = None
+                        (stage / name).unlink()  # Private readers require exactly one link.
+            except BaseException:
+                for target, backup in reversed(undo.items()):
+                    if backup is None:
+                        target.unlink()
+                    else:
+                        os.replace(backup, target)
+                raise
+
+
+class Updates:
+    """Only the manager downloads, validates and installs the requested release."""
+
+    def check(self):
+        from luo import outside
+        return outside.call('update_check')
+
+    def install(self, version):
+        from luo import outside
+        return outside.call('update_start', version=version)
+
+    def state(self):
+        from luo import outside
+        return outside.call('update_state')

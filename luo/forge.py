@@ -4,6 +4,7 @@ A single atomic journal contains the tested sources, test vectors and active rev
 import hashlib, json, os, re, secrets, threading, time
 from contextlib import closing, contextmanager
 from copy import deepcopy
+from platforms import capabilities
 from . import storage, owner as owner_info
 from . import qq_policy as policy,repair_cycle,emoji_library, tool_runtime, liveconfig, extensions, open_lab
 from .model import ModelError, _day
@@ -104,8 +105,7 @@ def public(row):
 
 def port(app):
     """The name of a platform without an isolated process for her code. Empty on a Mac."""
-    if getattr(app,'native_runtime',None) is not None:return 'Windows'
-    return (getattr(app,'edition',None) or ('',))[0]
+    return '' if capabilities.for_app(app).workshop else capabilities.edition_name(app)
 
 
 class Forge(extensions.Extensions):

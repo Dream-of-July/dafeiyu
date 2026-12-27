@@ -1,18 +1,26 @@
 """On-demand official release checks, independent of the workshop and QQ."""
-import sys
 import threading
 import time
 
-from platforms import official_release as feed
-from . import __version__, outside
+from platforms import capabilities, official_release as feed
+from . import __version__
 
 
 class Official:
     def __init__(self):
-        self.managed = sys.platform == 'darwin' and outside.enabled()
+        self._update = capabilities.host().update
         self.lock = threading.Lock()
         self.cached = None
         self.expires = 0
+
+    @property
+    def managed(self):
+        return self._update is not None
+
+    @managed.setter
+    def managed(self, enabled):
+        # Preserve the existing explicit broker override for embedded callers.
+        self._update = capabilities.BROKER_UPDATE if enabled else None
 
     def check(self, force=False):
         with self.lock:
@@ -21,7 +29,7 @@ class Official:
             result = dict(available=False, installable=self.managed, current=__version__, version='',
                           title='', notes='', published_at='', url='', size=0, modified=False, error='')
             try:
-                info = (outside.call('update_check') if self.managed
+                info = (self._update.check() if self.managed
                         else feed.public(feed.latest(__version__)))
                 result.update(info)
                 result['available'] = result.pop('newer')
@@ -38,9 +46,9 @@ class Official:
         if not self.managed:
             raise ValueError('只有通过 Mac 安装器启动的工作台可以一键更新。')
         feed.version_key(version)
-        return outside.call('update_start', version=version)
+        return self._update.install(version)
 
     def state(self):
         if self.managed:
-            return outside.call('update_state')
+            return self._update.state()
         return dict(phase='idle', version='', received=0, total=0, reason='')

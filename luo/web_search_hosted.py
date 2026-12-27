@@ -5,6 +5,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
+from platforms import capabilities
 from . import api_profiles, controls, model, public_reader
 
 TIMEOUT = 25
@@ -115,7 +116,7 @@ def search(query, guard, *, fresh=False):
         cap = settings['searchDaily']
         if not cap:
             raise model.ModelError('cap')
-        runtime = getattr(app, 'native_runtime', None)
+        runtime = capabilities.runtime(app)
         connection = {}
         if runtime is None:
             base,default,slot,key = controls.openai_api(app.home,app.controls)

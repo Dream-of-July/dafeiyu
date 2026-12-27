@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from platforms import capabilities
 from . import owner as owner_info
 from . import outside, workshop_runs
 from .workshop_stub import Unavailable, valid_data_filename
@@ -64,7 +65,7 @@ def _load_fence():
     return _fence
 
 
-if sys.platform == 'darwin' and not outside.enabled():
+if capabilities.standalone_mac():
     _load_fence()
 
 SANDBOX_EXEC = _fence.EXEC if _fence else ''

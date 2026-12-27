@@ -5,10 +5,9 @@ import json
 import os
 import re
 import subprocess
-import sys
 
-from platforms import native
-from . import bridge, outside
+from platforms import capabilities, native
+from . import bridge
 
 
 class _Unavailable(Exception):
@@ -64,7 +63,7 @@ def _secret(directory, ref):
         if type(ref) is str:
             raw = _private_file(directory, ref, 4098)
         else:
-            if sys.platform != 'darwin' or outside.enabled():
+            if not capabilities.standalone_mac():
                 raise _Unavailable()
             # Only fixed system binaries with exact item selectors. No shell,
             # user-provided commands, passwords in argv, or Keychain searches.
