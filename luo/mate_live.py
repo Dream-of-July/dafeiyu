@@ -252,6 +252,7 @@ class _Turn:
     saves: tuple = ()
     picked: tuple = ()
     relay: dict = field(default_factory=dict)
+    source: str = ''  # the message being passed on, until it is out
     bubbles: deque = field(default_factory=deque)
     sent: int = 0
     spoke: bool = False
@@ -710,7 +711,7 @@ class MateLive:
         if t.cancel or not self.live._member() or self.live._blocked(t.job):
             return False
         timeline = getattr(self.app,'timeline',None)
-        if timeline and any(timeline.withdrawn(t.room,None,m) for m in (t.mid,t.target)):
+        if timeline and any(timeline.withdrawn(t.room,None,m) for m in (t.mid,t.target,t.source)):
             return False
         if t.look.reason == 'missed' and not self.reader.execute(
                 'SELECT 1 FROM lines l WHERE room=? AND mid=?' + scene._VISIBLE,(t.room,t.mid)).fetchone():
@@ -1109,7 +1110,7 @@ class MateLive:
         """What passes that message on as it is, or nothing. She must know before she speaks."""
         tag = shown(words)
         line = view.by_n(int(tag[1:])) if tag.startswith('#') else None
-        single = lambda: dict(text='[转发的图片]',_picture=picture) if (picture := self._picture(t,view,images,words)) else {}
+        single = lambda: dict(text='[转发的图片]',_picture=picture,_source=picture[0]) if (picture := self._picture(t,view,images,words)) else {}
         if not line:
             return single()
         mid = line.mid
@@ -1123,7 +1124,7 @@ class MateLive:
         kinds = [p.get('type') for p in info['message'] if p.get('type')!='reply']
         # The bytes of one picture are at hand and do not depend on what QQ still has.
         return (single() if kinds==['image'] else {}) or dict(
-            text='[转发的文件]' if part['type']=='file' else '[转发的消息]',_relay=part)
+            text='[转发的文件]' if part['type']=='file' else '[转发的消息]',_relay=part,_source=mid)
 
     def _picture(self,t,view,images,words):
         """Where the original of a picture in this chat is kept, or nothing if it is gone."""
@@ -1381,9 +1382,10 @@ class MateLive:
             target, reply = None, replace(reply,quote=False,react='',poke=False)  # The answer is for the person who asked.
         if not t.found:
             t.target,t.speaker = (target.mid,target.who) if target and target.who!='self' else (t.mid,t.peer)
-        t.relay = {}
+        t.relay,t.source = {},''
         if reply.forward:
             t.relay = self._relay(t,view,images,reply.forward)
+            t.source = t.relay.pop('_source','')
             if t.relay:
                 reply = replace(reply,sticker='')  # The same request, not a second picture.
             elif not retry and (reply.say or not t.look.optional):
@@ -1715,6 +1717,7 @@ class MateLive:
         t.sent += 1
         t.bubbles.popleft()
         if packet.get('_picture') or packet.get('_relay'):
+            t.source = ''
             t.trace.append('转发了一条：'+packet['text'].strip('[]'))
         if packet.get('_at'):
             t.trace.append(f"@ 了 {len(packet['_at'])} 个人")

@@ -341,6 +341,23 @@ class Turns(unittest.TestCase):
         self.assertNotIn('转好了',str(w.sent))
         self.assertIn('转发没成功',w.db.execute('SELECT summary FROM lookup_log ORDER BY ts DESC,rowid DESC').fetchone()[0])
 
+    def test_a_message_withdrawn_while_waiting_stays_unsent(self):
+        w = self.w
+        w.script.extend([dict(say=[])]*9)
+        text = [dict(type='text',data=dict(text='明天八点集合'))]
+        file = [dict(type='file',data=dict(file='a.zip',name='a.zip',file_id='/abc'))]
+        self.relaying(file,text)
+        w.script.clear()
+        real = w.wire._admin_call
+        for mid in '12':
+            def call(action,room,params,guard,**kw):
+                answer = real(action,room,params,guard,**kw)
+                w.withdrawn.add(('10',mid))  # Taken back right after QQ was asked.
+                return answer
+            w.wire._admin_call = call
+            self.ask(dict(say=['喏'],forward=self.line(mid)))
+        self.assertEqual(list(w.sent),[])
+
     def test_forward_on_the_wire(self):
         import test_bili_card as cards
         chat = cards.Chat()
