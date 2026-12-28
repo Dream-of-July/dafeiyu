@@ -11,7 +11,7 @@ import threading
 from types import SimpleNamespace
 
 from . import storage, emoji_library, mate_live, owner as owner_info
-from . import bili_card, cards, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
+from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
 from .quote import request_quote
 
@@ -479,7 +479,8 @@ _MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现
                      r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
                      r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
 _QUESTION = re.compile(r'[?？]|怎么|什么|谁|哪|为啥|几时|几点|多少|能不能|有没有|是不是|[吗呢嘛][。！! ]*$')
-_ERRORS = dict(keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'], note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
+_ERRORS = dict(keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'],
+               sticker=mate_live._ERRORS['sticker'], unsaved=mate_live._ERRORS['unsaved'], note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
                unsupported='别编没试过的理由。', empty='直接告诉对方结果，没查到也说一声。')
@@ -660,6 +661,9 @@ class Turn:
                     or not 0 <= pos < len(images)):
                 continue
             result['图'+tag] = (getattr(j,'prior_mid','') or mid, images[pos])
+            line = next((x for x in view.lines if x.mid == mid), None)
+            if line:
+                result.setdefault(f'#{line.n}', result['图'+tag])
         return result
 
     def _parse(self, raw, view, own, sources, allow, question, retry, *, available=False, attached=()):
@@ -788,8 +792,9 @@ class Turn:
             stickers_on = mode != 'off' and isinstance(album,emoji_library.Library)
             collect = self.app.controls.get('collect',False) and isinstance(album,emoji_library.Library)
             with self.box._sql:
-                available = stickers_on and album.available(self.box.db,self.place,now,mode)
-            attached = self._attached(view,images) if collect else {}
+                available = (stickers_on and extra != _ERRORS['sticker']
+                             and album.available(self.box.db,self.place,now,mode))
+            attached = self._attached(view,images) if collect or available else {}
             inputs = dict(clock=localtime.now_line(now, self.zone),
                 why=f"对方{self.last.text.strip('[]') or '戳了戳你'}。" if self.last.notice else '对方刚发来最后几条。',
                 people=(person,
@@ -842,7 +847,7 @@ class Turn:
                 continue
             else:
                 reply, reason = self._parse(raw, view, own, sources, allow, question, extra == _ERRORS['repeat'],
-                                            available=available, attached=attached)
+                                            available=available, attached=attached if collect else ())
                 if isinstance(raw,dict) and raw.get('keep') and collect and not (reply and reply.keep):
                     self.trace.append('想存表情包，但没说清是哪张')
                 saves = []
@@ -852,6 +857,16 @@ class Turn:
                         reply,reason = None,wrong
                     else:
                         saves = [(attached[tag][0],data,note) for tag,note,data in kept]
+                self.picked = ()
+                if reply and reply.sticker and not reply.need:
+                    self.picked,wrong,saved = self._pick(reply,album,mode,attached,collect)
+                    if saved:
+                        self.trace.append('存了一张表情包')
+                        saves = [x for x in saves if x[0]!=attached[mate_live.shown(reply.sticker)][0]]
+                    if wrong and not failures:
+                        reply,reason = None,wrong  # Otherwise she says 喏 and nothing follows.
+                    elif wrong:
+                        self.trace.append('想发表情包，没翻到合适的')
                 if reply:
                     if required and not reply.say and not reply.need and not reply.sticker:
                         reason = 'empty'
@@ -983,9 +998,27 @@ class Turn:
             except (ValueError,OSError,AttributeError):
                 continue
 
+    def _pick(self,reply,album,mode,attached,collect):
+        state = dict(tone=self.box._preferences(self.uid).get('style',('',))[0])
+        if not chat_style.open_to_sticker(reply.signal or 'neutral',state):
+            return (),'sticker',False
+        if tag := mate_live.shown(reply.sticker):
+            if tag in attached and self.box._recalled(self.uid,attached[tag][0]):
+                return (),'sticker',False
+            try:
+                picked,wrong,saved = mate_live.resend(tag,reply,attached,album,self.place,base._now())
+            except (ValueError,OSError):
+                picked,wrong,saved = None,'sticker',False
+            return picked or (),'sticker' if wrong and not collect else wrong,saved
+        def search():
+            with self.box._sql:
+                return album.search(self.box.db,self.place,reply.sticker,base._now(),mode)
+        picked = mate_live.pick_sticker(reply,self.view,search,self.pool,self.guard,base._now)
+        return picked or (),'sticker' if picked is None else '',False
+
     def _sticker(self,reply):
         box,album = self.box,getattr(self.app,'album',None)
-        if not isinstance(album,emoji_library.Library):
+        if not self.picked or not isinstance(album,emoji_library.Library):
             return
         mode = self.app.controls.get('stickers','off')
         def current():
@@ -993,20 +1026,14 @@ class Turn:
                     and self.app.controls.get('stickers')==mode)
         if not current():
             return
-        def search():
-            with box._sql:
-                return album.search(box.db,self.place,reply.sticker,base._now(),mode)
-        state = dict(tone=box._preferences(self.uid).get('style',('',))[0])
-        picked = mate_live.pick_sticker(reply,self.view,state,self.last.text or '[图]',search,
-                                        self.pool,current,base._now)
-        if not picked:
-            return
-        key,label = picked
+        key,label = self.picked
+        again = bool(mate_live.shown(reply.sticker))  # Asked for by picture, not found again by chance.
         def guard():
             if not current():
                 return False
             with box._sql:
-                return album.available(box.db,self.place,base._now(),mode,key)
+                return (album.available(box.db,self.place,base._now(),mode,None if again else key)
+                        and bool(album.resolve(key)))
         if not guard():
             return
         def confirmed(message,rid):

@@ -137,6 +137,27 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual(len(self.frames),2)
         self.assertEqual(self.inbox.db.execute('SELECT count(*) FROM sticker_usage').fetchone()[0],1)
 
+    def test_private_sends_the_picture_just_posted(self):
+        from test_bili_card import Chat
+        from test_emoji_library import png
+        from test_own_stickers import image
+        album=self.stickers()
+        self.studio.controls['stickers']='lively'
+        album.keep('group:10',png(9),'小鸟',1)
+        wire=Chat.wire(self,fixture.BOT,[])
+        wire.inbox=self.inbox
+        self.wire.send_private=wire.send_private
+        self.script=[dict(say=['喏'],sticker='图A'),dict(say=['拿去'],sticker='图A',keep={'图A':'小猫'})]
+        self.feed(1,[image(png())])
+        self.assertIn('还没存过',self.prompt())
+        self.assertEqual(self.rows()[-1][2],'拿去\n[表情：小猫]')
+        self.assertEqual(self.frames[-1][1]['message'][0]['data']['file'],image(png())['data']['file'])
+        self.assertEqual(album.stats()['total'],2)
+        self.script=[dict(say=['喏'],sticker='鲸鱼'),dict(say=['没有鲸鱼的'])]
+        self.feed(2,'来张鲸鱼')
+        self.assertIn('没翻到能发的表情包',self.prompt())
+        self.assertEqual(self.rows()[-1][2],'没有鲸鱼的')
+
     def test_private_sticker_rate_counts_incoming_only(self):
         from test_emoji_library import png
         a=self.stickers()

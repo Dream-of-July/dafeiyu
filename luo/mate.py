@@ -218,6 +218,9 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
         return value.strip()[:120] if isinstance(value, str) else ''
 
     keep = raw.get('keep')
+    sent = str(raw.get('sticker') or '').strip()
+    if isinstance(keep, dict) and len(keep) == 1 and sent.startswith('#') and sent in attached and not set(keep) & set(attached):
+        keep = {sent: next(iter(keep.values()))}  # An earlier picture has lost its letter. She means the one she is sending.
     saved = tuple((tag, note) for tag, value in keep.items()
                   if tag in attached and isinstance(value, str) and (note := stickers.short_note(value.strip()[:40])))[:2] if isinstance(keep, dict) else ()
     to = raw.get('to')

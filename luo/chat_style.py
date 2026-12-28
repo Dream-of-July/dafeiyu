@@ -61,11 +61,16 @@ _CUES = (
 )
 
 
+def open_to_sticker(signal, state):
+    """她自己想发图时只看她和对方的状态。聊的内容适不适合配图，由她看着聊天判断。"""
+    return (signal in ('neutral', 'warmth', 'tease') and state.get('available') is not False
+            and state.get('emotion') not in _BLOCKED and state.get('style') != 'plain'
+            and state.get('signal') not in _NEGATIVE and '不调侃' not in (state.get('tone') or ''))
+
+
 def _allowed(state, text):
     if (not isinstance(text, str) or not text.strip() or len(text) > 90
-            or state.get('available') is False or state.get('emotion') in _BLOCKED
-            or state.get('style') == 'plain' or state.get('signal') in _NEGATIVE
-            or '不调侃' in (state.get('tone') or '') or _LINK.search(text)
+            or not open_to_sticker('neutral', state) or _LINK.search(text)
             or _SERIOUS.search(text) or '\n' in text):
         return False
     return not re.search('[?？]', text) or bool(_SOCIAL_Q.fullmatch(text.strip()))

@@ -699,7 +699,8 @@ class Engine:
                 scoped=isinstance(self.album,emoji_library.Library)
                 uri=self.album.resolve(key)
                 if uri and out.get('_sticker_only'):
-                    if not self.album.available(self.db,self._sticker_place(room),now,self.controls['stickers'],key):
+                    # One she named by its picture may go out again the same day.
+                    if not self.album.available(self.db,self._sticker_place(room),now,self.controls['stickers'],None if out.get('_again') else key):
                         uri=''
                 elif uri and scoped:
                     candidates=self.album.offer(self.db,self._sticker_place(room),out.get('_label',''),now)

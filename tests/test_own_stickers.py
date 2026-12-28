@@ -356,13 +356,90 @@ class Turns(unittest.TestCase):
         self.album.keep('group:10',fixture.png(),'小猫',1)
         def error():
             raise model.ModelError('budget')
-        for i,result in enumerate((dict(pick=0),dict(pick=2),dict(pick=True),error)):
+        w.add()
+        w.script.extend([dict(say=['好呀'],sticker='小猫'),error])
+        w.drain()
+        self.assertEqual(w.calls[-1][1]['task'],'挑表情')
+        self.assertEqual(w.texts(),['好呀'])
+        # Nothing fits. She is told before she speaks, so 喏 never goes out alone.
+        for i,result in enumerate((dict(pick=0),dict(pick=2),dict(pick=True))):
             w.add()
-            w.script.extend([dict(say=['好呀'+str(i)],sticker='小猫'),result])
+            w.script.extend([dict(say=['喏'],sticker='小猫'),result,dict(say=['没找着'+str(i)],sticker='小猫')])
             w.drain()
-            self.assertEqual(w.calls[-1][1]['task'],'挑表情')
-            self.assertEqual(len(w.sent),i+1)
-            self.assertEqual(w.texts()[-1],'好呀'+str(i))
+            self.assertIn('没翻到能发的表情包',w.calls[-1][1].text)
+            self.assertIn('这次没有表情包可发',w.calls[-1][1].text)
+            self.assertEqual(w.texts()[1:],['没找着'+str(n) for n in range(i+1)])
+
+    def test_sends_the_picture_just_posted(self):
+        w = self.w
+        key = self.album.keep('group:20',fixture.png(),'小猫',1)
+        for i in range(8):
+            self.album.keep('group:20',fixture.png(20+i),'小猫'+str(i),2)
+        for i in range(2):  # Asked twice on one day, sent twice.
+            self.send_images(image(fixture.png()))
+            w.script.append(dict(say=['喏'],sticker='图A',keep={'图A':'小猫'}))
+            w.drain()
+            self.assertEqual(len(w.calls),i+1)
+            self.assertEqual(w.sent[-1][1][0]['data']['file'],image(fixture.png())['data']['file'])
+        self.assertEqual(w.texts(),['喏','喏'])
+        self.assertEqual([x for x, in w.db.execute('SELECT sticker FROM sticker_usage')],[key])
+
+    def test_sends_a_new_picture_only_after_saving_it(self):
+        w = self.w
+        self.album.keep('group:10',fixture.png(9),'小狗',1)
+        self.send_images(image(fixture.png()))
+        w.script.extend([dict(say=['喏'],sticker='图A'),dict(say=['拿去'],sticker='图A',keep={'图A':'小猫'})])
+        w.drain()
+        self.assertIn('还没存过',w.calls[1][1].text)
+        self.assertEqual(w.texts(),['拿去'])
+        self.assertEqual(w.sent[-1][1][0]['data']['file'],image(fixture.png())['data']['file'])
+        self.assertEqual(self.album.stats()['total'],2)
+        w.app.controls['collect'] = False
+        self.send_images(image(fixture.png(1)))
+        w.script.extend([dict(say=['喏'],sticker='图A'),dict(say=['我没有这张'])])
+        w.drain()
+        self.assertIn('没翻到能发的表情包',w.calls[-1][1].text)
+        self.assertEqual((w.texts()[-1],self.album.stats()['total']),('我没有这张',2))
+
+    def test_an_earlier_picture_is_meant_by_its_line(self):
+        """The follow-up carries no picture any more: 你怎么不发, 快发."""
+        w = self.w
+        self.album.keep('group:20',fixture.png(9),'小狗',1)
+        self.send_images(image(fixture.png()))
+        w.script.append(dict(say=['好可爱']))
+        w.drain()
+        w.live.mate.pictures.clear()
+        w.add('大肥鱼快发')
+        w.script.append(dict(say=['喏'],sticker='#1',keep={'图A':'小猫'}))
+        w.drain()
+        self.assertFalse(w.calls[-1][2])
+        self.assertEqual(w.sent[-1][1][0]['data']['file'],image(fixture.png())['data']['file'])
+        self.assertEqual([x['note'] for x in self.album.page()['items']][:1],['小猫'])
+        w.withdrawn.add(('10','1'))
+        w.add('大肥鱼再发一次')
+        w.script.extend([dict(say=['喏'],sticker='#1'),dict(say=['那张没了'])])
+        w.drain()
+        self.assertEqual(w.texts()[-1],'那张没了')
+
+    def test_a_refused_or_unknown_picture_is_never_sent(self):
+        w = self.w
+        self.album.keep('group:10',fixture.png(9),'小狗',1)
+        key = self.album.keep('group:10',fixture.png(),'小猫',1)
+        self.album.review(key,'disabled')
+        for tag in ('图A','图Z'):
+            self.send_images(image(fixture.png()))
+            w.script.extend([dict(say=['喏'],sticker=tag,keep={}),dict(say=['不给'+tag[-1]])])
+            w.drain()
+        self.assertEqual(w.texts(),['不给A','不给Z'])
+        self.assertEqual(len(w.sent),2)
+
+    def test_a_question_does_not_stop_a_sticker(self):
+        w = self.w
+        self.album.keep('group:10',fixture.png(),'小猫',1)
+        w.add('大肥鱼，能不能帮我发个小猫的表情包？')
+        w.script.extend([dict(sticker='小猫'),dict(pick=1)])
+        w.drain()
+        self.assertEqual(w.sent[-1][1][0]['type'],'image')
 
     def test_animation_wire_and_history(self):
         w = self.w

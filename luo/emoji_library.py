@@ -505,6 +505,19 @@ class Library:
             if place not in rec['from']:self._commit({h:dict(rec,**{'from':[*rec['from'],place]})})
             return True
 
+    def find(self,place,data):
+        """The entry she would send if she sent this very picture, or nothing."""
+        prepared=self._prepare(place,data)
+        if not prepared:return ''
+        with self._lock:
+            plan=self._plan_keep(prepared,len(data),time.time())
+            return 's'+plan[0][:16] if plan and plan[1] and plan[1]['state']=='approved' else ''
+
+    def label(self,key):
+        with self._lock:
+            rec=self._lookup(key)[1]
+            return rec.get('note') or rec['intent']
+
     def can_keep(self,place,data):
         prepared=self._prepare(place,data)
         if not prepared:return False
