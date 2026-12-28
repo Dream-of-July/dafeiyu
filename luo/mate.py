@@ -170,8 +170,12 @@ def _calls(text, people, called):
     names = sorted(people, key=len, reverse=True)
     while match := _CALL.search(text):
         before, rest = text[:match.start()], text[match.end():]
-        name = next((name for name in names if rest[:len(name)].casefold() == name.casefold()
-                     and not (re.match('[a-zA-Z0-9]', rest[len(name):]) and re.search('[a-zA-Z0-9]$', name))), '')
+        fits = [name for name in names if rest[:len(name)].casefold() == name.casefold()
+                and not (re.match('[a-zA-Z0-9]', rest[len(name):]) and re.search('[a-zA-Z0-9]$', name))]
+        fits = [name for name in fits if len(name) == len(fits[0])]
+        # Two people may differ only in capitals. Her exact spelling decides, never a guess.
+        name = next((name for name in fits if rest.startswith(name)),
+                    fits[0] if len({people[name] for name in fits}) == 1 else '')
         if not name:
             if _NOBODY.match(rest):
                 done, text = done + before + match[0], rest
@@ -345,7 +349,7 @@ def unprompted(reply, join, *, rng) -> Reply:
         keep = reply.worth >= 1
     else:
         keep = reply.worth >= 2 or join > 7 and reply.worth == 1 and rng.random() < 1/3
-    return reply if keep else replace(reply, say=(), sticker='', poke=False, need='', later='')
+    return reply if keep else replace(reply, say=(), sticker='', forward='', poke=False, need='', later='')
 
 
 def packet(reply, bubble, *, first=True) -> dict:

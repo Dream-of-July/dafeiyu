@@ -44,6 +44,13 @@ class Reading(TestCase):
         self.assertEqual(self.read('@路人 出来')[0].say, ('出来',))
         self.assertEqual(self.read('@，出来')[0].say, ('，出来',))
 
+    def test_names_that_differ_only_in_capitals(self):
+        people = {'Alice': '102', 'alice': '103'}
+        for said, uid in (('@alice 出来', '103'), ('@Alice 出来', '102')):
+            self.assertEqual([x for _, x in self.read(said, people=people, strict=True)[0].ats], [uid])
+        self.assertEqual(self.read('@ALICE 出来', people=people, strict=True), (None, 'at'))
+        self.assertEqual(self.read('@ALICE 出来', people={'Alice': '102'}, strict=True)[0].ats, (('ALICE', '102'),))
+
     def test_everyone_once_and_three_at_most(self):
         people = {name: str(200+i) for i, name in enumerate(('甲一', '乙二', '丙三', '丁四'))}
         reply, _ = self.read('@甲一 @甲一 出来', '@乙二 @丙三 @丁四 也来', people=people)

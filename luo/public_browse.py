@@ -75,7 +75,9 @@ def _remaining(end):
 @contextmanager
 def _cut(sock,end):
     """Every byte that arrives restarts a socket timeout. This ends the read at the deadline itself."""
+    cut=[]
     def stop():
+        cut.append(1)
         try:sock.shutdown(socket.SHUT_RDWR)
         except OSError:pass
     timer=threading.Timer(max(0,end-time.monotonic()),stop)
@@ -84,7 +86,9 @@ def _cut(sock,end):
     try:yield
     finally:
         timer.cancel()
-        _remaining(end)  # Cut off means a timeout, whatever the half answer looked like.
+        # Cut off means a timeout, whatever the half answer looked like. A coarse clock may still read just before the end.
+        if cut:raise TimeoutError
+        _remaining(end)
 
 
 def _request(url,end):

@@ -49,10 +49,11 @@ class MateTests(unittest.TestCase):
 
     def test_an_interjection_follows_the_rating_and_the_dial(self):
         def said(worth, join, roll):
-            reply = replace(EMPTY, say=('合成一句',), sticker='无语', react='赞', poke=True, worth=worth)
+            reply = replace(EMPTY, say=('合成一句',), sticker='无语', forward='#1', react='赞', poke=True, worth=worth)
             out = mate.unprompted(reply, join, rng=SimpleNamespace(random=lambda: roll))
             self.assertEqual(out.react, '赞')
-            self.assertEqual(bool(out.say), bool(out.sticker and out.poke))
+            self.assertEqual(bool(out.say), bool(out.sticker and out.poke and out.forward))
+            self.assertEqual(bool(out.say), bool(out.sticker or out.poke or out.forward))
             return bool(out.say)
         for join, roll, kept in ((4, 0, {2, 3}), (12, .2, {1, 2, 3}), (12, .5, {2, 3}), (28, .9, {1, 2, 3})):
             self.assertEqual({n for n in range(4) if said(n, join, roll)}, kept)

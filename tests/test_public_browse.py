@@ -314,6 +314,13 @@ class Dripping(unittest.TestCase):
                     self.assertEqual(near.recv(9),b'half')
                     self.assertEqual(near.recv(9),b'')
 
+    def test_a_cut_is_a_timeout_even_if_the_clock_reads_early(self):
+        near,far=socket.socketpair()
+        with near,far,patch.object(pb.time,'monotonic',return_value=5.):
+            with self.assertRaises(TimeoutError):
+                with pb._cut(near,5.05):
+                    self.assertEqual(near.recv(9),b'')
+
 
 if __name__=='__main__':
     unittest.main()
