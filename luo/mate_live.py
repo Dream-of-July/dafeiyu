@@ -43,6 +43,7 @@ _ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请�
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
                unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', had='那张图你早就存过了，别说刚存的。',
+               at='你 @ 的名字对不上人。照聊天里显示的名字写全，对不上就别 @。',
                sticker='没翻到能发的表情包，这次发不了，别说发了。', unsaved='那张图你还没存过，要发就连 keep 一起写；不想存就别说要发它。', empty='直接告诉对方结果，没查到也说一声。')
 
 
@@ -1102,10 +1103,28 @@ class MateLive:
             result[f'#{lines[mid]}'] = mid,read
         return result
 
-    def _parse(self,raw,view,own,available,allow,t,images,missing,uncertain,attached=()):
+    def _callable(self,t,raw,view,owner):
+        """Whom an @ in her words can reach. An empty account is somebody who asked for quiet."""
+        said = raw.get('say') if isinstance(raw,dict) else None
+        text = '\n'.join(x for x in ([said] if isinstance(said,str) else said if isinstance(said,list) else ()) if isinstance(x,str))
+        if '@' not in text and '＠' not in text:
+            return {}
+        room, session = t.room, getattr(t.found,'session',None)
+        found = {}
+        for uid in getattr(session,'qq_checked',()):  # Somebody she had looked up, who may never have spoken here.
+            card = getattr(session,'qq_names',{}).get(uid,'')
+            found.update((name,uid) for name in (card,names.clean(card)) if name)
+        found.update(names.reachable(self.db,room,text,owner=owner))
+        found.update((label,self._uid(room,code)) for code,label in view.names.items())
+        quiet = {self._uid(room,peer) for peer, in self.db.execute(
+            'SELECT peer FROM pause WHERE room=? AND until_ts>?',(room,live._now()))}
+        return {name:'' if uid in quiet else uid for name,uid in found.items() if uid!=self.live.bot}
+
+    def _parse(self,raw,view,own,available,allow,t,images,missing,uncertain,attached=(),strict=False,owner=''):
         sources = ' '.join([*(t.found.urls if t.found else ()),t.rules]) # a link the owner wrote into the rules may be passed on
         reply,err = mate.parse(raw,view,own=own,stickers_on=available,attached=attached,
-                               sources=sources,allow_need=allow,allow_echo=True)
+                               sources=sources,allow_need=allow,allow_echo=True,
+                               people=self._callable(t,raw,view,owner),strict=strict)
         if reply and mate.leaks(reply,cards.notes(self.db,t.room) + t.shared_notes + t.retained_notes,t.rules):
             return None,'note'
         if isinstance(raw,dict) and isinstance(raw.get('need'),str) and raw['need'].strip():
@@ -1288,7 +1307,8 @@ class MateLive:
         if mid := voice_text.wanted(raw,view,self.voices,scope,t.opened):
             return self._open(t,scope,mid)
         attached = {**self._numbered(t,view),**self._attached(t,view,images)} if collect or available else {}
-        reply,err = self._parse(raw,view,own,available,allow,t,images,missing,uncertain,attached if collect else ())
+        reply,err = self._parse(raw,view,own,available,allow,t,images,missing,uncertain,attached if collect else (),
+                                strict=not retry and (not t.look.optional or bool(t.found)),owner=cfg.july)
         if not retry and not reply and (not t.look.optional or t.found or err=='note'):
             return err
         if isinstance(raw,dict) and raw.get('keep') and collect and not (reply and reply.keep):
@@ -1646,6 +1666,8 @@ class MateLive:
             return self._finish(t,status.get('reason') or 'receipt')
         t.sent += 1
         t.bubbles.popleft()
+        if packet.get('_at'):
+            t.trace.append(f"@ 了 {len(packet['_at'])} 个人")
         self._spoke(t)
         if t.bubbles:
             t.due = time.time()+mate.pause_seconds(t.bubbles[0]['text'],self.rng)

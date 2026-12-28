@@ -28,6 +28,8 @@ TOKYO = 'Asia/Tokyo'
 FIXTURE = Path(__file__).with_name('fixtures') / 'model_input_shanghai.json'
 # Her manner was softened on purpose on 2026-12-25. Everything else in the frozen prompts stays byte for byte.
 # Looking back is no longer cut off at sixty days, and one tool reads a day of long ago.
+# Group prompt only: how to call somebody with a real @.
+CALLS = '想把谁喊出来，或者有人让你 @ 谁，直接在 say 里写 @ 加他的名字，后面空一格再说话，比如「@名字 快出来」，他会收到提醒。名字照聊天里显示的写全。话里带到的人不在场、你想让他看见，也可以这样喊一声。正跟你一来一回的人不用 @。有人让你一直 @ 一个人闹他，喊一次就够了。@ 不了全体。聊天里没见过的人，先在 need 里写要 @ 谁，核对到了再喊。\n'
 LOOKBACK = [
     ('可选 hours 小时数(最多1440)、by 为 me 本人、bot 大肥鱼或 all。',
      '可选 hours 小时数、by 为 me 本人、bot 大肥鱼或 all。不填 hours 就从头找到现在，只含本机还留着的原话。'),
@@ -181,10 +183,10 @@ class Turns(unittest.TestCase):
 
     def test_shanghai_bytes(self):
         # Captured on 6f12ace before introducing localtime. Never refresh from the implementation.
-        # The open QQ interfaces add exactly one line to the group, share and private prompts.
+        # The open QQ interfaces add exactly one line to the group, share and private prompts, and CALLS one more to the first two.
         before = '【你能做的事】\\n'.encode()
         addition = ('你也能在 QQ 里办事，禁言、解禁、撤回、发公告、改群名、给头衔都行。'
-                    '要对谁做什么写进 need。只有「刚查到的」说办成了，你才能说办成了。\\n').encode()
+                    '要对谁做什么写进 need。只有「刚查到的」说办成了，你才能说办成了。\\n' + CALLS.replace('\n', '\\n')).encode()
         frozen = FIXTURE.read_bytes()
         for old, new in MANNER + LOOKBACK:
             old, new = (json.dumps(text, ensure_ascii=False)[1:-1].encode() for text in (old, new))

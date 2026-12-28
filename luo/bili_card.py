@@ -231,6 +231,9 @@ def _build(wire, room, peer, guard, params):
     return result[0] if result and time.monotonic() < end else (None, 'timeout')
 
 
+_LINKED = r'://|www\.|b23\.tv/|bilibili\.com/|BV[a-z0-9]{10}'
+
+
 def deliver(app, wire, original, guard, send, *, room=None, peer='', session=None, items=()):
     """Return status, final receipt, first receipt (for native quotes), and a log note.
     The original draft stays intact until a complete, validated card exists.
@@ -245,8 +248,8 @@ def deliver(app, wire, original, guard, send, *, room=None, peer='', session=Non
 
     if not getattr(app, 'controls', {}).get('bili_card', True):
         return plain()
-    text = original if room is None else next(
-        (s['data']['text'] for s in original if s['type'] == 'text'), '')
+    said = [] if room is None else [s['data']['text'] for s in original if s['type'] == 'text']
+    text = original if room is None else next((s for s in said if re.search(_LINKED, s, re.I)), said[0] if said else '')
     link = video_link(text)
     web = not link
     if web:
@@ -275,16 +278,21 @@ def deliver(app, wire, original, guard, send, *, room=None, peer='', session=Non
     words = (text[:start] + text[stop:]).strip()
     quote = original[:1] if room and original[0]['type']=='reply' else []
     first = ''
-    if words:
+    calling = room is not None and any(s['type']=='at' for s in original)
+    if words or calling:
         prefix = words if room is None else [*quote, dict(type='text', data=dict(text=words))]
+        if calling:  # Whoever she calls belongs with the words, in the same order.
+            rest = dict(type='text', data=dict(text=' '+words))
+            prefix = [part for s in original if s['type'] in ('reply','at','text')
+                      for part in ([s] if s['type']!='text' or s['data']['text'] is not text else [rest] if words else [])]
         status, first = send(prefix, True)
         if status != 'sent' or not _mid(first):
             note = 'unconfirmed' if web and status != 'failed' else 'fallback:prefix_unconfirmed'
             return status, first, first, label + note
         if not guard():
             return 'unknown', '', first, label + 'fallback:revoked'
-    card = segment if web else ([segment] if words else [*quote, segment])
-    status, mid = send(card, not words)
+    card = segment if web else ([segment] if first else [*quote, segment])
+    status, mid = send(card, not first)
     if web and status == 'sent' and not _mid(mid):
         return ('sent' if first else 'unknown'), first, first, label + 'unconfirmed'
     if status == 'failed' and not mid and guard():

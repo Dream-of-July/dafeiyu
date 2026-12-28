@@ -88,8 +88,10 @@ def _segments(value, room):
     """Make a fresh, strict wire representation. Never send a URL or path."""
     if type(value) is str:
         value = [{'type':'text', 'data':{'text':value}}]
-    if type(value) is not list or not 1 <= len(value) <= 3:
+    if type(value) is not list or not 1 <= len(value) <= 9:
         raise ValueError('segments')
+    calling = any(type(item) is dict and item.get('type') == 'at' for item in value)
+    called = set()
     result = []
     kinds = []
     for item in value:
@@ -101,11 +103,18 @@ def _segments(value, room):
             clean = {'id':_mid(data['id'])}
         elif kind == 'text' and set(data) == {'text'}:
             text = data['text']
-            if (type(text) is not str or not 1 <= len(text) <= limits.REPLY_CHARS_MAX or not text.strip()
+            if (type(text) is not str or not 1 <= len(text) <= limits.REPLY_CHARS_MAX or not (text.strip() or calling)
                     or '[cq:' in text.lower() or '<think>' in text.lower()
                     or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', text)):
                 raise ValueError('text')
             clean = {'text':text}
+        elif kind == 'at' and set(data) == {'qq'}:
+            # One person at a time. "all" is not an account and never gets through.
+            uid = bridge._account(data['qq'])
+            if uid in called or len(called) >= 3:
+                raise ValueError('at')
+            called.add(uid)
+            clean = {'qq':uid}
         elif kind == 'json' and type(item) is bili_card.CardSegment:
             clean = {'data':data['data']}
         elif kind == 'image' and (set(data) == {'file'} or (
@@ -118,6 +127,10 @@ def _segments(value, room):
             raise ValueError('segment')
         result.append({'type':kind,'data':clean})
         kinds.append(kind)
+    if calling:
+        # Calls sit among the words, so for the order they count as words.
+        words = ['text' if kind == 'at' else kind for kind in kinds]
+        kinds = [kind for i,kind in enumerate(words) if kind != 'text' or words[i-1:i] != ['text']]
     if kinds not in (['image'], ['json'], ['reply','json'], ['text'], ['reply','text'], ['text','image'], ['reply','text','image']):
         raise ValueError('message')
     return result

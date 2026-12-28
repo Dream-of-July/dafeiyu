@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from . import voice_lines, threads, limits, workshop_tools, research, controls, recall, chat_style, biography, evolution, public_feed, cards, emoji_library, directory, room_context, group_memory, events, memory, qq, rhythm, turns, tone, voice, learning, curiosity
 from .memory import first
-from . import agent_loop, bili_card, writer
+from . import agent_loop, bili_card, mate, writer
 from .model import Model, ModelError
 
 
@@ -687,7 +687,7 @@ class Engine:
                                (now,token,draft['room'])).rowcount!=1:
                 return None
             out = json.loads(draft['payload'])
-            segments = [dict(type='text',data=dict(text=out['text']))]
+            segments = mate.spoken(out)
             if out.get('_sticker_only'):
                 segments = []
             elif out.get('_quote_mid'):

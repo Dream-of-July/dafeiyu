@@ -198,6 +198,20 @@ def mentioned(db, room, text) -> dict:
             for alias, ident in matches.values() if ident is not None}
 
 
+def reachable(db, room, text, *, owner='') -> dict:
+    """The names in a text that belong to exactly one member of this group, and whose account that is."""
+    uids = {f'p{ident}': uid for uid, ident in db.execute('SELECT user,id FROM handles WHERE room=?', (room,))}
+    key = _alias_key(text)
+    cards = {}
+    for uid, card in db.execute('SELECT uid,name FROM display_names WHERE room=?', (room,)) if _has_cards(db) else ():
+        label = clean(card, owner=bool(owner and uid == owner))
+        if len(label) >= 2 and _alias_key(label) in key:
+            cards.setdefault(label, set()).add(uid)
+    found = {label: next(iter(who)) for label, who in cards.items() if len(who) == 1}
+    found.update((alias, uids[code]) for alias, code in mentioned(db, room, text).items() if code in uids)
+    return found
+
+
 def _add_aliases(db, room, uid, aliases, preferred, source):
     if aliases:
         db.execute('INSERT OR IGNORE INTO handles(room,user) VALUES(?,?)', (room, uid))

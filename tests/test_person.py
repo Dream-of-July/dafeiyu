@@ -15,7 +15,7 @@ from unittest.mock import Mock, call, patch
 import test_manual_controls3 as fixture
 import test_mate_live
 import test_mate_private
-from test_timezone import MANNER
+from test_timezone import CALLS, MANNER
 from luo import (biography, card_page, cards, carry_closeness, curiosity, directory, emoji_library,
                  memory, names, owner, person, private_inbox, relationships, research, rhythm, studio, timeline)
 
@@ -1595,10 +1595,10 @@ try:
 finally:
     w.doCleanups()
 """, str(source), str(ROOT/'tests')], cwd=tmp)
-            # The open QQ interfaces add exactly one line. See test_timezone.test_shanghai_bytes.
+            # The open QQ interfaces add exactly one line, and calling people one more. See test_timezone.test_shanghai_bytes.
             before = json.dumps('【你能做的事】\n', ensure_ascii=False)[1:-1].encode()
             addition = json.dumps('你也能在 QQ 里办事，禁言、解禁、撤回、发公告、改群名、给头衔都行。'
-                                  '要对谁做什么写进 need。只有「刚查到的」说办成了，你才能说办成了。\n', ensure_ascii=False)[1:-1].encode()
+                                  '要对谁做什么写进 need。只有「刚查到的」说办成了，你才能说办成了。\n' + CALLS, ensure_ascii=False)[1:-1].encode()
             expected = render(tmp)
             self.assertEqual(expected.count(before), 2)
             expected = expected.replace(before, before + addition).decode()

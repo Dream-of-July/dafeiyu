@@ -14,6 +14,9 @@ _CODE = re.compile(r'(?<![a-zA-Z0-9_])p\d+(?![a-zA-Z0-9_])')
 _IMAGE = re.compile(r'\[图[a-zA-Z]\]|\[视频：(?:图[A-D]){1,3}\]')
 _SPEAKER = re.compile(r'^(?:大肥鱼|你)\s*[:：]\s*')
 _AT = re.compile(r'^[@＠][^\s，,、。：:！？!?；;【】「」《》]+[\s，,、。：:]*')
+_CALL = re.compile(r'(?<![a-zA-Z0-9._/-])[@＠] *')
+_NOBODY = re.compile(r'[我你您他她它咱谁不得过了]|一下|$')  # the verb, as in 别@我 or 我 @ 不了
+MAX_AT = 3
 _EMOJI = '\u2190-\u2bff\ufe0f\U0001f000-\U0001faff'
 _WRAPPERS = {'"': '"', "'": "'", '“': '”', '‘': '’', '「': '」', '『': '』'}
 _PROTECTED = {'「': '」', '《': '》'}
@@ -39,6 +42,7 @@ class Reply:
     signal: str
     worth: int = 1
     keep: tuple[tuple[str, str], ...] = ()
+    ats: tuple[tuple[str, str], ...] = ()  # the name as written after @, and whose account it is
 
 
 def overlay(app):
@@ -137,7 +141,7 @@ def _invisible(char):
     return kind.startswith('C') or kind in ('Zl', 'Zp') or char in _INVISIBLE
 
 
-def _clean(text, names):
+def _clean(text, names, calls=False):
     text = ' '.join(text.split())
     while text:
         original = text
@@ -147,12 +151,44 @@ def _clean(text, names):
         text = _SPEAKER.sub('', text)
         text = _REFERENCE.sub(lambda match: match[0] if _URL.match(match[0]) else ' ', text)
         text = ' '.join(text.split())
-        if text.startswith(('@', '＠')):
+        if not calls and text.startswith(('@', '＠')):
             name = next((name for name in names if text.startswith(name, 1)), '')
             text = text[1+len(name):].lstrip(' ，,、。：:') if name else _AT.sub('', text)
         if text == original:
             break
     return text
+
+
+def _calls(text, people, called):
+    """Settle every @ in a bubble. Returns the text and whether a name fitted nobody.
+
+    A person is called once a turn. After that, and for the empty accounts in
+    people, the name stays and the @ goes.
+    """
+    done, missed = '', False
+    names = sorted(people, key=len, reverse=True)
+    while match := _CALL.search(text):
+        before, rest = text[:match.start()], text[match.end():]
+        name = next((name for name in names if rest[:len(name)].casefold() == name.casefold()
+                     and not (re.match('[a-zA-Z0-9]', rest[len(name):]) and re.search('[a-zA-Z0-9]$', name))), '')
+        if not name:
+            if _NOBODY.match(rest):
+                done, text = done + before + match[0], rest
+                continue
+            missed = True
+            # Nothing is worse than an @ that looks real and reaches nobody.
+            trimmed = '@' + rest if done or before.strip() else _AT.sub('', '@' + rest)
+            done, text = done + before, trimmed.removeprefix('@')
+            continue
+        said, rest = rest[:len(name)], rest[len(name):]
+        if before[-1:] in ('(', '（') and rest[:1] in (')', '）'):
+            before, rest = before[:-1], rest[1:]
+        account = people[name]
+        if account and len(called) < MAX_AT and account not in (uid for _, uid in called):
+            called.append((said, account))
+            said, rest = '@' + said + ' ', rest.lstrip(' ，,、：:')
+        done, text = done + before + said, rest
+    return (done + text).strip(), missed
 
 
 def _quote(target, lines):
@@ -164,7 +200,7 @@ def _quote(target, lines):
 
 
 def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, attached=(),
-          allow_need=True, allow_echo=False) -> tuple[Reply | None, str]:
+          allow_need=True, allow_echo=False, people=None, strict=False) -> tuple[Reply | None, str]:
     if not isinstance(raw, dict):
         return None, 'shape'
     say = raw.get('say', [])
@@ -184,7 +220,7 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
         if line.who != 'self':
             repeated.setdefault(turns.norm(line.text), set()).add(line.who)
     previous = {turns.norm(text) for text in own}
-    bubbles = []
+    bubbles, ats = [], []
     seen = set()
     for text in say:
         if any(code in scene.names for code in _CODE.findall(text)):
@@ -195,7 +231,11 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
             return None, 'text'
         if any(url not in allowed_urls for url in _urls(text)):
             return None, 'link'
-        text = _clean(text, names)
+        text = _clean(text, names, people is not None)
+        if people is not None:
+            text, missed = _calls(text, people, ats)
+            if missed and strict:
+                return None, 'at'
         if len(text) > max_chars:
             return None, 'long'
         normal = turns.norm(text)
@@ -228,7 +268,7 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
     return Reply(tuple(bubbles), target.n if target else None, _quote(target, lines),
                  stickers.short_note(raw.get('sticker')) if stickers_on else '', choice('react', mate_text.REACTS), raw.get('poke') is True,
                  short('need') if allow_need else '', short('later'), choice('signal', _SIGNALS),
-                 worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved), ''
+                 worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved, tuple(ats)), ''
 
 
 def _outside_quotes(text, index):
@@ -307,9 +347,26 @@ def unprompted(reply, join, *, rng) -> Reply:
 
 
 def packet(reply, bubble, *, first=True) -> dict:
+    called = [[name, uid] for name, uid in reply.ats if '@' + name in bubble]
     return dict(move='answer' if reply.to is not None else 'react', text=bubble,
                 topic='', point='', stance='', revision='', open='', bridge='',
-                signal=reply.signal if first else '', sticker='')
+                signal=reply.signal if first else '', sticker='', **({'_at': called} if called else {}))
+
+
+def spoken(packet) -> list:
+    """The words as QQ segments, with every settled @ turned into a real one."""
+    text, called = packet['text'], dict(packet.get('_at') or ())
+    if not called:
+        return [dict(type='text', data=dict(text=text))]
+    pattern = '|'.join(re.escape('@' + name) for name in sorted(called, key=len, reverse=True))
+    segments = []
+    for part in re.split(f'({pattern})', text):
+        uid = called.pop(part[1:], '') if part.startswith('@') else ''
+        if uid:
+            segments.append(dict(type='at', data=dict(qq=uid)))
+        elif part:
+            segments.append(dict(type='text', data=dict(text=part)))
+    return segments
 
 
 def pause_seconds(text, rng) -> float:
