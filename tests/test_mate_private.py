@@ -158,6 +158,67 @@ class PrivateTurns(unittest.TestCase):
         self.assertIn('没翻到能发的表情包',self.prompt())
         self.assertEqual(self.rows()[-1][2],'没有鲸鱼的')
 
+    def relays(self, **known):
+        """The real sender, and QQ's own record of the messages."""
+        from test_bili_card import Chat
+        wire=Chat.wire(self,fixture.BOT,[])
+        wire.inbox=self.inbox
+        def call(action,room,params,guard,**kw):
+            self.assertEqual((action,room,kw),('get_msg',None,dict(private_peer=A,extension=True)))
+            return dict(message_type='private',message_id=params['message_id'],message=known['m%d'%params['message_id']])
+        self.wire.send_private,self.wire._admin_call=wire.send_private,call
+        return wire
+
+    def number(self,body):
+        return re.findall(r'(#\d+) [^\n]*：'+re.escape(body),self.prompt())[-1]
+
+    def test_passes_a_picture_back_as_a_picture(self):
+        from test_emoji_library import png
+        from test_own_stickers import image
+        album=self.stickers()
+        self.relays(m1=[image(png())],m2=[image(png())])
+        # Still in front of her: its own bytes, and never a sticker as well.
+        for i,name in ((1,lambda:'图A'),(2,lambda:self.number('[图A]'))):
+            self.script=[lambda:dict(say=['喏'],forward=name(),sticker='图A')]
+            self.feed(i,[image(png())])
+            self.assertEqual(self.frames[-2],('send_private_msg',dict(user_id=int(A),message=[image(png())])))
+            self.assertEqual(self.rows()[-1][2],'[转发的图片]\n喏')
+        # Asked for one message later, when she no longer has it at hand.
+        self.script=[lambda:dict(say=['喏'],forward=self.number('[图'))]
+        self.feed(3,'把这张照片重新转发给我')
+        self.assertEqual(self.frames[-2],('forward_friend_single_msg',dict(user_id=int(A),message_id=2)))
+        self.assertEqual(self.rows()[-1][2],'[转发的图片]\n喏')
+        self.assertEqual(album.stats()['total'],0)
+
+    def test_passes_any_private_message_on(self):
+        from luo import onebot
+        file=dict(file_id='/abc',name='a.zip',file_size=9,file_hash='h1')
+        text=lambda x:[dict(type='text',data=dict(text=x))]
+        wire=self.relays(m1=text('八点集合'),m3=[dict(type='file',data=dict(file,url='https://example.test/a'))],m5=text('x'))
+        self.script=[dict(say=[]),lambda:dict(say=['喏'],forward=self.number('八点集合'))]
+        self.feed(1,'八点集合')
+        self.feed(2,'把上一条转给我')
+        self.assertEqual(self.frames[0],('forward_friend_single_msg',dict(user_id=int(A),message_id=1)))
+        self.assertEqual(self.rows()[-1][2],'[转发的消息]\n喏')
+        self.script=[dict(say=[]),lambda:dict(forward=self.number('一个文件'))]
+        self.feed(3,'一个文件')
+        self.feed(4,'文件再发一次')
+        self.assertEqual(self.frames[-1],('send_private_msg',dict(user_id=int(A),message=[dict(type='file',data=file)])))
+        for item in (onebot.PrivateRelay('1'),onebot.PrivateRelay('x y'),onebot.PrivateRelay('1',file=(('url','file:///x'),))):
+            self.assertEqual(wire.send_private(A,item,lambda:True),('failed',''))  # No grant for this turn.
+
+    def test_refused_private_forward_is_not_claimed(self):
+        self.relays(m1=[dict(type='at',data=dict(qq='all'))])
+        self.script=[dict(say=[]),lambda:dict(say=['转好了'],forward=self.number('八点集合')),dict(say=['转不了'])]
+        self.feed(1,'八点集合')
+        self.feed(2,'把上一条转给我')
+        self.assertEqual(self.rows()[-1][2],'转不了')
+        self.relays(m1=[dict(type='text',data=dict(text='八点集合'))])
+        self.wire.send_private=lambda *a:('failed','')
+        self.script=[lambda:dict(say=['转好了'],forward=self.number('八点集合'))]
+        self.feed(3,'再转一次')
+        self.assertEqual((self.rows()[-1][1:3]),('failed',''))
+
     def test_private_sticker_rate_counts_incoming_only(self):
         from test_emoji_library import png
         a=self.stickers()

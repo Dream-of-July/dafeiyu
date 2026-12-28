@@ -964,7 +964,7 @@ class Inbox:
                 elif type(message) is link_card.Card and not first:
                     confirmed(text,'')  # The prefix is the only receipt for this whole share.
             return result
-        if type(text) is onebot.PrivateSticker:
+        if type(text) in (onebot.PrivateSticker,onebot.PrivateRelay):
             status,mid=send(text,False)
             return status,mid,'',''
         return bili_card.deliver(

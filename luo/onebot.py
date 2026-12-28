@@ -85,10 +85,18 @@ class PrivateSticker:
     key: str
 
 
+@dataclass(frozen=True)
+class PrivateRelay:
+    # Made by the host from a message of this very chat. The model only ever names a line.
+    mid: str
+    picture: bytes = b''
+    file: tuple = ()
+
+
 def relay(info, room, mid):
-    """How to pass on a message this group already has: by its number, a file by the number the group gave it."""
+    """How to pass on a message this chat already has: by its number, a file by the number QQ gave it. No room is private."""
     parts = info.get('message') if type(info) is dict else None
-    if (type(parts) is not list or not parts or str(info.get('group_id')) != room
+    if (type(parts) is not list or not parts or (str(info.get('group_id')) != room if room else info.get('group_id') not in (None,0,'0'))
             or any(type(p) is not dict or type(p.get('data')) is not dict for p in parts)):
         raise ValueError('relay')
     called = {str(p['data'].get('qq')) for p in parts if p.get('type') == 'at'}
@@ -99,6 +107,8 @@ def relay(info, room, mid):
         return {'type':'forward','data':{'id':mid}}
     # QQ does not pass a file on by message number. In the same group its file number is enough.
     part = {'type':'file','data':{'file_id':files[0].get('file_id'),'name':files[0].get('name') or files[0].get('file')}}
+    if not room:  # QQ looks a private file up by its fingerprint as well.
+        part['data'].update((k,files[0][k]) for k in ('file_size','file_hash') if files[0].get(k))
     return _segments([part],room)[0]
 
 
@@ -141,10 +151,12 @@ def _segments(value, room):
             # A reviewed sticker already resolved to bytes by the local album.
             uri = qq._image_uri(data, room, None, incoming=False, limit=qq.MAX_STICKER)
             clean = dict(data, file='base64://' + uri.split(',', 1)[1])
-        elif kind == 'file' and set(data) == {'file_id','name'}:
+        elif kind == 'file' and {'file_id','name'} <= set(data) <= {'file_id','name','file_size','file_hash'}:
             # Only a number the group already knows. Never a path or an address to upload from.
             name = data['name']
             if (type(data['file_id']) is not str or not re.fullmatch(r'[!-~]{1,256}',data['file_id'])
+                    or not re.fullmatch('[0-9]{1,15}',str(data.get('file_size',0)))
+                    or type(data.get('file_hash','')) is not str or not re.fullmatch(r'[!-~]{0,256}',data.get('file_hash',''))
                     or type(name) is not str or not 1 <= len(name) <= 255 or not name.isprintable() or re.search(r'[/\\]',name)):
                 raise ValueError('file')
             clean = dict(data)
@@ -471,13 +483,21 @@ class OneBot:
         wire=self._current
         if (not wire or not self.connected or not self.inbox or type(uid) is not str
                 or uid not in self.inbox.contacts or uid==self.bot
-                or not (type(text) in (str,PrivateSticker) or type(text) is list and len(text)==1
+                or not (type(text) in (str,PrivateSticker,PrivateRelay) or type(text) is list and len(text)==1
                         and type(text[0]) is bili_card.CardSegment and text[0].get('type')=='json')):
             return _FAILED
         request=_Receipt(uid)
         try:
             target=bridge._account(uid)
-            if type(text) is PrivateSticker:
+            action,wait='send_private_msg',RECEIPT_TIMEOUT
+            if type(text) is PrivateRelay:
+                if not _mid(text.mid):return _FAILED
+                message=None
+                if text.picture or text.file:
+                    message=_segments([dict(type='image',data=dict(file='base64://'+base64.b64encode(text.picture).decode()))
+                                       if text.picture else dict(type='file',data=dict(text.file))],target)
+                else:action,wait='forward_friend_single_msg',RELAY_TIMEOUT
+            elif type(text) is PrivateSticker:
                 from .emoji_library import Library
                 album=getattr(getattr(self.inbox,'studio',None),'album',None)
                 if not isinstance(album,Library) or type(text.key) is not str:return _FAILED
@@ -496,16 +516,16 @@ class OneBot:
                 if not guard():return _FAILED
                 grant=self.inbox.claim_reply(uid,text,guard)
                 if grant is not True:
-                    if type(grant) is not str or not _mid(grant):return _FAILED
+                    if type(grant) is not str or not _mid(grant) or message is None:return _FAILED
                     message.insert(0,{'type':'reply','data':{'id':grant}})
-                params={'user_id':int(target),'message':message}
-                frame=_frame(bridge._encode(dict(action='send_private_msg',params=params,echo=request.echo)))
+                params={'user_id':int(target),**(dict(message_id=int(text.mid)) if message is None else dict(message=message))}
+                frame=_frame(bridge._encode(dict(action=action,params=params,echo=request.echo)))
                 if self._current is not wire or wire.closed or self.halt.is_set() or not guard():return _FAILED
             except Exception:return _FAILED
             wire.private_pending=request
             try:wire.sendall(frame)
             except OSError:wire.drop()
-        request.ready.wait(RECEIPT_TIMEOUT)
+        request.ready.wait(wait)
         with wire.lock:
             if wire.private_pending is request:wire.private_pending=None
             return request.result
@@ -629,7 +649,7 @@ class OneBot:
         if private_peer:
             from .snow_tools import frame
             if room is not None or private_peer==self.bot:raise ValueError('private')
-            hearing=(action,*sorted(params)) in (('fetch_ptt_text','message_id'),('get_forward_msg','id'),('get_record','file','out_format'))
+            hearing=(action,*sorted(params)) in (('fetch_ptt_text','message_id'),('get_msg','message_id'),('get_forward_msg','id'),('get_record','file','out_format'))
             if approval is None and not card and not hearing and share is None:frame(action,None,private_peer,params)
             elif not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts:
                 raise ValueError('private')

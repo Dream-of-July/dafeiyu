@@ -11,7 +11,7 @@ import threading
 from types import SimpleNamespace
 
 from . import storage, emoji_library, mate_live, owner as owner_info
-from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
+from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, preview_image, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
 from .quote import request_quote
 
@@ -479,7 +479,7 @@ _MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现
                      r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
                      r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
 _QUESTION = re.compile(r'[?？]|怎么|什么|谁|哪|为啥|几时|几点|多少|能不能|有没有|是不是|[吗呢嘛][。！! ]*$')
-_ERRORS = dict(keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'],
+_ERRORS = dict(forward=mate_live._ERRORS['forward'], keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'],
                sticker=mate_live._ERRORS['sticker'], unsaved=mate_live._ERRORS['unsaved'], note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
@@ -505,6 +505,8 @@ class Turn:
         self.video_until = 0
         self.listened = set()
         self.opened = set()  # forwarded chats she chose to read
+        self.relay = ()  # what to pass on, and what it is called afterwards
+        self.relayed = False
         self.earlier = {}  # pictures of those from earlier turns
         self.unsupported = False
         self.session = self.request = None
@@ -794,7 +796,7 @@ class Turn:
             with self.box._sql:
                 available = (stickers_on and extra != _ERRORS['sticker']
                              and album.available(self.box.db,self.place,now,mode))
-            attached = self._attached(view,images) if collect or available else {}
+            attached = self._attached(view,images)
             inputs = dict(clock=localtime.now_line(now, self.zone),
                 why=f"对方{self.last.text.strip('[]') or '戳了戳你'}。" if self.last.notice else '对方刚发来最后几条。',
                 people=(person,
@@ -857,6 +859,15 @@ class Turn:
                         reply,reason = None,wrong
                     else:
                         saves = [(attached[tag][0],data,note) for tag,note,data in kept]
+                self.relay = ()
+                if reply and reply.forward and not reply.need and not self.relayed:
+                    self.relay = self._relay(reply.forward,view,attached)
+                    if self.relay:
+                        reply = replace(reply,sticker='')  # The same request, not a second picture.
+                    elif not failures:
+                        reply,reason = None,'forward'
+                    else:
+                        self.trace.append('想转发，没转成')
                 self.picked = ()
                 if reply and reply.sticker and not reply.need:
                     self.picked,wrong,saved = self._pick(reply,album,mode,attached,collect)
@@ -868,7 +879,7 @@ class Turn:
                     elif wrong:
                         self.trace.append('想发表情包，没翻到合适的')
                 if reply:
-                    if required and not reply.say and not reply.need and not reply.sticker:
+                    if required and not reply.say and not reply.need and not reply.sticker and not self.relay:
                         reason = 'empty'
                     else:
                         # Tool requests, opening a forward and retries all replace
@@ -1016,6 +1027,53 @@ class Turn:
         picked = mate_live.pick_sticker(reply,self.view,search,self.pool,self.guard,base._now)
         return picked or (),'sticker' if picked is None else '',False
 
+    def _relay(self,words,view,attached):
+        """What passes that message on as it is, or nothing. She must know before she speaks."""
+        tag = mate_live.shown(words)
+        line = view.by_n(int(tag[1:])) if tag.startswith('#') else None
+        mid = attached[tag][0] if tag in attached else line.mid if line else next(
+            (m for letter,m,_ in view.images if tag == '图'+letter),'')
+        # The line may only point at an earlier picture. Then the picture is meant, not the line.
+        shown = tag in attached and (not line or mid != line.mid)
+        tag = tag if tag in attached else next((k for k,(m,_) in attached.items() if m == mid),tag)
+        if self.box._recalled(self.uid,mid) or not mid.lstrip('-').isdigit():
+            return ()
+        info, part = {}, None
+        try:
+            if not shown:
+                info = self.last.wire._admin_call('get_msg',None,dict(message_id=int(mid)),self.guard,private_peer=self.uid,extension=True)
+                part = onebot.relay(info,'',mid)
+                shown = [p.get('type') for p in info['message'] if p.get('type')!='reply']==['image']
+        except (AttributeError,ValueError,TypeError,OSError):
+            shown = tag in attached
+            if not shown:
+                return ()
+        if shown and tag in attached:
+            data = mate_live._pixels(attached[tag][1])
+            if not preview_image.moments(data):
+                return onebot.PrivateRelay(mid,picture=data),'[转发的图片]'
+        if part and part['type']=='file':
+            return onebot.PrivateRelay(mid,file=tuple(part['data'].items())),'[转发的文件]'
+        return onebot.PrivateRelay(mid),'[转发的图片]' if shown else '[转发的消息]'
+
+    def _forward(self):
+        """Before her words: if QQ refuses, 「喏」 must not stand there alone."""
+        box, (message, label) = self.box, self.relay
+        def guard():
+            return self.guard() and not box._recalled(self.uid,message.mid)
+        if not guard():
+            return 'skipped'
+        with box._sql,box.db:
+            box.db.execute("UPDATE inbox SET status='sending',sent_at=? WHERE uid=? AND mid=?",
+                           (base._now(),self.uid,self.last.mid))
+        status,rid,_,_ = box._deliver(self.last,message,guard,False,self.session,
+                                      lambda _,rid:self._confirmed(label,rid))
+        self.relay, self.relayed = (), True
+        if status!='sent' or not onebot._mid(rid):
+            self.trace.append('转发没成功')
+            return 'failed' if status=='failed' and not rid else 'unknown'
+        self.trace.append('转发了一条：'+label.strip('[]'))
+
     def _sticker(self,reply):
         box,album = self.box,getattr(self.app,'album',None)
         if not self.picked or not isinstance(album,emoji_library.Library):
@@ -1146,6 +1204,10 @@ class Turn:
             if reply is None:
                 return self.finish('unsupported' if self.unsupported else 'failed')
             self._social(reply)
+            if self.relay:
+                status = self._forward()
+                if status:
+                    return self.finish(status)
             status = yield from self._send(reply)
             if status == 'refresh':
                 reply = yield from self._generate()
