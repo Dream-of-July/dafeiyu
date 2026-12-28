@@ -1531,6 +1531,7 @@ class MateLive:
             t.found = t.query.result(timeout=0)
         except Exception:
             t.found = SimpleNamespace(text='',urls=(),error='工具没有返回结果',trace=(),session=None)
+        t.spoke = False  # 「我查查」 was not the answer.
         if not self._guard(t):
             return self._finish(t,t.cancel or 'blocked')
         recheck = getattr(t.found.session,'recheck',None)
@@ -1549,7 +1550,6 @@ class MateLive:
             t.trace.append(label+' · '+outcome)
         self.last_tool[t.room] = (live._now(),'刚用过'+label+('，拿到了结果' if t.found.text else '，没查成'))
         t.row = None
-        t.spoke = False
         t.peer,t.mid = t.speaker,t.target
         t.relook = False
         self._start(t)

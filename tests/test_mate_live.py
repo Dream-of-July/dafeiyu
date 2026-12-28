@@ -578,6 +578,22 @@ class Worker(TestCase):
             self.assertEqual(self.texts()[-2:],['我查查',f'查到了{n}'])
             self.assertEqual(self.db.execute('SELECT * FROM owed').fetchall(),[])
 
+    def test_a_result_that_arrives_as_the_connection_ends_is_still_owed(self):
+        asked = []
+        def gone():
+            self.wire.generation += 1
+            return False
+        def collect(app,db,m,ask,*,now,guard):
+            asked.append(ask.mid)
+            session = NS(allowed=gone) if len(asked)==1 else None
+            return self.found(text='合成结果',trace=('测试工具 · 完成',),session=session)
+        self.tools(collect)
+        self.add('大肥鱼，帮我查甲')
+        self.script.extend([dict(say=['我查查'],need='甲'),dict(need='甲'),dict(say=['查到了'])])
+        self.drain()
+        self.assertEqual((asked,self.texts()),(['1','1'],['我查查','查到了']))
+        self.assertEqual(self.db.execute('SELECT * FROM owed').fetchall(),[])
+
     def test_an_old_or_withdrawn_promise_is_dropped(self):
         self.add('大肥鱼，帮我查甲')
         self.script.append(dict(say=['嗯']))
