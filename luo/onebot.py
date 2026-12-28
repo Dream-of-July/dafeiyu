@@ -20,6 +20,7 @@ from . import bili_card, bridge, limits, link_card, preview_image, qq, qq_faces,
 
 LOGIN_TIMEOUT = 8.0
 RECEIPT_TIMEOUT = 12.0
+RELAY_TIMEOUT = 30.0
 WRITE_TIMEOUT = 10.0
 IMAGE_TIMEOUT = 30.0
 IMAGE_BUDGET = 60.0
@@ -84,6 +85,23 @@ class PrivateSticker:
     key: str
 
 
+def relay(info, room, mid):
+    """How to pass on a message this group already has: by its number, a file by the number the group gave it."""
+    parts = info.get('message') if type(info) is dict else None
+    if (type(parts) is not list or not parts or str(info.get('group_id')) != room
+            or any(type(p) is not dict or type(p.get('data')) is not dict for p in parts)):
+        raise ValueError('relay')
+    called = {str(p['data'].get('qq')) for p in parts if p.get('type') == 'at'}
+    if 'all' in called or len(called) > 3:
+        raise ValueError('relay')  # The same limit as for her own words.
+    files = [p['data'] for p in parts if p.get('type') == 'file']
+    if not files:
+        return {'type':'forward','data':{'id':mid}}
+    # QQ does not pass a file on by message number. In the same group its file number is enough.
+    part = {'type':'file','data':{'file_id':files[0].get('file_id'),'name':files[0].get('name') or files[0].get('file')}}
+    return _segments([part],room)[0]
+
+
 def _segments(value, room):
     """Make a fresh, strict wire representation. Never send a URL or path."""
     if type(value) is str:
@@ -123,6 +141,13 @@ def _segments(value, room):
             # A reviewed sticker already resolved to bytes by the local album.
             uri = qq._image_uri(data, room, None, incoming=False, limit=qq.MAX_STICKER)
             clean = dict(data, file='base64://' + uri.split(',', 1)[1])
+        elif kind == 'file' and set(data) == {'file_id','name'}:
+            # Only a number the group already knows. Never a path or an address to upload from.
+            name = data['name']
+            if (type(data['file_id']) is not str or not re.fullmatch(r'[!-~]{1,256}',data['file_id'])
+                    or type(name) is not str or not 1 <= len(name) <= 255 or not name.isprintable() or re.search(r'[/\\]',name)):
+                raise ValueError('file')
+            clean = dict(data)
         else:
             raise ValueError('segment')
         result.append({'type':kind,'data':clean})
@@ -131,7 +156,7 @@ def _segments(value, room):
         # Calls sit among the words, so for the order they count as words.
         words = ['text' if kind == 'at' else kind for kind in kinds]
         kinds = [kind for i,kind in enumerate(words) if kind != 'text' or words[i-1:i] != ['text']]
-    if kinds not in (['image'], ['json'], ['reply','json'], ['text'], ['reply','text'], ['text','image'], ['reply','text','image']):
+    if kinds not in (['image'], ['file'], ['json'], ['reply','json'], ['text'], ['reply','text'], ['text','image'], ['reply','text','image']):
         raise ValueError('message')
     return result
 
@@ -400,10 +425,18 @@ class OneBot:
             if type(segments) is link_card.Card:
                 return self._send_link(room,'',segments,guard)
             request = _Receipt(room)
-            params = {'group_id':int(room), 'message':_segments(segments,room)}
-            frame = _frame(bridge._encode(dict(action='send_group_msg',
-                                               params=params, echo=request.echo)))
-        except (TypeError, ValueError, RecursionError):
+            action, wait = 'send_group_msg', RECEIPT_TIMEOUT
+            if type(segments) is list and len(segments) == 1 and segments[0].get('type') == 'forward':
+                mid = _mid(segments[0]['data']['id'])
+                if not mid or set(segments[0]['data']) != {'id'}:
+                    return _FAILED
+                # A chat record is put together again for the way out.
+                action, wait = 'forward_group_single_msg', RELAY_TIMEOUT
+                params = {'group_id':int(room), 'message_id':int(mid)}
+            else:
+                params = {'group_id':int(room), 'message':_segments(segments,room)}
+            frame = _frame(bridge._encode(dict(action=action, params=params, echo=request.echo)))
+        except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
             return _FAILED
         with wire.lock:
             if self._current is not wire or wire.closed or wire.pending or self.halt.is_set():
@@ -421,7 +454,7 @@ class OneBot:
             except OSError:
                 # A partial frame or a dropped connection does not prove failure.
                 wire.drop()
-        deadline = time.monotonic() + RECEIPT_TIMEOUT
+        deadline = time.monotonic() + wait
         while not self.halt.is_set():
             left = deadline - time.monotonic()
             if left <= 0 or request.ready.wait(min(.15,left)):

@@ -241,7 +241,8 @@ class Turns(unittest.TestCase):
         self.send_images(image(fixture.png(5)),image(fixture.png(6)))
         w.script.append(dict(say=['喏'],forward='图B'))
         w.drain()
-        self.assertEqual(w.sent[-1][1],[image(fixture.png(6))])
+        # The picture goes first. If QQ refuses it, 喏 is not said.
+        self.assertEqual([x for _,x in w.sent],[[image(fixture.png(6))],[dict(type='text',data=dict(text='喏'))]])
         self.assertEqual(self.album.stats()['total'],0)
         self.assertEqual(w.db.execute("SELECT count(*) FROM display_media d JOIN lines l USING(room,mid) WHERE l.side='self'").fetchone(),(1,))
         line = w.db.execute("SELECT seq%1000 FROM lines WHERE mid='1'").fetchone()[0]
@@ -271,6 +272,90 @@ class Turns(unittest.TestCase):
         w.drain()
         self.assertEqual(w.texts()[-1],'动图找不到了')
         self.assertEqual(len(w.sent),2)
+
+    def relaying(self, *messages):
+        """Lines the group already has, and QQ's own record of them."""
+        w = self.w
+        known, asked = {}, []
+        for parts in messages:
+            w.add(parts,uid='102')
+            known[str(w.index)] = dict(group_id=10,message_id=w.index,message=parts)
+        def call(action,room,params,guard,**kw):
+            self.assertEqual((action,room,kw),('get_msg','10',dict(extension=True)))
+            self.assertTrue(guard())
+            asked.append(params['message_id'])
+            return known[str(params['message_id'])]
+        w.wire._admin_call = call
+        def send(room,segments,guard):
+            self.assertTrue(guard())
+            if segments[0]['type']!='forward':
+                segments = onebot._segments(segments,room)
+            w.sent.append((room,segments))
+            return w.receipts.popleft() if w.receipts else ('sent',str(8000+len(w.sent)))
+        w.wire.send = send
+        w.drain()
+        return known, asked
+
+    def ask(self, *answers):
+        w = self.w
+        w.now += 60
+        w.add('大肥鱼，转发一下')
+        w.script.extend(answers)
+        w.drain()
+
+    def line(self, mid):
+        return '#%d' % self.w.db.execute('SELECT seq%1000 FROM lines WHERE mid=?',(mid,)).fetchone()[0]
+
+    def test_passes_any_message_on(self):
+        w = self.w
+        w.script.extend([dict(say=[])]*9)
+        text = lambda words: dict(type='text',data=dict(text=words))
+        known,_ = self.relaying([text('明天八点集合')],[dict(type='record',data=dict(file='a.amr'))],
+                      [dict(type='json',data=dict(data='{"prompt":"卡片"}'))],[text('看'),image(fixture.png(5))],
+                      [dict(type='file',data=dict(file='表.xlsx',file_id='/abc-1',url='https://example.test/x',name='表.xlsx',size=9))])
+        w.script.clear()
+        for mid in '1234':
+            self.ask(dict(say=['喏'],forward=self.line(mid)))
+            self.assertEqual([x for _,x in w.sent[-2:]],[[dict(type='forward',data=dict(id=mid))],[text('喏')]])
+        self.ask(dict(forward=self.line('5')))
+        self.assertEqual(w.sent[-1][1],[dict(type='file',data=dict(file_id='/abc-1',name='表.xlsx'))])
+        self.assertEqual([x for x, in w.db.execute("SELECT body FROM lines WHERE side='self' AND body LIKE '[转发%' ORDER BY seq")],
+                         ['[转发的消息]']*4+['[转发的文件]'])
+        self.assertEqual(self.album.stats()['total'],0)
+
+    def test_does_not_claim_what_did_not_go_out(self):
+        w = self.w
+        w.script.extend([dict(say=[])]*9)
+        text = [dict(type='text',data=dict(text='明天八点集合'))]
+        known,asked = self.relaying(text,[dict(type='at',data=dict(qq='all'))],text,text)
+        w.script.clear()
+        known['3']['group_id'] = 20
+        for mid in '23':
+            self.ask(dict(say=['转好了'],forward=self.line(mid)),dict(say=['转不了'+mid]))
+        w.withdrawn.add(('10','4'))
+        self.ask(dict(say=['转好了'],forward='#4'),dict(say=['撤回啦']))
+        self.assertNotIn(4,asked)
+        w.receipts.append(('failed',''))
+        self.ask(dict(say=['转好了'],forward=self.line('1')))
+        self.assertEqual([x[0]['type'] for _,x in w.sent],['text']*3+['forward'])
+        self.assertNotIn('转好了',str(w.sent))
+        self.assertIn('转发没成功',w.db.execute('SELECT summary FROM lookup_log ORDER BY ts DESC,rowid DESC').fetchone()[0])
+
+    def test_forward_on_the_wire(self):
+        import test_bili_card as cards
+        chat = cards.Chat()
+        wire = chat.wire('999',['10'])
+        self.assertEqual(wire.send('10',[dict(type='forward',data=dict(id='-12'))],lambda:True),('sent','8001'))
+        self.assertEqual(chat.frames,[('forward_group_single_msg',dict(group_id=10,message_id=-12))])
+        file = dict(file_id='/abc',name='a.zip')
+        self.assertEqual(wire.send('10',[dict(type='file',data=file)],lambda:True)[0],'sent')
+        self.assertEqual(chat.frames[-1],('send_group_msg',dict(group_id=10,message=[dict(type='file',data=file)])))
+        for part in (dict(type='forward',data=dict(id='1',group_id=20)),dict(type='forward',data=dict(id='x y')),
+                     dict(type='forward',data={}),dict(type='file',data=dict(file,url='file:///etc/hosts')),
+                     dict(type='file',data=dict(file,name='../a')),dict(type='file',data=dict(name='a.zip'))):
+            self.assertEqual(wire.send('10',[part],lambda:True),('failed',''))
+        self.assertEqual(wire.send('20',[dict(type='forward',data=dict(id='1'))],lambda:True),('failed',''))
+        self.assertEqual(len(chat.frames),2)
 
     def test_says_so_when_the_picture_is_gone(self):
         w = self.w

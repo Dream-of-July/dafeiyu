@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
-               mate, mate_thread, memory, model, names, person, preview_image, public_feed, qq, qq_faces, qq_policy,
+               mate, mate_thread, memory, model, names, onebot, person, preview_image, public_feed, qq, qq_faces, qq_policy,
                recall, rhythm, scene, self_voice, selfupdate, timeline as transcript, tone, turns, video, voice, voice_text)
 from .engine import Config, initiative_level
 
@@ -44,7 +44,7 @@ _ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请�
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
                unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', had='那张图你早就存过了，别说刚存的。',
                at='你 @ 的名字对不上人。照聊天里显示的名字写全，对不上就别 @。',
-               forward='那张图转不了，可能太久了或者对方撤回了，别说转了。',
+               forward='那条转不了，可能太久了、对方撤回了，或者 QQ 不让转，别说转了。',
                sticker='没翻到能发的表情包，这次发不了，别说发了。', unsaved='那张图你还没存过，要发就连 keep 一起写；不想存就别说要发它。', empty='直接告诉对方结果，没查到也说一声。')
 
 
@@ -251,7 +251,7 @@ class _Turn:
     reply: mate.Reply | None = None
     saves: tuple = ()
     picked: tuple = ()
-    picture: tuple = ()
+    relay: dict = field(default_factory=dict)
     bubbles: deque = field(default_factory=deque)
     sent: int = 0
     spoke: bool = False
@@ -1105,6 +1105,26 @@ class MateLive:
             result[f'#{lines[mid]}'] = mid,read
         return result
 
+    def _relay(self,t,view,images,words):
+        """What passes that message on as it is, or nothing. She must know before she speaks."""
+        tag = shown(words)
+        line = view.by_n(int(tag[1:])) if tag.startswith('#') else None
+        single = lambda: dict(text='[转发的图片]',_picture=picture) if (picture := self._picture(t,view,images,words)) else {}
+        if not line:
+            return single()
+        mid = line.mid
+        if self._withdrawn(t.room)(mid) or memory.withdrawn(self.reader,t.room,mid):
+            return {}
+        try:
+            info = t.job.wire._admin_call('get_msg',t.room,dict(message_id=int(mid)),lambda:self._guard(t),extension=True)
+            part = onebot.relay(info,t.room,mid)
+        except (AttributeError,ValueError,TypeError,OSError):
+            return single()
+        kinds = [p.get('type') for p in info['message'] if p.get('type')!='reply']
+        # The bytes of one picture are at hand and do not depend on what QQ still has.
+        return (single() if kinds==['image'] else {}) or dict(
+            text='[转发的文件]' if part['type']=='file' else '[转发的消息]',_relay=part)
+
     def _picture(self,t,view,images,words):
         """Where the original of a picture in this chat is kept, or nothing if it is gone."""
         tag = shown(words)
@@ -1361,15 +1381,15 @@ class MateLive:
             target, reply = None, replace(reply,quote=False,react='',poke=False)  # The answer is for the person who asked.
         if not t.found:
             t.target,t.speaker = (target.mid,target.who) if target and target.who!='self' else (t.mid,t.peer)
-        t.picture = ()
+        t.relay = {}
         if reply.forward:
-            t.picture = self._picture(t,view,images,reply.forward)
-            if t.picture:
+            t.relay = self._relay(t,view,images,reply.forward)
+            if t.relay:
                 reply = replace(reply,sticker='')  # The same request, not a second picture.
             elif not retry and (reply.say or not t.look.optional):
                 return 'forward'
             else:
-                t.trace.append('想转发图片，没找到原图')
+                t.trace.append('想转发，没转成')
         t.picked = ()
         if reply.sticker and not t.crisis and not self._marked(room,t.speaker):
             t.picked,wrong,saved = self._sticker(t,e,view,reply,attached)
@@ -1533,17 +1553,15 @@ class MateLive:
 
     def _plan(self,t,e,view=None):
         reply = t.reply
-        for i,text in enumerate(reply.say):
-            packet = mate.packet(reply,text,first=i==0)
-            t.bubbles.append(packet)
+        if reply.forward and t.relay:
+            # Before her words: if QQ refuses, 「喏」 must not stand there alone.
+            t.bubbles.append(dict(mate.packet(reply,t.relay['text'],first=True),**t.relay))
+        for text in reply.say:
+            t.bubbles.append(mate.packet(reply,text,first=not t.bubbles))
         if reply.sticker and t.picked:
             key,label = t.picked
             packet = mate.packet(reply,'[表情：'+label+']',first=not t.bubbles)
             packet.update(_sticker_only=True,sticker=key,_again=bool(shown(reply.sticker)))
-            t.bubbles.append(packet)
-        if reply.forward and t.picture:
-            packet = mate.packet(reply,'[转发的图片]',first=not t.bubbles)
-            packet['_picture'] = t.picture
             t.bubbles.append(packet)
         self.db.commit()
         if t.bubbles:
@@ -1643,7 +1661,7 @@ class MateLive:
 
     def _quote(self,t,packet):
         mid = t.mid if t.look.reason=='missed' else t.target
-        if t.echo or mid.startswith('notice.') or packet.get('_sticker_only') or packet.get('_picture'):
+        if t.echo or mid.startswith('notice.') or packet.get('_sticker_only') or packet.get('_picture') or packet.get('_relay'):
             return
         target = self._line(t.room,mid)
         timeline = getattr(self.app,'timeline',None)
@@ -1691,11 +1709,13 @@ class MateLive:
         e.research = getattr(t.found,'session',None)
         if not self.live._deliver(self.db,t.row,e,result,self.live._blocked(t.row),trace=t.trace):
             status = memory.first(self.db,'SELECT reason FROM live_turns WHERE room=? AND mid=?',*t.row.key)
+            if t.relay and packet['text']==t.relay['text']:
+                t.trace.append('转发没成功')
             return self._finish(t,status.get('reason') or 'receipt')
         t.sent += 1
         t.bubbles.popleft()
-        if packet.get('_picture'):
-            t.trace.append('转发了一张图片')
+        if packet.get('_picture') or packet.get('_relay'):
+            t.trace.append('转发了一条：'+packet['text'].strip('[]'))
         if packet.get('_at'):
             t.trace.append(f"@ 了 {len(packet['_at'])} 个人")
         self._spoke(t)

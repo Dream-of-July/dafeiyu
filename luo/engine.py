@@ -691,6 +691,8 @@ class Engine:
             segments = mate.spoken(out)
             if out.get('_sticker_only'):
                 segments = []
+            elif out.get('_relay'):
+                segments = [out['_relay']]
             elif out.get('_picture'):
                 blob = first(self.db,'SELECT body FROM display_media WHERE room=? AND mid=? AND idx=?',
                              draft['room'],*out['_picture']).get('body')

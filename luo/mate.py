@@ -43,7 +43,7 @@ class Reply:
     worth: int = 1
     keep: tuple[tuple[str, str], ...] = ()
     ats: tuple[tuple[str, str], ...] = ()  # the name as written after @, and whose account it is
-    forward: str = ''  # a picture from the chat, passed on as it is
+    forward: str = ''  # a message from the chat, passed on as it is
 
 
 def overlay(app):
