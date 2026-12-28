@@ -43,6 +43,7 @@ class Reply:
     worth: int = 1
     keep: tuple[tuple[str, str], ...] = ()
     ats: tuple[tuple[str, str], ...] = ()  # the name as written after @, and whose account it is
+    forward: str = ''  # a picture from the chat, passed on as it is
 
 
 def overlay(app):
@@ -268,7 +269,8 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
     return Reply(tuple(bubbles), target.n if target else None, _quote(target, lines),
                  stickers.short_note(raw.get('sticker')) if stickers_on else '', choice('react', mate_text.REACTS), raw.get('poke') is True,
                  short('need') if allow_need else '', short('later'), choice('signal', _SIGNALS),
-                 worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved, tuple(ats)), ''
+                 worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved, tuple(ats),
+                 forward[:12] if isinstance(forward := raw.get('forward'), str) else ''), ''
 
 
 def _outside_quotes(text, index):

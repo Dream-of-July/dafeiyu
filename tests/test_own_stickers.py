@@ -235,6 +235,61 @@ class Turns(unittest.TestCase):
         self.assertEqual({x['note'] for x in self.album.page()['items']},{'普通图','第三张'})
         self.assertFalse(w.sent)
 
+    def test_passes_a_picture_on_as_it_is(self):
+        w = self.w
+        w.app.controls.update(stickers='off',collect=False)
+        self.send_images(image(fixture.png(5)),image(fixture.png(6)))
+        w.script.append(dict(say=['喏'],forward='图B'))
+        w.drain()
+        self.assertEqual(w.sent[-1][1],[image(fixture.png(6))])
+        self.assertEqual(self.album.stats()['total'],0)
+        self.assertEqual(w.db.execute("SELECT count(*) FROM display_media d JOIN lines l USING(room,mid) WHERE l.side='self'").fetchone(),(1,))
+        line = w.db.execute("SELECT seq%1000 FROM lines WHERE mid='1'").fetchone()[0]
+        w.now += 60
+        w.add('大肥鱼，转发刚才第一张')
+        w.script.append(dict(forward=f'#{line}',sticker=f'#{line}'))
+        w.drain()
+        self.assertEqual(w.sent[-1][1],[image(fixture.png(5))])
+        self.assertEqual(len(w.sent),3)
+
+    def test_passes_the_animation_on_and_never_its_grid(self):
+        w = self.w
+        data = fixture.gif(6)
+        self.send_images(image(data))
+        w.script.append(dict(forward='图A'))
+        w.drain()
+        self.assertEqual(w.sent[-1][1],[image(data)])
+        w.now += 60
+        self.send_images(image(data))
+        w.step()
+        # A big animation is kept as a grid, and what it was made from is only in memory.
+        grid = b'\xff\xd8\xff\xfe\0\x20'+preview_image._MARK+b'6'+b'\xff'*30
+        self.assertEqual(preview_image.moments(grid),6)
+        w.db.execute('UPDATE display_media SET body=? WHERE mid=?',(grid,str(w.index)))
+        w.db.commit()
+        w.script.extend([dict(say=['喏'],forward='图A'),dict(say=['动图找不到了'])])
+        w.drain()
+        self.assertEqual(w.texts()[-1],'动图找不到了')
+        self.assertEqual(len(w.sent),2)
+
+    def test_says_so_when_the_picture_is_gone(self):
+        w = self.w
+        for words in ('#999','那张猫',12):
+            count = len(w.sent)
+            w.now += 60
+            w.add('大肥鱼，转发一下')
+            w.script.extend([dict(say=['转好了'],forward=words),dict(say=['找不到了'+str(words)])] if words!=12
+                            else [dict(say=['啥图'],forward=words)])
+            w.drain()
+            self.assertEqual(len(w.sent),count+1)
+        self.send_images(image(fixture.png(5)))
+        w.step()
+        w.withdrawn.add(('10',str(w.index)))
+        w.script.extend([dict(say=['转好了'],forward='图A'),dict(say=['被撤回啦'])])
+        w.drain()
+        self.assertFalse(any(part['type']=='image' for _,parts in w.sent for part in parts))
+        self.assertNotIn('转好了',w.texts())
+
     def test_limits_and_collect_off(self):
         w = self.w
         self.send_images(*(image(fixture.png(i)) for i in range(3)))

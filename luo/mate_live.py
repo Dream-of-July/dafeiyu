@@ -44,6 +44,7 @@ _ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请�
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
                unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', had='那张图你早就存过了，别说刚存的。',
                at='你 @ 的名字对不上人。照聊天里显示的名字写全，对不上就别 @。',
+               forward='那张图转不了，可能太久了或者对方撤回了，别说转了。',
                sticker='没翻到能发的表情包，这次发不了，别说发了。', unsaved='那张图你还没存过，要发就连 keep 一起写；不想存就别说要发它。', empty='直接告诉对方结果，没查到也说一声。')
 
 
@@ -250,6 +251,7 @@ class _Turn:
     reply: mate.Reply | None = None
     saves: tuple = ()
     picked: tuple = ()
+    picture: tuple = ()
     bubbles: deque = field(default_factory=deque)
     sent: int = 0
     spoke: bool = False
@@ -1103,6 +1105,19 @@ class MateLive:
             result[f'#{lines[mid]}'] = mid,read
         return result
 
+    def _picture(self,t,view,images,words):
+        """Where the original of a picture in this chat is kept, or nothing if it is gone."""
+        tag = shown(words)
+        known = {**self._numbered(t,view),**self._attached(t,view,images)}
+        if tag not in known or self._withdrawn(t.room)(known[tag][0]) or memory.withdrawn(self.reader,t.room,known[tag][0]):
+            return ()
+        index = next((index-1 for letter,_,index in view.images if '图'+letter == tag),None)
+        row = self.db.execute('SELECT mid,idx,body FROM display_media WHERE room=? AND mid=? AND idx<10 AND (? IS NULL OR idx=?) ORDER BY idx',
+                              (t.room,known[tag][0],index,index)).fetchone()
+        if not row or preview_image.moments(preview_image.original(bytes(row[2]))):
+            return ()  # Of an old animation only the grid made for the model may be left.
+        return row[:2]
+
     def _callable(self,t,raw,view,owner):
         """Whom an @ in her words can reach. An empty account is somebody who asked for quiet."""
         said = raw.get('say') if isinstance(raw,dict) else None
@@ -1141,7 +1156,7 @@ class MateLive:
                 return None,'repeat'
             reply = replace(reply,say=say)
         if reply.need:
-            reply = replace(reply,say=reply.say[:1],sticker='',react='',poke=False)
+            reply = replace(reply,say=reply.say[:1],sticker='',forward='',react='',poke=False)
         text = '\n'.join(reply.say)
         if re.search(r'(?<![a-zA-Z0-9_])p\d{3,}(?![a-zA-Z0-9_])',text):
             return None,'code'
@@ -1168,7 +1183,7 @@ class MateLive:
         if not text:
             if t.found:
                 return None,'empty'
-            if not (reply.react or reply.poke or reply.need or reply.sticker) and t.look.reason in ('addressed','missed'):
+            if not (reply.react or reply.poke or reply.need or reply.sticker or reply.forward) and t.look.reason in ('addressed','missed'):
                 said = raw.get('say') or []
                 repeats = {turns.norm(x) for x in own}
                 repeats.update(turns.norm(x.text) for x in view.lines if x.who!='self')
@@ -1346,6 +1361,15 @@ class MateLive:
             target, reply = None, replace(reply,quote=False,react='',poke=False)  # The answer is for the person who asked.
         if not t.found:
             t.target,t.speaker = (target.mid,target.who) if target and target.who!='self' else (t.mid,t.peer)
+        t.picture = ()
+        if reply.forward:
+            t.picture = self._picture(t,view,images,reply.forward)
+            if t.picture:
+                reply = replace(reply,sticker='')  # The same request, not a second picture.
+            elif not retry and (reply.say or not t.look.optional):
+                return 'forward'
+            else:
+                t.trace.append('想转发图片，没找到原图')
         t.picked = ()
         if reply.sticker and not t.crisis and not self._marked(room,t.speaker):
             t.picked,wrong,saved = self._sticker(t,e,view,reply,attached)
@@ -1377,7 +1401,7 @@ class MateLive:
         if packet and e.management and self._guard(t):
             e.moderator.submit(*e.management)
         if t.crisis or self._marked(room,t.speaker):
-            reply = replace(reply,sticker='',react='',poke=False)
+            reply = replace(reply,sticker='',forward='',react='',poke=False)
         t.reply = reply
         t.saves = (t.saves + tuple((*attached[tag],note) for tag,note in reply.keep))[:2]
         if reply.need:
@@ -1517,6 +1541,10 @@ class MateLive:
             packet = mate.packet(reply,'[表情：'+label+']',first=not t.bubbles)
             packet.update(_sticker_only=True,sticker=key,_again=bool(shown(reply.sticker)))
             t.bubbles.append(packet)
+        if reply.forward and t.picture:
+            packet = mate.packet(reply,'[转发的图片]',first=not t.bubbles)
+            packet['_picture'] = t.picture
+            t.bubbles.append(packet)
         self.db.commit()
         if t.bubbles:
             t.due = t.started + mate.pause_seconds(t.bubbles[0]['text'],self.rng)
@@ -1615,7 +1643,7 @@ class MateLive:
 
     def _quote(self,t,packet):
         mid = t.mid if t.look.reason=='missed' else t.target
-        if t.echo or mid.startswith('notice.') or packet.get('_sticker_only'):
+        if t.echo or mid.startswith('notice.') or packet.get('_sticker_only') or packet.get('_picture'):
             return
         target = self._line(t.room,mid)
         timeline = getattr(self.app,'timeline',None)
@@ -1666,6 +1694,8 @@ class MateLive:
             return self._finish(t,status.get('reason') or 'receipt')
         t.sent += 1
         t.bubbles.popleft()
+        if packet.get('_picture'):
+            t.trace.append('转发了一张图片')
         if packet.get('_at'):
             t.trace.append(f"@ 了 {len(packet['_at'])} 个人")
         self._spoke(t)

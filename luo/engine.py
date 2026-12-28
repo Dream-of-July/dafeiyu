@@ -1,6 +1,7 @@
 """Account-bound dialogue. Transport owns every send and its acknowledgement."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sqlite3
@@ -12,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from . import voice_lines, threads, limits, workshop_tools, research, controls, recall, chat_style, biography, evolution, public_feed, cards, emoji_library, directory, room_context, group_memory, events, memory, qq, rhythm, turns, tone, voice, learning, curiosity
 from .memory import first
-from . import agent_loop, bili_card, mate, writer
+from . import agent_loop, bili_card, mate, preview_image, writer
 from .model import Model, ModelError
 
 
@@ -690,6 +691,13 @@ class Engine:
             segments = mate.spoken(out)
             if out.get('_sticker_only'):
                 segments = []
+            elif out.get('_picture'):
+                blob = first(self.db,'SELECT body FROM display_media WHERE room=? AND mid=? AND idx=?',
+                             draft['room'],*out['_picture']).get('body')
+                blob = blob and preview_image.original(bytes(blob))
+                if blob and preview_image.moments(blob):
+                    blob = b''  # Only the grid made for the model is left, not the animation.
+                segments = [dict(type='image',data=dict(file='base64://'+base64.b64encode(blob).decode()))] if blob else []
             elif out.get('_quote_mid'):
                 segments.insert(0,dict(type='reply',data=dict(id=out['_quote_mid'])))
             elif out.get('_reply_current') and draft['trigger'] and draft['route']!='share':
@@ -756,6 +764,9 @@ class Engine:
                         if image:directory.remember(self.db,d['room'],str(mid),now,[image])
                     except (OSError,KeyError,ValueError):
                         pass
+            if out.get('_picture') and getattr(self,'local_media',False):
+                self.db.execute('INSERT OR REPLACE INTO display_media SELECT room,?,0,?,body FROM display_media WHERE room=? AND mid=? AND idx=?',
+                                (str(mid),now,d['room'],*out['_picture']))
             if d['route']=='share':
                 events.mark_shared(self.db,d['room'],out['key'],now,revision=out['revision_id'])
             return True
