@@ -77,5 +77,5 @@ export const lead = (tone, head, line, act = '', figure = '') => html`<section c
   <div class="lead-top"><div><h2>${head}</h2><p>${line}</p></div>${act ? html`<div class="lead-act">${act}</div>` : ''}</div>${figure}</section>`;
 /** 2911000 as 291 万, small numbers in full */
 export const wan = n => n < 10000 ? num(n) : `${n >= 1e6 ? Math.round(n / 1e4) : Math.round(n / 1e3) / 10} 万`;
-/** The same as an amount of text: 291 万字, 1,500 字 */
-export const words = n => n < 10000 ? `${num(n)} 字` : `${wan(n)}字`;
+/** The same with its unit: 291 万 Token, 1,500 Token */
+export const tokens = n => `${wan(n)} Token`;

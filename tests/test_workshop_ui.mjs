@@ -804,7 +804,7 @@ await check('spending: talking is not limited, working by herself is, and more i
   app.ws.spend = {...spend, subscription: true};
   contains(chat(app), '订阅内，今天约合 $1.22');
   app.ws.spend = {...spend, talk: {usd: 0, tokens: 30000, unpriced: 30000}, auto: {...spend.auto, usd: 0}};
-  contains(chat(app), '今天用了 3 万 token');
+  contains(chat(app), '今天用了 3 万 Token');
 });
 
 await check('mixed spending only says the paid portion was spent', () => {
