@@ -53,6 +53,20 @@ class AttentionTests(unittest.TestCase):
             look, = self.due(policy, 8)
             self.assertEqual(look.mid, '1' if also_addressed else '0')
 
+    def test_quoting_the_thing_she_asked_about_answers_her(self):
+        for asked,quoting in ((True,True),(True,False),(False,True)):
+            with self.subTest(asked=asked,quoting=quoting):
+                policy = self.policy()
+                self.line(policy, 0, '大肥鱼，这是真的吗', addressed=True)
+                look, = self.due(policy, 5)
+                policy.spoke('r', NOON + 8, ('p1',), question=asked)
+                policy.looked('r', NOON + 8, 'said', look=look, seen=0, answered=('p1',))
+                self.line(policy, 13, '这个', other_target=True, quoting=quoting)
+                self.line(policy, 19, '对')
+                looks = self.due(policy, 26)
+                self.assertEqual([(x.reason, x.mid) for x in looks],
+                                 [('talk', '19')] if asked and quoting else [])
+
     def test_called_window_renews_with_each_reply(self):
         policy = self.policy()
         for i in range(6):

@@ -30,6 +30,7 @@ _UNPROMPTED = ('glance','lull','chain')
 _PICTURE = re.compile(r'(?:"type": "|\[CQ:)(?:image|sticker|mface|market_face)\b')
 _LOADING = 20  # seconds a group waits for its pictures
 _CALM = 3  # seconds until the next bubble that leave room for another group's model call
+_OWED = 900  # seconds she still goes back to a lookup that broke off
 _LOOKS = dict(addressed='有人叫她', talk='接着聊', mention='有人提到她', missed='醒后补看', glance='翻群',
               lull='群里安静', chain='大家在刷同一句')
 _OUTCOMES = {'said':'说了', 'pass':'没说', 'failed':'没成'}
@@ -152,7 +153,8 @@ def classify(engine, m, peer, quote, notice, at, now, *, active=False, talking=F
              ('direct' if addressed else 'paused' if paused else 'follow' if talking and not cfg.direct_only else 'listen'))
     return attention.Heard(room, m['id'], 0, peer, at, m['text'], addressed, bool(other),
                            bool(m['images'] or 'image' in m['missing']),
-                           bool(m.get('sources') or '[卡片' in m['text']), notice, ignore, crisis), route
+                           bool(m.get('sources') or '[卡片' in m['text']), notice, ignore, crisis,
+                           bool(other and m['reply_to'] and not own)), route
 
 
 def quiet(usage):
@@ -318,8 +320,33 @@ class MateLive:
             cards.init(db)
             directory.init(db)
             evolution.init(db)
+            # What she went to look up and has not answered yet. The lookup itself ends with the process or the connection.
+            db.execute('CREATE TABLE IF NOT EXISTS owed(room TEXT,mid TEXT,peer TEXT,ts INTEGER,PRIMARY KEY(room,mid))')
+            db.execute('DELETE FROM owed WHERE ts<?',(live._now()-_OWED,))
+        self.owed = set()
         self.seen.update(db.execute("SELECT room,max(seq) FROM lines WHERE side='self' AND kind<>'history' GROUP BY room"))
         self._overnight()
+        for room in owner.rooms:
+            self._resume(room)
+
+    def _resume(self,room):
+        """Look again at what she promised to look up and lost on the way."""
+        now = live._now()
+        for mid,peer,ts,seq in self.db.execute('''SELECT l.mid,l.speaker,l.ts,l.seq FROM owed o JOIN lines l USING(room,mid)
+                WHERE o.room=? AND o.ts>=? AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room
+                AND p.peer=l.speaker AND p.until_ts>?)''' + scene._VISIBLE + ' ORDER BY l.seq',(room,now-_OWED,now)).fetchall():
+            busy = any(not t.cancel and t.room==room and mid in (t.mid,t.target) for t in self._items())
+            if not busy and not self._withdrawn(room)(mid):
+                self.owed.add((room,mid))
+                self.attention._rooms[room].pending['missed',peer] = attention._Pending('missed',mid,peer,ts,seq,now,ts)
+
+    def _promise(self,t):
+        """Off to the tools. Until she is back, this answer is owed."""
+        if t.speaker and not t.target.startswith('notice.'):
+            with self.db:
+                self.db.execute('INSERT OR IGNORE INTO owed VALUES(?,?,?,?)',(t.room,t.target,t.speaker,live._now()))
+        t.tool_at = time.monotonic()
+        self.tools.append(t)
 
     def _overnight(self):
         """Calls she has slept through. Attention keeps them in memory only, and that ends with the process."""
@@ -804,6 +831,19 @@ class MateLive:
                 self.attention.looked(t.room,live._now(),outcome,look=t.look,seen=b.seen,
                                       answered=tuple(b.answered),held=b.held,
                                       lost=tuple(x for x in b.lost if x[0] not in b.answered))
+        try:
+            cut = (t.cancel == 'revoked' or self.live._stopped or not self.live._member()
+                   or self.connection != self._connection())
+            if cut and not (t.found and t.spoke):  # Nobody has heard the result yet.
+                t.cancel = 'revoked'
+                with self.live._cv:
+                    self._resume(t.room)
+            else:
+                with self.db:
+                    self.db.execute('DELETE FROM owed WHERE room=? AND mid IN (?,?)',(t.room,t.target,t.mid))
+                self.owed -= {(t.room,t.target),(t.room,t.mid)}
+        except sqlite3.Error:
+            pass
         outcome = 'said' if t.spoke else 'failed' if failed or why in ('receipt','worker','receipt_unknown','send_failed') else 'pass'
         # The owner reads these lines in the workbench, so no internal codes.
         done = t.gesture if t.gesture and not t.sent else _OUTCOMES[outcome]
@@ -1028,6 +1068,9 @@ class MateLive:
         n = line.n if line else ''
         if row.get('kind')=='poke':
             why = f"{who}{row['body'].strip('[]') if row['body'].startswith('[') else '戳了戳你'}。"
+        elif (t.room,t.mid) in self.owed:
+            said = '' if line else f"：「{row['body'][:80]}」"
+            why = f'你答应了{who}去查'+(f'（#{n}）' if line else said)+('。' if t.found else '，查到一半断了，还没给他结果。接着查完再告诉他。')
         elif reason=='glance':
             why = '没人叫你，你就是顺手翻了翻群。'
         elif reason=='lull':
@@ -1559,7 +1602,11 @@ class MateLive:
             # Before her words: if QQ refuses, 「喏」 must not stand there alone.
             t.bubbles.append(dict(mate.packet(reply,t.relay['text'],first=True),**t.relay))
         for text in reply.say:
-            t.bubbles.append(mate.packet(reply,text,first=not t.bubbles))
+            packet = mate.packet(reply,text,first=not t.bubbles)
+            cited = view and view.by_n(dict(reply.cites).get(text))
+            if cited and not cited.mid.startswith('notice.'):
+                packet['_quote_mid'] = cited.mid
+            t.bubbles.append(packet)
         if reply.sticker and t.picked:
             key,label = t.picked
             packet = mate.packet(reply,'[表情：'+label+']',first=not t.bubbles)
@@ -1570,8 +1617,7 @@ class MateLive:
             t.due = t.started + mate.pause_seconds(t.bubbles[0]['text'],self.rng)
             self.outbox[t.room] = t
         elif reply.need:
-            t.tool_at = time.monotonic()
-            self.tools.append(t)
+            self._promise(t)
         else:
             self._react(t,e)
             self._finish(t)
@@ -1663,7 +1709,7 @@ class MateLive:
 
     def _quote(self,t,packet):
         mid = t.mid if t.look.reason=='missed' else t.target
-        if t.echo or mid.startswith('notice.') or packet.get('_sticker_only') or packet.get('_picture') or packet.get('_relay'):
+        if packet.get('_quote_mid') or t.echo or mid.startswith('notice.') or packet.get('_sticker_only') or packet.get('_picture') or packet.get('_relay'):
             return
         target = self._line(t.room,mid)
         timeline = getattr(self.app,'timeline',None)
@@ -1704,6 +1750,8 @@ class MateLive:
             self._react(t,e)
             self._quote(t,t.bubbles[0])
         packet = t.bubbles[0]
+        if packet.get('_quote_mid') and self._withdrawn(t.room)(packet['_quote_mid']):
+            del packet['_quote_mid']
         if not self._guard(t) or packet.get('_sticker_only') and (
                 self._marked(t.room,t.speaker) or self._marked(t.room,t.peer) or e.controls['stickers']=='off'):
             return self._finish(t,'blocked')
@@ -1726,7 +1774,6 @@ class MateLive:
             t.due = time.time()+mate.pause_seconds(t.bubbles[0]['text'],self.rng)
         elif t.reply.need:
             self.outbox.pop(t.room,None)
-            t.tool_at = time.monotonic()
-            self.tools.append(t)
+            self._promise(t)
         else:
             self._finish(t)

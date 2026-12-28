@@ -538,6 +538,16 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual(self.asks[0].quote, dict(who='你', said='先说一句'))
         self.assertEqual(self.asks[0].raw['message'], body)
 
+    def test_a_written_reply_mark_becomes_a_real_quote(self):
+        linked = []
+        self.studio.timeline.quoted = lambda *a: linked.append(a[-1])
+        self.script = [dict(say=['先说一句']),
+                       lambda: dict(say=[f"（回{self.number('第1条')}）接着说",'（回家了）真的'])]
+        self.feed(1,'第1条')
+        self.feed(2)
+        self.assertEqual([text for _,text in self.out][-2:],['接着说','（回家了）真的'])
+        self.assertEqual(linked,['1'])
+
     def test_need_failure_fallback(self):
         self.stub(error='资料不可用')
         self.script = [dict(need='核对'), dict(say=[]), dict(say=['p1']), dict(say=[])]

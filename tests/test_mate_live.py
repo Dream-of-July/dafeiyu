@@ -360,6 +360,15 @@ class Worker(TestCase):
                                            dict(type='text',data=dict(text='新一条'))])
         self.assertEqual(self.sent[-1][1],[dict(type='text',data=dict(text='再一条'))])
 
+    def test_a_written_reply_mark_becomes_a_real_quote(self):
+        self.add('大肥鱼，第一句')
+        self.add('旁边一句',uid='102')
+        self.script.append(lambda: dict(say=['（回#1）本命','（回家了）真的'],to=2))
+        self.drain()
+        reply = lambda mid,text: [dict(type='reply',data=dict(id=mid)),dict(type='text',data=dict(text=text))]
+        self.assertEqual([x[1] for x in self.sent],
+                         [reply('1','本命'),[dict(type='text',data=dict(text='（回家了）真的'))]])
+
     def album(self):
         self.uri = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
         self.app.album = NS(available=lambda *a:True,search=lambda *a:[dict(id='ok',uri=self.uri,intent='赞同')],
@@ -531,6 +540,58 @@ class Worker(TestCase):
         self.assertIn('合成结果',self.calls[2][1].text)
         self.assertEqual(self.sent[0][1][0],dict(type='reply',data=dict(id='1')))
         self.assertEqual(self.texts(),['答甲','答乙'])
+
+    def test_a_lookup_cut_off_by_a_restart_is_finished_afterwards(self):
+        def restart():
+            self.live.mate.close()
+            self.live.mate = None
+        def reconnect():
+            self.wire.generation += 1
+        for n,end in enumerate((restart,reconnect),1):
+            uid = str(100+n)
+            asked = []
+            hold = threading.Event()
+            def collect(app,db,m,ask,*,now,guard):
+                asked.append(ask.mid)
+                if len(asked)==1:
+                    hold.wait(5)
+                return self.found(text='合成结果',trace=('测试工具 · 完成',))
+            self.tools(collect)
+            self.add('大肥鱼，帮我查甲',uid=uid)
+            mid = str(self.index)
+            self.script.append(dict(say=['我查查'],need='甲'))
+            while not (self.live.mate and self.live.mate.looking):
+                self.now += 5
+                self.step()
+            self.assertEqual(self.db.execute('SELECT mid FROM owed').fetchall(),[(mid,)])
+            end()
+            hold.set()
+            self.now += 20
+            self.script.extend([dict(need='甲'),dict(say=[f'查到了{n}'])])
+            while self.script:
+                self.now += 5
+                self.step()
+            self.drain()
+            self.assertIn('查到一半断了',self.calls[-2][1].text)
+            self.assertNotIn('查到一半断了',self.calls[-1][1].text.rpartition('【这次】')[2])
+            self.assertEqual(asked,[mid,mid])
+            self.assertEqual(self.texts()[-2:],['我查查',f'查到了{n}'])
+            self.assertEqual(self.db.execute('SELECT * FROM owed').fetchall(),[])
+
+    def test_an_old_or_withdrawn_promise_is_dropped(self):
+        self.add('大肥鱼，帮我查甲')
+        self.script.append(dict(say=['嗯']))
+        self.drain()
+        for ts,gone in ((self.now-901,()),(self.now,[('10','1')])):
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO owed VALUES('10','1','p1',?)",(ts,))
+            self.withdrawn.update(gone)
+            self.live.mate.close()
+            self.live.mate = None
+            self.add('随便聊聊',uid='103')
+            self.step()
+            self.assertFalse(self.live.mate.owed)
+        self.assertEqual(self.texts(),['嗯'])
 
     def test_tool_error_and_empty_fallback(self):
         self.tools(lambda *a,**kw:self.found(error='无结果'))

@@ -53,6 +53,7 @@ class Heard:
     notice: str = ''
     ignorable: bool = False
     crisis: bool = False
+    quoting: bool = False  # somebody else's message is quoted, not merely named
 
 
 @dataclass(frozen=True)
@@ -372,11 +373,13 @@ class Attention:
         room.count_line(ev.at)
         room.human_tail.append(ev.at)
         room.line_number += 1
-        if ev.other_target:
+        # She asked which one, and they point at it. That is an answer to her.
+        other = ev.other_target and not (ev.quoting and person.question and _conversation(person, ev.at))
+        if other:
             person.question = False
             person.answered_at = float('-inf')
         called = ev.at - person.called <= 180
-        answering = (not ev.other_target and not person.closed and
+        answering = (not other and not person.closed and
                      (person.question and _conversation(person, ev.at) or 0 <= ev.at - person.answered_at <= 180))
         follow = (ev.at - room.last_spoke <= 45 and room.uncalled < 2
                   and any(peer == 'self' for peer, _, _ in list(room.recent_lines)[-3:]))
@@ -395,7 +398,7 @@ class Attention:
             wait = 2 if ev.notice == 'poke' else 6 if fragment else 3
             room.arm('addressed', ev, wait)
 
-        in_conversation = not ev.other_target and _conversation(person, ev.at)
+        in_conversation = not other and _conversation(person, ev.at)
         talk = answering or (in_conversation and (called or follow)
                              and (ev.image or len(text) > 1 and not _face_only(text)))
         answers_room = not ev.other_target and 0 <= ev.at - room.asked_room <= 300

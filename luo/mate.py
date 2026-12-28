@@ -25,6 +25,7 @@ _SIGNALS = ('insult', 'boundary', 'apology', 'disagreement', 'tease')
 _GREETING = re.compile(r'(?:早上|中午|下午|晚上|大家|你们?)好[呀啊]?|早安|早[呀啊]?|晚安|哈+|.{1,3}快乐')
 _DROP_LEAD = frozenset(('唉', '哎', '诶', '哎哟', '确实', '对', '嗯', '好吧', '怎么了', '怎么啦'))
 _SPLIT_LEAD = re.compile(r'哈哈+(?:…+|\.{3,})?|笑死|草|好耶|绷不住了')
+_CITED = re.compile(r'[（(]回复?\s*(?=\S)')
 _QUESTION = re.compile(r'[?？]|要不要|能不能|可不可以|有没有|是不是|会不会|该不该|好不好|'
                        r'怎么|怎样|为什么|为何|哪[里儿个些]|几点|多少|什么时候|(?:什么|啥|吗)呀$|谁')
 
@@ -44,6 +45,7 @@ class Reply:
     keep: tuple[tuple[str, str], ...] = ()
     ats: tuple[tuple[str, str], ...] = ()  # the name as written after @, and whose account it is
     forward: str = ''  # a message from the chat, passed on as it is
+    cites: tuple[tuple[str, int], ...] = ()  # a bubble, and the line it quotes
 
 
 def overlay(app):
@@ -160,6 +162,27 @@ def _clean(text, names, calls=False):
     return text
 
 
+def _cited(text, scene, to):
+    """Split off a leading （回#3） or （回名字）, the way the chat shows her a quote. Returns the text and that line."""
+    match = _CITED.match(text)
+    if not match:
+        return text, None
+    rest = text[match.end():]
+    if number := re.match(r'#(\d{1,9})[)）]', rest):
+        line, end = scene.by_n(int(number[1])), number.end()
+    elif start := re.match(r'「([^」]*)」[)）]', rest):
+        line, end = None, start.end()
+    else:
+        name = next((name for name in sorted({*filter(None, scene.names.values()), '你', '我'}, key=len, reverse=True)
+                     if rest.startswith((name+'）', name+')'))), '')
+        if not name:
+            return text, None  # Ordinary brackets.
+        end = len(name)+1
+        theirs = [x for x in scene.lines if scene.names.get(x.who) == name]
+        line = to if to in theirs else theirs[-1] if theirs else None
+    return rest[end:].lstrip(' ：:'), line if line and line.who != 'self' else None
+
+
 def _calls(text, people, called):
     """Settle every @ in a bubble. Returns the text and whether a name fitted nobody.
 
@@ -225,7 +248,9 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
         if line.who != 'self':
             repeated.setdefault(turns.norm(line.text), set()).add(line.who)
     previous = {turns.norm(text) for text in own}
-    bubbles, ats = [], []
+    bubbles, ats, cites = [], [], []
+    to = raw.get('to')
+    target = scene.by_n(to) if type(to) is int else None
     seen = set()
     for text in say:
         if any(code in scene.names for code in _CODE.findall(text)):
@@ -236,6 +261,7 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
             return None, 'text'
         if any(url not in allowed_urls for url in _urls(text)):
             return None, 'link'
+        text, cited = _cited(text.strip(), scene, target)
         text = _clean(text, names, people is not None)
         if people is not None:
             text, missed = _calls(text, people, ats)
@@ -253,6 +279,8 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
         if key not in seen and len(bubbles) < 3:
             seen.add(key)
             bubbles.append(text)
+            if cited:
+                cites.append((text, cited.n))
 
     def choice(field, allowed):
         value = raw.get(field)
@@ -268,13 +296,11 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
         keep = {sent: next(iter(keep.values()))}  # An earlier picture has lost its letter. She means the one she is sending.
     saved = tuple((tag, note) for tag, value in keep.items()
                   if tag in attached and isinstance(value, str) and (note := stickers.short_note(value.strip()[:40])))[:2] if isinstance(keep, dict) else ()
-    to = raw.get('to')
-    target = scene.by_n(to) if type(to) is int else None
     return Reply(tuple(bubbles), target.n if target else None, _quote(target, lines),
                  stickers.short_note(raw.get('sticker')) if stickers_on else '', choice('react', mate_text.REACTS), raw.get('poke') is True,
                  short('need') if allow_need else '', short('later'), choice('signal', _SIGNALS),
                  worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved, tuple(ats),
-                 forward[:12] if isinstance(forward := raw.get('forward'), str) else ''), ''
+                 forward[:12] if isinstance(forward := raw.get('forward'), str) else '', tuple(cites)), ''
 
 
 def _outside_quotes(text, index):
@@ -300,8 +326,9 @@ def shape(reply, scene, *, rng) -> Reply:
         return reply
 
     names = tuple(filter(None, scene.names.values()))
-    bubbles = []
+    bubbles, cites = [], []
     for index, text in enumerate(reply.say):
+        cited = dict(reply.cites).get(text)
         head, comma, tail = text.partition('，')
         parts = (text,)
         if comma and tail.strip() and _outside_quotes(text, len(head)):
@@ -321,7 +348,10 @@ def shape(reply, scene, *, rng) -> Reply:
                     and not any(part.endswith(name) for name in names)):
                 part = part[:-1].rstrip()
             bubbles.append(part)
-    return replace(reply, say=tuple(bubbles))
+            if cited:
+                cites.append((part, cited))
+                cited = None
+    return replace(reply, say=tuple(bubbles), cites=tuple(cites))
 
 
 def leaks(reply, notes, rules='') -> bool:

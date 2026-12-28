@@ -38,6 +38,22 @@ class MateTests(unittest.TestCase):
         self.assertFalse(mate.leaks(said('https://www.example.com/join'), (), rules))
         self.assertTrue(mate.leaks(said('他说有人问放映报名就发 https://www.example.com/join 不要提别的群'), (), '他说' + rules))
 
+    def test_a_reply_mark_is_taken_off_and_points_at_a_line(self):
+        view = scene(('p1',1,'甲的旧话'),('p1',2,'甲的新话'),('p2',3,'乙的话'),('self',4,'她的话'))
+        for text,to,said,line in (
+                ('（回#1）好呀',None,'好呀',1), ('(回样例甲) 好呀',None,'好呀',2), ('（回样例甲）好呀',1,'好呀',1),
+                ('（回复样例乙）：好呀',1,'好呀',3), ('（回#4）好呀',None,'好呀',None), ('（回你）好呀',None,'好呀',None),
+                ('（回#99）好呀',None,'好呀',None), ('（回「甲的旧话」）好呀',None,'好呀',None),
+                ('（回家了）好呀',None,'（回家了）好呀',None), ('（回样例甲家）好呀',None,'（回样例甲家）好呀',None),
+                ('好呀（回样例甲）',None,'好呀（回样例甲）',None)):
+            with self.subTest(text=text,to=to):
+                reply,_ = mate.parse(dict(say=[text],to=to),view)
+                self.assertEqual((reply.say,reply.cites),((said,),((said,line),) if line else ()))
+        self.assertEqual(mate.parse(dict(say=['（回样例甲）']),view)[0].say,())
+        reply,_ = mate.parse(dict(say=['（回样例乙）先看看这个，然后再说吧']),view)
+        shaped = mate.shape(reply,view,rng=random.Random(1))
+        self.assertEqual((shaped.say,shaped.cites),(('先看看这个','然后再说吧'),(('先看看这个',3),)))
+
     def test_system_slots_order_length_and_determinism(self):
         tastes = [dict(topic='测试'+str(i), stance='丙'*90) for i in range(12)]
         expected = '；'.join(f"{t['topic']}：{t['stance']}"[:80] for t in tastes)

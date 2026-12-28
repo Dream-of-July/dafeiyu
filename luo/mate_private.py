@@ -921,7 +921,10 @@ class Turn:
             except Exception:
                 pass
 
-    def _quote(self, reply):
+    def _quote(self, reply, text=''):
+        cited = self.view.by_n(dict(reply.cites).get(text))
+        if cited and not cited.mid.startswith('notice.') and not self.box._recalled(self.uid, cited.mid):
+            return cited.mid
         if self.sent or self.last.notice:
             return ''
         explicit = request_quote(self.last.text)
@@ -973,7 +976,7 @@ class Turn:
             if self._prune():
                 return 'refresh'
             j = self.last
-            quote = self._quote(reply)
+            quote = self._quote(reply, text)
             def guard():
                 return self.guard() and not box._recalled(self.uid, quote)
             if not guard():
