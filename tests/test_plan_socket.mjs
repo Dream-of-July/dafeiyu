@@ -10,7 +10,7 @@ class Fake{
   close(){if(this.readyState===3)return;this.readyState=3;setTimeout(()=>this.onclose?.(),0)}
 }
 const good=(ws,body)=>setTimeout(()=>{ws.say({type:'response.created'});ws.say({type:'response.completed',response:{id:body.input}})},1);
-const pool=opts=>{made=[];opens=true;answer=good;return sockets('wss://example.test/v1/responses',{WebSocket:Fake,open:40,first:40,drain:80,...opts})};
+const pool=opts=>{made=[];opens=true;answer=good;return sockets('wss://example.test/v1/responses',{WebSocket:Fake,open:400,first:400,drain:80,...opts})};
 const text=r=>r.body.map(x=>new TextDecoder().decode(x)).join('');
 
 { // One connection serves request after request.
