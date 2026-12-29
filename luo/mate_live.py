@@ -1084,7 +1084,7 @@ class MateLive:
         elif reason=='lull':
             why = '群里安静有一会儿了。你要是正好有想说的就起个头，没有就算了。'
         elif reason=='chain':
-            why = '他们在刷同一句。'
+            why = '他们在刷同一句。觉得好玩就凑一个，没必要每次都跟。'
         elif not line:
             stamp = localtime.local(row['ts'], cfg.timezone)
             label = '' if cfg.timezone == localtime.DEFAULT else localtime.name(cfg.timezone, row['ts']) + ' '
