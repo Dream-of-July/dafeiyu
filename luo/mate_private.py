@@ -1014,6 +1014,7 @@ class Turn:
     def _send(self, reply):
         box = self.box
         timing = box._timing(self.uid)
+        quoted = set()
         for text in reply.say[:1] if reply.need else reply.say:
             onebot._segments(text, self.uid)
             if timing or self.request == 0:
@@ -1028,6 +1029,9 @@ class Turn:
                 return 'refresh'
             j = self.last
             quote = '' if self.opening else self._quote(reply, text)
+            if quote in quoted:
+                quote = ''  # The bubble before already hangs on it.
+            quoted.add(quote)
             def guard():
                 return self.guard() and not box._recalled(self.uid, quote)
             if not guard():

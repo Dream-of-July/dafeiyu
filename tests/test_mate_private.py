@@ -568,6 +568,16 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual([text for _,text in self.out][-2:],['接着说','（回家了）真的'])
         self.assertEqual(linked,['1'])
 
+    def test_one_message_is_quoted_once_a_turn(self):
+        linked = []
+        self.studio.timeline.quoted = lambda *a: linked.append(a[-1])
+        self.script = [dict(say=['先说一句']),
+                       lambda: dict(say=[f"（回{self.number('第1条')}）一",f"（回{self.number('第1条')}）二",f"（回{self.number('第2条')}）三"])]
+        self.feed(1,'第1条')
+        self.feed(2,'第2条')
+        self.assertEqual([text for _,text in self.out][-3:],['一','二','三'])
+        self.assertEqual(linked,['1','2'])
+
     def test_need_failure_fallback(self):
         self.stub(error='资料不可用')
         self.script = [dict(need='核对'), dict(say=[]), dict(say=['p1']), dict(say=[])]

@@ -166,13 +166,13 @@ class QQFacesTest(unittest.TestCase):
         read = self.group({'type': 'market_face', 'data': {
             'summary': '[狗头]', 'file': inbox_fixture.PNG,
         }})
-        self.assertEqual(read['text'], '[原图1 · 商城表情 狗头]')
+        self.assertEqual(read['text'], '[原图1 · 商城表情 狗头]（表情包）')
         self.assertEqual(read['missing'], [])
         self.assertEqual(len(read['images']), 1)
         self.assertEqual(self.group({'type': 'mface', 'data': {}})['text'], '[图片未读取]')
         self.assertEqual(self.group({'type': 'mface', 'data': {
             'file': inbox_fixture.PNG,
-        }})['text'], '[原图1]')
+        }})['text'], '[原图1]（表情包）')
 
     def test_market_label_checks_plain_text_fallback_and_length(self):
         data = {'summary': '[CQ:face,id=14]', 'text': '<tag>', 'name': '[' + '长' * 19 + ']'}

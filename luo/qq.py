@@ -149,6 +149,15 @@ def _plain(value):
     return not re.search(r"[\x00-\x1f<>]|\[CQ:|://|base64,|(?:token|secret|key)=", value, re.I)
 
 
+STICKER = "（表情包）"  # behind a picture that QQ shows as a sticker
+
+
+def is_sticker(kind, data):
+    """QQ marks what was sent from the sticker panel. A photo has sub_type 0."""
+    return (kind != "image" or bool(data.get("emoji_id")) or str(data.get("sub_type") or "0") not in ("0", "False")
+            or "动画表情" in str(data.get("summary") or ""))
+
+
 def market_face_label(data):
     for key in ("summary", "text", "name"):
         value = data.get(key)
@@ -360,7 +369,7 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                     if track_images:
                         out.setdefault("image_slots", []).append(picture)
                     detail = f" · 商城表情 {label}" if label else ""
-                    append(f"[原图{len(out['images'])}{detail}]")
+                    append(f"[原图{len(out['images'])}{detail}]" + (STICKER if not depth and is_sticker(kind, d) else ""))
                 image_index += 1
             elif kind in ("node", "forward"):
                 children = d.get("content") or d.get("messages") or d.get("message")

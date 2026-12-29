@@ -338,7 +338,7 @@ class Directory:
         for line in lines:
             line.update(people.get(line['speaker'],{}))
             if line.get('images'):
-                line['body']=re.sub(r'\[原图\d+\]','',line['body']).strip()
+                line['body']=re.sub(r'\[原图\d+\](?:（表情包）)?','',line['body']).strip()
                 if line['side']=='self':
                     line['basis'].append('从本群已启用的表情中选图，随这条回复一起发出。')
         lines.sort(key=lambda x:x['ts'])

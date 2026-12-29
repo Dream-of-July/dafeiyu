@@ -276,6 +276,7 @@ class _Turn:
     hearing: dict = field(default_factory=dict)
     opened: set = field(default_factory=set)  # forwarded chats she chose to read
     greeted: set = field(default_factory=set)  # already called by the @ in front of a quote
+    quoted: dict = field(default_factory=dict)  # message -> the bubble that quotes it, once a turn
     aim: str = ''  # the message her words answer, as she or the lookup says. Only this one may be quoted
 
     @property
@@ -1096,7 +1097,8 @@ class MateLive:
             elif not t.look.dialogue:
                 why = f'你刚插了{who}一句，{who}又说话了（#{n}），多半是在跟别人说。'
             elif attention._IMAGE.search(row['body']) and not attention._IMAGE.sub('',row['body']).strip():
-                why = f'你刚跟{who}聊过，{who}只发了张图（#{n}）。要是表情包，多半就是他当时的反应，不一定在等你回。'
+                why = (f'你刚跟{who}聊过，{who}发了张表情包（#{n}），是他当时的心情，没在等你回。' if qq.STICKER in row['body'] else
+                       f'你刚跟{who}聊过，{who}只发了张图（#{n}），不一定在等你回。')
             else:
                 why = f'你刚跟{who}聊过，{who}又说话了（#{n}），多半还在跟你说，也可能不是。'
         elif reason=='mention':
@@ -1811,6 +1813,8 @@ class MateLive:
         packet = t.bubbles[0]
         if packet.get('_quote_mid') and self._withdrawn(t.room)(packet['_quote_mid']):
             del packet['_quote_mid']
+        if packet.get('_quote_mid') and t.quoted.setdefault(packet['_quote_mid'],packet) is not packet:
+            del packet['_quote_mid']  # The bubble before already hangs on it.
         self._greet(t,packet)
         if not self._guard(t) or packet.get('_sticker_only') and (
                 self._marked(t.room,t.speaker) or self._marked(t.room,t.peer) or e.controls['stickers']=='off'):

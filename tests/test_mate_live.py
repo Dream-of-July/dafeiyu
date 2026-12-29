@@ -410,11 +410,37 @@ class Worker(TestCase):
         self.assertEqual([p['data']['qq'] for p in parts if p['type']=='at'],['103'])
 
     def test_a_quote_calls_its_author_once_a_turn(self):
-        self.assertEqual(self.quoted(['（回#1）真的','（回#1）假的']),[['reply','at','text'],['reply','text']])
+        self.assertEqual(self.quoted(['（回#1）真的','（回#1）假的']),[['reply','at','text'],['text']])
         self.assertEqual([body for body, in self.db.execute("SELECT body FROM lines WHERE side='self' ORDER BY seq")],['真的','假的'])
+
+    def test_two_bubbles_may_quote_two_messages(self):
+        self.assertEqual(self.quoted(['（回#1）真的','（回#2）假的']),[['reply','at','text'],['reply','at','text']])
 
     def test_a_quote_does_not_call_somebody_who_asked_for_quiet(self):
         self.assertEqual(self.quoted(['（回#1）真的'],quiet=True),[['reply','text']])
+
+    def test_a_sticker_is_told_from_a_photo(self):
+        self.album()
+        self.add([dict(type='image',data=dict(file=self.uri,sub_type=1,summary='[动画表情]'))])
+        self.add([dict(type='image',data=dict(file=self.uri,sub_type=0,summary=''))])
+        self.add([dict(type='image',data=dict(file=self.uri))])
+        self.script.extend([dict(say=[])]*3)
+        self.drain()
+        self.assertEqual([body for body, in self.db.execute('SELECT body FROM lines ORDER BY seq')],
+                         ['[原图1]（表情包）','[原图1]','[原图1]'])
+
+    def test_a_lone_sticker_after_her_words_is_a_mood(self):
+        self.plan(dict(say=['好']))
+        self.drain()
+        self.album()
+        self.now += 20
+        self.script.append(dict(say=[]))
+        self.add([dict(type='image',data=dict(file=self.uri,sub_type=1))])
+        self.drain()
+        said = self.calls[-1][1].text
+        self.assertRegex(said,r'\[图[A-D]?\]（表情包）')
+        self.assertIn('是他当时的心情',said)
+        self.assertNotIn('多半还在跟你说',said)
 
     def test_a_lone_picture_is_not_taken_for_an_answer(self):
         self.plan(dict(say=['好']))
