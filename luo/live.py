@@ -247,6 +247,7 @@ def _init(db, bot):
     db.execute("CREATE INDEX IF NOT EXISTS live_notes ON notes(room,mid)")
     db.execute("""CREATE TABLE IF NOT EXISTS live_seen_previews(
         room TEXT, mid TEXT, ts INTEGER, PRIMARY KEY(room,mid))""")
+    db.execute("CREATE INDEX IF NOT EXISTS live_preview_time ON live_seen_previews(ts)")
     # After a crash, the durable note is proof of settlement. An interrupted
     # send without that note is indeterminate and never goes back in the queue.
     now = _now()

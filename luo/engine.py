@@ -7,6 +7,7 @@ import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -95,6 +96,18 @@ def _outside_turn_transaction(db):
         db.isolation_level = previous
 
 
+_ingesting = ContextVar('ingesting', default=None)
+
+
+def ingest_engine(worker, room):
+    """Keep the app's settings and model factory live. Only DDL can be reused."""
+    token = _ingesting.set(worker)
+    try:
+        return worker.app.engine(room, worker.db)
+    finally:
+        _ingesting.reset(token)
+
+
 class Engine:
     """Use one instance per account and serialise ingest, claim and settle calls."""
 
@@ -111,11 +124,19 @@ class Engine:
         self.resolve_quote = resolve_quote
         self.system = voice.prompt(cfg.name,cfg.persona,curiosity=cfg.curiosity)
         with db:
-            memory.init(db,cfg.bot)
-            biography.init(db)
-            evolution.init(db)
-            db.execute("""CREATE TABLE IF NOT EXISTS direct_attack(
-              room TEXT, peer TEXT, mid TEXT, ts INTEGER, PRIMARY KEY(room,peer))""")
+            worker = _ingesting.get()
+            if worker is not None and worker.db is db and worker.engine_schema == db.execute(
+                    'PRAGMA schema_version').fetchone()[0]:
+                memory.bind(db, cfg.bot)
+            else:
+                memory.init(db,cfg.bot)
+                biography.init(db)
+                evolution.init(db)
+                db.execute("""CREATE TABLE IF NOT EXISTS direct_attack(
+                  room TEXT, peer TEXT, mid TEXT, ts INTEGER, PRIMARY KEY(room,peer))""")
+                if worker is not None and worker.db is db:
+                    worker.engine_schema = db.execute('PRAGMA schema_version').fetchone()[0]
+                    self._initialized_for = worker
             self.model = model if model is not None else Model(db)
 
     def _join_budget(self,now):
@@ -261,7 +282,7 @@ class Engine:
             return quiet('interrupted')
         if backfill and cards.cleared(db,uid,now):
             return quiet('interrupted')
-        history = memory.recent(db,room,now)
+        history = memory.recent(db,room,now) if member is None and not backfill else []
         quote = first(db,'SELECT * FROM lines WHERE room=? AND mid=? AND ts<=?',room,m['reply_to'],now)
         timeline=getattr(getattr(self,'studio',None),'timeline',None)
         if timeline:
@@ -328,7 +349,13 @@ class Engine:
             if (not strand and route in ('listen','other_target','other_name') and self.controls['moderateRecall']
                     and recall.candidate(text,repeat)):
                 self.review=(room,uid,mid,stamp,text,repeat)
+        # The first observation can create its own tables. Only accept that
+        # change while holding the writer lock, starting from our known schema.
+        worker = getattr(self, '_initialized_for', None)
+        initialized = worker is not None and worker.engine_schema == db.execute('PRAGMA schema_version').fetchone()[0]
         mentions = events.observe(db,room,m['text'],now)
+        if initialized:
+            worker.engine_schema = db.execute('PRAGMA schema_version').fetchone()[0]
         if member is not None:
             return dict(heard=replace(heard, seq=seq), message=m, quote=quote, route=route,
                         manage=(room,uid,mid,stamp,text,repeat) if manage else None)
@@ -701,6 +728,10 @@ class Engine:
                     blob = b''  # Only the grid made for the model is left, not the animation.
                 segments = [dict(type='image',data=dict(file='base64://'+base64.b64encode(blob).decode()))] if blob else []
             elif out.get('_quote_mid'):
+                if out.get('_to'):
+                    if segments[0]['type']=='text':
+                        segments[0]['data']['text'] = ' '+segments[0]['data']['text']
+                    segments.insert(0,dict(type='at',data=dict(qq=out['_to'])))
                 segments.insert(0,dict(type='reply',data=dict(id=out['_quote_mid'])))
             elif out.get('_reply_current') and draft['trigger'] and draft['route']!='share':
                 segments.insert(0,dict(type='reply',data=dict(id=draft['trigger'])))

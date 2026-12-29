@@ -208,6 +208,26 @@ class Update(unittest.TestCase):
         self.assertEqual(len({uid for _, _, uid in seen}), 6)
         self.assertFalse(list(work.iterdir()))
 
+    def test_new_test_modules_are_absent_from_baseline_group(self):
+        from docker import workshop_run
+        release, snapshot, work = (self.m.ROOT / n for n in ('baseline', 'candidate', 'trial'))
+        for root in (release, snapshot):
+            (root / 'tests').mkdir(parents=True)
+            (root / 'tests/test_existing.py').write_text('original')
+        (snapshot / 'tests/test_added.py').write_text('added')
+        work.mkdir()
+        def run(command, tree, env, deadline, cancelled, uid):
+            if command[-1] == 'test_existing.py':
+                self.assertFalse((tree / 'tests/test_added.py').exists())
+                self.assertEqual((tree / 'tests/test_existing.py').read_text(), 'original')
+                return 1, 'Ran 1 test in 1s\nFAILED (failures=1)'
+            self.assertTrue((tree / 'tests/test_added.py').is_file())
+            return 0, 'Ran 2 tests in 1s'
+        with patch.object(workshop_run, 'members', return_value=[]), \
+                patch.object(broker, '_drain_stream', side_effect=run):
+            result = broker.run_tests(snapshot, work, baseline=release)
+        self.assertEqual(result[:3], (False, 2, 1), result)
+
     def test_exclusions_are_exact_and_current(self):
         root = Path(__file__).resolve().parents[2]
         files = {p.name for p in (root / 'tests').iterdir()

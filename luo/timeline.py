@@ -283,7 +283,9 @@ class Timeline:
         text='text' if private else 'body'
         byref={key(scope,x.get('_mid' if private else 'mid','')):x for x in lines}
         with self.lock:
-            meta={k:r for k,r in self.rows.items() if r['scope']==scope and self._fresh(r)}
+            cutoff, deleted_cutoff = self.min_ts(), int(time.time())-60*86400
+            meta={k:r for k,r in self.rows.items() if r['scope']==scope
+                  and r.get('ts',0)>=(deleted_cutoff if r.get('deleted') else cutoff)}
             media=dict(self.media)
         removed={k for k,v in meta.items() if v.get('deleted')}
         for h,line in byref.items():

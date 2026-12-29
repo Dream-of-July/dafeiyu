@@ -17,13 +17,24 @@ MISSING_IMAGE_GUIDE = ('图片未读取时别猜图里有什么，先回复文�
                        '才简短说明一次没看到，不要反复说图片加载不了。')
 
 
+_NON_ALNUM = re.compile(r'[\W_]+')
+
+
 def norm(s):
-    return ''.join(x for x in unicodedata.normalize('NFKC',s).casefold() if x.isalnum())
+    return _NON_ALNUM.sub('', unicodedata.normalize('NFKC',s).casefold())
 
 
 def overlap(s):
     s = norm(s)[:800]
     return {s[i:i+2] for i in range(len(s)-1)}
+
+
+def overlap_count(s, words):
+    # Short queries need only a few substring checks, not a set for the whole quote.
+    if len(words) <= 12:
+        text = norm(s)[:800]
+        return sum(word in text for word in words)
+    return len(words & overlap(s))
 
 
 def same(a, b):

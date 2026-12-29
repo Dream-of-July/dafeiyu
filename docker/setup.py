@@ -11,6 +11,7 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -26,16 +27,55 @@ def _private(path, data):
     tmp = path.with_name('.' + path.name + '.' + secrets.token_hex(4))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.geteuid() == 0:
+            os.chown(tmp, 10001, 10001)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
     finally:
-        os.close(fd)
-    if os.geteuid() == 0:
-        os.chown(tmp, 10001, 10001)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+        tmp.unlink(missing_ok=True)
+
+
+def _publish(home, files):
+    """Prepare private rollback copies before replacing any live files."""
+    with tempfile.TemporaryDirectory(dir=home, prefix='.setup-') as temp:
+        stage = Path(temp)
+        undo = {}
+        for name in files:
+            try:
+                fd = os.open(home / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                undo[name] = None
+                continue
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise OSError('Invalid setup file')
+                backup = stage / name
+                _private(backup, stream.read())
+                undo[name] = backup
+        changed = []
+        try:
+            for name, data in files.items():
+                target = home / name
+                if data is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    _private(target, data)
+                changed.append(name)
+        except BaseException:
+            for name in reversed(changed):
+                target, backup = home / name, undo[name]
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, target)
+            raise
 
 
 def _ask(prompt, known='', hint=''):
@@ -214,10 +254,8 @@ def cmd_setup():
     with native.directory(HOME) as fd:
         native.lock_exclusive(fd)
         if old:
-            _private(HOME / 'live.json.bak', (HOME / 'live.json').read_bytes())
-        for name, data in files.items():
-            _private(HOME / name, data)
-        (HOME / 'setup.json').unlink(missing_ok=True)
+            files = {'live.json.bak': (HOME / 'live.json').read_bytes(), **files}
+        _publish(HOME, {**files, 'setup.json': None})
     print('已保存。运行 docker compose up -d --force-recreate 后生效。')
     return 0
 

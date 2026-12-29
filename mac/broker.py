@@ -209,56 +209,85 @@ def protected(tree, *, commands=True):
     return files
 
 
-def run_tests(fence, snapshot, work, cancelled, marks=(), *, node=None):
+def run_tests(fence, snapshot, work, cancelled, marks=(), *, node=None, baseline=None):
     mark = fence.new_mark()
     try:
-        return _run_tests(fence, snapshot, work, cancelled, (mark, *marks), node)
+        return _run_tests(fence, snapshot, work, cancelled, (mark, *marks), node, baseline)
     finally:
         fence.sweep(mark)
 
 
-def _run_tests(fence, snapshot, work, cancelled, marks, node):
-    tree = shutil.copytree(snapshot, work / 'run')
-    scratch = work / 'scratch'
-    scratch.mkdir()
-    tests = tree / 'tests'
-    if not any(tests.glob('test_*.py')):
+def _run_tests(fence, snapshot, work, cancelled, marks, node, baseline):
+    installed = (baseline or snapshot) / 'tests'
+    if not any(installed.glob('test_*.py')):
         return False, 0, 0, '这个版本里没有 tests/，无法验证补丁。'
-    ports = fence.free_ports()
-    env = fence.env(scratch, scratch, ALUO_ROOT=str(scratch / 'ALuo'), PYTHONDONTWRITEBYTECODE='1',
-                    **fence.port_helpers(scratch / 'ports', ports))
-    env['PYTHONPATH'] = os.pathsep.join((env['PYTHONPATH'], str(tree), str(tests)))
-    prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports, marks)]
     deadline = time.monotonic() + TEST_SECONDS
+    proposed = []
+    if baseline is not None:
+        for case in sorted((snapshot / 'tests').glob('test_*')):
+            old = installed / case.name
+            if case.suffix in ('.py', '.mjs') and case.is_file() and (
+                    not old.is_file() or old.read_bytes() != case.read_bytes()):
+                proposed.append(case.name)
 
-    def run(*args):
-        return run_group([*prefix, *args], tree, env, deadline - time.monotonic(), cancelled, True)
-
-    code, output = run(sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py')
-    ran = re.search(r'^Ran (\d+) tests? in', output, re.M)
-    total = int(ran[1]) if ran else 0
-    if code or not total:
-        failed = sum(int(n) for n in re.findall(r'(?:failures|errors|unexpected successes)=(\d+)', output)) or 1
-        return False, max(0, total - failed), failed, output
-    # Do not walk a test-writable directory outside the fence. Discover and
-    # copy node cases from the pinned snapshot, not Python's working tree.
-    cases = sorted((snapshot / 'tests').glob('test_*.mjs'))
-    if cases:
-        if not node:
-            return False, total, 1, '找不到 Node.js，无法完成前端测试。'
-        tree = shutil.copytree(snapshot, work / 'node')
-        scratch = work / 'node-scratch'
+    def group(folder, source, names=None):
+        tree = shutil.copytree(snapshot, work / folder)
+        if source != snapshot / 'tests':
+            shutil.rmtree(tree / 'tests', ignore_errors=True)
+            shutil.copytree(source, tree / 'tests')
+        scratch = work / ('scratch' if folder == 'run' else folder + '-scratch')
         scratch.mkdir()
         ports = fence.free_ports()
-        env = fence.env(scratch, scratch, ALUO_ROOT=str(scratch / 'ALuo'),
+        env = fence.env(scratch, scratch, ALUO_ROOT=str(scratch / 'ALuo'), PYTHONDONTWRITEBYTECODE='1',
                         **fence.port_helpers(scratch / 'ports', ports))
-        prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports, marks, node=node)]
-    for test in cases:
-        code, text = run(node, str(test.relative_to(snapshot)))
-        if code:
-            return False, total, 1, output + '\n' + test.name + ' 失败\n' + text
-        total += 1
-    return True, total, 0, output
+        env['PYTHONPATH'] = os.pathsep.join((env['PYTHONPATH'], str(tree), str(tree / 'tests')))
+        prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports, marks)]
+        command = (['discover', '-s', 'tests', '-p', 'test_*.py'] if names is None else
+                   [Path(name).stem for name in names if name.endswith('.py')])
+        total = 0
+        output = ''
+        if command:
+            code, output = run_group([*prefix, sys.executable, '-B', '-m', 'unittest', *command],
+                                     tree, env, deadline - time.monotonic(), cancelled, True)
+            counts = re.findall(r'^Ran (\d+) tests? in', output, re.M)
+            total = int(counts[-1]) if counts else 0
+            if code or not total:
+                summaries = re.findall(r'^FAILED \((.*)\)\s*$', output, re.M)
+                failed = sum(int(n) for n in re.findall(r'(?:failures|errors|unexpected successes)=(\d+)',
+                                                       summaries[-1] if summaries else '')) or 1
+                return False, max(0, total - failed), failed, output
+        # Discover from the pinned source, never the Python-writable tree.
+        cases = (sorted(source.glob('test_*.mjs')) if names is None else
+                 [source / name for name in names if name.endswith('.mjs')])
+        if cases:
+            if not node:
+                return False, total, 1, '找不到 Node.js，无法完成前端测试。'
+            tree = shutil.copytree(snapshot, work / ('node' if folder == 'run' else folder + '-node'))
+            if source != snapshot / 'tests':
+                shutil.rmtree(tree / 'tests', ignore_errors=True)
+                shutil.copytree(source, tree / 'tests')
+            scratch = work / ('node-scratch' if folder == 'run' else folder + '-node-scratch')
+            scratch.mkdir()
+            ports = fence.free_ports()
+            env = fence.env(scratch, scratch, ALUO_ROOT=str(scratch / 'ALuo'),
+                            **fence.port_helpers(scratch / 'ports', ports))
+            prefix = [fence.EXEC, '-p', fence.test_profile(tree, scratch, ports, marks, node=node)]
+        for test in cases:
+            code, text = run_group([*prefix, node, 'tests/' + test.name], tree, env,
+                                   deadline - time.monotonic(), cancelled, True)
+            if code:
+                return False, total, 1, output + '\n' + test.name + ' 失败\n' + text
+            total += 1
+        return True, total, 0, output
+
+    ok, passed, failed, output = group('run', installed)
+    if proposed:
+        good, n, bad, tail = group('proposed', snapshot / 'tests', proposed)
+        ok &= good
+        passed += n
+        failed += bad
+        output += '\n' + tail
+    return ok, passed, failed, output
 
 
 FILE_SECONDS = 120
@@ -627,7 +656,8 @@ class Broker:
             require(not extra, '这个文件不会被安装：' + str(min(extra, default=''))[:200])
             with workdir() as work:
                 try:
-                    ok, passed, failed, output = run_tests(m.fence, snapshot, work, cancelled, (self.mark,), node=m.links.NODE)
+                    ok, passed, failed, output = run_tests(m.fence, snapshot, work, cancelled, (self.mark,),
+                                                         node=m.links.NODE, baseline=self.release)
                 except subprocess.TimeoutExpired:
                     ok, passed, failed, output = False, 0, 1, '测试超过 600 秒，已中止。'
             result = dict(ok=ok, passed=passed, failed=failed, output_tail=output[-6000:])

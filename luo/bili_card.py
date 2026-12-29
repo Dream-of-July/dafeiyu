@@ -257,6 +257,8 @@ def deliver(app, wire, original, guard, send, *, room=None, peer='', session=Non
         if not link:
             return plain()
         label = 'link_card: '
+        if link_card.blocked(app):
+            return plain('app_refused')
         if not callable(getattr(wire,'_admin_call',None)):
             return plain('unsupported')
     elif re.search(r'://|www\.', text[:link[1]]+text[link[2]:], re.I):

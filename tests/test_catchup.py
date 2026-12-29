@@ -91,6 +91,23 @@ class Missed(test_mate_live.Worker):
             self.assertFalse(self.live.busy())
         self.assertFalse(self.calls or self.sent)
 
+    def test_connection_second_is_history_and_deduplicated_by_mid(self):
+        self.known()
+        rows = [self.row(100, 1), self.row(101, 0, '大肥鱼你在吗'),
+                self.row(102, 0), self.row(102, 0), self.row(103, -1)]
+        self.open(rows, knows=2)
+        self.drain()
+        self.assertEqual(self.stored(), ['100', '101', '102'])
+        self.assertFalse(self.gap() or self.calls or self.sent)
+        self.add('大肥鱼你在吗', message_id='101')
+        self.drain()
+        self.assertFalse(self.calls or self.sent)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM lines WHERE mid='101'").fetchone()[0], 1)
+        self.now += 60
+        self.open(rows[:-1])
+        self.assertEqual(self.stored(), ['100', '101', '102'])
+        self.assertFalse(self.calls or self.sent)
+
     def test_the_next_question_shows_both_parts_apart(self):
         self.known()
         self.open([self.row(100, 1800, '昨天那件事定了'), self.row(101, 1700, '周六去')])
@@ -123,6 +140,8 @@ class Missed(test_mate_live.Worker):
         self.known(3600)
         rows = [self.row(90, 7200), self.row(100, 1800), self.row(101, 1700, uid=int(BOT)),
                 self.row(102, 1600, group_id=20), self.row(103, 60), self.row(104, 10)]
+        self.add('合成闲聊', message_id='103', time=self.now-60)
+        self.step()
         self.open(rows, since=60)
         self.drain()
         self.assertEqual(self.stored(), ['100'])  # 103 and 104 come in live and may be answered.

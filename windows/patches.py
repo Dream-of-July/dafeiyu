@@ -102,7 +102,7 @@ def cases(snapshot):
 
 
 @contextmanager
-def trial_copy(snapshot, *, end=None, cancelled=lambda: False):
+def trial_copy(snapshot, *, end=None, cancelled=lambda: False, omit=()):
     class _CopyStopped(Exception):
         pass
 
@@ -117,6 +117,9 @@ def trial_copy(snapshot, *, end=None, cancelled=lambda: False):
         try:
             shutil.copytree(snapshot, tree, copy_function=copy)
             shutil.copytree(snapshot/CATALOG, tree, dirs_exist_ok=True, copy_function=copy)
+            for name in omit:
+                (tree/'tests'/name).unlink(missing_ok=True)
+                (tree/CATALOG/'tests'/name).unlink(missing_ok=True)
         except _CopyStopped:
             raise TimeoutError() from None
         yield tree
@@ -193,13 +196,13 @@ def _command(tree, name):
     return exe, args, _serve_pairs if python else None
 
 
-def _group(snapshot, name, deadline, cancelled):
+def _group(snapshot, name, deadline, cancelled, *, omit=()):
     started = time.monotonic()
     end = min(deadline, started + GROUP_SECONDS)
     copied = 0
     output = b''
     try:
-        with trial_copy(snapshot, end=end, cancelled=cancelled) as tree:
+        with trial_copy(snapshot, end=end, cancelled=cancelled, omit=omit) as tree:
             copied = time.monotonic() - started
             if cancelled() or time.monotonic() >= end:
                 raise TimeoutError()
@@ -235,17 +238,22 @@ def _group(snapshot, name, deadline, cancelled):
         return GroupResult(name, 0, time.monotonic()-started, copied, tail)
 
 
-def run_suite(snapshot, cancelled, *, report=None):
+def run_suite(snapshot, cancelled, *, report=None, baseline=None):
     deadline = time.monotonic() + SUITE_SECONDS
     python, node = cases(snapshot)
     names = sorted([*(case+'.py' for case in python), *node])
+    added = set()
+    if baseline is not None:
+        old = baseline / CATALOG / 'tests'
+        added = {p.name for p in (snapshot / CATALOG / 'tests').glob('test_*')
+                 if p.is_file() and not (old / p.name).is_file()}
 
     def guarded(name):
         while not cancelled() and time.monotonic() < deadline:
             if _SLOTS.acquire(timeout=.1):
                 try:
                     if not cancelled() and time.monotonic() < deadline:
-                        return _group(snapshot, name, deadline, cancelled)
+                        return _group(snapshot, name, deadline, cancelled, omit=() if name in added else added)
                 finally:
                     _SLOTS.release()
         return GroupResult(name, 0, 0, 0, 'cancelled' if cancelled() else 'suite timeout')
@@ -342,6 +350,8 @@ class Tickets:
             try:
                 tested = _snapshot(self.release, self.reference, tree, files, approved, ask)
                 options = {} if report is None else {'report': report}
+                if any(name.startswith('tests/') for name in files):
+                    options['baseline'] = self.release
                 self.passed = run_suite(tree, cancelled, **options)
                 if self.passed <= 0 or cancelled():
                     raise ValueError('incomplete acceptance')

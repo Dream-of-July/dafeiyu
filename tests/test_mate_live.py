@@ -218,7 +218,9 @@ class Worker(TestCase):
         self.assertTrue(self.live.busy())
 
     def texts(self):
-        return [s['data']['text'] for _,parts in self.sent for s in parts if s['type']=='text']
+        # The @ in front of a quote is followed by a space. The words themselves stay the same.
+        return [s['data']['text'].removeprefix(' ' if [p['type'] for p in parts[:i]]==['reply','at'] else '')
+                for _,parts in self.sent for i,s in enumerate(parts) if s['type']=='text']
 
     def tools(self, collect):
         import luo
@@ -356,8 +358,8 @@ class Worker(TestCase):
         self.assertEqual(self.db.execute("SELECT * FROM live_turns WHERE mid='1'").fetchone(),prior)
         self.assertEqual(self.db.execute('SELECT trigger FROM notes ORDER BY seq').fetchall(),
                          [('1',),('1#1',),('1#2',)])
-        self.assertEqual(self.sent[-2][1],[dict(type='reply',data=dict(id='1')),
-                                           dict(type='text',data=dict(text='新一条'))])
+        self.assertEqual(self.sent[-2][1],[dict(type='reply',data=dict(id='1')),dict(type='at',data=dict(qq='101')),
+                                           dict(type='text',data=dict(text=' 新一条'))])
         self.assertEqual(self.sent[-1][1],[dict(type='text',data=dict(text='再一条'))])
 
     def test_a_written_reply_mark_becomes_a_real_quote(self):
@@ -365,9 +367,41 @@ class Worker(TestCase):
         self.add('旁边一句',uid='102')
         self.script.append(lambda: dict(say=['（回#1）本命','（回家了）真的'],to=2))
         self.drain()
-        reply = lambda mid,text: [dict(type='reply',data=dict(id=mid)),dict(type='text',data=dict(text=text))]
+        reply = lambda mid,text: [dict(type='reply',data=dict(id=mid)),dict(type='at',data=dict(qq='101')),
+                                  dict(type='text',data=dict(text=' '+text))]
         self.assertEqual([x[1] for x in self.sent],
                          [reply('1','本命'),[dict(type='text',data=dict(text='（回家了）真的'))]])
+
+    def quoted(self, say, *, quiet=False):
+        self.add('第一句')
+        self.add('大肥鱼，你看他说的',uid='102')
+        def answer():
+            if quiet:
+                with self.db:
+                    self.db.execute('INSERT OR REPLACE INTO pause SELECT room,speaker,? FROM lines WHERE mid=?',(int(self.now)+900,'1'))
+            return dict(say=say,to=2)
+        self.script.append(answer)
+        self.drain()
+        return [[p['type'] for p in parts] for _,parts in self.sent]
+
+    def test_a_quote_calls_its_author_once_a_turn(self):
+        self.assertEqual(self.quoted(['（回#1）真的','（回#1）假的']),[['reply','at','text'],['reply','text']])
+        self.assertEqual([body for body, in self.db.execute("SELECT body FROM lines WHERE side='self' ORDER BY seq")],['真的','假的'])
+
+    def test_a_quote_does_not_call_somebody_who_asked_for_quiet(self):
+        self.assertEqual(self.quoted(['（回#1）真的'],quiet=True),[['reply','text']])
+
+    def test_a_lone_picture_is_not_taken_for_an_answer(self):
+        self.plan(dict(say=['好']))
+        self.drain()
+        self.album()
+        self.now += 20
+        self.script.append(dict(say=[]))
+        self.add([dict(type='image',data=dict(file=self.uri))])
+        self.drain()
+        said = self.calls[-1][1].text
+        self.assertIn('不一定在等你回',said)
+        self.assertNotIn('多半还在跟你说',said)
 
     def album(self):
         self.uri = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
@@ -593,6 +627,27 @@ class Worker(TestCase):
         self.drain()
         self.assertEqual((asked,self.texts()),(['1','1'],['我查查','查到了']))
         self.assertEqual(self.db.execute('SELECT * FROM owed').fetchall(),[])
+
+    def test_a_restart_after_the_result_went_out_does_not_look_again(self):
+        asked = []
+        def collect(app,db,m,ask,*,now,guard):
+            asked.append(ask.mid)
+            return self.found(text='合成结果',trace=('测试工具 · 完成',))
+        self.tools(collect)
+        self.add('大肥鱼，帮我查甲')
+        self.script.extend([dict(say=['我查查'],need='甲'),dict(say=['结果是三点','三点开始'])])
+        for _ in range(60):
+            if '结果是三点' in self.texts():
+                break
+            self.now += 5
+            self.step()
+        self.assertEqual(self.texts(),['我查查','结果是三点'])
+        self.assertEqual(self.db.execute('SELECT * FROM owed').fetchall(),[])
+        self.live.mate.close()
+        self.live.mate = None
+        self.now += 20
+        self.drain()
+        self.assertEqual(asked,['1'])
 
     def test_an_old_or_withdrawn_promise_is_dropped(self):
         self.add('大肥鱼，帮我查甲')
@@ -2331,4 +2386,5 @@ class Worker(TestCase):
         self.script.append(dict(say=['看到了']))
         self.drain()
         self.assertIn(uri, self.calls[-1][2])
-        self.assertNotIn('small', self.calls[-1][2])
+        # The small one stays where it was first sent. The one she is asked about comes in full.
+        self.assertEqual(self.calls[-1][2].count('small'), 1)

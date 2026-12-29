@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from urllib.parse import urlsplit
 
 from . import model_facts
@@ -15,6 +16,7 @@ OFFICIAL = {'api.openai.com': 'openai', 'api.anthropic.com': 'anthropic', 'api.d
 GATEWAY = 'http://127.0.0.1:18766/v1'
 _LOCK = threading.RLock()
 _notes = threading.local()
+_pending = {}  # unsent reservations owned by live connections in this process
 
 
 def default_usd(tokens):
@@ -174,6 +176,8 @@ def note_receipt(pool, reply, start, system, messages):
     estimate = not prompt
     if estimate:
         prompt = (96 + len(system.encode()) + len(messages[0]['content'].encode())) // 3
+    estimate |= model_facts.cache_price_estimated(line.model, prompt, getattr(reply, 'cached', 0),
+                                                  getattr(reply, 'cache_write', 0), line.entry)
     amount = line.quote(prompt, getattr(reply, 'output', 0), start, end,
                         cached=getattr(reply, 'cached', 0), written=getattr(reply, 'cache_write', 0), hours=0)
     _notes.pending = pool.studio.meter, Bill(line, amount, band and band['period'], estimate and amount is not None)
@@ -210,6 +214,52 @@ def init(db):
         coalesce(c.reserved,0) AS reserved,coalesce(c.estimated,0) AS estimated,
         max(0,u.charged_tokens-coalesce(c.priced_tokens,0)) AS unpriced_tokens
         FROM luo_model_usage u LEFT JOIN luo_daily_cost c USING(day)""")
+
+
+    db.execute("""CREATE TABLE IF NOT EXISTS luo_model_reservation(
+        id TEXT PRIMARY KEY,day TEXT NOT NULL,tokens INTEGER NOT NULL,micros INTEGER,
+        images INTEGER NOT NULL,search INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0)""")
+    with _LOCK:
+        # Initializing another Model on a live meter must not cancel its requests.
+        for ident, owner in list(_pending.items()):
+            try:
+                owner.execute('SELECT 1')
+            except sqlite3.ProgrammingError as exc:
+                if 'closed database' in str(exc):
+                    _pending.pop(ident)
+        abandoned = [row for row in db.execute("""SELECT id,day,tokens,micros,images,search
+            FROM luo_model_reservation WHERE sent=0""") if row[0] not in _pending]
+        if abandoned:
+            with atomic(db):
+                for ident, day, tokens, micros, images, search in abandoned:
+                    if not db.execute('DELETE FROM luo_model_reservation WHERE id=? AND sent=0', (ident,)).rowcount:
+                        continue
+                    db.execute("""UPDATE luo_model_usage SET calls=calls-1,reserved_tokens=reserved_tokens-?,
+                        charged_tokens=charged_tokens-?,images=images-?,search_calls=search_calls-? WHERE day=?""",
+                        (tokens, tokens, images, search, day))
+                    if micros is not None:
+                        db.execute("UPDATE luo_daily_cost SET reserved=reserved-?,priced_tokens=priced_tokens-? WHERE day=?",
+                                   (micros, tokens, day))
+
+
+def reserve(db, day, tokens, micros, images, search):
+    ident = uuid.uuid4().hex
+    db.execute('INSERT INTO luo_model_reservation VALUES(?,?,?,?,?,?,0)',
+               (ident, day, tokens, micros, images, int(search)))
+    _pending[ident] = db
+    return ident
+
+
+def mark_sent(db, ident):
+    with atomic(db):
+        marked = db.execute('UPDATE luo_model_reservation SET sent=1 WHERE id=? AND sent=0', (ident,)).rowcount
+        _pending.pop(ident, None)
+    return bool(marked)
+
+
+def finish(db, ident):
+    db.execute('DELETE FROM luo_model_reservation WHERE id=?', (ident,))
+    _pending.pop(ident, None)
 
 
 class MeterConnection(sqlite3.Connection):

@@ -562,11 +562,13 @@ def pending(db, room, now, zone=localtime.DEFAULT):
 
 def cleared(db, uid, ts):
     """Was this said before the owner cleared the person? It may still have been waiting in a queue."""
-    return ts <= cutoffs(db).get(uid, -1)
+    return ts <= cutoffs(db, uid).get(uid, -1)
 
 
-def cutoffs(db):
+def cutoffs(db, uid=None):
     try:
+        if uid is not None:
+            return dict(db.execute("SELECT uid,ts FROM person_cutoff WHERE uid=?", (uid,)))
         return dict(db.execute("SELECT uid,ts FROM person_cutoff"))
     except sqlite3.OperationalError as exc:
         if str(exc) != "no such table: person_cutoff":
@@ -583,17 +585,22 @@ def _batch(db, room, cursor, now):
         ORDER BY l.seq LIMIT 500""", room, cursor, now)
 
 
-def _payload(db, room, lines, now, owner="", zone=localtime.DEFAULT):
+def _payload(db, room, lines, now, owner, zone, before_names):
     roster = Counter(line["speaker"] for line in lines if line["uid"] is not None)
     labels = names.table(db, room, list(roster), owner=owner)
     uids = {line["speaker"]: line["uid"] for line in lines}
     current = {}
-    for who, _ in roster.most_common(14):
-        card = _person(db, room, uids[who])
+    speakers = [who for who, _ in roster.most_common(14)]
+    slots = ','.join('?' for _ in speakers)
+    visible = {row["uid"]: _decode(row, (*_PERSON_LISTS, "evidence")) for row in memory.rows(db,
+        f"""SELECT * FROM people_cards p WHERE room=? AND uid IN ({slots})
+            AND NOT EXISTS (SELECT 1 FROM people_cards h WHERE h.uid=p.uid AND h.hidden=1)""",
+        room, *(uids[who] for who in speakers))} if speakers else {}
+    for who in speakers:
         current[who] = {"name": labels.get(who, "")}
-        if more := [n for n in names.known(db, uids[who]) if n != labels.get(who)]:
+        if more := [n for n in before_names[uids[who]][1] if n != labels.get(who)]:
             current[who]["names"] = more[:8]
-        if card and not hidden(db, uids[who]):
+        if card := visible.get(uids[who]):
             current[who].update({field: card[field] for field in _PERSON_FIELDS
                                  if card[field] and (field != "now" or card["now_until"] > now)})
     days = {}
@@ -650,7 +657,7 @@ def _diary_patch(value):
     return patch
 
 
-def _tolerant(answer):
+def _tolerant(answer, *, visit=False):
     """Drop malformed parts of a model answer so that one bad item cannot waste the batch."""
     def part(value, lists, texts, *, diary=False):
         value = value if type(value) is dict else {}
@@ -662,13 +669,16 @@ def _tolerant(answer):
         clean["ev"] = [n for n in numbers if type(n) is int] if type(numbers) is list else []
         return clean
 
-    if type(answer) is not dict or not answer.keys() & {"people", "room", "me"}:
+    if type(answer) is not dict or not answer.keys() & ({"people", "room", "me", "visit"} if visit else {"people", "room", "me"}):
         raise ValueError("invalid composition")
     people_part, found = answer.get("people"), {}
     for who, entry in (people_part if type(people_part) is dict else {}).items():
         if type(who) is not str or not _CODE.fullmatch(who) or type(entry) is not dict:
             continue
         found[who] = part(entry, _PERSON_LISTS, _PERSON_TEXT)
+        for field in _PERSON_LISTS:
+            if field in found[who] and not found[who][field] and entry[field] != []:
+                del found[who][field]
         if "now" in found[who]:
             days = entry.get("now_days")
             found[who]["now_days"] = min(days, 30) if type(days) is int and days > 0 else 7
@@ -825,8 +835,18 @@ def _write_composed_person(db, room, uid, patch, cited, receipts, spoken, now):
         previous = json.loads(state["evidence"]) if state else {}
         items = value if isinstance(value, list) else [value] if value else []
         fresh = supported if field == "into" and items else dict.fromkeys(items, mids)
-        evidence[field] = {item: list(dict.fromkeys([*previous.get(item, []), *fresh[item]]))[:8]
-                           for item in items}
+        evidence[field] = {}
+        for item in items:
+            evidence[field][item] = list(dict.fromkeys([*previous.get(item, []), *fresh[item]]))
+    # At most one batch of 500 lines plus eight earlier receipts per item.
+    refs = {mid for items in evidence.values() for mids in items.values() for mid in mids}
+    if refs:
+        stamps = {mid: (ts, seq) for mid, ts, seq in db.execute(
+            f"SELECT mid,ts,seq FROM lines WHERE room=? AND mid IN ({','.join('?' for _ in refs)})",
+            (room, *refs))}
+        for items in evidence.values():
+            for item, mids in items.items():
+                items[item] = sorted(mids, key=lambda mid: stamps.get(mid, (-1, -1)))[-8:]
     _upsert_person(db, room, uid, {**patch, "updated": now, "source": "compose",
                                    "evidence": [line["mid"] for line in receipts]})
     _save_fields(db, room, uid, patch, evidence=evidence)
@@ -965,10 +985,16 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
         return {"status": "empty", "cursor": cursor}
     batch_end = lines[-1]["seq"]
     # Both kinds of excluded evidence still count towards the room cursor.
+    def recalled(batch):
+        slots = ','.join('?' for _ in batch)
+        return {mid for mid, in db.execute(f"SELECT mid FROM withdrawn WHERE room=? AND mid IN ({slots})",
+                                           (room, *(line["mid"] for line in batch)))}
+
     before = cutoffs(db)
+    excluded = recalled(lines)
     lines = [line for line in lines
              if (line["uid"] not in before or line["ts"] > before[line["uid"]])
-             and not memory.withdrawn(db, room, line["mid"])
+             and line["mid"] not in excluded
              and not (withdrawn and withdrawn(line["mid"]))]
     if not lines:
         with _write(db):
@@ -977,7 +1003,7 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
 
     roster = [uid for uid, in db.execute("SELECT user FROM handles WHERE room=?", (room,))]
     def roster_names():
-        return {uid: (names.call(db, room, uid, owner=owner), names.known(db, uid)) for uid in roster}
+        return names.roster_names(db, room, roster, owner)
 
     before_names = roster_names()
     before_room = _room_card(db, room, now)
@@ -985,20 +1011,19 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
     def recheck():
         # The payload also contained the old room card. Don't write it back
         # after an erasure, even if the member didn't speak in this batch.
-        if ((enabled and not enabled()) or cutoffs(db) != before or
-                any(memory.withdrawn(db, room, line["mid"]) or (withdrawn and withdrawn(line["mid"]))
-                    for line in lines)):
+        if ((enabled and not enabled()) or cutoffs(db) != before or recalled(lines) or
+                (withdrawn and any(withdrawn(line["mid"]) for line in lines))):
             raise Unavailable()
         return roster_names() != before_names or _room_card(db, room, now) != before_room
 
     try:
         from . import voice_text
         for line in lines:
-            body = voice_text.own(line["body"] or "").replace("[转发的聊天记录]", " ")
+            body = voice_text.own(line["body"] or "")
             cleaned = " ".join(_IMAGE.sub("", body).split())
             line["instruction"] = bool(_INSTRUCTIONS.search(unicodedata.normalize("NFKC", cleaned)))
             line["text"] = cleaned[:120]
-        payload = _payload(db, room, lines, now, owner, zone)
+        payload = _payload(db, room, lines, now, owner, zone, before_names)
         system = SYSTEM
         visit_epoch = None
         if visits is not None and visits.enabled():
@@ -1006,7 +1031,7 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
             visit_epoch = visits.epoch
             system += "\n\n" + NOTE.replace("{now}", localtime.now_line(now, zone))
         answer = ask(system, payload)
-        updates, room_update, diary_update = _validated(_tolerant(answer), lines, now)
+        updates, room_update, diary_update = _validated(_tolerant(answer, visit=visit_epoch is not None), lines, now)
         room_sources = _item_sources(answer.get("room"), *room_update, lines)
         diary_sources = _item_sources(answer.get("me"), *diary_update, lines, diary=True, zone=zone)
         nicknames = _nicknames(answer, lines)

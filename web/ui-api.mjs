@@ -2,6 +2,8 @@
 const SLOW = {'model-options': 12000, 'browse-refresh': 45000, browse: 12000, 'chat-choices': 20000, 'chat-groups': 20000, 'chat-friend': 20000, 'chat-owner': 20000, reconnect: 20000, authorize: 20000,
   'profile-test': 26000, 'profile-models': 26000, 'lookup-check': 26000, 'forge-qq': 3500, 'phone-pair': 25000,
   'setup-connect': 25000, 'setup-probe': 20000, 'setup-save': 20000, 'update-check': 20000};
+const POLL = new Set(['state', 'persons', 'ws-state', 'ws-chat']);
+const REVISION = 'X-ALuo-Revision';
 const CODES = {budget: '今日额度已用完。', timeout: '模型响应超时。请重试。', transport: '无法连接模型服务。', not_configured: '尚未设置模型。'};
 
 /** Keys and sign-ins stay on the Mac. A phone's connection is not encrypted, so they are not even sent. */
@@ -21,16 +23,21 @@ export function words(message, status) {
 
 /** held(): is there something on screen that a reload would lose? */
 export function transport(token, {held = () => false, phone = false} = {}) {
+  const snapshots = new Map();
   let behind = false; // She restarted while someone was writing. The page reloads once that is saved.
   async function api(route, body = {}, {timeout} = {}) {
     if (phone && kept(route, body)) throw new ApiError(MAC, 403);
     if (behind && !held()) reopen();
     const signal = AbortSignal.timeout(timeout || SLOW[route] || 10000);
     const used = token;
+    const key = JSON.stringify(body), poll = POLL.has(route);
+    const cached = snapshots.get(route);
+    const headers = {'X-ALuo': used, 'Content-Type': 'application/json'};
+    if (poll) headers[REVISION] = cached?.revision || '0';
     let res;
     try {
       res = await fetch('/api/' + route, {method: 'POST', cache: 'no-store',
-        headers: {'X-ALuo': used, 'Content-Type': 'application/json'}, body: JSON.stringify(body), signal});
+        headers, body: key, signal});
     } catch (e) {
       // Safari only says it was aborted. Why is in the signal.
       throw new ApiError([e.name, signal.reason?.name].includes('TimeoutError') ? '请求超时。请重试。' : '无法连接工作台，可能正在重新启动。');
@@ -40,9 +47,19 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     if (out?.error === '登录已过期，请重新登录。' && !held()) location.replace('/'); // Only in Docker, see docker/console_proxy.py.
     if (res.status === 403 && out?.error === '请重新打开工作台') {
       const next = held() || !reopen() ? await renew() : '';
-      if (next && next !== used) { token = next; behind = true; return api(route, body, {timeout}); }
+      if (next && next !== used) { snapshots.clear(); token = next; behind = true; return api(route, body, {timeout}); }
     }
-    if (!res.ok || !out) throw new ApiError(words(out?.error, res.status), res.status);
+    if (!res.ok || !out) { snapshots.delete(route); throw new ApiError(words(out?.error, res.status), res.status); }
+    if (poll) {
+      const revision = res.headers?.get(REVISION);
+      if (out.unchanged === true && revision && revision === cached?.revision) {
+        const value = structuredClone(cached.value);
+        if (Object.hasOwn(out, 'now')) value.now = out.now;
+        return value;
+      }
+      if (revision && /^[a-f0-9]{64}$/.test(revision)) snapshots.set(route, {revision, value: structuredClone(out)});
+      else snapshots.delete(route);
+    }
     return out;
   }
   /** One file as it is. Only XMLHttpRequest tells how much has arrived. */
@@ -64,7 +81,7 @@ export function transport(token, {held = () => false, phone = false} = {}) {
     let {status, out} = await once();
     if (status === 403 && out?.error === '请重新打开工作台') {
       const next = await renew();
-      if (next && next !== token) { token = next; behind = true; ({status, out} = await once()); }
+      if (next && next !== token) { snapshots.clear(); token = next; behind = true; ({status, out} = await once()); }
     }
     if (phone && status === 401) location.replace('/pair');
     if (status !== 200 || !out) throw new ApiError(words(out?.error, status), status);

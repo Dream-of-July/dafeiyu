@@ -121,6 +121,32 @@ class AcceptanceGroups(unittest.TestCase):
         python, node = patches.cases(self.snapshot)
         self.assertCountEqual([*(name+'.py' for name in python), *node], files - patches.EXCLUDED.keys())
 
+    def test_new_test_modules_are_absent_from_baseline_group(self):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+        (self.tests/'test_existing.py').touch()
+        (self.tests/'test_added.py').touch()
+        (self.tests/'test_existing.mjs').touch()
+        baseline = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        old = baseline/patches.CATALOG/'tests'
+        old.mkdir(parents=True)
+        (old/'test_existing.py').touch()
+        (old/'test_existing.mjs').touch()
+        reports = []
+        def run(container, executable, args, work, end, **options):
+            tree = work.parent/'run'
+            added = executable.name == 'python.exe' and args[-1] == 'test_added'
+            self.assertEqual((tree/'tests/test_added.py').exists(), added)
+            self.assertEqual((tree/patches.CATALOG/'tests/test_added.py').exists(), added)
+            return 0, b'passed 2\n'
+        with (patch.object(patches, 'AppContainer', side_effect=lambda: MagicMock()),
+              patch.object(patches, 'grant_read'), patch.object(patches.native, 'private_mkdir'),
+              patch.object(patches.native, 'directory', side_effect=lambda _: nullcontext()),
+              patch.object(patches, 'bounded', run)):
+            self.assertEqual(patches.run_suite(self.snapshot, lambda: False, report=reports.append,
+                                               baseline=baseline), 5)
+        self.assertCountEqual([r.name for r in reports], ['test_existing.py', 'test_existing.mjs', 'test_added.py'])
+
     def test_isolated_parallel_groups_collect_failures_and_timeouts(self):
         import threading
         import time

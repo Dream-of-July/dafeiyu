@@ -116,6 +116,16 @@ class Tools(unittest.TestCase):
                     self.assertTrue(late['原话'][0].startswith('23:'))
                     one,_=t.history('2026-03-14',scope=1,q='第400句')
                     self.assertEqual(len(one['原话']),1)
+    def test_history_accepts_cq_string_messages(self):
+        rows=self.old_day(400)
+        for row in rows:
+            text=row['message'][0]['data']['text']
+            row['message']=text+' [CQ:image,file=synthetic] &#91;合成&#93;'
+        out,_=self.tools().history('2026-03-14',scope=1,q='第400句')
+        self.assertEqual(out['共有'],1)
+        self.assertIn('旧话第400句 [图片] [合成]',out['原话'][0])
+        self.assertNotIn('说明',out)
+
     def test_a_number_qq_forgot_gives_way_to_the_next(self):
         rows=self.old_day(700)
         with self.db:

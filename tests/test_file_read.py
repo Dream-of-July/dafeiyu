@@ -131,6 +131,22 @@ class Documents(unittest.TestCase):
         self.assertTrue(self.body(doc).startswith('日期\t\t内联\t2024-01-01\t2\n'))
         self.assertTrue(self.body(doc).endswith('50000\n'))
 
+    def test_xlsx_elapsed_time(self):
+        styles = ('<style><numFmts><numFmt numFmtId="164" formatCode="[hh]:mm:ss"/>'
+                  '<numFmt numFmtId="165" formatCode="[mm]:ss"/>'
+                  '<numFmt numFmtId="166" formatCode="[ss]"/>'
+                  '<numFmt numFmtId="167" formatCode="&quot;[h]&quot;hh:mm:ss"/></numFmts>'
+                  '<cellXfs>' + ''.join(f'<xf numFmtId="{n}"/>' for n in (46, 164, 165, 166, 14, 21, 167))
+                  + '</cellXfs></style>')
+        values = (1.5, -1.5, 1.5, 1.5, 45292, .5, .5)
+        cells = ''.join(f'<c r="{chr(65+i)}1" s="{i}"><v>{value}</v></c>' for i, value in enumerate(values))
+        doc = self.read(package({
+            'xl/workbook.xml': '<workbook><sheet name="时长"/></workbook>',
+            'xl/styles.xml': styles,
+            'xl/worksheets/sheet1.xml': f'<worksheet><sheetData><row r="1">{cells}</row></sheetData></worksheet>'}))
+        self.assertEqual(self.body(doc), '36:00:00\t-36:00:00\t36:00:00\t36:00:00\t2024-01-01'
+                                          '\t1899-12-31 12:00:00\t1899-12-31 12:00:00\n')
+
     def test_pptx(self):
         doc = self.read(package({
             'ppt/presentation.xml': '<p xmlns:r="urn:r"><sldId id="1" r:id="b"/><sldId id="2" r:id="a"/></p>',
@@ -162,6 +178,23 @@ class Documents(unittest.TestCase):
         doc = self.read(message.as_bytes())
         self.assertEqual(doc['kind'], 'mail')
         self.assertEqual(self.body(doc), '正文\n附件：note.txt')
+
+    def test_epub_html5_doctype_and_entity_guard(self):
+        files = {
+            'META-INF/container.xml': '<root><rootfile full-path="O/book.opf"/></root>',
+            'O/book.opf': '<package><item id="i" href="a.xhtml"/><spine><itemref idref="i"/></spine></package>',
+            'O/a.xhtml': '',
+        }
+        page = '<html><body><p>章节文字</p></body></html>'
+        for doctype in ('<!DOCTYPE html>', '<?xml version="1.0"?>\n<!doctype HTML >'):
+            doc = self.read(package({**files, 'O/a.xhtml': doctype + page}))
+            self.assertTrue(doc['ok'], doc)
+            self.assertEqual(self.body(doc), '章节文字')
+        for doctype in ('<!DOCTYPE html SYSTEM "file:///no">', '<!DOCTYPE html [<!ENTITY x "bad">]>',
+                        '<!DOCTYPE html><!ENTITY x "bad">'):
+            self.assertEqual(self.read(package({**files, 'O/a.xhtml': doctype + page}))['code'], 'damaged')
+        self.assertEqual(self.read(package({**files, 'O/a.xhtml': page,
+            'O/book.opf': '<!DOCTYPE html>' + files['O/book.opf']}))['code'], 'damaged')
 
     def test_encrypted_old_and_audio(self):
         data = bytearray(package({'a': 'data'}))

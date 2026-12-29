@@ -323,18 +323,22 @@ def elements(package, path, kind):
 
 def date_styles(package):
     if 'xl/styles.xml' not in package.entries:
-        return set()
+        return set(), set()
     root = package.xml('xl/styles.xml')
     ids = set(range(14, 23)) | set(range(27, 37)) | set(range(45, 48)) | set(range(50, 59))
+    elapsed = {46}
     for fmt in descendants(root, 'numFmt'):
-        pattern = re.sub(r'"[^"]*"|\[[^]]*\]|\\.', '', fmt.get('formatCode', ''))
-        if re.search('[ymdhs]', pattern, re.I):
+        pattern = re.sub(r'"[^"]*"|\\.', '', fmt.get('formatCode', ''))
+        if re.search(r'\[(?:h+|m+|s+)\]', pattern, re.I):
+            elapsed.add(int(fmt.get('numFmtId')))
+        elif re.search('[ymdhs]', re.sub(r'\[[^]]*\]', '', pattern), re.I):
             ids.add(int(fmt.get('numFmtId')))
-    return {i for group in descendants(root, 'cellXfs') for i, f in enumerate(group)
-            if int(f.get('numFmtId', 0)) in ids}
+    styles = [(i, int(f.get('numFmtId', 0))) for group in descendants(root, 'cellXfs') for i, f in enumerate(group)]
+    return ({i for i, number in styles if number in ids},
+            {i for i, number in styles if number in elapsed})
 
 
-def sheet_lines(package, path, strings, dates, mac_dates):
+def sheet_lines(package, path, strings, dates, elapsed, mac_dates):
     number = 0
     for row in elements(package, path, 'row'):
         number = int(row.get('r', number + 1))
@@ -357,6 +361,11 @@ def sheet_lines(package, path, strings, dates, mac_dates):
                 value = strings[int(value)]
             elif kind == 'b':
                 value = 'TRUE' if value == '1' else 'FALSE'
+            elif kind == 'n' and value and int(cell.get('s', 0)) in elapsed:
+                seconds = round(float(value) * 86400)
+                hours, rest = divmod(abs(seconds), 3600)
+                minutes, seconds_part = divmod(rest, 60)
+                value = f"{'-' if seconds < 0 else ''}{hours:02d}:{minutes:02d}:{seconds_part:02d}"
             elif kind == 'n' and value and int(cell.get('s', 0)) in dates:
                 days = float(value)
                 epoch = datetime.datetime(1904, 1, 1) if mac_dates else datetime.datetime(1899, 12, 30)
@@ -374,7 +383,7 @@ def workbook(package, out):
     strings = []
     if 'xl/sharedStrings.xml' in package.entries:
         strings = [text_runs(e) for e in elements(package, 'xl/sharedStrings.xml', 'si')]
-    dates = date_styles(package)
+    dates, elapsed = date_styles(package)
     main = 'xl/workbook.xml'
     root = package.xml(main)
     mac_dates = any(x.get('date1904') in ('1', 'true') for x in descendants(root, 'workbookPr'))
@@ -384,7 +393,7 @@ def workbook(package, out):
         label = entry.get('name', f'表 {count}')[:100]
         if entry.get('state') in ('hidden', 'veryHidden'):
             label += '（隐藏）'
-        rows(out, label, sheet_lines(package, path, strings, dates, mac_dates))
+        rows(out, label, sheet_lines(package, path, strings, dates, elapsed, mac_dates))
     check(count)
     return out.finish('sheet', f'共 {count} 张表')
 
@@ -428,7 +437,12 @@ def book(package, out):
             continue
         name = posixpath.normpath(posixpath.join(posixpath.dirname(opf), href))
         if name in package.entries:
-            data = b''.join(checked_xml(package.chunks(name)))
+            # Only the HTML parser sees these chapters. A simple HTML5 doctype
+            # has no external identifiers or entity declarations.
+            data = re.sub(rb'<!doctype[ \t\r\n\f]+html[ \t\r\n\f]*>', b'', package.read(name),
+                          count=1, flags=re.I)
+            for _ in checked_xml(data[i:i+65536] for i in range(0, len(data), 65536)):
+                pass
             out.part(f'第 {len(out.parts)+1} 节', html_text(data.decode('utf-8-sig')))
     check(out.parts)
     return out.finish('book', f'共 {len(out.parts)} 节')

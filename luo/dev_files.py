@@ -444,11 +444,19 @@ def attachment(root, tool, args, cancelled, limit):
         if not isinstance(query, str) or not query.strip():
             raise ValueError("请填写要找的内容")
         hits = []
-        for i, part in enumerate(parts, 1):
+        following = ""
+        # The converter's numbered text segments are continuous. Keep just
+        # enough of the next segments to find a match starting in this one.
+        for i in range(len(parts), 0, -1):
             if cancelled():
                 raise ValueError("已停止")
-            if query in part_text(dest, part):
+            part = parts[i-1]
+            segment = part["label"] == f"第 {i} 段"
+            text = part_text(dest, part) + (following if segment else "")
+            if query in text:
                 hits.append(dict(part=i, label=short(part["label"])))
+            following = text[:len(query)-1] if segment else ""
+        hits.reverse()
         shown = hits[:40]
         while True:
             result = dict(summary=f"{summary}，已查 {len(parts)} 项，命中 {len(hits)} 项，列出 {len(shown)} 项",

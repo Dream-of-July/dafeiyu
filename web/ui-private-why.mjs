@@ -63,9 +63,9 @@ export function prepare(items, contact) {
   const lines = items.map(x => {
     const id = x.mid || (x.side === 'self' ? 'h' : 'p') + x.ts, n = seen.get(id) || 0, text = String(x.body ?? x.text ?? '');
     seen.set(id, n + 1);
-    const lost = !x.recalled && !x.images?.length && /\[图片\]/.test(text), body = text.replace(/\s*\[图片\]\s*/g, ' ').trim();
+    const lost = !x.recalled && /\[图片\]/.test(text), body = text.replace(/\s*\[图片\]\s*/g, ' ').trim();
     return {...x, mid: n ? id + '-' + n : id, body: lost ? body : text, lost,
-      parts: lost ? [...(x.parts || []), {kind: 'image', label: '图片', detail: '私聊图片不保存'}] : x.parts,
+      parts: lost ? [...(x.parts || []), {kind: 'image', label: '图片', detail: '无法显示'}] : x.parts,
       ...(x.side === 'human' ? {speaker: 'them', name: contact.name, avatar: contact.avatar} : {})};
   });
   return lines.map((x, i) => {

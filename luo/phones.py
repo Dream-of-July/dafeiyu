@@ -1,5 +1,6 @@
 """Opt-in IPv4 workbench access. Only the local console can trust a network."""
 import hashlib
+import gzip
 import hmac
 import io
 import ipaddress
@@ -445,6 +446,24 @@ class PhoneHandler(Handler):
 
     def version_string(self):
         return 'HTTP'
+
+    def _compress_json(self, data):
+        if len(data) < 2048:
+            return data, False
+        # An explicit gzip refusal takes precedence over a wildcard.
+        accepted = {}
+        for item in self.headers.get('Accept-Encoding', '').split(','):
+            name, *params = item.lower().split(';')
+            try:
+                quality = next((float(x.strip()[2:]) for x in params if x.strip().startswith('q=')), 1)
+            except ValueError:
+                quality = 0
+            accepted[name.strip()] = quality
+        if 0 < accepted.get('gzip', accepted.get('*', 0)) <= 1:
+            compressed = gzip.compress(data, compresslevel=3, mtime=0)
+            if len(compressed) < len(data):
+                return compressed, True
+        return data, False
 
     def send_error(self, code, message=None, explain=None):
         # BaseHTTPRequestHandler's error pages normally expose server information.

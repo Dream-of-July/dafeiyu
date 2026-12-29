@@ -87,18 +87,18 @@ try {
  assert.deepEqual(seen.at(-1).request,{
    model:claude,system:[{type:'text',text:'format',cache_control:{type:'ephemeral',ttl:'1h'}}],
    messages:[{role:'user',content:[{type:'text',text:note},{type:'text',text:'0'},
-     {type:'text',text:'1',cache_control:{type:'ephemeral',ttl:'1h'}},{type:'text',text:'2',cache_control:{type:'ephemeral',ttl:'1h'}},
-     {type:'image',source:{type:'base64',media_type:'image/png',data:'QQ=='}}]}],
+     {type:'text',text:'1',cache_control:{type:'ephemeral',ttl:'1h'}},{type:'text',text:'2'},
+     {type:'image',source:{type:'base64',media_type:'image/png',data:'QQ=='},cache_control:{type:'ephemeral',ttl:'1h'}}]}],
    max_tokens:1536,stream:false,output_config:{effort:'medium'}
  });
  assert.equal(await call(segmented(16,4)),200);
- assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text),['14','15']);
+ assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text||p.type),['14','image']);
  for(const count of [1,2]){
    assert.equal(await call(segmented(count)),200);
-   assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text),count===1?['0']:['0','1']);
+   assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text||p.type),count===1?['image']:['0','image']);
  }
  assert.equal(await call(segmented(32,4)),200);
- assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text),['30','31']);
+ assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text||p.type),['30','image']);
  const sent=seen.length;
  for(const invalid of [segmented(33,0),segmented(2,5)])assert.notEqual(await call(invalid),200);
  assert.equal(seen.length,sent);

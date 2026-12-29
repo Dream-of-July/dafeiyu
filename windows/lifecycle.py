@@ -372,15 +372,95 @@ class Installation:
         with locked(self.operation), locked(self.runtime):
             self._configure(doc, secrets)
 
+    def _binding_files(self, names):
+        return {'binding.json': self.root/'binding.json', **{
+            name + '.dpapi': self.data/'credentials'/(name + '.dpapi') for name in names}}
+
+    def _prepare_binding(self, secrets, journal):
+        """Publish the rollback record before disabling the current binding."""
+        from platforms.base import atomic_write as write_private
+
+        stage = self.root/('.binding-' + uuid.uuid4().hex)
+        native.private_mkdir(stage)
+        try:
+            present = {}
+            for name, path in self._binding_files(secrets).items():
+                try:
+                    plain(path, directory=False)
+                except FileNotFoundError:
+                    present[name] = False
+                    continue
+                if name.endswith('.dpapi'):
+                    native.enforce_private_path(path)
+                write_private(native, stage/name, path.read_bytes())
+                present[name] = True
+            write_private(native, stage/'manifest.json', json.dumps(present).encode())
+            stage.rename(journal)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+    def _recover_binding(self):
+        """Called with the runtime lock held. An uncommitted setup is rolled back."""
+        journal = self.root/'.binding-rollback'
+        try:
+            plain(journal, directory=True)
+        except FileNotFoundError:
+            return
+        if not native.private_directory(journal):
+            raise PermissionError('Invalid binding recovery directory')
+        manifest = journal/'manifest.json'
+        try:
+            plain(manifest, directory=False)
+        except FileNotFoundError:
+            # The transaction committed, or rollback had already completed.
+            shutil.rmtree(journal, ignore_errors=True)
+            return
+        present = json.loads(manifest.read_bytes())
+        files = self._binding_files(NAMES)
+        if (not isinstance(present, dict) or 'binding.json' not in present or present.keys() - files.keys()
+                or any(type(value) is not bool for value in present.values())):
+            raise ValueError('Invalid binding recovery record')
+
+        def restore(name):
+            path, backup = files[name], journal/name
+            if not present[name]:
+                path.unlink(missing_ok=True)
+            elif backup.exists():
+                # Keeping a backup until its atomic replacement succeeds permits retry after interruption.
+                plain(backup, directory=False)
+                native.replace(backup, path)
+
+        # Binding is restored last. If its backup has already been moved, recovery finished.
+        if not present['binding.json'] or (journal/'binding.json').exists():
+            binding = files['binding.json']
+            if binding.exists() and binding.read_bytes() != b'{"enabled": false}':
+                self._store({'enabled': False})
+            for name in present.keys() - {'binding.json'}:
+                restore(name)
+            restore('binding.json')
+        manifest.unlink()
+        shutil.rmtree(journal, ignore_errors=True)
+
     def _configure(self, doc, secrets):
+        self._recover_binding()
         supervisor.binding_routes(doc)
-        if secrets:
+        if not secrets:
+            self._store(doc)
+            return
+        vault = self.vault(create=True)
+        journal = self.root/'.binding-rollback'
+        self._prepare_binding(secrets, journal)
+        try:
             # An interruption must not leave a new key paired with the old provider.
             self._store({'enabled': False})
-            vault = self.vault(create=True)
             for name, value in secrets.items():
                 vault.set(name, value)
-        self._store(doc)
+            self._store(doc)
+            (journal/'manifest.json').unlink()  # Commit the complete binding and credentials.
+        except BaseException:
+            self._recover_binding()
+            raise
+        shutil.rmtree(journal, ignore_errors=True)
 
     def install(self, archive, checksum, *, upgrade=False):
         with locked(self.operation), locked(self.runtime):
@@ -512,6 +592,7 @@ class Installation:
         """Hold the installation for one run. The stop command finds it by its id, also between two workers."""
         # Keep startup selection and lock acquisition atomic relative to an upgrade.
         with locked(self.runtime):
+            self._recover_binding()
             self._adopt_official()
             run_id = uuid.uuid4().hex.encode('ascii')
             if not probe:
@@ -668,6 +749,7 @@ class Installation:
         else:
             # A refusal must come before the questions, not after the last one.
             with locked(self.operation), locked(self.runtime):
+                self._recover_binding()
                 answers = questions()
                 if answers is None:
                     return False
@@ -852,6 +934,7 @@ def run(args):
         print(f'已卸载。聊天数据、设置和凭据保留在 {installation.given}')
     else:
         with locked(installation.operation), locked(installation.runtime):
+            installation._recover_binding()
             try:
                 vault = installation.vault(create=args.command == 'credential-set')
             except FileNotFoundError:

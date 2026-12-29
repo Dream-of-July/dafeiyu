@@ -181,7 +181,7 @@ def copy_tree(source, target):
             dest.chmod(0o700)
 
 
-def unittest_runner(staging_dir, timeout=TEST_SECONDS, tests_dir=None):
+def unittest_runner(staging_dir, timeout=TEST_SECONDS, tests_dir=None, *, names=None):
     """Run the release's own tests/ against a tree. Returns (ok, passed, failed, output).
 
     The subprocess gets a throwaway HOME and ALUO_ROOT, so nothing it does can
@@ -191,6 +191,8 @@ def unittest_runner(staging_dir, timeout=TEST_SECONDS, tests_dir=None):
     tests = Path(tests_dir) if tests_dir else staging_dir / 'tests'
     if not any(tests.glob('test_*.py')):
         return False, 0, 0, '这个版本里没有 tests/，无法验证补丁。'
+    command = (['discover', '-s', str(tests), '-p', 'test_*.py'] if names is None else
+               [Path(name).stem for name in names])
     with tempfile.TemporaryDirectory(prefix='aluo-selftest-') as scratch:
         env = dict(PATH=os.environ.get('PATH', '/usr/bin:/bin'), HOME=scratch,
                    TMPDIR=os.environ.get('TMPDIR') or tempfile.gettempdir(),
@@ -198,7 +200,7 @@ def unittest_runner(staging_dir, timeout=TEST_SECONDS, tests_dir=None):
                    PYTHONPATH=os.pathsep.join([str(staging_dir), str(tests)]),
                    PYTHONDONTWRITEBYTECODE='1')
         process = subprocess.Popen(
-            [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', str(tests), '-p', 'test_*.py'],
+            [sys.executable, '-B', '-m', 'unittest', *command],
             cwd=staging_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -211,26 +213,27 @@ def unittest_runner(staging_dir, timeout=TEST_SECONDS, tests_dir=None):
             raw, _ = process.communicate()
             return False, 0, 0, raw.decode('utf8', 'replace') + '\n测试超过 %d 秒，已中止。' % timeout
     output = raw.decode('utf8', 'replace')
-    ran = re.search(r'^Ran (\d+) tests? in', output, re.M)
-    total = int(ran.group(1)) if ran else 0
-    summary = re.search(r'^FAILED \((.*)\)\s*$', output, re.M)
+    counts = re.findall(r'^Ran (\d+) tests? in', output, re.M)
+    total = int(counts[-1]) if counts else 0
+    summaries = re.findall(r'^FAILED \((.*)\)\s*$', output, re.M)
     failed = sum(int(n) for k, n in re.findall(r'(failures|errors|unexpected successes)=(\d+)',
-                                                 summary.group(1))) if summary else 0
+                                                 summaries[-1])) if summaries else 0
     ok = process.returncode == 0 and total > 0
     if not ok and not failed:
         failed = 1
     return ok, max(total - failed, 0), failed, output
 
 
-def node_test_runner(trial):
-    tests = sorted((trial / 'tests').glob('test_*.mjs'))
+def node_test_runner(trial, *, names=None, timeout=TEST_SECONDS):
+    tests = (sorted((trial / 'tests').glob('test_*.mjs')) if names is None else
+             [trial / 'tests' / name for name in names])
     if not tests:
         return 0, 0, ''
     path = os.pathsep.join([*os.get_exec_path(), '/opt/homebrew/bin', '/usr/local/bin'])
     node = shutil.which('node', path=path)
     if not node:
         return 0, 1, f'{tests[0].relative_to(trial)} 未运行：找不到 Node.js。'
-    deadline = time.monotonic() + TEST_SECONDS
+    deadline = time.monotonic() + timeout
     passed, errors = 0, []
     with tempfile.TemporaryDirectory(prefix='aluo-selftest-') as scratch:
         env = dict(PATH=path, HOME=scratch, ALUO_ROOT=str(Path(scratch) / 'ALuo'))
@@ -463,14 +466,55 @@ class SelfUpdate:
             trial.mkdir(mode=0o700)
             copy_tree(staging, trial)
             try:
-                ok, passed, failed, output = self.run_tests(trial)
+                installed = self.release_root / 'tests'
+                proposed = []
+                for path in sorted((staging / 'tests').glob('test_*')):
+                    original = installed / path.name
+                    if path.suffix in ('.py', '.mjs') and path.is_file() and (
+                            not original.is_file() or path.read_bytes() != original.read_bytes()):
+                        proposed.append(path.name)
+                # The baseline runs with the installed test files and helpers.
+                # No proposed test module is present in its writable trial.
+                shutil.rmtree(trial / 'tests', ignore_errors=True)
+                if installed.is_dir():
+                    copy_tree(installed, trial / 'tests')
+                deadline = time.monotonic() + TEST_SECONDS
+                if self.run_tests is unittest_runner:
+                    ok, passed, failed, output = self.run_tests(trial, timeout=TEST_SECONDS)
+                else:
+                    ok, passed, failed, output = self.run_tests(trial)
+                python_left = deadline - time.monotonic()
+                node_left = TEST_SECONDS
                 if ok:
+                    started = time.monotonic()
                     js_passed, js_failed, js_output = node_test_runner(trial)
+                    node_left -= time.monotonic() - started
                     ok = js_failed == 0
                     passed += js_passed
                     failed += js_failed
                     if js_output:
                         output = f'{output}\n{js_output}'
+                if proposed:
+                    extra = base / 'proposed'
+                    extra.mkdir(mode=0o700)
+                    copy_tree(staging, extra)
+                    try:
+                        python = [name for name in proposed if name.endswith('.py')]
+                        node = [name for name in proposed if name.endswith('.mjs')]
+                        if python:
+                            good, n, bad, tail = unittest_runner(extra, timeout=max(0, python_left), names=python)
+                            ok &= good
+                            passed += n
+                            failed += bad
+                            output += '\n' + tail
+                        if node:
+                            n, bad, tail = node_test_runner(extra, names=node, timeout=node_left)
+                            ok &= not bad
+                            passed += n
+                            failed += bad
+                            output += '\n' + tail
+                    finally:
+                        shutil.rmtree(extra, ignore_errors=True)
             except Exception as e:                      # a broken runner is a failed test
                 ok, passed, failed, output = False, 0, 0, '测试没有跑起来：%s' % e
             shutil.rmtree(trial, ignore_errors=True)

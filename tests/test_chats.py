@@ -331,6 +331,96 @@ class Transport(unittest.TestCase):
         self.wire = self.bot._current = onebot._Wire(self.socket, self.bot.halt)
         self.wire.deadline = 0
 
+    def test_relay_explicit_scope_conflicts(self):
+        self.bot.inbox = NS(_accepting=True, contacts={PEER: {}})
+        message = [dict(type='file', data=dict(file_id='fixture', name='fixture.zip'))]
+        def send(raw):
+            req = self.wire.extension_pending
+            req.result = (response,)
+            req.ready.set()
+        self.socket.sendall.side_effect = send
+        for room, peer, conflicts in (
+                (None, PEER, [dict(message_id=2), dict(message_type='group'),
+                              dict(peer_id=EXTRA), dict(user_id=EXTRA), dict(sender=dict(user_id=EXTRA))]),
+                (OLD, '', [dict(message_id=2), dict(message_type='private'), dict(group_id=NEW)])):
+            for conflict in conflicts:
+                with self.subTest(room=room, conflict=conflict):
+                    response = dict(message=message, **conflict)
+                    with self.assertRaises(ValueError):
+                        self.bot._admin_call('get_msg', room, dict(message_id=1), lambda: True,
+                                             private_peer=peer, extension=True)
+            response = dict(message=message)
+            info = self.bot._admin_call('get_msg', room, dict(message_id=1), lambda: True,
+                                        private_peer=peer, extension=True)
+            self.assertEqual(onebot.relay(info, room, '1')['type'], 'file')
+
+    def test_relay_scope_in_get_msg_response_envelope(self):
+        for room, peer, conflict in ((None, PEER, dict(peer_id=EXTRA)),
+                                     (OLD, '', dict(message_type='private')),
+                                     (OLD, '', dict(message_id=2))):
+            with self.subTest(conflict=conflict):
+                bot = onebot.OneBot('ws://127.0.0.1:1234', '', BOT, [OLD], Mock(), threading.Event(), Mock())
+                wire = onebot._Wire(Mock(), bot.halt)
+                bot._refresh_qq_faces = Mock()
+                req = onebot._Receipt(room)
+                req.peer, req.lookup_mid, req.result = peer, 1, None
+                def packets(*args, **kwargs):
+                    yield dict(echo='a'*32, status='ok', retcode=0, data=dict(user_id=BOT))
+                    wire.extension_pending = req
+                    yield dict(echo=req.echo, status='ok', retcode=0,
+                               data=dict(message=[]), **conflict)
+                with patch.object(onebot.bridge, '_handshake'), patch.object(onebot.bridge, '_events', packets), patch.object(
+                        onebot.secrets, 'token_hex', return_value='a'*32):
+                    bot._read(wire)
+                self.assertIsInstance(req.result, onebot.Rejected)
+
+    def test_deferred_friend_messages_recall_bound_and_failed_login(self):
+        for outcome in ('ok', 'bad', 'disconnect'):
+            with self.subTest(outcome=outcome):
+                bot = onebot.OneBot('ws://127.0.0.1:1234', '', BOT, [OLD], Mock(), threading.Event(), Mock())
+                wire = onebot._Wire(Mock(), bot.halt)
+                bot._refresh_qq_faces = Mock()
+                recalled, captured = set(), []
+                def submit(event, generation):
+                    self.assertIs(wire.direct_event, event)
+                    if event['message_id'] in recalled:
+                        return False
+                    captured.append(event['message_id'])
+                    return True
+                bot.inbox = NS(contacts={PEER: {}}, submit=submit)
+                bot.timeline = NS(notice=lambda event: recalled.add(event['message_id']))
+                event = dict(post_type='message', message_type='private', sub_type='friend',
+                             self_id=BOT, user_id=PEER, sender=dict(user_id=PEER),
+                             message='示例消息', time=wire.since)
+                def packets(*args, **kwargs):
+                    for mid in range(1, onebot.bridge.MAX_PENDING + 3):
+                        yield dict(event, message_id=mid)
+                    yield dict(post_type='notice', notice_type='friend_recall', self_id=BOT,
+                               user_id=PEER, message_id=1, time=wire.since)
+                    self.assertEqual(captured, [])
+                    self.assertIsNone(getattr(wire, 'direct_event', None))
+                    if outcome != 'disconnect':
+                        yield dict(echo='a'*32, status='ok', retcode=0,
+                                   data=dict(user_id=BOT if outcome == 'ok' else EXTRA))
+                with patch.object(onebot.bridge, '_handshake'), patch.object(onebot.bridge, '_events', packets), patch.object(
+                        onebot.secrets, 'token_hex', return_value='a'*32):
+                    if outcome == 'bad':
+                        with self.assertRaises(onebot.bridge.BridgeError):
+                            bot._read(wire)
+                    else:
+                        bot._read(wire)
+                self.assertEqual(captured, list(range(2, onebot.bridge.MAX_PENDING+1)) if outcome == 'ok' else [])
+                self.assertIsNone(getattr(wire, 'direct_event', None))
+
+    def test_send_timeout_is_unknown_in_both_chats(self):
+        for wording in ('发送消息超时', 'request timed out', 'timeout'):
+            packet = dict(status='failed', retcode=1200, wording=wording, data=None)
+            self.assertEqual(onebot._ack(packet, OLD, BOT), ('unknown', ''))
+            self.assertEqual(onebot._private_ack(packet, PEER, BOT), ('unknown', ''))
+        packet = dict(status='failed', retcode=1200, wording='rejected', data=None)
+        self.assertEqual(onebot._ack(packet, OLD, BOT), ('failed', ''))
+        self.assertEqual(onebot._private_ack(packet, PEER, BOT), ('failed', ''))
+
     def test_exact_frames_and_scope(self):
         sent = []
         def send(data):

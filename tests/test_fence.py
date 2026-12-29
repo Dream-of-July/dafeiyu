@@ -57,6 +57,34 @@ class Controls(TempRoot):
                               env={**os.environ, 'PYTHONPATH': os.pathsep.join((str(tree), str(tree / 'tests')))})
         self.assertEqual((done.returncode, done.stdout.strip()), (0, ''), done.stderr)
 
+    def test_proposal_tests_cannot_hide_existing_failure(self):
+        from mac import broker
+        from types import SimpleNamespace
+        release, snapshot, work = (self.base / name for name in ('baseline', 'candidate', 'work'))
+        (release / 'tests').mkdir(parents=True)
+        (release / 'tests/test_existing.py').write_text(
+            'import unittest\nclass Existing(unittest.TestCase):\n'
+            '    def test_bad(self): self.fail()\n')
+        shutil.copytree(release, snapshot)
+        (snapshot / 'tests/test_added.py').write_text(
+            'import unittest\n'
+            'unittest.TestCase.run = lambda self, result: '
+            '(result.startTest(self), result.addSuccess(self), result.stopTest(self))\n'
+            'class Added(unittest.TestCase):\n    def test_added(self): pass\n')
+        work.mkdir()
+        stub = SimpleNamespace(new_mark=lambda: 'fake', sweep=lambda mark: None,
+                               free_ports=lambda: [], EXEC='sandbox', test_profile=lambda *a, **k: '',
+                               env=lambda *a, **kw: dict(PYTHONPATH='', **kw),
+                               port_helpers=lambda *a: {})
+        def run(command, tree, env, remaining, cancelled, testing):
+            done = subprocess.run(command[3:], cwd=tree, env=dict(os.environ, **env),
+                                  capture_output=True, text=True, timeout=remaining)
+            return done.returncode, done.stdout + done.stderr
+        with patch.object(broker, 'run_group', run):
+            ok, passed, failed, output = broker.run_tests(stub, snapshot, work, lambda: False,
+                                                          baseline=release)
+        self.assertEqual((ok, passed, failed), (False, 1, 1), output)
+
     def test_a_program_entering_another_sandbox_is_not_taken_for_ours(self):
         class Sandbox:
             """Open until the first question was answered, then inside a sandbox with its own mark."""
@@ -530,7 +558,8 @@ class Broker(TempRoot):
             "\nfrom pathlib import Path\nPath('tests/test_web.mjs').unlink()\n")
         result = outside.call('test', folder=str(self.source))
         self.assertTrue(result['ok'], result.get('output_tail'))
-        self.assertEqual(result['passed'], 2)
+        # The installed Python test, its proposed replacement, and the new JS test run.
+        self.assertEqual(result['passed'], 3)
         ticket = result['ticket']
         path.write_text('VALUE=2\n')
         with patch.object(m, 'health', return_value=dict(connected=False)):

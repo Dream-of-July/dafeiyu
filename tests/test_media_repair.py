@@ -62,6 +62,46 @@ class Media(unittest.TestCase):
                 self.assertEqual(line['body'],'')
                 self.assertEqual(len(line['images']),1)
                 self.assertEqual(view.media(self.db,None,line['images'][0][7:])[0],png())
+    def test_repair_skips_ineligible_clips_before_the_candidate_limit(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock
+        # The newest eight clips are cached, or recalled. The next ten exhaust
+        # their attempts. The oldest still has to get a chance.
+        with TemporaryDirectory() as home:
+            path=Path(home)/'synthetic.db'
+            disk=sqlite3.connect(path)
+            try:
+                self.db.backup(disk)
+                disk.execute("DELETE FROM lines")
+                disk.execute("DELETE FROM live_turns")
+                for n in range(19):
+                    stamp=self.now-100+n
+                    disk.execute("INSERT INTO lines VALUES(NULL,'10',?,?,?,?,'s','human','live')",
+                                 (str(100+n),self.speaker,'[视频]',stamp))
+                    disk.execute("INSERT INTO live_turns(room,mid,ts,status) VALUES('10',?,?,'silent')",
+                                 (str(100+n),stamp))
+                disk.commit()
+            finally:
+                disk.close()
+            asked=[]
+            now=self.now
+            def wait(_):
+                nonlocal now
+                now+=91
+                return now>self.now+22*91
+            app=NS(path=path, halt=NS(wait=wait,is_set=lambda:False),
+                   manual={'mediaPaused':False}, rooms=['10'], live_allowed=lambda room:True,
+                   transport=NS(connected=True,generation=1,thumbnail_message=lambda room,mid:asked.append(mid)),
+                   live=NS(busy=lambda:False), directory=NS(recovered={}), bot='100',
+                   timeline=NS(withdrawn=lambda room,uid,mid:mid=='118',
+                               has_clip=lambda room,mid:int(mid)>=111))
+            with patch.object(repair.time,'time',side_effect=lambda:now):
+                repair.worker(app)
+            self.assertEqual(asked,[str(i) for i in range(110,99,-1) for _ in range(2)])
+            self.assertNotIn('118',asked)
+
     def test_thumbnail_is_a_read_and_has_no_other_action(self):
         from luo import onebot
         import threading,json

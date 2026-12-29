@@ -203,9 +203,10 @@ def reachable(db, room, text, *, owner='') -> dict:
     uids = {f'p{ident}': uid for uid, ident in db.execute('SELECT user,id FROM handles WHERE room=?', (room,))}
     key = _alias_key(text)
     cards = {}
+    fixed = fixes(db)
     for uid, card in db.execute('SELECT uid,name FROM display_names WHERE room=?', (room,)) if _has_cards(db) else ():
         label = clean(card, owner=bool(owner and uid == owner))
-        if len(label) >= 2 and _alias_key(label) in key:
+        if len(label) >= 2 and _alias_key(label) in key and _alias_key(label) not in fixed.get(uid, (set(), ""))[0]:
             cards.setdefault(label, set()).add(uid)
     found = {label: next(iter(who)) for label, who in cards.items() if len(who) == 1}
     found.update((alias, uids[code]) for alias, code in mentioned(db, room, text).items() if code in uids)
@@ -228,13 +229,42 @@ def set_aliases(db, room, uid, aliases, preferred='', source='seed'):
 
 def known(db, uid) -> list:
     """The names this person goes by, the one in use first. Group cards are not among them."""
-    wrong, right = fixes(db).get(uid, (set(), ''))
+    fixed = fixes(db)
     rows = db.execute("SELECT alias,preferred FROM aliases WHERE uid=? ORDER BY updated DESC,rowid", (uid,)).fetchall()
+    return _known(fixed, uid, rows)
+
+
+def _known(fixed, uid, rows):
+    wrong, right = fixed.get(uid, (set(), ''))
     found = {}
     for word in [right, *(p for _, p in rows), *(a for a, _ in rows)]:
         if word and _alias_key(word) not in wrong:
             found.setdefault(_alias_key(word), word)
     return list(found.values())
+
+
+def roster_names(db, room, roster, owner):
+    """Batch call() and known() for the same people before and after composition."""
+    fixed = fixes(db)
+    cards = _has_cards(db)
+    join = 'LEFT JOIN display_names d ON d.room=? AND d.uid=r.uid' if cards else ''
+    rooms = (room, room) if cards else (room,)
+    result = {}
+    for start in range(0, len(roster), 500):
+        group = roster[start:start+500]
+        aliases = {uid: [] for uid in group}
+        slots = ','.join('?' for _ in group)
+        for uid, alias, preferred in db.execute(f"""SELECT uid,alias,preferred FROM aliases
+                WHERE uid IN ({slots}) ORDER BY updated DESC,rowid""", group):
+            aliases[uid].append((alias, preferred))
+        values = ','.join('(?)' for _ in group)
+        for uid, preferred, card in db.execute(f"""WITH r(uid) AS (VALUES {values})
+                SELECT r.uid,(SELECT preferred FROM aliases a WHERE a.room=? AND a.uid=r.uid
+                    AND preferred<>'' ORDER BY updated DESC,alias LIMIT 1),{'d.name' if cards else 'NULL'}
+                FROM r {join}""", (*group, *rooms)):
+            label = fixed.get(uid, (None, ''))[1] or preferred or card
+            result[uid] = (clean(label, owner=bool(owner and uid == owner)), _known(fixed, uid, aliases[uid]))
+    return result
 
 
 def also(db, room, text, labels) -> list:

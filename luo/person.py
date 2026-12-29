@@ -516,17 +516,33 @@ class _Page:
             self.updated[user] = max(self.updated[user], int(updated))
         self.highest, self.stamps = rhythm.closeness_by_person(db, now)
         self.private = inbox.portraits(now, uid) if inbox and inbox.binding_current() else {}
+        self.spoken = None
         self.speakers, self.members, self.alias = {}, {}, {}
         for room in rooms:
             self.speakers[room], self.members[room] = directory._speakers(db, room)
             self.alias[room] = directory.group(room, directory.aliases.get(room, ''))['alias']
 
+    def _room_order(self):
+        # Keep the existing one-minute ordering of group nicknames across new
+        # messages. Re-read activity and discard the order on identity or privacy changes.
+        latest = self.directory.last_spoken(self.db, self.rooms, self.now)
+        recalled = self.db.execute('SELECT max(rowid) FROM withdrawn').fetchone()[0]
+        scope = (tuple(self.rooms), self.speakers, self.records.display, cards.cutoffs(self.db), recalled)
+        previous = self.directory._room_order
+        if previous and previous[0] == scope and 0 <= self.now - previous[1] < 60:
+            if all(key in latest and (stamp is None or latest[key] is not None and latest[key] >= stamp)
+                   for key, stamp in previous[2].items()):
+                return previous[2]
+        self.directory._room_order = scope, self.now, latest
+        return latest
+
     def rooms_for(self, uid):
         rooms = [r for r in self.rooms if uid in self.speakers[r] or r in self.records.cards[uid]]
         if len(rooms) > 1:
-            spoken = self.directory.last_spoken(self.db, self.rooms, self.now)
+            if self.spoken is None:
+                self.spoken = self._room_order()
             def order(room):
-                stamp = spoken.get((room, self.speakers[room].get(uid)))
+                stamp = self.spoken.get((room, self.speakers[room].get(uid)))
                 return (stamp is not None, stamp if stamp is not None else self.stamps.get((room, uid), -1))
             rooms.sort(key=order, reverse=True)
         return rooms

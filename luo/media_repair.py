@@ -7,24 +7,26 @@ from . import storage, directory,qq,qq_media
 
 MARK='[图片未读取]'
 
-def pending(db,room,now):
+def pending(db,room,now,eligible=lambda item:True):
     rows=db.execute("""SELECT l.room,l.mid,h.user,l.ts,l.body FROM lines l
         JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
         JOIN live_turns t ON t.room=l.room AND l.mid=t.mid
         WHERE l.room=? AND l.ts BETWEEN ? AND ? AND l.kind!='history'
         AND l.side='human' AND instr(l.body,?)>0
         AND NOT EXISTS(SELECT 1 FROM display_media m WHERE m.room=l.room AND m.mid=l.mid)
-        ORDER BY l.ts DESC LIMIT 12""",(room,now-3600,now-8,MARK))
-    return [(r,m,u,t,s.count(MARK)) for r,m,u,t,s in rows if 1<=s.count(MARK)<=qq._MAX_SEGMENTS]
+        ORDER BY l.ts DESC""",(room,now-3600,now-8,MARK))
+    items=((r,m,u,t,s.count(MARK)) for r,m,u,t,s in rows)
+    return list(islice((item for item in items if 1<=item[-1]<=qq._MAX_SEGMENTS and eligible(item)),12))
 
-def pending_clips(db,room,now):
+def pending_clips(db,room,now,eligible=lambda item:True):
     rows=db.execute("""SELECT l.room,l.mid,h.user,l.ts FROM lines l
         JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
         JOIN live_turns t ON t.room=l.room AND l.mid=t.mid
         WHERE l.room=? AND l.ts BETWEEN ? AND ? AND l.kind!='history' AND l.side='human'
         AND (instr(l.body,'[视频')>0 OR instr(l.body,'[语音')>0)
-        ORDER BY l.ts DESC LIMIT 8""",(room,now-86400,now-8))
-    return [(*row,0) for row in rows]
+        ORDER BY l.ts DESC""",(room,now-86400,now-8))
+    items=((*row,0) for row in rows)
+    return list(islice((item for item in items if eligible(item)),8))
 
 def recover_clip(timeline,bot,item,data,guard):
     room,mid,uid,stamp,_=item
@@ -73,7 +75,7 @@ def recover(db,bot,item,data,guard):
         images.append(qq._image_uri({'file_id':'preview'},room,lambda *_:blob))
     with db:
         db.execute('BEGIN IMMEDIATE')
-        if not guard() or item not in pending(db,room,stamp+10):return False
+        if not guard() or not pending(db,room,stamp+10,lambda candidate:candidate==item):return False
         directory.remember(db,room,mid,stamp,images,preview_only=True)
     return True
 
@@ -89,13 +91,16 @@ def worker(app):
                     if app.manual['mediaPaused']:break
                     if not app.live_allowed(room):continue
                     timeline=getattr(app,'timeline',None)
-                    clips=pending_clips(db,room,now) if timeline else []
-                    for item in pending(db,room,now)+clips:
-                        if app.manual['mediaPaused']:break
-                        if timeline and timeline.withdrawn(room,None,item[1]):continue
-                        if not item[-1] and timeline.has_clip(room,item[1]):continue
+                    def eligible(item):
                         last,count=attempts.get(item,(0,0))
-                        if count>=2 or last>now-90 or item[1] in app.directory.recovered.get(room,{}):continue
+                        return (count<2 and last<=now-90 and item[1] not in app.directory.recovered.get(room,{})
+                                and not (timeline and timeline.withdrawn(room,None,item[1]))
+                                and not (not item[-1] and timeline.has_clip(room,item[1])))
+                    clips=pending_clips(db,room,now,eligible) if timeline else []
+                    for item in pending(db,room,now,eligible)+clips:
+                        if app.manual['mediaPaused']:break
+                        if not eligible(item):continue
+                        _,count=attempts.get(item,(0,0))
                         gen=app.transport.generation
                         def guard():
                             return (not app.manual['mediaPaused'] and app.live_allowed(room) and app.transport.connected and

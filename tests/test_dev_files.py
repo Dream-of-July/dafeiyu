@@ -347,6 +347,22 @@ class Files(unittest.TestCase):
         self.run_steps(chats.step("qq", action="get_x"), chats.reply())
         self.assertTrue(self.access[-1]["external_read"])
 
+    def test_search_attachment_across_text_segments(self):
+        self.real()
+        width = file_formats.MAX_TEXT
+        text = "AB" + "x" * (width - 3) + "AB" + "x" * (width - 2) + "AB tail"
+        fid = self.put(text.encode(), name="long.txt")
+        cid = self.act("chat-send", files=[fid])["id"]
+        root = self.home / "dev/chats" / cid / "files"
+
+        def search(query):
+            result, _ = dev_files.attachment(root, "search_attachment", dict(file=fid, query=query),
+                                             lambda: False, 20000)
+            return [hit["part"] for hit in result["matches"]]
+
+        self.assertEqual(search("AB"), [1, 2])
+        self.assertEqual(search(text[width-1:2*width+1]), [1])
+
     def test_keep_and_drop_original_in_current_chat(self):
         fid = self.put(b"original", name="题库.csv")
         cid = self.act("chat-send", text="长期使用", files=[fid])["id"]

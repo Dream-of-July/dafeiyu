@@ -116,24 +116,30 @@ class Facade:
         for ip in stale:
             del self.failures[ip]
 
-    def throttled(self, ip):
-        now = time.monotonic()
-        with self.lock:
-            self._prune_locked(now)
-            hits = [t for t in self.failures.get(ip, []) if now - t < 60]
-            if hits:
-                self.failures[ip] = hits
-            else:
-                self.failures.pop(ip, None)
-            return len(hits) >= 5
-
-    def record_failure(self, ip):
-        now = time.monotonic()
-        with self.lock:
-            self._prune_locked(now)
-            hits = [t for t in self.failures.get(ip, []) if now - t < 60]
-            hits.append(now)
+    def _hits_locked(self, ip, now):
+        self._prune_locked(now)
+        hits = [t for t in self.failures.get(ip, []) if now - t < 60]
+        if hits:
             self.failures[ip] = hits
+        else:
+            self.failures.pop(ip, None)
+        return hits
+
+    def throttled(self, ip):
+        with self.lock:
+            return len(self._hits_locked(ip, time.monotonic())) >= 5
+
+    def login_status(self, ip, right):
+        with self.lock:
+            now = time.monotonic()
+            hits = self._hits_locked(ip, now)
+            if len(hits) >= 5 and not (right and len(self.token) >= 32):
+                return 429
+            if not right:
+                hits.append(now)
+                self.failures[ip] = hits
+                return 401
+            return 303
 
 
 def _parse_content_length(headers, limit):
@@ -252,7 +258,6 @@ def make_handler(facade, public_port, internal_secret=None):
 
         def _login(self):
             ip = self.client_address[0]
-            late = facade.throttled(ip)
             length, err = _parse_content_length(self.headers, 4096)
             if err is not None:
                 return self._reply(err, '请求长度无效。'.encode(), extra=_LOGIN_HEADERS)
@@ -261,10 +266,10 @@ def make_handler(facade, public_port, internal_secret=None):
             right = hmac.compare_digest(token.encode(), facade.token)
             # Behind a proxy everybody has the same address, so others must not lock the owner
             # out. A token chosen by hand may be short enough to guess, and always waits.
-            if late and not (right and len(facade.token) >= 32):
+            status = facade.login_status(ip, right)
+            if status == 429:
                 return self._reply(429, login_page('尝试次数过多，请在 1 分钟后重试。'), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
-            if not right:
-                facade.record_failure(ip)
+            if status == 401:
                 return self._reply(401, login_page('口令不正确，请重新输入。'), 'text/html; charset=utf-8', extra=_LOGIN_HEADERS)
             expiry = int(time.time()) + 12 * 3600
             cookie = f'{_COOKIE}={facade.cookie_value(expiry)}; HttpOnly; SameSite=Strict; Path=/'
@@ -281,7 +286,7 @@ def make_handler(facade, public_port, internal_secret=None):
                 return self._reply(503, '工作台还没准备好，请稍后再试。'.encode())
             body = self.rfile.read(length) if length else b''
             headers = {}
-            for name in ('X-ALuo', 'Range', 'Content-Type', 'Authorization', 'X-File-Name'):
+            for name in ('X-ALuo', 'X-ALuo-Revision', 'Range', 'Content-Type', 'Authorization', 'X-File-Name'):
                 if self.headers.get(name):
                     headers[name] = self.headers[name]
             headers['Host'] = f'127.0.0.1:{facade.internal_port}'

@@ -409,7 +409,7 @@ class Private(Gated):
         self.assertIn('[图B][图C][图]',p.prompt())
         self.assertEqual(len(p.calls[0][2]),3)
         p.feed(4,'再看刚才的图')
-        self.assertEqual(len(p.calls[1][2]),1)
+        self.assertEqual(p.calls[1][2],p.calls[0][2])
 
     def remembered(self, *script):
         """She has already looked at one photo, so a later question can refer to it."""
@@ -427,7 +427,7 @@ class Private(Gated):
         self.remembered(lambda: p.submit(3,[self.photo()]) or dict(say=['旧']),dict(say=['新']))
         p.feed(2,'刚才的图和下一张比哪个好')
         self.assertEqual([len(c[2]) for c in p.calls],[1,1,2])
-        self.assertIn('哪个好[图B]',p.calls[-1][1].text)
+        self.assertEqual(p.calls[-1][1].image_counts,(1,1))
         self.assertIn('[图A]',p.calls[-1][1].text)
 
     def test_recall_during_wait_loads_the_remaining_pictures(self):
@@ -438,7 +438,7 @@ class Private(Gated):
         p.events = [(now+1,lambda:p.submit(3,[segment()])),(now+8,lambda:self.recall(3))]
         p.feed(2,'刚才的图里是什么')
         self.assertEqual(len(p.calls[-1][2]),1)
-        self.assertIn('刚才的图里是什么[图A]',p.calls[-1][1].text)
+        self.assertIn('[图A]',p.calls[-1][1].text)
 
     def test_recall_during_wait_frees_the_slots_it_had_taken(self):
         p = self.p
@@ -457,7 +457,6 @@ class Private(Gated):
                     (now+2,lambda:p.submit(4,[dict(type='reply',data=dict(id='2')),
                                               dict(type='text',data=dict(text='这个'))]))]
         p.feed(2,[self.photo()]*3)
-        self.assertEqual([entry[4] for entry in p.inbox._visual.values()],['2'])
         p.feed(5,'刚才的图里是什么')
         self.assertEqual(len(p.calls[-1][2]),3)
 

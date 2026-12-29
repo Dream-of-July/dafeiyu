@@ -71,6 +71,19 @@ class Checks(unittest.TestCase):
         pool=NS(client=NS(),usage=lambda now:dict(calls=0,charged_tokens=0),generate=generate,billed=0)
         lib.recognize_batch(app,lambda _:pool)
 
+    def test_first_keep_interrupted_before_catalog_commit(self):
+        with tempfile.TemporaryDirectory() as home:
+            album = lib.Library(home, self.bot, self.rooms)
+            with patch.object(album, '_commit', side_effect=SystemExit):
+                with self.assertRaises(SystemExit):
+                    album.keep('group:10', png(), '高兴', 100)
+            reopened = lib.Library(home, self.bot, self.rooms)
+            self.assertEqual(reopened.doc['entries'], {})
+            self.assertTrue(any(reopened.root.glob('*.png')))
+            reopened.catalog.unlink()
+            with self.assertRaises(ValueError):
+                lib.Library(home, self.bot, self.rooms)
+
     def test_only_valid_places_and_bytes(self):
         for room,data,note in [('40',png(),'图'),('group:10',b'junk','图'),('group:10',png(),' '),('group:10',png(),'图'*41)]:
             self.assertFalse(self.gallery.keep(room,data,note,100))

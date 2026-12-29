@@ -20,16 +20,19 @@ export async function readInbox(app) {
   return dm;
 }
 async function readRecord(app) {
-  const ui = app.ui, id = app.route.part, turn = ui.turn = (ui.turn || 0) + 1;
-  const mine = () => app.ui === ui && ui.turn === turn;
+  const ui = app.ui, id = app.route.part;
+  if (ui.reading) return;
+  ui.reading = true;
+  const mine = () => app.ui === ui && app.route.part === id;
   try {
     const out = await app.api('private', {id});
     if (mine()) Object.assign(ui, {contact: out.contact, memories: out.memories || [], lines: prepare(out.items || [], out.contact), error: ''});
   } catch (e) {
     // She gives everyone a new address after a restart, so an old one may lead nowhere.
+    if (!mine()) return;
     const {box} = await readInbox(app);
     if (mine()) Object.assign(ui, {error: e.message, gone: Boolean(box && !box.contacts.some(c => c.id === id))});
-  }
+  } finally { ui.reading = false; }
   if (mine()) app.draw();
 }
 
@@ -91,7 +94,7 @@ function settingsSide(app, box) {
     ${typeof S.settings.privateDailyLimit !== 'boolean' ? '' : group('每个人每天', html`${toggle(app, 'settings.privateDailyLimit', '限制回复次数')}
       ${S.settings.privateDailyLimit ? choose(app, 'settings.privatePerPersonDaily', '最多', limits.map(n => [n, n + ' 次']), {kind: 'number'}) : ''}`,
       {note: S.settings.privateDailyLimit ? `按${timeName(app.zone)}每天零点重置。${box.limitExtended ? `刚更改过时区，本次额度将在${when(box.limitResets, app.now, app.zone)} 重置。` : ''}` : '不限次数时，仍受每日总额度限制。'})}
-    <p class="aside-text sub">回复私聊不受作息影响。聊天记录保留 14 天，图片查看后不保存。</p>`;
+    <p class="aside-text sub">回复私聊不受作息影响。聊天记录和图片保留 14 天。</p>`;
 }
 
 function conversation(app) {

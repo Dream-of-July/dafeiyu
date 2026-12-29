@@ -47,16 +47,18 @@ def _withdrawn(app, db, room, mid):
     return memory.withdrawn(db, room, mid) or bool(check and check(room, None, mid))
 
 
+_REPLY_SOURCE = """LEFT JOIN line_links k ON k.room=l.room AND k.mid=l.mid
+        LEFT JOIN notes n ON l.side='self' AND n.room=l.room AND n.ts=l.ts AND n.mid=l.mid
+        LEFT JOIN lines src ON src.room=l.room AND src.mid=coalesce(nullif(k.reply_to,''),n.trigger)"""
+
+
 def _recent(app, db, uid, since, now, cutoff):
     rooms = tuple(app.rooms)
     if not rooms:
         return '', ()
     rows = db.execute(f"""SELECT l.room,l.mid,l.side,l.body,src.mid,src.ts
         FROM lines l JOIN handles h ON h.room=l.room AND h.user=?
-        LEFT JOIN line_links k ON k.room=l.room AND k.mid=l.mid
-        LEFT JOIN notes n ON l.side='self' AND n.room=l.room AND n.peer='p'||h.id
-            AND n.ts=l.ts AND n.mid=l.mid
-        LEFT JOIN lines src ON src.room=l.room AND src.mid=coalesce(nullif(k.reply_to,''),n.trigger)
+        {_REPLY_SOURCE}
         WHERE l.room IN ({','.join('?' for _ in rooms)}) AND l.ts BETWEEN ? AND ?
           AND ((l.side='human' AND l.speaker='p'||h.id)
             OR (l.side='self' AND src.side='human' AND src.speaker='p'||h.id))
@@ -68,10 +70,11 @@ def _recent(app, db, uid, since, now, cutoff):
         if side == 'self':
             if ts <= cutoff or _withdrawn(app, db, room, target):
                 continue
-            refs.append((room, target))
         text = ' '.join(voice_text.own(body or '').split())
         if not text:
             continue
+        if side == 'self':
+            refs.append((room, target))
         line = ('你：' if side == 'self' else '他：') + mate._neutralise(text)
         lines.append(line[:left])
         refs.append((room, mid))
@@ -214,9 +217,17 @@ class Store:
 
     def _valid(self, db, uid, evidence):
         cutoff = max(self.box._cutoff(uid), cards.cutoffs(db).get(uid, -1))
-        return all(mid and ts > cutoff and not (
-            _withdrawn(self.app, db, room, mid) if room else self.box._recalled(uid, mid))
-            for room, mid, ts in evidence)
+        for room, mid, ts in evidence:
+            if not mid or ts <= cutoff or (
+                    _withdrawn(self.app, db, room, mid) if room else self.box._recalled(uid, mid)):
+                return False
+            if room and db.execute(f"""SELECT 1 FROM lines l
+                JOIN handles h ON h.room=l.room AND h.user=?
+                {_REPLY_SOURCE}
+                WHERE l.room=? AND l.mid=? AND l.side='self' AND src.side='human'
+                  AND src.speaker!='p'||h.id""", (uid, room, mid)).fetchone():
+                return False
+        return True
 
     def _remember(self, uid, item, evidence, zone, epoch):
         why = cards._text(item.get('why'), 40)

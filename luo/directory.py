@@ -2,10 +2,11 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import stat
-from contextlib import closing
+from contextlib import closing, ExitStack
 from platforms import native
 from . import storage, owner as owner_info
 from . import biography, localtime, relationships, rhythm
@@ -22,6 +23,52 @@ def init(db):
         PRIMARY KEY(room,mid,idx))""")
     db.execute("""CREATE TABLE IF NOT EXISTS display_names(
         room TEXT,uid TEXT,name TEXT,PRIMARY KEY(room,uid))""")
+
+def _search_page(db,archive,room,speaker,ids,term,now,offset):
+    # Keep the archive on its own read-only connection. Merge only matching
+    # keys and timestamps, and read bodies for the final page.
+    source="""FROM archive WHERE room=? AND ts BETWEEN ? AND ?
+        AND (?='' OR uid=?) AND instr(lower(body),lower(?))>0"""
+    uid=ids.get(speaker,'')
+    args=(room,now-60*86400,now,uid,uid,term)
+    keys='[]'
+    if archive:
+        keys=archive.execute(f"""SELECT json_group_array(json_array(mid,stamp))
+            FROM (SELECT mid,max(ts) AS stamp {source} GROUP BY mid)""",args).fetchone()[0]
+    # A local match wins even if older. For ties, all local messages come
+    # first in descending seq order, then archived messages in descending mid order.
+    match="""room=:room AND (:speaker='' OR speaker=:speaker)
+        AND instr(lower(body),lower(:term))>0"""
+    rows=db.execute(f"""WITH old AS (
+            SELECT json_extract(value,'$[0]') mid,json_extract(value,'$[1]') ts FROM json_each(:keys)),
+        hits AS (
+            SELECT seq,ts,NULL AS archived FROM lines WHERE {match}
+                AND (mid IS NOT NULL OR seq=(SELECT seq FROM lines WHERE mid IS NULL AND {match}
+                    ORDER BY ts,seq LIMIT 1))
+                AND NOT EXISTS (
+                SELECT 1 FROM withdrawn w WHERE w.room=:room AND w.mid=coalesce(lines.mid,'None'))
+            UNION ALL
+            SELECT NULL,ts,mid FROM old WHERE NOT EXISTS (
+                SELECT 1 FROM withdrawn w WHERE w.room=:room AND w.mid=coalesce(old.mid,'None'))
+                AND NOT EXISTS (SELECT 1 FROM lines WHERE mid IS old.mid AND typeof(mid)=typeof(old.mid) AND {match})),
+        page AS (SELECT * FROM hits ORDER BY ts DESC,seq DESC,archived DESC LIMIT 30 OFFSET :offset)
+        SELECT n.total,p.seq,p.archived,p.ts,l.speaker,l.body FROM (SELECT count(*) total FROM hits) n
+        LEFT JOIN page p ON 1 LEFT JOIN lines l ON l.seq=p.seq
+        ORDER BY p.ts DESC,p.seq DESC,p.archived DESC""",
+        dict(room=room,speaker=speaker,term=term,keys=keys,offset=offset)).fetchall()
+    pending=[mid for _,seq,mid,ts,_,_ in rows if seq is None and ts is not None]
+    bodies={}
+    if pending:
+        bodies={mid:(uid,body) for mid,uid,_,body in archive.execute(f"""
+            SELECT mid,uid,max(ts),body {source} AND (mid IN (SELECT value FROM json_each(?))
+                OR (mid IS NULL AND ?))
+            GROUP BY mid""",(*args,json.dumps(pending),None in pending))}
+    result=[]
+    for _,seq,mid,stamp,who,body in rows:
+        if stamp is None:continue
+        author,body=bodies[mid] if seq is None else (ids.get(who,''),body)
+        result.append((author,stamp,body))
+    return rows[0][0],result
 
 def clean(s):
     if not isinstance(s,str):
@@ -61,7 +108,7 @@ class Directory:
         self.aliases={}
         self._person_ids={}
         self._labels=None
-        self._spoken=None
+        self._room_order=None
         self.roster=self._rooms('roster.json')
         self.archive=self._rooms('history-images.json')
         self.recovered=self._rooms('recovered.json')
@@ -103,14 +150,23 @@ class Directory:
         return self._labels
 
     def last_spoken(self,db,rooms,now):
-        key=tuple(rooms)
-        if self._spoken and self._spoken[0]==key and 0<=now-self._spoken[1]<60:
-            return self._spoken[2]
-        marks=','.join('?' for _ in rooms)
-        stamps={(r,s):ts for r,s,ts in db.execute(f"""SELECT room,speaker,max(ts) FROM lines
-            WHERE side='human' AND room IN ({marks}) GROUP BY room,speaker""",key)}
-        self._spoken=key,now,stamps
-        return stamps
+        # Seek past each speaker's entire history to the next speaker's newest line.
+        if not rooms:return {}
+        values=','.join('(?)' for _ in rooms)
+        rows=db.execute(f"""WITH RECURSIVE scope(room) AS (VALUES {values}),
+            latest(room,speaker,ts) AS (
+                SELECT room,speaker,ts FROM lines WHERE seq IN (
+                    SELECT (SELECT seq FROM lines WHERE room=r.room AND side='human' AND speaker IS NOT NULL
+                            ORDER BY speaker,ts DESC,seq DESC LIMIT 1) FROM scope r)
+                UNION ALL
+                SELECT l.room,l.speaker,l.ts FROM latest p JOIN lines l ON l.seq=(
+                    SELECT seq FROM lines WHERE room=p.room AND side='human' AND speaker>p.speaker
+                    ORDER BY speaker,ts DESC,seq DESC LIMIT 1))
+            SELECT * FROM latest
+            UNION ALL
+            SELECT room,NULL,max(ts) FROM lines WHERE room IN scope
+                AND side='human' AND speaker IS NULL GROUP BY room""",tuple(rooms))
+        return {(r,s):ts for r,s,ts in rows}
 
     def link(self,room,kind,key,idx=0):
         if kind=='album':room=''
@@ -223,28 +279,23 @@ class Directory:
         people,byuid,_=self._people(db,room)
         if speaker and speaker not in people:raise ValueError()
         ids={k:u for u,k in byuid.items()}
-        uid=ids.get(speaker,'')
         now=int(time.time())
-        local=db.execute("""SELECT mid,speaker,ts,body FROM lines WHERE room=? AND
-                (?='' OR speaker=?) AND instr(lower(body),lower(?))>0 ORDER BY ts DESC,seq DESC""",
-                (room,speaker,speaker,term)).fetchall()
-        matches={mid:(ids.get(k,''),ts,body) for mid,k,ts,body in local}
         path=self.base/'search.sqlite'
-        if path.is_file() and not path.is_symlink() and native.private_permissions(path):
-            with closing(storage.connect(path.as_uri()+'?immutable=1&mode=ro',uri=True)) as archive:
-                archive.execute('PRAGMA trusted_schema=OFF')
-                archive.execute('PRAGMA query_only=ON')
-                if archive.execute('SELECT bot FROM source').fetchone()==(self.bot,):
-                    for mid,author,stamp,body in archive.execute("""SELECT mid,uid,ts,body FROM archive WHERE room=?
-                        AND ts BETWEEN ? AND ? AND (?='' OR uid=?) AND instr(lower(body),lower(?))>0
-                        ORDER BY ts DESC,mid DESC""",(room,now-60*86400,now,uid,uid,term)):
-                        matches.setdefault(mid,(author,stamp,body))
+        with ExitStack() as stack:
+            archive=None
+            if path.is_file() and not path.is_symlink() and native.private_permissions(path):
+                old=stack.enter_context(closing(storage.connect(path.as_uri()+'?immutable=1&mode=ro',uri=True)))
+                old.execute('PRAGMA trusted_schema=OFF')
+                old.execute('PRAGMA query_only=ON')
+                if old.execute('SELECT bot FROM source').fetchone()==(self.bot,):
+                    archive=old
+            total,rows=_search_page(db,archive,room,speaker,ids,term,now,offset)
         items=[]
-        for author,stamp,body in sorted(matches.values(),key=lambda x:-x[1])[offset:offset+30]:
+        for author,stamp,body in rows:
             p=people.get(byuid.get(author),{})
             items.append(dict(name=p.get('name','昵称未同步'),avatar=p.get('avatar',''),
                               side='self' if author==self.bot else 'human',ts=stamp,text=body))
-        return dict(items=items,offset=offset,total=len(matches))
+        return dict(items=items,offset=offset,total=total)
 
     def enrich(self,db,room,current):
         people,byuid,members=self._people(db,room)

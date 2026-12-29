@@ -29,13 +29,16 @@ FIXTURE = Path(__file__).with_name('fixtures') / 'model_input_shanghai.json'
 # Her manner was softened on purpose on 2026-12-25. Everything else in the frozen prompts stays byte for byte.
 # Looking back is no longer cut off at sixty days, and one tool reads a day of long ago.
 # Group prompt only: how to call somebody with a real @.
-CALLS = '想把谁喊出来，或者有人让你 @ 谁，直接在 say 里写 @ 加他的名字，后面空一格再说话，比如「@名字 快出来」，他会收到提醒。名字照聊天里显示的写全。话里带到的人不在场、你想让他看见，也可以这样喊一声。正跟你一来一回的人不用 @。有人让你一直 @ 一个人闹他，喊一次就够了。@ 不了全体。聊天里没见过的人，先在 need 里写要 @ 谁，核对到了再喊。\n'
+CALLS = '跟谁说的，要让他看得出来。只打出名字他收不到，也分不清你是在跟他说还是在聊他。对着某个人说、话里要带他名字的时候，就写成 @ 加名字，后面空一格再说话，比如「@名字 快出来」，他会收到提醒；名字照聊天里显示的写全。接的是某人前面那句，就在这条开头写（回#编号），比如「（回#12）真的假的」，发出去是引用，也会自动 @ 他，不用再写名字，括号别人看不到。你俩正一句接一句，或者看得出在回谁，直接说，不用带名字也不用 @。只是跟别人聊到他，光写名字。有人让你 @ 谁就 @，让你一直 @ 一个人闹他，喊一次就够了。@ 不了全体。聊天里没见过的人，先在 need 里写要 @ 谁，核对到了再喊。\n'
 LOOKBACK = [
     ('可选 hours 小时数(最多1440)、by 为 me 本人、bot 大肥鱼或 all。',
      '可选 hours 小时数、by 为 me 本人、bot 大肥鱼或 all。不填 hours 就从头找到现在，只含本机还留着的原话。'),
 ]
 HISTORY = ('scope 为单个群序号。day 写 2026-11-03 看那天的日记和原话，本机没有就去 QQ 里翻，多久以前都行；去年的今天这种先自己算出日期。day 只写到月，或者只给 q，就从日记里找是哪天。可选 at 从几点看起(0–23)、q 2–36字关键词、by 同 find。')
 MANNER = [
+    # Group prompt only: a sticker is often just somebody's own reaction.
+    ('有人 @ 你、叫你、回复你、接你的话，基本都要理他，哪怕只有一个字。\n',
+     '有人 @ 你、叫你、回复你、接你的话，基本都要理他，哪怕只有一个字。\n光发一张表情包，多半是他自己当时的反应，或者笑给大家看的，不一定是在回你。没什么想接的就让它过去；真冲你来的、把你逗笑了的，再接。\n'),
     # She weighs how sure she is, and looks it up when she is not.
     ('查到了会再给你说话的机会。有人让你查',
      '查到了会再给你说话的机会。话到嘴边先掂量一下自己确不确定，心里没底就先去搜，搜完再说；有把握的和随口闲聊就直接说。有人让你查'),

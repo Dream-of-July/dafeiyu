@@ -251,10 +251,10 @@ def sync_back(box, workspace, before, cancelled=lambda: False):
                 continue
             if len(parts) < 2 or _skip(parts) or any(_skip((p,)) for p in parts):
                 raise ValueError('protected output')
-            if size > _SYNC_FILE:
-                after[parts] = None
-                continue
-            after[parts] = _stamp(tree.read(box, parts, _SYNC_FILE))
+            stamp = _stamp(tree.read(box, parts, tree.SIZE if size > _SYNC_FILE else _SYNC_FILE))
+            if size > _SYNC_FILE and stamp != before.get(parts):
+                raise ValueError('workshop output file limit')
+            after[parts] = stamp
         changes = []
         seen = set()
         for parts in sorted(before.keys() | after.keys()):
@@ -263,7 +263,7 @@ def sync_back(box, workspace, before, cancelled=lambda: False):
                 raise ValueError('ambiguous output')
             seen.add(key)
             original, stamp = before.get(parts), after.get(parts)
-            if original == stamp or (parts in after and stamp is None):
+            if original == stamp:
                 continue
             if any(parts[:i] in after for i in range(1, len(parts))):
                 raise ValueError('directory replaced')

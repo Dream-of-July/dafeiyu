@@ -396,6 +396,37 @@ await check('an old answer about skills never replaces a newer one', async () =>
 });
 
 // ---- ui-api ----------------------------------------------------------------
+await check('poll replies preserve the full value and refresh the server clock', async () => {
+  const real = globalThis.fetch, revision = 'a'.repeat(64), next = 'b'.repeat(64);
+  const api = transport('token-1');
+  const reply = (value, version) => ({ok: true, status: 200, headers: new Headers(version ? {'X-ALuo-Revision': version} : {}), json: async () => value});
+  let answer, sent;
+  globalThis.fetch = async (url, options) => { sent = options; return answer; };
+  try {
+    answer = reply({now: 10, current: {lines: ['one']}}, revision);
+    const original = await api('state', {room: ''});
+    assert.equal(sent.headers['X-ALuo-Revision'], '0');
+    original.current.lines.push('local edit');
+    answer = reply({unchanged: true, now: 11}, revision);
+    assert.deepEqual(await api('state', {room: '1'}), {now: 11, current: {lines: ['one']}});
+    assert.equal(sent.headers['X-ALuo-Revision'], revision);
+    answer = reply({now: 11, current: {lines: ['two']}}, next);
+    assert.deepEqual(await api('state', {room: '2'}), {now: 11, current: {lines: ['two']}});
+    assert.equal(sent.headers['X-ALuo-Revision'], revision);
+    answer = reply([{'id': '1'}], revision);
+    await api('persons', {q: 'a'});
+    answer = reply({unchanged: true}, revision);
+    assert.deepEqual(await api('persons', {q: 'a'}), [{id: '1'}]);
+    answer = reply([], next);
+    assert.deepEqual(await api('persons', {q: 'a'}), []);
+    assert.equal(sent.headers['X-ALuo-Revision'], revision);
+    answer = reply({now: 12, current: {}}, null); // a legacy server
+    assert.deepEqual(await api('state', {room: '2'}), {now: 12, current: {}});
+    await api('state', {room: '2'});
+    assert.equal(sent.headers['X-ALuo-Revision'], '0');
+  } finally { globalThis.fetch = real; }
+});
+
 await check('requests carry the token, stay on this machine and fail in Chinese', async () => {
   const sent = [], real = globalThis.fetch;
   let answer;

@@ -99,7 +99,7 @@ class Rates(unittest.TestCase):
         line = billing.direct('https://openrouter.ai/api/v1','vendor/name','id',
                               dict(pricing=dict(prompt=.000002,completion=.000006,input_cache_read=.000001)))
         self.assertEqual(line.quote(100,10,NOW,cached=50),210)
-        self.assertIsNone(line.quote(100,10,NOW,written=2))
+        self.assertEqual(line.quote(100,10,NOW,written=2),260)
 
 
 class Ledger(unittest.TestCase):
@@ -137,6 +137,114 @@ class Ledger(unittest.TestCase):
         self.assertTrue(billing.low(dict(used,usd=.999,usd_reserved=0),2))
         self.assertFalse(billing.low(dict(used,mode='tokens',daily_tokens=25100),2))
         self.assertTrue(billing.low(dict(used,mode='tokens',daily_tokens=25099),2))
+
+    def test_missing_cache_prices_keep_dollar_budget(self):
+        entry = dict(pricing=dict(prompt=.000001, completion=.000002))
+        row = dict(id='p', model='vendor/example', base='https://example.test/v1', style='chat')
+        c = api_profiles.PaidModel(self.app, dict(LUO_ALLOW_REMOTE='1', LUO_MODEL=row['model'],
+            LUO_BASE_URL=row['base'], LUO_MAX_OUTPUT='768', LUO_DAILY_USD='.01', LUO_DAILY_TOKENS='0'),
+            selection=(row,'fixture'))
+        c.price_entry = lambda row: entry
+        for day, detail in enumerate((dict(cached_tokens=500), dict(cache_write_tokens=500))):
+            now = NOW + day*86400
+            reply = dict(CHAT, usage=dict(CHAT['usage'], prompt_tokens_details=detail))
+            with patch.object(api_profiles,'_ask',return_value=reply) as ask:
+                c.generate('s',{},[],now)
+                self.assertEqual(c.bill.micros,1200)
+                self.assertTrue(c.bill.estimated)
+                self.assertEqual(c.usage(now)['unpriced_tokens'],0)
+                with self.assertRaisesRegex(model.ModelError,'budget'):
+                    for _ in range(20):
+                        c.generate('s',{},[],now)
+                self.assertLess(ask.call_count,20)
+                usage = c.usage(now)
+                self.assertEqual(usage['unpriced_tokens'],0)
+                self.assertAlmostEqual(usage['usd'],ask.call_count*.0012)
+                self.assertEqual(usage['estimated_usd'],usage['usd'])
+
+    def test_responses_total_only(self):
+        row = dict(id='p', model='vendor/example', base='https://example.test/v1', style='responses')
+        c = api_profiles.PaidModel(self.app, dict(LUO_ALLOW_REMOTE='1', LUO_MODEL=row['model'],
+            LUO_BASE_URL=row['base']), selection=(row,'fixture'))
+        with patch.object(api_profiles,'_ask',return_value=dict(status='completed',output_text='{}',
+                usage=dict(total_tokens=1100))):
+            c.generate('s',{},[],NOW)
+        usage = c.usage(NOW)
+        self.assertEqual((usage['actual_tokens'],usage['charged_tokens']),(1100,1100))
+
+    def test_restart_releases_only_unsent_holds(self):
+        path = self.app.home/'restart.sqlite'
+        def open_client():
+            return self.client(db=sqlite3.connect(path,isolation_level=None),LUO_DAILY_USD='.02')
+        day = model._day(NOW)
+        c = open_client()
+        with patch.object(model,'_post',return_value=CHAT):
+            c.generate('s',{},[],NOW)
+        c._reserve(day,1000,now=NOW)
+        active = open_client()
+        self.assertEqual(active.usage(NOW)['usd_reserved'],c.usage(NOW)['usd_reserved'])
+        active.db.close()
+        c.db.close()
+        c = open_client()
+        u = c.usage(NOW)
+        self.assertEqual((u['usd'],u['usd_reserved'],u['calls'],u['charged_tokens']),(.0035,0,1,1100))
+        def interrupted(*args):
+            self.assertEqual(c.db.execute('SELECT sent FROM luo_model_reservation').fetchone(),(1,))
+            raise SystemExit
+        with patch.object(model,'_post',side_effect=interrupted),self.assertRaises(SystemExit):
+            c.generate('s',{},[],NOW)
+        held = c.usage(NOW)['usd_reserved']
+        c.db.close()
+        c = open_client()
+        self.assertEqual(c.usage(NOW)['usd_reserved'],held)
+        self.assertGreater(held,0)
+        self.assertEqual(c.usage(NOW+86400)['usd_reserved'],0)
+        c.db.close()
+
+    def test_legacy_reservations_remain_and_unsent_tokens_are_released(self):
+        path = self.app.home/'legacy.sqlite'
+        day = model._day(NOW)
+        c = self.client(db=sqlite3.connect(path,isolation_level=None),LUO_DAILY_USD='.02')
+        c._reserve(day,1000,now=NOW)
+        # Simulate the old schema, whose aggregate holds have no send status.
+        c.db.execute('DROP TABLE luo_model_reservation')
+        legacy = c.usage(NOW)
+        c.db.close()
+        c = self.client(db=sqlite3.connect(path,isolation_level=None),LUO_DAILY_USD='.02')
+        self.assertEqual(c.usage(NOW),legacy)
+        token = self.client('https://relay.test/v1',db=c.db)
+        token._reserve(day,4000,images=1,search_cap=5,now=NOW)
+        c.db.close()
+        c = self.client(db=sqlite3.connect(path,isolation_level=None),LUO_DAILY_USD='.02')
+        self.assertEqual(c.usage(NOW),legacy)
+        c.db.close()
+
+    def test_development_reservation_route_is_carried_to_gateway(self):
+        messages = [dict(role='user',content='request')]
+        pool = studio.Pool(self.app)
+        routes = []
+        def post(endpoint,key,body,*args,**kwargs):
+            routes.append(json.loads(body)['reserved_route'])
+            if len(routes)==1:
+                self.app.links.status = lambda:dict(available=True,subscription=False,selected='api',activeModel='gpt-4o')
+                raise model.ModelError('http_424')
+            return dict(CHAT,route='openai',model='gpt-4o')
+        with patch.object(model,'_post',side_effect=post):
+            pool.develop('s',messages)
+            model.complete(pool.client,'s','legacy dev')
+        self.assertEqual(routes,['subscription','openai','openai'])
+
+    def test_gateway_reservation_is_carried_to_host(self):
+        self.app.settings.update(usd=0)
+        pool = studio.Pool(self.app)
+        def post(endpoint,key,body,*args):
+            self.assertEqual(json.loads(body)['reserved_route'],'subscription')
+            self.app.links.status = lambda:dict(available=True,subscription=False,selected='api',activeModel='gpt-4o')
+            raise model.ModelError('http_424')
+        with patch.object(model,'_post',side_effect=post) as send:
+            with self.assertRaisesRegex(model.ModelError,'budget'):
+                pool.generate('s',{},[],NOW)
+            self.assertEqual(send.call_count,1)
 
     def test_reservation_concurrency_and_rollover(self):
         dbs = [self.enterContext(closing(sqlite3.connect(self.app.home/'meter.sqlite',

@@ -290,6 +290,12 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
 
     def visit(content, depth=0):
         nonlocal remaining
+        def append(text, original=False):
+            if depth:
+                # Quote content cannot open or close an enclosing forward.
+                text = text.replace("[转发「", "［转发「").replace("」]", "」］")
+            put(text, original)
+
         image_index = 0
         if depth > 5:
             gap("forward")
@@ -318,7 +324,7 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                 continue
             if kind == "text":
                 if isinstance(d.get("text"), str):
-                    put(d["text"], not depth)
+                    append(d["text"], not depth)
                 else:
                     gap(kind)
             elif kind in ("at", "reply"):
@@ -326,7 +332,7 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                 if not who:
                     gap(kind)
                 elif depth:
-                    put("[提及]" if kind == "at" else "[引用]")
+                    append("[提及]" if kind == "at" else "[引用]")
                 elif kind == "at":
                     if who not in out["mentions"]:
                         out["mentions"].append(who)
@@ -349,12 +355,12 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                     from . import qq_media as _media
                     cause = _media.take_reason()
                     why = f"（{_media.describe(cause)}）" if cause else ""
-                    put(f"[商城表情 · {label}]" if label else "[图片未读取]" + why)
+                    append(f"[商城表情 · {label}]" if label else "[图片未读取]" + why)
                 else:
                     if track_images:
                         out.setdefault("image_slots", []).append(picture)
                     detail = f" · 商城表情 {label}" if label else ""
-                    put(f"[原图{len(out['images'])}{detail}]")
+                    append(f"[原图{len(out['images'])}{detail}]")
                 image_index += 1
             elif kind in ("node", "forward"):
                 children = d.get("content") or d.get("messages") or d.get("message")
@@ -364,7 +370,7 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                     put("」]")
                 else:
                     gap("forward")
-                    put("[转发未展开]")
+                    append("[转发未展开]")
             elif kind == "json":
                 if not depth and (source:=card_source(d)):
                     out.setdefault("sources",[]).append(source)
@@ -376,7 +382,7 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                     title=link['host']
                 if not title:
                     gap("json")
-                put("[卡片" + (" · " + title if title else "未解析") + "]")
+                append("[卡片" + (" · " + title if title else "未解析") + "]")
             elif kind in _LABEL:
                 if kind in ("file", "record", "audio", "voice", "video", "short_video"):
                     gap(kind)
@@ -399,19 +405,19 @@ def parse(raw: dict, bot_id: str, db: sqlite3.Connection, *,
                         pass
                 if not label and kind in ("share", "face", "music", "markdown"):
                     gap(kind)
-                put("[" + _LABEL[kind] + (" · " + label.strip() if label else "") + "]")
+                append("[" + _LABEL[kind] + (" · " + label.strip() if label else "") + "]")
             elif kind in ("xml", "malformed", "overflow"):
                 gap(kind)
-                put(f"[未解析 {kind}]")
+                append(f"[未解析 {kind}]")
             else:
                 if not format_learning.safe_kind(kind):
                     gap("untrusted_kind")
-                    put("[未解析扩展]")
+                    append("[未解析扩展]")
                     continue
                 value = format_learning.observe(db, room, user, mid, kind, d) if not depth else ""
                 if not value:
                     gap(kind)
-                put(f"[{kind} · {value}]" if value else f"[未解析 {kind}]")
+                append(f"[{kind} · {value}]" if value else f"[未解析 {kind}]")
 
     visit(raw.get("message", raw.get("raw_message")))
     out["text"], out["direct_text"] = "".join(body), "".join(direct)

@@ -453,6 +453,34 @@ class CardsTest(unittest.TestCase):
         self.assertEqual(card["into"], ["积木"])
         self.assertEqual(card["jokes"], [])
 
+    def test_all_invalid_person_items_do_not_clear_fields(self):
+        who = self.line('我爱园艺，是种花达人')
+        self.run_compose(answer({who: dict(into=['园艺'], jokes=['种花达人'], ev=[1])}))
+        states = cards._field_states(self.db, 'r-a', 'fixture-a')
+        self.line('我爱园艺，是种花达人')
+        self.run_compose(answer({who: dict(into=[dict(text='园艺', ev=[1])], jokes=[None], ev=[1])}))
+        card, = cards.listing(self.db, 'r-a')
+        self.assertEqual((card['into'], card['jokes']), (['园艺'], ['种花达人']))
+        self.assertEqual(cards._field_states(self.db, 'r-a', 'fixture-a'), states)
+        self.line('我爱园艺')
+        self.run_compose(answer({who: dict(into=['击剑'], jokes=[''], ev=[1])}))
+        card, = cards.listing(self.db, 'r-a')
+        self.assertEqual((card['into'], card['jokes']), (['园艺'], ['种花达人']))
+        self.line('不再喜欢了')
+        self.run_compose(answer({who: dict(into=[], jokes=[], ev=[1])}))
+        card, = cards.listing(self.db, 'r-a')
+        self.assertEqual((card['into'], card['jokes']), ([], []))
+
+    def test_field_evidence_keeps_latest_eight_by_message_time(self):
+        for i in range(1, 9):
+            who = self.line('我喜欢园艺', ts=NOW+i)
+        self.run_compose(answer({who: dict(into=['园艺'], ev=list(range(1,9)))}), now=NOW+20)
+        self.line('我喜欢园艺', ts=NOW+10)
+        self.line('我喜欢园艺', ts=NOW-1)
+        self.run_compose(answer({who: dict(into=['园艺'], ev=[1,2])}), now=NOW+21)
+        state = cards._field_states(self.db, 'r-a', 'fixture-a')['into']
+        self.assertEqual(set(json.loads(state['evidence'])['园艺']), {f'm-{i}' for i in range(2,10)})
+
     def test_forwarded_words_are_not_evidence(self):
         who = self.line("[转发的聊天记录：小风：松宝，我喜欢击剑]")
         result = self.run_compose(answer({who: {"into": ["击剑"], "names": ["松宝"], "now": "练击剑", "ev": [1]}}))

@@ -472,7 +472,7 @@ class Transport(unittest.TestCase):
         self.assertEqual(req['messages'], [dict(role='user', content=[
             dict(type='text', text='前段一'),
             dict(type='text', text='前段二', cache_control=dict(type='ephemeral', ttl='1h')),
-            dict(type='text', text='末段', cache_control=dict(type='ephemeral', ttl='1h')), dict(type='image', source=dict(type='base64', media_type='image/gif', data='R0lGODlh'))])])
+            dict(type='text', text='末段'), dict(type='image', source=dict(type='base64', media_type='image/gif', data='R0lGODlh'), cache_control=dict(type='ephemeral', ttl='1h'))])])
         gateway = model.Model(self.db, env=dict(self.env, LUO_BASE_URL='http://127.0.0.1:18766/v1'))
         parts = json.loads(gateway._request('固定', self.payload, [self.photo])[1])['messages'][1]['content']
         self.assertEqual([p['text'] for p in parts[:-1]], list(self.parts))
@@ -508,14 +508,13 @@ class Transport(unittest.TestCase):
                         self.assertEqual(req['input'][4:], [dict(role='user', content=[dict(type='input_image', image_url=i)]) for i in images])
                     else:
                         self.assertEqual(req['system'][0]['cache_control']['ttl'], '1h')
-                        self.assertEqual(req['messages'][0]['content'][2]['cache_control'], dict(type='ephemeral', ttl='1h'))
                         self.assertEqual(str(req).count('cache_control'), 3)
                         content = req['messages'][0]['content']
                         self.assertEqual(content[1:4], [
                             dict(type='text', text='前段一'),
                             dict(type='text', text='前段二', cache_control=dict(type='ephemeral', ttl='1h')),
-                            dict(type='text', text='末段', cache_control=dict(type='ephemeral', ttl='1h'))])
-                        self.assertEqual([part['type'] for part in content[4:]], ['image'] * len(images))
+                            dict(type='text', text='末段', **({} if images else dict(cache_control=dict(type='ephemeral', ttl='1h'))))])
+                        self.assertEqual([(part['type'], part['cache_control']['ttl']) for part in content[4:]], [('image', '1h')] * len(images))
 
     def test_receipts_from_two_threads_stay_apart(self):
         db = sqlite3.connect(':memory:', check_same_thread=False, isolation_level=None)

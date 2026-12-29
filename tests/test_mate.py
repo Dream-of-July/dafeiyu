@@ -30,6 +30,8 @@ class MateTests(unittest.TestCase):
         notes = ('最近在备考，别拿成绩开玩笑', '爱拼图', '叫他老样')
         self.assertTrue(mate.leaks(said('你最近在备考、别拿成绩说事'), notes))
         self.assertTrue(mate.leaks(said('都叫他老样啊'), notes))
+        two = replace(said(''), say=('明天下午', '三点入职体检'))
+        self.assertTrue(mate.leaks(two, ('明天下午三点入职体检',)))
         for text in ('最近考得咋样', '你爱拼图吗', '老样子'):
             self.assertFalse(mate.leaks(said(text), notes), text)
         self.assertFalse(mate.leaks(said('随便说一句'), ('', '。')))

@@ -3,13 +3,18 @@ import json
 import re
 import sqlite3
 from . import names
-from .turns import norm, overlap
+from .turns import norm, overlap, overlap_count
 
 
 def rows(db, sql, *args):
+    return list(_rows(db, sql, *args))
+
+
+def _rows(db, sql, *args):
     cur = db.execute(sql, args)
     keys = [c[0] for c in cur.description]
-    return [dict(zip(keys,row)) for row in cur]
+    for row in cur:
+        yield dict(zip(keys,row))
 
 
 def first(db, sql, *args):
@@ -24,6 +29,9 @@ def init(db: sqlite3.Connection, bot: str):
             seq INTEGER PRIMARY KEY, room TEXT, mid TEXT, speaker TEXT, body TEXT,
             ts INTEGER, strand TEXT, side TEXT, kind TEXT, UNIQUE(room,mid))''',
         'CREATE INDEX IF NOT EXISTS ix_time ON lines(room,ts DESC,seq DESC)',
+        'CREATE INDEX IF NOT EXISTS ix_line_room ON lines(room)',
+        "CREATE INDEX IF NOT EXISTS ix_human_speaker ON lines(room,speaker,ts DESC,seq DESC) WHERE side='human'",
+        "CREATE INDEX IF NOT EXISTS ix_self_seen ON lines(room,seq) WHERE side='self' AND kind<>'history'",
         "CREATE INDEX IF NOT EXISTS ix_direct_peer ON lines(room,speaker,seq DESC) WHERE kind IN ('direct','poke')",
         'CREATE INDEX IF NOT EXISTS ix_flow ON lines(room,strand,seq DESC)',
         '''CREATE TABLE IF NOT EXISTS line_links(
@@ -51,11 +59,19 @@ def init(db: sqlite3.Connection, bot: str):
             id INTEGER PRIMARY KEY,room TEXT,user TEXT,UNIQUE(room,user))''',
         'CREATE TABLE IF NOT EXISTS sweep(room TEXT PRIMARY KEY,ts INTEGER)',
         'CREATE TABLE IF NOT EXISTS idle(room TEXT,kind TEXT,until_ts INTEGER,PRIMARY KEY(room,kind))',
+        'CREATE INDEX IF NOT EXISTS ix_withdrawn_time ON withdrawn(room,ts)',
+        'CREATE INDEX IF NOT EXISTS ix_input_time ON turn_inputs(room,ts)',
+        'CREATE INDEX IF NOT EXISTS ix_draft_time ON drafts(room,ts)',
+        'CREATE INDEX IF NOT EXISTS ix_pause_time ON pause(room,until_ts)',
     ]:
         db.execute(stmt)
     names.init(db)
     from . import cards  # cards reads this module, so it cannot be imported above
     cards.init(db)
+    bind(db, bot)
+
+
+def bind(db, bot):
     names.adopt(db)
     db.execute('INSERT OR IGNORE INTO owner VALUES(1,?)',(bot,))
     if db.execute('SELECT bot FROM owner').fetchone()[0] != bot:
@@ -77,11 +93,24 @@ def cleanup(db, room, now):
     db.execute('DELETE FROM turn_inputs WHERE room=? AND ts<?',(room,now-60*86400))
     db.execute('DELETE FROM drafts WHERE room=? AND ts<?',(room,now-86400))
     db.execute('DELETE FROM pause WHERE room=? AND until_ts<?',(room,now))
-    for table, days, cap in [('lines',30,30000),('notes',60,4000)]:
-        db.execute(f'DELETE FROM {table} WHERE room=? AND ts<? AND seq<(SELECT max(seq) FROM {table})',(room,now-days*86400))
-        db.execute(f'''DELETE FROM {table} WHERE room=? AND seq IN (
-           SELECT seq FROM {table} WHERE room=? ORDER BY ts DESC,seq DESC LIMIT -1 OFFSET ?)''',
-           (room,room,cap))
+    # The room index ends with rowid (= seq). Two seeks can prove the
+    # cap even with gaps. Interleaved rooms still use the exact offset.
+    cap = 30000
+    possible = db.execute('''SELECT (SELECT max(seq) FROM lines WHERE room=?) -
+        (SELECT min(seq) FROM lines WHERE room=?) >= ? OR
+        EXISTS(SELECT 1 FROM lines WHERE room=? AND ts<?)''', (room,room,cap,room,now-30*86400)).fetchone()[0]
+    if possible:
+        _prune(db, 'lines', room, now-30*86400, cap)
+    _prune(db, 'notes', room, now-60*86400, 4000)
+
+
+def _prune(db, table, room, cutoff, cap):
+    db.execute(f'DELETE FROM {table} WHERE room=? AND ts<? AND seq<(SELECT max(seq) FROM {table})',(room,cutoff))
+    # seq is globally unique. Repeating room outside the subquery can
+    # turn a handful of rowid lookups into a scan of the entire room.
+    db.execute(f'''DELETE FROM {table} WHERE seq IN (
+       SELECT seq FROM {table} WHERE room=? ORDER BY ts DESC,seq DESC LIMIT -1 OFFSET ?)''',
+       (room,cap))
 
 
 def withdrawn(db, room, mid):
@@ -127,8 +156,14 @@ def _recall(db,room,peer,query,now,visible):
     words = overlap(query)
     if not words:
         return []
+    scores = {}
+    def matches(text):
+        if text not in scores:
+            scores[text] = overlap_count(text, words)
+        return scores[text]
+
     hits, cards = [], []
-    for row in rows(db,f'''SELECT n.topic,n.stance,n.point,n.revision,n.peer,n.ts,n.pending,n.strand,n.mid,
+    for row in _rows(db,f'''SELECT n.topic,n.stance,n.point,n.revision,n.peer,n.ts,n.pending,n.strand,n.mid,
              l.body human,b.body own FROM notes n
              LEFT JOIN lines l ON n.room=l.room AND n.trigger=l.mid
              LEFT JOIN lines b ON n.room=b.room AND n.mid=b.mid
@@ -141,13 +176,12 @@ def _recall(db,room,peer,query,now,visible):
         fields = ['topic','human','point','stance','own','pending']
         # Avoid scanning whole long quotes against each character of a long new message.
         content = ' '.join((row[k] or '')[:190] for k in fields)
-        matched = words & overlap(content)
-        score = len(matched) + 1.5*len(words & overlap(row['topic']))
-        score += .3*(row['peer']==peer)
+        matched = matches(content)
         item = {'then':row['ts'],'topic':row['topic'],'from':row['peer'],
                 'their_words':(row['human'] or '')[:220], 'my_words':(row['own'] or row['point'])[:200],
                 'stance':row['stance'],'revision':row['revision']}
         if matched:
+            score = matched + 1.5*matches(row['topic']) + .3*(row['peer']==peer)
             hits.append((score,len(cards)))
         cards.append((row['strand'],item))
     hits.sort(key=lambda x:x[0],reverse=True)

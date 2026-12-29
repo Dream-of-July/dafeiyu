@@ -155,12 +155,20 @@ def rate(name, start, end=None):
         day += timedelta(days=1)
 
 
+def cache_price_estimated(name, prompt, cached, cache_write, entry=None):
+    rates = _lookup(name, entry, prompt)[3]
+    return bool(cached and rates[1] is None or cache_write and rates[2] is None)
+
+
 def micro_cost(name, prompt, cached, cache_write, output, entry=None, *, start=None, end=None,
                ttl='5m', hour_write=None):
     """Exact microdollars before rounding. Prompt includes reads and writes."""
     if not prompt or cached + cache_write > prompt or min(cached, cache_write, output) < 0:
         return None
     rates = _lookup(name, entry, prompt)[3]
+    # A catalog may omit cache prices while providing both ordinary rates.
+    rates = (rates[0], rates[0] if rates[1] is None else rates[1],
+             rates[0] if rates[2] is None else rates[2], rates[3])
     catalog = catalog_entry(entry).get('pricing')
     factor = 1
     if not catalog and name.startswith('deepseek-'):

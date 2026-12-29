@@ -167,6 +167,7 @@ class Library:
         native.private_mkdir(self.root)
         _dir(self.root)
         migrating=False
+        new=False
         try:
             doc=_load(self.catalog)
         except FileNotFoundError:
@@ -176,6 +177,7 @@ class Library:
                 # Never lose a previous ban list by recreating a nonempty album.
                 _require(not any(self.root.iterdir()))
                 doc=dict(version=2,bot=self.bot,blocked=[],entries={})
+                new=True
             else:
                 _require(old['version']==1 and old['bot']==self.bot)
                 doc=_migrate(old)
@@ -196,7 +198,7 @@ class Library:
             _require(rec['intent'] in ('',*_INTENTS))
             _require(rec['state']!='approved' or rec['intent'] in _INTENTS)
         self._reindex()
-        if migrating:self._save()
+        if migrating or new:self._save()
 
     def _reindex(self):
         self._keys={'s'+h[:16]:h for h in self.doc['entries']}

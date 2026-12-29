@@ -84,6 +84,24 @@ class Trace(unittest.TestCase):
         db.close()
         self.assertFalse(self.people.member(self.db,'r',handle)['topics'])
 
+    def test_recalled_archive_rows_are_absent_from_search_and_topics(self):
+        self.add('21',60,'摄影练习')
+        self.archive([('r','a','21',60,'摄影练习'),('r','a','22',86400+60,'摄影相机'),
+                      ('r','a','23',120,'摄影作品'),('s','a','21',60,'摄影异群')])
+        for mid in ('21','22','23'):
+            memory.withdraw(self.db,'r',mid,self.now)
+        self.assertEqual(self.people.search(self.db,'r',self.peer,'摄影',0)['total'],0)
+        self.assertEqual(self.people.search(self.db,'r','','摄影',0)['items'],[])
+        self.assertEqual(self.member()['topics'],[])
+        self.assertEqual(self.people.search(self.db,'s',self.foreign,'摄影',0)['total'],1)
+
+    def test_recalled_archive_rows_do_not_count_against_topic_limit(self):
+        self.archive([('r','a','keep1',1000,'摄影相机'),('r','a','keep2',86400+1000,'摄影练习')]
+                     + [('r','a',f'gone{i}',i+1,'游戏') for i in range(500)])
+        self.db.executemany('INSERT INTO withdrawn VALUES(?,?,?)',
+                            [('r',f'gone{i}',self.now) for i in range(500)])
+        self.assertEqual([t['label'] for t in self.member()['topics']],['摄影'])
+
     def test_cap_and_sensitive(self):
         self.archive([('r','a','o1',10000,'书单'),('r','a','o2',86400+10000,'小说')])
         for i in range(500):

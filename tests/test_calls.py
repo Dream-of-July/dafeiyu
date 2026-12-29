@@ -65,6 +65,12 @@ class Reading(TestCase):
         for message in (first, second, [dict(type='reply', data=dict(id='7')), *first], [at('102')]):
             self.assertEqual(onebot._segments(message, '10'), message)
 
+    def test_an_address_is_not_a_call(self):
+        reply, _ = self.read('邮箱 a@tom.com', '@tom 快来', people={'tom': '102'}, strict=True)
+        first, second = (mate.spoken(mate.packet(reply, text)) for text in reply.say)
+        self.assertEqual(first, [words('邮箱 a@tom.com')])
+        self.assertEqual(second, [at('102'), words(' 快来')])
+
     def test_wire_refuses(self):
         for message in ([at('all')], [at('102'), at('102')], [at(str(n)) for n in range(1, 5)],
                         [dict(type='at', data=dict(qq='102', name='x'))], [words(' ')],

@@ -314,8 +314,8 @@ def _paid_request(request, route, *, long=False, multi=False):
         parts = [dict(type='text', text=request_user)] if isinstance(request_user, str) else request_user
         texts = sum(p['type'] == 'text' for p in parts)
         if (not 1 <= texts <= client.MAX_TEXT_PARTS or len(parts)-texts > 4
-                or any(p['type'] != 'text' for p in parts[:texts])
-                or any(p['type'] != 'image_url' for p in parts[texts:])):
+                or parts[0]['type'] != 'text'
+                or any(p['type'] not in ('text','image_url') for p in parts)):
             raise client.ModelError('bad_input', unsent=True)
     if style == 'chat':
         request['model'] = name
@@ -363,10 +363,9 @@ def _paid_request(request, route, *, long=False, multi=False):
             body['prompt_cache_key'] = client._cache_key(name, system)
             del body['instructions']
             leading = [dict(role='developer', content=[dict(type='input_text', text=system)])] if system else []
-            body['input'] = leading + [dict(role='user', content=converted[:2])]
-            body['input'].extend(dict(role='user', content=[p]) for p in converted[2:texts+1])
-            if len(converted) > texts+1:
-                body['input'].append(dict(role='user', content=converted[texts+1:]))
+            turns = client._turns(converted[1:], 'input_text')
+            turns[0].insert(0, converted[0])
+            body['input'] = leading + [dict(role='user', content=run) for run in turns]
         return body
     request = dict(model=name, system=system, messages=messages, max_tokens=cap, stream=False)
     if 'id' not in route:  # other services may refuse these fields
@@ -374,8 +373,9 @@ def _paid_request(request, route, *, long=False, multi=False):
         if not long:
             request['system'] = anthropic.reusable(system, ttl='1h')
             if isinstance(request_user, list):  # a group thread, see anthropic.py
-                for block in converted[max(1, texts-1):texts+1]:
-                    block['cache_control'] = dict(type='ephemeral', ttl='1h')
+                thread = converted[1:]
+                anthropic.mark_thread(thread)
+                converted[1:] = thread
         else:
             request['system'] = anthropic.reusable(system)
         if not anthropic._NO_EFFORT.match(name):
@@ -430,6 +430,7 @@ def _paid_reply(result, style, *, partial=False):
             raise client.ModelError('incomplete')
         text = ''.join(b['text'] for b in result['content'] if b['type'] == 'text')
         prompt, output = anthropic._meter(result)
+        total = prompt + output
     else:
         cut = (partial and result.get('status') == 'incomplete'
                and (result.get('incomplete_details') or {}).get('reason') == 'max_output_tokens')
@@ -441,9 +442,9 @@ def _paid_reply(result, style, *, partial=False):
             raise client.ModelError('incomplete')
         text = ''.join(b['text'] for b in parts if b['type'] == 'output_text') or result.get('output_text')
         text = text or '' if cut else text
-        _, prompt, output = client._meter(result, responses=True)
+        total, prompt, output = client._meter(result, responses=True)
     return dict(choices=[dict(finish_reason='length' if cut else 'stop', message=dict(content=text))],
-                usage=dict(prompt_tokens=prompt, completion_tokens=output, total_tokens=prompt+output,
+                usage=dict(prompt_tokens=prompt, completion_tokens=output, total_tokens=total,
                            prompt_tokens_details=dict(cached_tokens=client._cached(result))))
 
 

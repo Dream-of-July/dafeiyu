@@ -13,10 +13,10 @@ const data=fs.mkdtempSync(path.join(os.tmpdir(),'usage-gateway-'));
 const write=(name,value)=>fs.writeFileSync(path.join(data,name),
   typeof value==='string'?value:JSON.stringify(value),{mode:0o600});
 const old={fetch,createServer:http.createServer,request:https.request,argv:process.argv,mask:process.umask()};
-let listener,raw,status=200;
-async function chat(expected=200){
+let listener,raw,status=200,paid=0,refresh=0;
+async function chat(expected=200,fields={}){
   const body=Buffer.from(JSON.stringify({model:'gpt-6.1-terra',max_tokens:1536,stream:false,
-    messages:[{role:'system',content:'sys'},{role:'user',content:'request'}],response_format:{type:'json_object'}}));
+    messages:[{role:'system',content:'sys'},{role:'user',content:'request'}],response_format:{type:'json_object'},...fields}));
   const req=Object.assign(Readable.from([body]),{method:'POST',url:'/v1/chat/completions',
     headers:{host:'127.0.0.1:18766',authorization:'Bearer fixture-host',
       'content-type':'application/json','content-length':String(body.length)}});
@@ -43,7 +43,11 @@ try{
     scope:'resource.invoke chatgpt.tokens.use.direct'});
   write('controls.json',{route:'auto'});
   http.createServer=fn=>{listener=fn;return {listen(){}}};
-  globalThis.fetch=async()=>Response.json(raw,{status});
+  globalThis.fetch=async(url,opts)=>{
+    if(url.endsWith('/oauth/token')){refresh++;return Response.json({error:'invalid_grant'},{status:400})}
+    if(opts.headers.Authorization==='Bearer fixture-open')paid++;
+    return Response.json(raw,{status})
+  };
   https.request=(_url,_opts,receive)=>Object.assign(new EventEmitter(),{end(){
     receive(Object.assign(Readable.from([Buffer.from(JSON.stringify(raw))]),{complete:true,statusCode:status}))
   }});
@@ -52,6 +56,24 @@ try{
   raw={model:'gpt-6.1-terra',status:'completed',output_text:'{}',usage:{input_tokens:4,output_tokens:1}};
   let reply=await chat();
   assert.deepEqual([reply.route,reply.official,reply.model],['subscription',false,raw.model]);
+  const subscription={access_token:'fixture-sub',eligible:true,expires:Date.now()/1000+900,
+    scope:'resource.invoke chatgpt.tokens.use.direct'};
+  const reserved={reserved_route:'subscription'};
+  const modes=[reserved,{...reserved,max_tokens:8000},{...reserved,max_tokens:8000,
+    development:{line:null,max_output_tokens:222}}];
+  raw={model:'gpt-4o',choices:[{finish_reason:'stop',message:{content:'{}'}}],usage:{prompt_tokens:11,completion_tokens:1}};
+  for(const mode of modes){
+    write('subscription.json',{...subscription,expires:1,refresh_token:'fixture-refresh',client_id:'fixture-client'});
+    await chat(424,mode); // the renewal spends no paid generation
+    write('subscription.json',{...subscription,blockedUntil:Date.now()/1000+900});
+    await chat(424,mode); // another request cooled down the login
+    write('controls.json',{route:'api'});
+    await chat(424,mode); // settings changed after the host's reservation
+    write('controls.json',{route:'auto'});
+  }
+  assert.equal(refresh,3);
+  assert.equal(paid,0);
+  write('subscription.json',subscription);
   status=429;
   raw={error:{code:'subscription_sharing_usage_limit_exceeded'}};
   await chat(424);

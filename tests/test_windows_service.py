@@ -1202,17 +1202,65 @@ class Versions(unittest.TestCase):
         binding = self.app.root / 'binding.json'
         binding.write_text(json.dumps(dict(enabled=True, provider='old')), 'utf-8')
         events_seen = []
+        credential_dir = self.app.data/'credentials'
+        native.private_mkdir(credential_dir, parents=True)
+        model, qq = credential_dir/'model.dpapi', credential_dir/'qq.dpapi'
+        from platforms.base import atomic_write as write_private
+        write_private(native, model, b'old-model')
+        write_private(native, qq, b'old-qq')
+        old = binding.read_bytes()
 
         class Vault:
             def set(self, name, value):
                 events_seen.append(json.loads(binding.read_bytes()))
-                raise OSError('synthetic interruption')
+                if name == 'qq':
+                    raise OSError('synthetic interruption')
+                write_private(native, model, b'new-model')
 
         with patch.object(supervisor, 'binding_routes', lambda doc: {}), \
                 patch.object(self.app, 'vault', lambda create: Vault()), self.assertRaises(OSError):
-            self.app.configure(dict(enabled=True, provider='new'), dict(model='synthetic'))
-        self.assertEqual(events_seen, [dict(enabled=False)])
-        self.assertEqual(self.app.binding(), dict(enabled=False))
+            self.app.configure(dict(enabled=True, provider='new'), dict(model='synthetic', qq='synthetic'))
+        self.assertEqual(events_seen, [dict(enabled=False)]*2)
+        self.assertEqual(binding.read_bytes(), old)
+        self.assertEqual((model.read_bytes(), qq.read_bytes()), (b'old-model', b'old-qq'))
+
+
+    def test_a_restart_recovers_both_credentials_and_binding_after_a_crash(self):
+        old = dict(enabled=True, provider='old')
+        self.app._store(old)
+        binding = self.app.root/'binding.json'
+        folder = self.app.data/'credentials'
+        native.private_mkdir(folder, parents=True)
+        from platforms.base import atomic_write as write_private
+        write_private(native, folder/'model.dpapi', b'old-model')
+        original = binding.read_bytes()
+        code = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from platforms import native
+from platforms.base import atomic_write
+from windows import lifecycle, supervisor
+app = lifecycle.Installation(Path(sys.argv[1]))
+class Vault:
+    def set(self, name, value):
+        atomic_write(native, app.data/'credentials'/(name + '.dpapi'), b'new-key')
+        if name == 'qq':
+            os._exit(73)
+with patch.object(supervisor, 'binding_routes', lambda doc: {}), patch.object(app, 'vault', lambda **_: Vault()):
+    app.configure(dict(enabled=True, provider='new'), dict(model='new-key', qq='new-key'))
+"""
+        child = subprocess.run([sys.executable, '-B', '-c', code, str(self.app.root)], check=False)
+        self.assertEqual(child.returncode, 73)
+        self.assertEqual(json.loads(binding.read_bytes()), dict(enabled=False))
+        self.assertEqual((folder/'model.dpapi').read_bytes(), b'new-key')
+        self.assertTrue((folder/'qq.dpapi').exists())
+        restarted = lifecycle.Installation(self.app.root)
+        with restarted._session(probe=True), patch.object(supervisor, 'binding_routes', lambda doc: {}):
+            self.assertEqual(restarted.binding(), old)
+        self.assertEqual(binding.read_bytes(), original)
+        self.assertEqual((folder/'model.dpapi').read_bytes(), b'old-model')
+        self.assertFalse((folder/'qq.dpapi').exists())
 
 
 def bundle(folder, version, **changed):

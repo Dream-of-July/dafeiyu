@@ -45,6 +45,7 @@ def init(box):
             (base._now()-14*86400,))
         box.db.execute('DELETE FROM inbox_receipt_times WHERE ts<?', (base._now()-14*86400,))
         box._receipts_ready = True
+        box._receipts_pruned = base._now()
 
 
 def _receipts(box, uid, mid, db=None):
@@ -167,10 +168,11 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=(), s
             continue
         if not mid.startswith(base.VISIT_PREFIX) and not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
             body = _clean(voice_text.fill(job.text, job.heard, bool(getattr(job,'chat',''))) if getattr(job,'heard','') else job.text if job else text)
-            if not job and mid in opened and pictures.get(mid):
+            if not job and pictures.get(mid):
                 for i in pictures[mid]:
                     photos.append((chr(65+len(photos)), mid, i+1))
-                    body += f'[图{photos[-1][0]}]'
+                    tag = f'[图{photos[-1][0]}]'
+                    body = body.replace('[图]', tag, 1) if '[图]' in body and mid not in opened else body+tag
             elif not job and voice_text.FORWARD.search(body):
                 body = re.sub('（图[1-3]）', '（图片）', body)  # Its pictures were shown in that turn only.
             if job:
@@ -280,11 +282,15 @@ def _recent(lines, links, targets, hints, opened, zone):
             if not lengths:
                 break
             budget = 3500 - len(text) + sum(lengths)
+            tried = size
             for i, length in enumerate(lengths):
                 size = budget // (len(lengths)-i)
                 if length > size:
                     break
                 budget -= length
+            size = max(40, size)
+            if size >= tried:  # Quotes alone can fill the page. Shortening the lines no longer helps.
+                break
     return rendered, text
 
 
@@ -327,16 +333,21 @@ class _Thread:
     relation: bool = False
     address: str = ''
     notes: tuple = ()
+    media: tuple = ()  # per part, as in a group thread
+
+    @property
+    def images(self):
+        return [uri for batch in self.media for _, _, uri in batch]
 
     @property
     def payload(self):
-        return model.TextPayload(''.join(self.parts), parts=self.parts, task='私聊')
+        payload = model.TextPayload(''.join(self.parts), parts=self.parts, task='私聊')
+        payload.image_counts = tuple(map(len, self.media))
+        return payload
 
-    def _delta(self, view, people, opened, fresh=(), extra='', **tail):
-        repeat = set(opened) | {mid for _, mid, _ in view.images}
+    def _delta(self, view, people, opened, fresh=(), extra='', added=(), refs=(), **tail):
+        repeat = set(opened) | {mid for mid, _, _ in added}
         for x in view.lines:
-            if mate_thread._MEDIA.search(x.text + x.reply_hint):
-                repeat.add(x.mid)
             if x.new:
                 for mid in (x.mid, x.quote_mid):
                     if mid in self.stamps and self.stamps[mid].clipped:
@@ -345,7 +356,7 @@ class _Thread:
         chat = '\n'.join(row for x, row in zip(view.lines, rows)
                          if x.mid not in self.stamps or x.mid in repeat)
         head = mate._sections(('你们的聊天', '（接着上面，这些是新的）\n'+chat if chat else ''),
-                              ('', mate_thread.withdrawn_note(fresh)))
+                              ('', mate_thread.withdrawn_note(fresh)), ('', '\n'.join(refs)))
         end = mate.user(replace(view, text=''), private=True,
                         people=people if people != self.people else (),
                         extra=mate._sections(('', extra), ('', mate_thread._REMINDER)), **tail)
@@ -371,16 +382,20 @@ class _Thread:
                           for mid, old in self.stamps.items() if mid not in gone)
                    or last is not None and any(x.mid not in self.stamps and (x.ts, x.seq) < last
                                                for x in view.lines))
+        current = mate_thread._media(view, images)
+        added, refs = mate_thread.fresh_media(self.media, current, view.stamps)
+        sent = self.images + [uri for _, _, uri in added]
+        restart = restart or self.images and added and (len(sent) > 4 or sum(map(mate_thread._image_bytes, sent)) > 8*1024**2)
         if not restart:
-            part = self._delta(view, people, opened, fresh, **tail)
+            part = self._delta(view, people, opened, fresh, added=added, refs=refs, **tail)
             text = ''.join(self.parts)+part
-            restart = len(text) > 11000 or len(system.encode())+len(model._with_note(text.encode(), images)) > 65536
+            restart = len(text) > 11000 or len(system.encode())+len(model._with_note(text.encode(), sent)) > 65536
         if restart:
-            part = mate.user(view, private=True, people=people, **tail)
+            part, added = mate.user(view, private=True, people=people, **tail), current
         parts = () if restart else self.parts
         retained = () if restart else self.notes
         return _Thread(start=start, high=view.high, stamps=view.stamps, gone={} if restart else gone,
-                       parts=parts+(part,),
+                       parts=parts+(part,), media=(() if restart else self.media)+(tuple(added),),
                        system=system, zone=zone, used=now, epoch=epoch, contact=contact,
                        people=people, relation=relation, address=address,
                        notes=tuple(dict.fromkeys((*retained, *notes))))
@@ -424,7 +439,7 @@ def _diary(box, first, now):
         cutoff = box._cutoff(first.uid)
         rows = box.db.execute("""SELECT i.mid,i.status,i.answer,i.ts,t.summary FROM inbox i
             LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.ts>? AND
-            (? OR i.rowid<(SELECT rowid FROM inbox WHERE uid=? AND mid=?)) ORDER BY i.rowid DESC""",
+            (? OR i.rowid<(SELECT rowid FROM inbox WHERE uid=? AND mid=?)) ORDER BY i.ts DESC,i.rowid DESC""",
             (first.uid, cutoff, first.mid.startswith(base.VISIT_PREFIX), first.uid, first.mid)).fetchall()
     result, silent, tool = [], False, ''
     previous = True
@@ -514,6 +529,7 @@ class Turn:
         self.session = self.request = None
         self.refreshed = False
         self.lookup = None
+        self.promising = None
 
     @property
     def last(self):
@@ -599,7 +615,7 @@ class Turn:
                 self.request = request
 
     def _take_new(self, started):
-        if self.opening:
+        if self.opening or getattr(self.last, 'recovery', False):
             return False
         _drain(self.box, self.waiting)
         more = [j for j in self.waiting if j.uid == self.uid and j.epoch == self.last.epoch and not j.stop]
@@ -614,11 +630,6 @@ class Turn:
     def _images(self):
         # A question about an earlier picture holds that picture without having its own.
         jobs = [j for j in reversed(self.burst) if j.images or j.mid in self.pictures]
-        if not jobs and not self.last.video:
-            jobs = [self.last]
-        if not jobs:
-            return
-        newest = next((j for j in jobs if j.images),jobs[0])
         jobs.sort(key=lambda j: (j is not self.last, j.mid != self.last.quoted))
         pictures = {}
         capacity = 3
@@ -630,17 +641,25 @@ class Turn:
                 capacity -= len(pictures[j.mid])
                 continue
             loaded = []
-            # Earlier images fill free slots without replacing the most recent follow-up image,
-            # unless they take every slot before it is reached.
-            remember = j is newest or newest.mid not in pictures and len(j.images) >= capacity
-            result = self.box._pictures(j, j.rows, self.trace, loaded=loaded, capacity=capacity,
-                                        remember=remember)
+            result = self.box._pictures(j, j.rows, self.trace, loaded=loaded, capacity=capacity, remember=False)
             if result is None:
                 return
-            imgs, _, _, _, prior, _ = result
+            imgs = result[0]
             if imgs:
-                pictures[j.mid] = dict(enumerate(imgs) if prior else zip(loaded, imgs))
+                pictures[j.mid] = dict(zip(loaded, imgs))
                 capacity -= len(imgs)
+        # What a message quotes, then what they sent in the last five minutes, as in groups.
+        box, mids = self.box, [j.quoted for j in reversed(self.burst) if j.quoted]
+        with box._sql:
+            mids += [mid for mid, in box.db.execute(
+                'SELECT DISTINCT mid FROM inbox_media WHERE uid=? AND ts>=? ORDER BY ts DESC',
+                (self.uid, self.last.ts-300))]
+        for mid in dict.fromkeys(mids):
+            if capacity and mid not in {j.mid for j in self.burst}:
+                kept = dict(list(box.stored(self.uid, mid).items())[:capacity])
+                if kept:
+                    pictures[mid] = kept
+                    capacity -= len(kept)
         self.pictures = pictures
 
     def _hear(self):
@@ -665,11 +684,11 @@ class Turn:
         for tag, mid, _ in view.images:
             j = jobs.get(mid)
             pos = ord(tag)-65
-            if (not j or mid in self.opened or getattr(j,'chat','') or voice_text.FORWARD.search(j.text)
+            line = next((x for x in view.lines if x.mid == mid), None)
+            if (mid in self.opened or getattr(j,'chat','') or voice_text.FORWARD.search(j.text if j else line.text if line else '')
                     or not 0 <= pos < len(images)):
                 continue
             result['图'+tag] = (getattr(j,'prior_mid','') or mid, images[pos])
-            line = next((x for x in view.lines if x.mid == mid), None)
             if line:
                 result.setdefault(f'#{line.n}', result['图'+tag])
         return result
@@ -719,8 +738,15 @@ class Turn:
             self.prior = self.box._private_threads.setdefault(self.uid, _Thread())
             self.contact = self.box.contacts.get(self.uid)
             self.name = self._name()
-        return _scene(self.box, self.burst, self.name, self.pictures, now, self.zone,
-                      self.opened, self.prior.start, prior=self.prior)
+        view, own = built = _scene(self.box, self.burst, self.name, self.pictures, now, self.zone,
+                                   self.opened, self.prior.start, prior=self.prior)
+        # A quoted picture from further back than this chat reaches goes with the line that quotes it.
+        for j in self.burst:
+            if (j.quoted in self.pictures and j.mid not in self.pictures
+                    and j.quoted not in {x.mid for x in view.lines}):
+                self.pictures[j.mid], j.prior_mid = self.pictures.pop(j.quoted), j.quoted
+                return self._scene(now)
+        return built
 
     def _publish(self, candidate, view):
         # IDs shared by both sides cannot be validated unambiguously next time.
@@ -805,7 +831,10 @@ class Turn:
                              and album.available(self.box.db,self.place,now,mode))
             attached = self._attached(view,images)
             inputs = dict(clock=localtime.now_line(now, self.zone),
-                why=f"对方{self.last.text.strip('[]') or '戳了戳你'}。" if self.last.notice else '对方刚发来最后几条。',
+                why=(f"对方{self.last.text.strip('[]') or '戳了戳你'}。" if self.last.notice else
+                     f'你刚才不在，对方 {localtime.local(self.last.ts,self.zone):%H:%M} 发来的，你现在才看到。'
+                     if getattr(self.last,'recovery',False)
+                     else '对方刚发来最后几条。'),
                 people=(person,
                         *([names.CHOOSING] if '也可以叫' in person else []),
                         *self.box._name_notes(self.uid, view.text)),
@@ -839,9 +868,9 @@ class Turn:
                     if not self._same_thread():
                         continue
                 if self.opening:
-                    raw = yield from _wait_for_model(self, system, candidate.payload, images, now)
+                    raw = yield from _wait_for_model(self, system, candidate.payload, candidate.images, now)
                 else:
-                    raw = self.pool.generate(system, candidate.payload, images, now)
+                    raw = self.pool.generate(system, candidate.payload, candidate.images, now)
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -975,6 +1004,8 @@ class Turn:
             self.box.db.execute('INSERT OR REPLACE INTO inbox_receipt_times VALUES(?,?,?)', (self.uid, rid, self.sent_at))
             self.box.db.execute("""UPDATE inbox SET answer=?,sent_at=?,receipt=? WHERE uid=? AND mid=?""",
                                 (self._saved_answer(self.last.mid, self.sent+[message]), self.sent_at, self.first_id, self.uid, self.last.mid))
+            if self.promising and not self.opening:
+                self.box.backlog.promise(self.last,self.promising)
             if sticker:
                 album,key = sticker
                 album.used(self.box.db,self.place,key,self.sent_at)
@@ -1006,6 +1037,9 @@ class Turn:
                     return 'skipped'
             else:
                 with box._sql, box.db:
+                    self.promising = reply.need
+                    if not reply.need:
+                        box.backlog.paid(j)
                     box.db.execute("UPDATE inbox SET status='sending',sent_at=? WHERE uid=? AND mid=?",
                                    (base._now(), self.uid, j.mid))
             target = SimpleNamespace(uid=self.uid, mid=quote, wire=j.wire) if quote else j
@@ -1228,7 +1262,19 @@ class Turn:
         self.rules = mate.overlay(self.app)
         self.pool = self.opening.pool if self.opening else self.box.pool()
         self.pool.guard = self.guard
-        reply = yield from self._generate()
+        if getattr(self.last, 'recovery', False):
+            j = self.last
+            self.pictures[j.mid] = self.box.stored(self.uid,j.mid)
+        if getattr(self.last, 'need', ''):
+            answer,self.first_id,self.sent_at = self.last.ack
+            if answer and self.first_id:
+                self.sent = answer.split('\n')
+            self._images()
+            self.view,_ = self._scene(base._now())
+            self.attached = tuple(self.pictures[mid][idx-1] for _,mid,idx in self.view.images)
+            reply = yield from self._research(self.last.need)
+        else:
+            reply = yield from self._generate()
         while True:
             if not self.guard():
                 return self.finish('skipped')
@@ -1262,20 +1308,26 @@ class Turn:
                 self.box._trace(self.last, self.trace)
             if not self.guard():
                 return self.finish('skipped')
-            started = base.time.monotonic()
-            try:
-                outcome = yield from self._collect(reply.need)
-                if outcome is None:
-                    return self.finish('skipped')
-                facts, sources = outcome
-            except (ImportError, model.ModelError, OSError):
-                facts, sources = '没查成：工具暂时不可用', ''
-                self.trace.append('工具暂时不可用')
-            if not self.guard():
-                return self.finish('skipped')
-            self._take_new(started)
-            self.pool.guard = self.guard
-            reply = yield from self._generate(facts, sources)
+            if not self.sent and not self.opening:
+                with self.box._sql,self.box.db:
+                    self.box.backlog.promise(self.last,reply.need)
+            reply = yield from self._research(reply.need)
+
+    def _research(self, need):
+        started = base.time.monotonic()
+        try:
+            outcome = yield from self._collect(need)
+            if outcome is None:
+                return
+            facts, sources = outcome
+        except (ImportError, model.ModelError, OSError):
+            facts, sources = '没查成：工具暂时不可用', ''
+            self.trace.append('工具暂时不可用')
+        if not self.guard():
+            return
+        self._take_new(started)
+        self.pool.guard = self.guard
+        return (yield from self._generate(facts, sources))
 
     def finish(self, status):
         if self.sent and status != 'sent':
@@ -1348,6 +1400,7 @@ def process(box, first):
                 continue
             group = groups.setdefault(j.uid, [])
             if not group or (enabled and not j.stop and not group[0].stop
+                             and not getattr(j,'recovery',False) and not getattr(group[0],'recovery',False)
                              and j.epoch == group[0].epoch and j.queued <= _due(group[0], group[-1])):
                 group.append(j)
         due = {uid: entry[0] for uid, entry in active.items()}
@@ -1371,7 +1424,8 @@ def process(box, first):
                 if not enabled:
                     box._process(jobs[0])
                     continue
-                init(box)
+                if base._now()-getattr(box, '_receipts_pruned', 0) > 3600:
+                    init(box)
                 work = Turn(box, jobs, waiting).run()
             delay = next(work, None)
             if delay is not None:
@@ -1380,4 +1434,7 @@ def process(box, first):
             box._failed(jobs)
         finally:
             if uid not in active:
-                box._done(jobs)
+                try:
+                    box._keep_rest(jobs)
+                finally:
+                    box._done(jobs)

@@ -45,6 +45,37 @@ class Bridge(unittest.TestCase):
         self.assertEqual((home/'state/sub/z').read_bytes(), b'new')
         self.assertFalse((home/'state/remove').exists())
 
+    def test_oversized_changed_output_fails_before_copying(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        home, box = base/'workshop', base/'box'
+        box.mkdir()
+        (home/'state').mkdir(parents=True)
+        (home/'state/big').write_bytes(b'existing large file')
+        (home/'state/small').write_bytes(b'old')
+        with patch.object(workshop, '_SYNC_FILE', 8):
+            before = workshop.stage(home, box)
+            (box/'state/small').write_bytes(b'new')
+            workshop.sync_back(box, home, before)
+            self.assertEqual((home/'state/small').read_bytes(), b'new')
+            for name in ('big', 'created', 'small'):
+                before = {**before, ('state', 'small'): workshop._stamp(b'new')}
+                output = box/'state'/name
+                old = output.read_bytes() if output.exists() else None
+                output.write_bytes(b'oversized update')
+                unrelated = box/'state/another'
+                unrelated.write_bytes(b'new')
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    workshop.sync_back(box, home, before)
+                self.assertEqual((home/'state/small').read_bytes(), b'new')
+                self.assertEqual((home/'state/big').read_bytes(), b'existing large file')
+                self.assertFalse((home/'state/created').exists())
+                self.assertFalse((home/'state/another').exists())
+                unrelated.unlink()
+                if old is None:
+                    output.unlink()
+                else:
+                    output.write_bytes(old)
+
     def test_pinned_dial(self):
         proxy = workshop.Proxy(None, {'qq': ('127.0.0.1', 3001), 'model': ('9.9.9.9', 443)})
         rows = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('8.8.8.8', 443))]

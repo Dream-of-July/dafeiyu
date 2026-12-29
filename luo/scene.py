@@ -99,7 +99,7 @@ def _short(text, size):
 def quote_start(text):
     """The start of a quoted message. A video cut off by the length still shows that it is there."""
     left = text.count('[视频]') - text[:24].count('[视频]')
-    return text[:24] + '[视频]' * left
+    return text[:24] + '[视频]' * min(left, 4)
 
 
 def _window(db, room, now, limit, floor, window, withdrawn, through=None):

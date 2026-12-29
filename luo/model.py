@@ -135,7 +135,7 @@ def _encode(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
 
 
-MAX_TEXT_PARTS = 32  # web/plan.mjs convert also allows four images after these.
+MAX_TEXT_PARTS = 32  # web/plan.mjs convert also allows four interleaved images.
 
 
 class TextPayload(dict):
@@ -159,6 +159,36 @@ def _text_blocks(payload, text):
         dict(type='text', text=parts[-1]+text[len(payload.text):])]
 
 
+def _blocks(payload, images, split=True):
+    counts = getattr(payload, 'image_counts', ())
+    if images and counts and sum(counts) == len(images):
+        blocks, offset = [], 0
+        for text, count in zip(payload.parts, counts, strict=True):
+            batch = images[offset:offset+count]
+            text = _with_note(text.encode(), batch).decode()
+            if not split and blocks and blocks[-1]['type'] == 'text':
+                blocks[-1]['text'] += text
+            else:
+                blocks.append(dict(type='text', text=text))
+            blocks.extend(dict(type='image_url', image_url=dict(url=uri)) for uri in batch)
+            offset += count
+        return blocks
+    text = _with_note(_content(payload), images).decode()
+    blocks = _text_blocks(payload, text) if split else [dict(type='text', text=text)]
+    return blocks + [dict(type='image_url', image_url=dict(url=uri)) for uri in images]
+
+
+def _turns(parts, text_type):
+    """One turn per text part or consecutive run of images, in original order."""
+    turns = []
+    for part in parts:
+        if part['type'] != text_type and turns and turns[-1][0]['type'] != text_type:
+            turns[-1].append(part)
+        else:
+            turns.append([part])
+    return turns
+
+
 def _cache_key(name, system):
     return 'luo-' + hashlib.sha256((name+system).encode()).hexdigest()[:32]
 
@@ -168,10 +198,8 @@ def _openai_chat(request, *, multi=False):
     request['prompt_cache_key'] = _cache_key(request['model'], system['content'])
     if not multi and isinstance(turns[0]['content'], list):
         parts = turns[0]['content']
-        messages = [dict(role='user', content=p['text']) for p in parts if p['type'] == 'text']
-        images = [p for p in parts if p['type'] == 'image_url']
-        if images:
-            messages.append(dict(role='user', content=images))
+        messages = [dict(role='user', content=run[0]['text'] if run[0]['type']=='text' else run)
+                    for run in _turns(parts, 'text')]
         request['messages'] = [system, *messages]
 
 
@@ -481,7 +509,7 @@ def _init_cached(db):
     db.execute('CREATE TABLE IF NOT EXISTS ops_cached(op INTEGER PRIMARY KEY,cached INTEGER NOT NULL)')
 
 
-def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *, bill=None):
+def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *, bill=None, restart=None):
     # Threads share this connection. Not lastrowid: an insert into another table can change it.
     with billing.atomic(db):
         (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
@@ -489,6 +517,9 @@ def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *,
         if cached:
             _init_cached(db)
             db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
+        if restart:
+            db.execute('CREATE TABLE IF NOT EXISTS ops_restart(op INTEGER PRIMARY KEY, reason TEXT NOT NULL)')
+            db.execute('INSERT OR REPLACE INTO ops_restart VALUES(?,?)', (op, restart))
         billing.record(db, op, task, bill)
 
 
@@ -596,19 +627,13 @@ class Model:
         if len(images) > 4 or sum(map(_check_image, images)) > 8 * 1024**2:
             raise ModelError('images_too_large')
         try:
-            text = _with_note(_content(payload), images)
-            size = len(text) + len(system.encode())
+            official = split is None and self.base == 'https://api.openai.com/v1'
+            separate = official or split or split is None and self.base == 'http://127.0.0.1:18766/v1'
+            blocks = _blocks(payload, images, separate)
+            size = len(system.encode()) + sum(len(b['text'].encode()) for b in blocks if b['type']=='text')
             if size > 65536:
                 raise ModelError('input_too_large')
-            content = text.decode()
-            official = split is None and self.base == 'https://api.openai.com/v1'
-            if official or split or split is None and self.base == 'http://127.0.0.1:18766/v1':
-                blocks = _text_blocks(payload, content)
-                thread = bool(getattr(payload, 'parts', None))
-            else:
-                blocks, thread = [dict(type='text', text=content)], False
-            if images or thread:
-                content = blocks + [{'type': 'image_url', 'image_url': {'url': uri}} for uri in images]
+            content = blocks if images or separate and getattr(payload, 'parts', None) else blocks[0]['text']
             request = {
                 'model': self.vision if images else self.model,
                 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
@@ -656,9 +681,15 @@ class Model:
             if priced:
                 self.db.execute("""UPDATE luo_daily_cost SET reserved=reserved+?,
                     priced_tokens=priced_tokens+? WHERE day=?""", (self.hold, reserve, day))
+            self.reservation = billing.reserve(self.db, day, reserve, self.hold, images, search_cap is not None)
         self._result.cached = 0
         self._result.bill = None
         self.receipt = 0, 0, 0, reserve  # stays if the disk refuses the settlement
+
+    def _mark_sent(self):
+        if not billing.mark_sent(self.db, self.reservation):
+            self.receipt = None
+            raise ModelError('interrupted', unsent=True)
 
     def _estimate(self, reserve, image_count):
         """What a call without reported usage probably cost: three bytes a token, and its pictures."""
@@ -697,6 +728,8 @@ class Model:
         else:
             inputs = prompt or max(0, total - output) or self.input_estimate
             extra = max(0, total - inputs - output)
+            estimated |= model_facts.cache_price_estimated(self.line.model, inputs, self.cached,
+                                                           self.written, self.line.entry)
             micros = self.line.quote(inputs, output + extra, self.started, end, cached=self.cached,
                                      written=self.written, hours=self.hours, searches=self.searches)
         self._result.bill = billing.Bill(self.line, micros, band and band['period'], estimated and micros is not None)
@@ -710,6 +743,7 @@ class Model:
                 priced_tokens=priced_tokens+?,estimated=estimated+? WHERE day=?""",
                 (micros or 0, self.hold or 0, (charge if micros is not None else 0)
                  - (reserve if self.hold is not None else 0), (micros or 0) if estimated else 0, day))
+            billing.finish(self.db, self.reservation)
         self.receipt = total, prompt, output, charge
         return charge
 
@@ -734,10 +768,18 @@ class Model:
 
     def _generate(self, system, payload, images, now):
         day = _day(now)
-        endpoint, body, reserve = self._request(system, payload, images)
-        self._reserve(day, reserve, len(images), now=now)
+        try:
+            endpoint, body, reserve = self._request(system, payload, images)
+            self._reserve(day, reserve, len(images), now=now)
+            if self.base == billing.GATEWAY:
+                body = body[:-1] + b',"reserved_route":' + _encode(self.line.route) + b'}'
+            self._mark_sent()
+        except ModelError as error:
+            error.unsent = True
+            raise
         failed, total, prompt, output, code = 1, 0, 0, 0, ''
         estimate = self.input_estimate
+        interrupted = False
         try:
             result = self._send(endpoint, body, self.timeout)
             total, prompt, output = _meter(result)
@@ -752,8 +794,12 @@ class Model:
             if error.unsent:
                 estimate = 0
             raise
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            interrupted = True
+            raise
         finally:
-            self._settle(day, reserve, failed, total, prompt, output, code=code, estimate=estimate)
+            if not interrupted:
+                self._settle(day, reserve, failed, total, prompt, output, code=code, estimate=estimate)
 
 
 def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX_TIMEOUT,
@@ -808,6 +854,8 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
                 fields['prompt_cache_key'] = _cache_key(fields['model'], system)
             if gateway:
                 fields['development'] = dict(line=line, max_output_tokens=max_output)
+            if clone.base == billing.GATEWAY and (gateway or getattr(clone, 'selection_line', None)):
+                fields['reserved_route'] = line['route'] if line is not None else clone._line().route
             if isinstance(clone, api_profiles.PaidModel):
                 selected = prepared[0][0]
                 profile = selected.get('id')

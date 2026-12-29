@@ -12,7 +12,7 @@ import {read} from './ui-talk-read.mjs';
 import {send} from './ui-talk-send.mjs';
 import {asked, queue, retryEdit, turnActions} from './ui-talk-turn.mjs';
 import {heard, mic, voiceActions} from './ui-talk-voice.mjs';
-import {add, adder, clear, files, follow, ids, notice, reading, refused, remove, tell, tray} from './ui-talk-files.mjs';
+import {add, adder, clear, discard, files, follow, ids, notice, reading, refused, remove, tell, tray} from './ui-talk-files.mjs';
 
 const MOST = 20000;
 const IDEAS = ['下雨的时候，提醒群里的人带伞', '帮大家记住谁答应过请客', '每天早上发一份动画更新表'];
@@ -143,6 +143,7 @@ export const talkActions = {...voiceActions, ...turnActions,
     if (!await app.confirm({title: '要删除这段对话吗？', text: '聊天记录将被删除，无法恢复。已完成的能力不受影响。', yes: '删除', bad: true})) return;
     if (!await app.run('talk-more', () => app.api('ws-chat-delete', {id: cid}))) return;
     delete app.drafts[cid];
+    discard(app, cid);
     if (app.ws) app.ws.chats = chats(app).filter(c => c.id !== cid);
     app.go('skills');
   },

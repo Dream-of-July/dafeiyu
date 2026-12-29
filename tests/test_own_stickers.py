@@ -569,7 +569,7 @@ class Turns(unittest.TestCase):
         w.add('大肥鱼快发')
         w.script.append(dict(say=['喏'],sticker='#1',keep={'图A':'小猫'}))
         w.drain()
-        self.assertFalse(w.calls[-1][2])
+        self.assertEqual(w.calls[-1][1].image_counts[-1],0)
         self.assertEqual(w.sent[-1][1][0]['data']['file'],image(fixture.png())['data']['file'])
         self.assertEqual([x['note'] for x in self.album.page()['items']][:1],['小猫'])
         w.withdrawn.add(('10','1'))
@@ -656,7 +656,7 @@ class Turns(unittest.TestCase):
             w.db.execute("UPDATE lines SET body='[原图1]' WHERE mid='8001'")
             w.db.execute("INSERT INTO display_media VALUES('10','8001',0,?,?)",(int(w.now),fixture.png(8)))
         w.drain()
-        self.assertFalse(w.calls[-1][2])
+        self.assertEqual(w.calls[-1][1].image_counts[-1],0)
         self.assertEqual(self.album.stats()['total'],0)
 
     def test_recalled_photo_from_another_peer(self):

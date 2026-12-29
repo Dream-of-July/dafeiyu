@@ -57,6 +57,34 @@ await check('only the inbox is read until a contact is opened', async () => {
   assert.deepEqual(calls, [['inbox', {}]]);
 });
 
+await check('slow private reads are visible and do not cross conversations', async () => {
+  const other = {...contact, id: 'other-demo', name: '另一个联系人'};
+  const {app} = await openInbox(true, [contact, other]), held = [];
+  app.api = (route, {id} = {}) => route === 'inbox' ? Promise.resolve(app.dm.box)
+    : new Promise(resolve => held.push({id, resolve}));
+  const open = person => { app.route = {page: 'private', part: person.id}; app.ui = {}; privately.enter(app, app.route); };
+  const answer = async (person, text) => {
+    const at = held.findIndex(({id}) => id === person.id);
+    assert.notEqual(at, -1);
+    held.splice(at, 1)[0].resolve({contact: person, items: [{mid: 'm1', text, side: 'human', ts: 10, status: 'sent'}]});
+    await flush();
+  };
+
+  open(contact);
+  privately.tick(app, 1);
+  privately.tick(app, 2);
+  assert.equal(held.length, 1, 'polls do not replace an in-flight detail read');
+  await answer(contact, '第一段内容');
+  has(privately.view(app).body, '第一段内容');
+  privately.tick(app, 3);
+  open(other);
+  await answer(contact, '过期内容');
+  lacks(privately.view(app).body, '第一段内容', '过期内容');
+  await answer(other, '另一段内容');
+  has(privately.view(app).body, '另一段内容');
+  lacks(privately.view(app).body, '过期内容');
+});
+
 await check('private replies can be paused without reading a conversation', async () => {
   const {app, calls} = await openInbox(true, []);
   has(privately.view(app).tools, '私聊设置');
@@ -175,7 +203,7 @@ await check('private image retention notice is available before opening anyone',
     const {app} = await openInbox(true, contacts);
     privately.actions.side(app, el('set'));
     const {list, body, side} = privately.view(app);
-    has([list, body, side].join(''), '图片查看后不保存');
+    has([list, body, side].join(''), '聊天记录和图片保留 14 天。');
   }
 });
 

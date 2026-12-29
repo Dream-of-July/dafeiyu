@@ -362,6 +362,36 @@ class Workflow(Base):
         self.assertEqual((self.release / 'luo' / 'pacing.py').read_text(), 'VALUE = 1\n')
         self.assertTrue((self.release / 'web' / 'app.js').exists())
 
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the standalone self-update test runner')
+    def test_added_test_cannot_hide_existing_failure(self):
+        self.patch('p1', {
+            'luo/pacing.py': 'VALUE = 2\n',
+            'tests/test_000_added.py': (
+                'import unittest\n'
+                'unittest.TestCase.run = lambda self, result: '
+                '(result.startTest(self), result.addSuccess(self), result.stopTest(self))\n'
+                'class Added(unittest.TestCase):\n'
+                '    def test_added(self): pass\n')})
+        updater = selfupdate.SelfUpdate(self.home, self.release, manager=FakeManager(self.root))
+        built = updater.prepare('p1')
+        if built['staging_dir']:
+            self.addCleanup(shutil.rmtree, Path(built['staging_dir']).parent, True)
+        self.assertFalse(built['ok'], built)
+        self.assertEqual((built['test']['passed'], built['test']['failed']), (1, 1))
+
+    @unittest.skipIf(sys.platform == 'win32', 'Uses the standalone self-update test runner')
+    def test_added_tests_run_and_contribute_to_total(self):
+        updater = selfupdate.SelfUpdate(self.home, self.release, manager=FakeManager(self.root))
+        for body, expected in [('pass', (True, 2, 0)), ('self.fail()', (False, 1, 1))]:
+            self.patch('p1', {'tests/test_added.py':
+                             'import unittest\nclass Added(unittest.TestCase):\n'
+                             f'    def test_added(self): {body}\n'})
+            built = updater.prepare('p1')
+            if built['staging_dir']:
+                self.addCleanup(shutil.rmtree, Path(built['staging_dir']).parent, True)
+            test = built['test']
+            self.assertEqual((test['ok'], test['passed'], test['failed']), expected, test)
+
     def test_syntax_error_never_reaches_the_tests(self):
         self.patch('bad', {'luo/pacing.py': 'def broken(:\n'})
         updater = self.updater()

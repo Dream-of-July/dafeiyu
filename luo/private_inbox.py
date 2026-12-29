@@ -1,6 +1,7 @@
-"""One verified incoming direct message, at most one response, never a history replay."""
+"""Private conversation admission, history, and single-use reply grants."""
 from contextlib import closing
 from dataclasses import replace
+import base64
 import hashlib
 import os
 import json
@@ -44,13 +45,15 @@ def _boundary(text):
     return 'quiet' if turns.stopping(text,'大肥鱼') else ''
 
 
-def _human(packet,uid):
+def _human(packet,uid,*,history=False):
     sender=packet.get('sender')
     if type(sender) is not dict or bridge._account(sender.get('user_id'))!=uid:
         return False
+    flags = ('is_self','is_bot','is_robot','is_system')
+    if not history:
+        flags += ('is_history','is_offline','is_replay','is_sync')
     for source in (packet,sender):
-        if any(source.get(k) not in (None,False,0,'0') for k in
-               ('is_self','is_bot','is_robot','is_system','is_history','is_offline','is_replay','is_sync')):
+        if any(source.get(k) not in (None,False,0,'0') for k in flags):
             return False
         if any(str(source.get(k,'')).casefold() in ('bot','robot','system','service','anonymous') for k in
                ('sender_type','role','type','user_type')):
@@ -183,6 +186,10 @@ class Inbox:
                 uid TEXT,mid TEXT,ts INTEGER,summary TEXT,PRIMARY KEY(uid,mid))""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_forgotten(
                 uid TEXT PRIMARY KEY NOT NULL,ts INTEGER NOT NULL)""")
+            # Pictures, for as long and as many bytes as the groups keep theirs.
+            self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_media(
+                uid TEXT,mid TEXT,idx INTEGER,ts INTEGER,body BLOB,PRIMARY KEY(uid,mid,idx))""")
+            self.db.execute('DELETE FROM inbox_media WHERE ts<?',(_now()-14*86400,))
             # Only new, admitted owner instructions create a preference. Never infer one
             # from historical inbox text, an assistant reply or a model-issued tool call.
             self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_pacing(
@@ -212,6 +219,8 @@ class Inbox:
             self._receipts_ready = bool(self.db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_receipts'").fetchone())
 
+        from .private_catchup import Backlog
+        self.backlog = Backlog(self)
         from . import visits
         self.visits = visits.Store(self)
         if getattr(self.studio,'controls',{}).get('mate'):
@@ -304,7 +313,8 @@ class Inbox:
     def toggle(self,enabled):
         if type(enabled) is not bool:
             raise ValueError()
-        with self._lock:
+        with self._sql,self._lock:
+            self.backlog.reset(self.contacts)
             emoji_library._write(self._pause,b'{"paused":false}' if enabled else b'{"paused":true}')
             self.revoke()
             self._since=_now()+1
@@ -321,8 +331,10 @@ class Inbox:
                             DO UPDATE SET ts=max(ts,excluded.ts)""",(uid,cutoff))
             cutoff=self._cutoff(uid)
             self.visits.drop(uid,cutoff=cutoff)
+            self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute("UPDATE inbox SET text='',answer='' WHERE uid=? AND ts<=?",(uid,cutoff))
             self.db.execute('DELETE FROM inbox_tools WHERE uid=? AND ts<=?',(uid,cutoff))
+            self.db.execute('DELETE FROM inbox_media WHERE uid=? AND ts<=?',(uid,cutoff))
             self.db.execute('DELETE FROM inbox_pacing WHERE peer=? AND ts<=?',(self._key(uid),cutoff))
         with self._lock:
             self._visual.pop(uid,None)
@@ -340,7 +352,9 @@ class Inbox:
             if last and (len(last)<5 or last[4]==mid):self._visual.pop(uid,None)
         with self._sql,self.db:
             self.visits.drop(uid,mid)
+            self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.db.execute("UPDATE inbox SET text='' WHERE uid=? AND mid=?",(uid,mid))
+            self.db.execute('DELETE FROM inbox_media WHERE uid=? AND mid=?',(uid,mid))
             if self._receipts_ready:
                 from . import mate_private
                 row=self.db.execute("""SELECT i.mid,i.answer FROM inbox_receipts r JOIN inbox i USING(uid,mid)
@@ -364,11 +378,13 @@ class Inbox:
 
     def _allowed(self, j, *, ignore_age=False):
         try:
+            recovery=getattr(j,'recovery',False)
+            if recovery and not self.backlog.allowed(j,ignore_age):return False
             age=self._age()
             if not (self._accepting and not self._closed and not self._halt() and j.uid in self.contacts
                     and self._epoch[j.uid]==j.epoch and j.wire is self.studio.transport
                     and j.wire.connected and j.wire.generation==j.generation
-                    and -15<=_now()-j.ts and (ignore_age or
+                    and -15<=_now()-j.ts and (ignore_age or recovery or
                         _now()-j.ts<=age and time.monotonic()-j.queued<=age)
                     and bool(self.studio.private_allowed(j.uid))
                     and not self._recalled(j.uid,j.mid)
@@ -377,10 +393,45 @@ class Inbox:
                 return False
             with self._lock:
                 return (self._accepting and not self._closed and not self._halt()
-                        and j.ts>=self._since and self._epoch[j.uid]==j.epoch
+                        and (recovery or j.ts>=self._since) and self._epoch[j.uid]==j.epoch
                         and j.wire.connected and j.wire.generation==j.generation)
         except Exception:
             return False
+
+    def _job(self,packet,uid,mid,ts,epoch,generation,transport):
+        body = packet.get('message',packet.get('raw_message'))
+        if len(bridge._encode(body))>bridge.LIMIT:
+            raise ValueError()
+        if not packet.get('_notice') and commands.blocked(self.studio,body):
+            raise ValueError()
+        member = getattr(self.studio,'controls',{}).get('mate',False)
+        parts=list(islice(qq._cq(body),128 if member else 33)) if type(body) is str else body[:128] if member and type(body) is list else body
+        if member and body=='':
+            parts=[dict(type='text',data=dict(text=''))]
+        text,images = _read(parts,mate=True) if member else _read(parts)
+        # Never resolve a hand-written CQ string, forwarded text or embedded
+        # sender metadata. Only a structured segment can refer to local history.
+        quoted=next((onebot._mid(x['data'].get('id')) for x in body if x['type']=='reply'),'') if type(body) is list else ''
+        kinds=[x['type'] if type(x.get('type')) is str else '' for x in parts]
+        has_media=any(k in _MEDIA for k in kinds)
+        other=any(k not in _KNOWN for k in kinds)
+        # Never let labels mask a stop.
+        typed=''.join(x['data']['text'] for x in parts if x['type']=='text' and type(x['data'].get('text')) is str).strip()
+        spoken=typed if has_media or other else text
+        # A message made only of a segment type we cannot parse still reaches her as its label.
+        display_only=not images and not spoken and not other and not (member and not text)
+        display_only=display_only and not (member and forwarded.number(body))
+        boundary=_boundary(typed)
+        return SimpleNamespace(uid=uid,mid=mid,ts=ts,text=text,images=images,own_images=len(images),quoted=quoted,
+            packet=packet if getattr(self.studio,'timeline',None) and not packet.get('_notice') else None,display_only=display_only,
+            video=member and any(k in ('video','short_video') for k in kinds),
+            voice=member and voice_text.spoken(body),chat=member and forwarded.number(body) or '',
+            notice='poke' if packet.get('_notice')=='poke' else '',
+            direct_text=any(x['type']=='text' and type(x['data'].get('text')) is str
+                            and x['data']['text'].strip() for x in parts),
+            pace_plain=uid==str(self.studio.july) and all(k=='text' for k in kinds),
+            generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
+            queued=time.monotonic(),stop=bool(boundary))
 
     def submit(self, packet, generation):
         """Called after OneBot handshake and the connection's own freshness gate."""
@@ -418,28 +469,7 @@ class Inbox:
                 epoch=self._epoch.get(uid,0)
                 admission=self._admission
                 others_epoch=self.choices.others_epoch
-            body = packet.get('message',packet.get('raw_message'))
-            if len(bridge._encode(body))>bridge.LIMIT:
-                return False
-            if not packet.get('_notice') and commands.blocked(self.studio,body):
-                return False
-            member = getattr(self.studio,'controls',{}).get('mate',False)
-            parts=list(islice(qq._cq(body),128 if member else 33)) if type(body) is str else body[:128] if member and type(body) is list else body
-            if member and body=='':
-                parts=[dict(type='text',data=dict(text=''))]
-            text,images = _read(parts,mate=True) if member else _read(parts)
-            # Never resolve a hand-written CQ string, forwarded text or embedded
-            # sender metadata. Only a structured segment can refer to local history.
-            quoted=next((onebot._mid(x['data'].get('id')) for x in body if x['type']=='reply'),'') if type(body) is list else ''
-            kinds=[x['type'] if type(x.get('type')) is str else '' for x in parts]
-            has_media=any(k in _MEDIA for k in kinds)
-            other=any(k not in _KNOWN for k in kinds)
-            # Never treat a media placeholder as speech, or let one mask a stop.
-            spoken=''.join(x['data']['text'] for x in parts if x['type']=='text' and type(x['data'].get('text')) is str).strip() if has_media or other else text
-            # A message made only of a segment type we cannot parse still reaches her as its label.
-            display_only=not images and not spoken and not other and not (member and not text)
-            display_only=display_only and not (member and forwarded.number(body))
-            boundary=_boundary(spoken)
+            job=self._job(packet,uid,mid,ts,epoch,generation,transport)
             with self._lock:
                 if (self._admission!=admission or self._epoch.get(uid,0)!=epoch
                         or not self._accepting or not self.choices.allowed(uid,explicit=self.choices.others_epoch!=others_epoch)
@@ -455,30 +485,35 @@ class Inbox:
                     self._add(uid,packet['sender'].get('nickname'))
                 elif live and self._key(uid) not in self._legacy:
                     self._rename(uid,packet['sender'].get('nickname'))
-            job = SimpleNamespace(uid=uid,mid=mid,ts=ts,text=text,images=images,quoted=quoted,
-                packet=packet if getattr(self.studio,'timeline',None) and not packet.get('_notice') else None,display_only=display_only,
-                video=member and any(k in ('video','short_video') for k in kinds),
-                voice=member and voice_text.spoken(body),chat=member and forwarded.number(body) or '',
-                notice='poke' if packet.get('_notice')=='poke' else '',
-                direct_text=any(x['type']=='text' and type(x['data'].get('text')) is str
-                                and x['data']['text'].strip() for x in parts),
-                pace_plain=uid==str(self.studio.july) and all(k=='text' for k in kinds),
-                generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
-                queued=time.monotonic(),stop=bool(boundary))
             if not self._allowed(job):
                 return False
             with self._sql, self._lock:
                 key = uid,mid
                 if not self._accepting or ts<self._since or key in self._pending or self._epoch[uid]!=job.epoch:
                     return False
+                member = getattr(self.studio,'controls',{}).get('mate',False)
+                duplicate = self.db.execute('SELECT 1 FROM inbox WHERE uid=? AND mid=?', key).fetchone()
                 if job.stop:
-                    if self.db.execute('SELECT 1 FROM inbox WHERE uid=? AND mid=?', key).fetchone():
-                        return False
+                    if duplicate:return False
                     self.revoke(uid)
                     job.epoch = self._epoch[uid]
+                if job.boundary == 'stop' and job.ts > self._cutoff(uid):
+                    peer = self._key(uid)
+                    with self.db:
+                        self.db.execute("INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status) VALUES(?,?,?,?,'stopped')",
+                                        (uid,mid,ts,job.text+'[图片]'*len(job.images)))
+                        self._keep_person(job)
+                        self.visits.received(job)
+                        self.visits.drop(uid)
+                        self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
+                    self._refusals.add(peer)
+                    job.persisted_stop = True
                 if (self._q.full() or (not (member and job.stop) and
                         (sum(k[0]==uid for k in self._pending)>=(20 if member else 8) or member and len(self._pending)>=64))):
-                    return False
+                    return getattr(job, 'persisted_stop', False)
+                if not duplicate:
+                    with self.db:
+                        self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND mid<>?',key)
                 self._pending.add(key)
                 self._q.put_nowait(job)
                 return True
@@ -528,6 +563,13 @@ class Inbox:
 
     def _done(self,jobs):
         for j in jobs:
+            if (getattr(j,'recovery',False) or getattr(j,'promised',False)) and not self._halt():
+                try:
+                    with self._sql,self.db:
+                        if j.wire.connected and j.generation==j.wire.generation:
+                            self.backlog.paid(j)
+                except sqlite3.Error:
+                    pass
             with self._lock:
                 self._pending.discard((j.uid,j.mid))
             j.images.clear()
@@ -599,7 +641,7 @@ class Inbox:
         with self._sql:
             rows=self.db.execute("""SELECT text,ts,mid FROM inbox WHERE uid=? AND ts>=?
                 AND (text LIKE '%叫我%' OR text LIKE '%以后%' OR text LIKE '%今后%' OR text LIKE '%忘掉%' OR text LIKE '%恢复%')
-                ORDER BY rowid DESC LIMIT 160""",
+                ORDER BY ts DESC,rowid DESC LIMIT 160""",
                 (uid,now-14*86400)).fetchall()
         for raw,ts,mid in rows:
             if self._recalled(uid,mid):continue
@@ -685,14 +727,16 @@ class Inbox:
     def _keep_person(self,j):
         """Every retained row needs its contact, or a restart takes it for an unpinned one."""
         if self._key(j.uid) not in self._legacy or (j.uid!=str(self.studio.july) and self.choices.allowed(j.uid,explicit=True)):
-            self.db.execute('INSERT OR REPLACE INTO inbox_people VALUES(?,?,?)',
+            self.db.execute('''INSERT INTO inbox_people VALUES(?,?,?) ON CONFLICT(uid)
+                            DO UPDATE SET name=excluded.name,ts=max(ts,excluded.ts)''',
                             (j.uid,self.contacts[j.uid]['name'],j.ts))
 
     def _admit(self,j):
         if not self._allowed(j):
             return
         peer=self._key(j.uid)
-        if peer in self._refusals and j.boundary!='resume':return
+        persisted_stop = getattr(j, 'persisted_stop', False)
+        if peer in self._refusals and j.boundary!='resume' and not persisted_stop:return
         with self._sql,self._lock,self.db:
             if not self._can_store(j):return
             cutoff=self._cutoff(j.uid)
@@ -702,7 +746,9 @@ class Inbox:
                 self._keep_person(j)
                 return
             saved = j.text + '[图片]'*len(j.images)
-            if not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
+            if getattr(j,'recovery',False):
+                if not self.backlog.claim(j):return
+            elif not persisted_stop and not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                  VALUES(?,?,?,?,'thinking')""",(j.uid,j.mid,j.ts,saved)).rowcount:
                 return
             self.db.execute('DELETE FROM inbox WHERE ts<?',(_now()-14*86400,))
@@ -710,15 +756,15 @@ class Inbox:
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
             self._keep_person(j)
             self.visits.received(j)
-            if j.boundary=='stop':
+            if j.boundary=='stop' and not persisted_stop:
                 self.visits.drop(j.uid)
                 self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
                 self._refusals.add(peer)
             if j.boundary=='resume':
                 self.db.execute('DELETE FROM inbox_refusals WHERE peer=?',(peer,))
                 self._refusals.discard(peer)
-            rows = self.db.execute("""SELECT text,answer,mid,receipt FROM inbox WHERE uid=? AND mid<>?
-                       AND status IN ('sent','silent') AND ts>=? ORDER BY rowid DESC LIMIT 6""",
+            rows = self.db.execute("""SELECT text,answer,mid,receipt,ts FROM inbox WHERE uid=? AND mid<>?
+                       AND status IN ('sent','silent') AND ts>=? ORDER BY ts DESC,rowid DESC LIMIT 6""",
                        (j.uid,j.mid,max(j.ts-86400,cutoff+1))).fetchall()
         log=getattr(self.studio,'timeline',None)
         films = (getattr(j,'video',False) and self.studio.controls.get('mate') and getattr(log,'films',None))
@@ -747,9 +793,9 @@ class Inbox:
             return self._update(j,'unsupported')
         if self._receipts_ready:
             from . import mate_private
-            return [(text,mate_private.visible(self,j.uid,mid,receipt,answer)[1])
-                    for text,answer,mid,receipt in rows if not self._recalled(j.uid,mid)]
-        rows=[(text,answer) for text,answer,mid,receipt in rows
+            return [(text,mate_private.visible(self,j.uid,mid,receipt,answer)[1],ts)
+                    for text,answer,mid,receipt,ts in rows if not self._recalled(j.uid,mid)]
+        rows=[(text,answer,ts) for text,answer,mid,receipt,ts in rows
               if not self._recalled(j.uid,mid) and not self._recalled(j.uid,receipt)]
         return rows
 
@@ -761,6 +807,46 @@ class Inbox:
                     or not voice_text.UNHEARD.search(row[0])):return False
             self.db.execute('UPDATE inbox SET text=? WHERE uid=? AND mid=?',(voice_text.fill(row[0],text,chat),uid,mid))
             return True
+
+    def _keep(self,j,index,uri):
+        body=base64.b64decode(uri.partition(',')[2])
+        if index>=getattr(j,'own_images',0) or not 24<=len(body)<=qq._MAX_IMAGE:return
+        with self._sql,self._lock,self.db:
+            if j.ts<=self._cutoff(j.uid) or not self._can_store(j):return
+            self.db.execute('INSERT OR REPLACE INTO inbox_media VALUES(?,?,?,?,?)',(j.uid,j.mid,index,j.ts,body))
+            self.db.execute("""DELETE FROM inbox_media WHERE rowid IN (SELECT rid FROM (SELECT rowid AS rid,
+                sum(length(body)) OVER (ORDER BY ts DESC,rowid DESC) AS bytes FROM inbox_media)
+                WHERE bytes>134217728)""")
+            self.db.execute('DELETE FROM inbox_media WHERE ts<?',(_now()-14*86400,))
+
+    def _fetch(self,j,index,data,until):
+        j.tried=getattr(j,'tried',set())|{index}
+        try:
+            uri=_image(data,until)
+        except Exception:
+            raw=j.wire.resolve_friend_image(j.uid,j.mid,data,j.generation,lambda:self._allowed(j,ignore_age=True))
+            uri=qq._image_uri({'file_id':'friend'},'',lambda *_:raw)
+        try:self._keep(j,index,uri)
+        except (sqlite3.Error,ValueError):pass  # She has seen it. Only the copy is missing.
+        return uri
+
+    def _keep_rest(self,jobs):
+        """Pictures she had no room to look at, once she has answered."""
+        until=time.monotonic()+8  # Somebody else may be waiting.
+        for j in jobs:
+            for index,(data,_) in enumerate(j.images[:getattr(j,'own_images',0)]):
+                if j.stop or index in getattr(j,'tried',()) or not self._allowed(j,ignore_age=True):continue
+                if time.monotonic()>=until or not self._q.empty():return
+                try:self._fetch(j,index,data,until)
+                except Exception:return
+
+    def stored(self,uid,mid,index=None):
+        """The pictures of one message, as {place: picture}."""
+        with self._sql:
+            if not mid or self._recalled(uid,mid):return {}
+            rows=self.db.execute('SELECT idx,body FROM inbox_media WHERE uid=? AND mid=? AND ts>? ORDER BY idx',
+                (uid,mid,max(self._cutoff(uid),_now()-14*86400))).fetchall()
+        return {i:qq._image_uri({'file_id':'stored'},'',lambda *_:body) for i,body in rows if index in (None,i)}
 
     def _pictures(self,j,rows,trace,*,loaded=None,capacity=3,remember=True):
         imgs=[]
@@ -795,17 +881,13 @@ class Inbox:
             from . import qq_media as _media
             _media.take_reason()
             try:
-                imgs.append(_image(data,until))
+                imgs.append(self._fetch(j,index,data,until))
             except Exception:
-                try:
-                    raw=j.wire.resolve_friend_image(j.uid,j.mid,data,j.generation,lambda:self._allowed(j))
-                    imgs.append(qq._image_uri({'file_id':'friend'},'',lambda *_:raw))
-                except Exception:
-                    missing+=1
-                    why.append(_media.describe(_media.take_reason()))
-                    if fallback:
-                        fallbacks.append(fallback)
-                        image_text[index]=fallback
+                missing+=1
+                why.append(_media.describe(_media.take_reason()))
+                if fallback:
+                    fallbacks.append(fallback)
+                    image_text[index]=fallback
             if loaded is not None and len(imgs)>before:loaded.append(index)
         text=j.text+''.join(fallbacks)
         if fallbacks:
@@ -850,6 +932,8 @@ class Inbox:
         if quoted:j.used_quote=j.quoted
         if j.quoted:trace.append('已核对双方私聊中的引用内容' if quoted else '本次引用无法在双方记录中唯一核对')
         pictures=self._pictures(j,rows,trace)
+        if pictures and getattr(j,'recovery',False):
+            pictures=(list(self.stored(j.uid,j.mid).values()),*pictures[1:])
         if pictures is None:return
         imgs,text,missing,why,prior,mode=pictures
         july = j.uid==str(self.studio.july)
@@ -882,9 +966,12 @@ class Inbox:
             '仅输出 JSON 对象，回复时用 {"move":"answer","text":"一句自然回复","quote":false}，'
             '不接话用 {"move":"pass","text":""}。')
         payload = dict(task='私聊',is_july=july,relationship=mood,quote_current=quote_current,
-            recent=[dict(human=t[:400],answer=a[:400]) for t,a in reversed(rows)],
+            recent=[dict(human=t[:400],answer=a[:400],time=localtime.local(ts,
+                         self.studio.settings.get('timezone',localtime.DEFAULT)).isoformat()) for t,a,ts in reversed(rows)],
             text=text,images=len(imgs),topics=[] if hasattr(self.studio,'controls') else self._topics(j.uid),
             preferences={k:v for k,(v,_) in self._preferences(j.uid).items()})
+        if getattr(j,'recovery',False):
+            payload['received_at']=localtime.local(j.ts,self.studio.settings.get('timezone',localtime.DEFAULT)).isoformat()
         if j.quoted:payload['quoted']=quoted or dict(unavailable=True)
         if notice:payload['notice']=dict(kind='poke',note='对方在私聊里戳了戳你，不是文字消息。可以回一句、戳回去，也可以不理（move 用 pass）。')
         pool = self.pool()
@@ -954,6 +1041,7 @@ class Inbox:
         if not self._under_limit(j.uid):
             return self._update(j,'limit')
         with self._sql,self.db:
+            self.backlog.paid(j)
             self.db.execute("UPDATE inbox SET status='sending',sent_at=? WHERE uid=? AND mid=?",(_now(),j.uid,j.mid))
         guard = lambda:self._allowed(j) and self._under_limit(j.uid) and (tools is None or tools.allowed())
         if not guard():
@@ -1081,6 +1169,10 @@ class Inbox:
                     limitResets=end,limitExtended=start!=today or end!=tomorrow,
                     choices=self.choices.summary())
 
+    def picture(self, id, mid, index):
+        uri = self.stored(self.ids[id],mid,index)[index]
+        return base64.b64decode(uri.partition(',')[2]),uri[5:].split(';')[0]
+
     def detail(self, id):
         if not isinstance(id,str) or id not in self.ids:
             raise ValueError('联系人不可用')
@@ -1094,13 +1186,20 @@ class Inbox:
         with self._sql:
             rows = self.db.execute("""SELECT i.ts,i.text,i.status,i.answer,i.sent_at,t.summary,i.mid,i.receipt FROM inbox i
                     LEFT JOIN inbox_tools t ON t.uid=i.uid AND t.mid=i.mid AND i.ts=t.ts
-                    WHERE i.uid=? AND i.ts>=? ORDER BY i.rowid DESC LIMIT 80""",
+                    WHERE i.uid=? AND i.ts>=? ORDER BY i.ts DESC,i.rowid DESC LIMIT 80""",
                     (uid,max(_now()-14*86400,self._cutoff(uid)+1))).fetchall()
+            kept = {}
+            for mid,index in self.db.execute('SELECT mid,idx FROM inbox_media WHERE uid=? AND ts>? ORDER BY idx',
+                                             (uid,max(_now()-14*86400,self._cutoff(uid)))):
+                kept.setdefault(mid,[]).append(index)
+        link = getattr(getattr(self.studio,'directory',None),'link',None)
         items = []
         for ts,text,status,answer,sent,summary,mid,receipt in reversed(rows):
             trace=json.loads(summary or '[]')
             if not mid.startswith(VISIT_PREFIX):
-                items.append(dict(side='human',name=contact['name'],_mid=mid,text=text,ts=ts,images=[],basis=(trace if status!='sent' else [])+[_BASIS[status]],status=status))
+                images = [link(id,'private',mid,i) for i in kept.get(mid,())] if link else []
+                text = text.replace('[图片]','',len(images)).strip()
+                items.append(dict(side='human',name=contact['name'],_mid=mid,text=text,ts=ts,images=images,basis=(trace if status!='sent' else [])+[_BASIS[status]],status=status))
             if answer and self._receipts_ready:
                 from . import mate_private
                 receipt,answer=mate_private.visible(self,uid,mid,receipt,answer)

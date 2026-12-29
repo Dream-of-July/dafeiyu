@@ -5,14 +5,49 @@ import re
 import threading
 import time
 import unicodedata
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from . import public_browse, public_reader, qq, qq_scope
 
 _CLAIM_TIMEOUT = 4.0
 _ECHO_WAIT = .5
+_APP_REFUSAL = re.compile(r'\bOIDB error on 0xdc2_34\b.*?\boidb rule type not match app\b', re.I | re.S)
+_DAY = 24*3600
 _FILE = re.compile(r'\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|gz|tar|exe|dmg|apk|mp[34]|mov|wav|'
                    r'avi|mkv|webm|jpg|jpeg|gif|png|svg|webp|json|xml|txt|csv|css|js)$', re.I)
+
+
+def _state(app):
+    if getattr(app, 'home', None) and re.fullmatch(r'[0-9]+', str(getattr(app, 'bot', ''))):
+        return Path(app.home)/f'link-card-{app.bot}.json'
+
+
+def blocked(app):
+    from . import emoji_library
+    until = getattr(app, '_link_card_until', None)
+    if until is None and (path := _state(app)):
+        try:
+            until = emoji_library._load(path)['until']
+        except (OSError, ValueError, KeyError, TypeError):
+            until = 0
+        app._link_card_until = until
+    return type(until) in (int, float) and time.time() < until
+
+
+def refused(app, error):
+    """Only called for a scoped, definite rejection. Keep no URL or error text."""
+    if not _APP_REFUSAL.search(str(error.args[1] if len(error.args)>1 else '')):
+        return False
+    if app is not None:
+        from . import emoji_library
+        app._link_card_until = time.time()+_DAY
+        if path := _state(app):
+            try:
+                emoji_library._write(path, json.dumps(dict(until=app._link_card_until)).encode())
+            except (OSError, ValueError):
+                pass
+    return True
 
 
 def page_link(text):

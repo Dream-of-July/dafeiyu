@@ -83,7 +83,7 @@ class PrivateChoices:
 
     def change(self, uid, on, guard):
         box = self.box
-        with box._lock:
+        with box._sql, box._lock:
             old = self.read()
             if uid is None:
                 doc = dict(old, others=on)
@@ -97,6 +97,10 @@ class PrivateChoices:
                     _replace(fd, _CHOICES, doc, _LIMIT, lambda: guard() and self._stamp == _stamp(fd))
             except (OSError, ValueError):
                 raise Problem('无法保存私聊名单，请检查配置', 409) from None
+            if uid is None:
+                box.backlog.reset([p for p in box.contacts if p != self.owner and p not in doc['people']])
+            elif not on or not old['people'].get(uid,old['others']) or uid not in box.contacts:
+                box.backlog.reset([uid])
             if not on:
                 # Also invalidate a first message still being parsed before _add.
                 if uid is not None:

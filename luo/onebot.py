@@ -93,10 +93,28 @@ class PrivateRelay:
     file: tuple = ()
 
 
+def _relay_scope(info, room, mid, *, peer='', bot=''):
+    if type(info) is not dict:
+        raise ValueError('relay')
+    if (info.get('message_id') not in (None, '') and str(info['message_id']) != str(mid)
+            or info.get('message_type') not in (None, '') and info['message_type'] != ('group' if room else 'private')
+            or info.get('group_id') not in (None, '', 0, '0') and str(info['group_id']) != room):
+        raise ValueError('relay')
+    if peer:
+        sender = info.get('sender')
+        if (info.get('peer_id') not in (None, '') and str(info['peer_id']) != peer
+                or any(info.get(key) not in (None, '') and str(info[key]) not in (peer, bot)
+                       for key in ('user_id', 'target_id'))
+                or isinstance(sender, dict) and sender.get('user_id') not in (None, '')
+                and str(sender['user_id']) not in (peer, bot)):
+            raise ValueError('relay')
+
+
 def relay(info, room, mid):
     """How to pass on a message this chat already has: by its number, a file by the number QQ gave it. No room is private."""
-    parts = info.get('message') if type(info) is dict else None
-    if (type(parts) is not list or not parts or (str(info.get('group_id')) != room if room else info.get('group_id') not in (None,0,'0'))
+    _relay_scope(info, room, mid)
+    parts = info.get('message')
+    if (type(parts) is not list or not parts
             or any(type(p) is not dict or type(p.get('data')) is not dict for p in parts)):
         raise ValueError('relay')
     called = {str(p['data'].get('qq')) for p in parts if p.get('type') == 'at'}
@@ -173,6 +191,13 @@ def _segments(value, room):
     return result
 
 
+def _rejected(packet):
+    return (packet.get('status') == 'failed' and type(packet.get('retcode')) is int
+            and packet['retcode'] not in (0, 1) and packet.get('data') in (None, {}, '')
+            and not any(re.search(r'time[ -]?out|timed[ -]?out|超时', str(packet.get(key) or ''), re.I)
+                        for key in ('wording', 'message')))
+
+
 def _ack(packet, room, bot):
     status, code, data = packet.get('status'), packet.get('retcode'), packet.get('data')
     info = data if type(data) is dict else {}
@@ -186,8 +211,7 @@ def _ack(packet, room, bot):
         if 'message_id' in packet and _mid(packet['message_id']) != mid:
             return _UNKNOWN
         return ('sent', mid)
-    if (status == 'failed' and code not in (0, 1) and 'message_id' not in packet
-            and 'message_id' not in info and data in (None, {}, '')):
+    if _rejected(packet) and 'message_id' not in packet and 'message_id' not in info:
         return _FAILED
     return _UNKNOWN
 
@@ -309,7 +333,7 @@ class _Wire:
         self.slow={}
         self.private_pending = None
         self.friend_fetch = None
-        self.friend_gate = threading.Lock()
+        self.friend_gate = threading.RLock()
         self.friend_files = {}
         self.thumbnail = None
         self.fetch = None
@@ -574,6 +598,8 @@ class OneBot:
             except Rejected as error:
                 if claim.mid:return _UNKNOWN
                 self.card_refusal=link_card.plain_reason(error)
+                if link_card.refused(getattr(self.inbox,'studio',None),error):
+                    break
                 continue
             except Exception:
                 # From the first attempted write onward, loss of the reply proves nothing.
@@ -595,6 +621,20 @@ class OneBot:
         rows=data.get('messages') if type(data) is dict else None
         if type(rows) is not list:raise ValueError('history')
         return rows
+
+    def friend_history(self,uid,guard,mid='',older=True):
+        box,wire=self.inbox,self._current
+        def valid():
+            return (box is self.inbox and wire is self._current and box and box._accepting
+                    and uid in box.contacts and uid!=self.bot and box.studio.private_allowed(uid) and guard())
+        if not valid():raise ValueError('private')
+        params=dict(user_id=int(uid),count=100)
+        if mid:params.update(message_id=int(mid),reverse_order=older)
+        data=self._admin_call('get_friend_msg_history',None,params,valid,extension=True,
+                              private_peer=uid,history_wire=wire)
+        if not valid() or type(data) is not dict or type(data.get('messages')) is not list:
+            raise ValueError('history')
+        return data['messages']
 
     def bound_protocol(self,action,plan,room,uid,mid,guard):
         from . import protocol
@@ -619,7 +659,7 @@ class OneBot:
         return self._admin_call(ticket.action,t.room,params,ticket.valid,extension=True,
                                 private_peer=t.uid if t.room is None else '',approval=ticket)
 
-    def _admin_call(self,action,room,params,guard,*,private_peer='',extension=False,approval=None,patience=None,share=None):
+    def _admin_call(self,action,room,params,guard,*,private_peer='',extension=False,approval=None,patience=None,share=None,history_wire=None):
         wire=self._current
         if not wire or not self.connected or not callable(guard):raise ValueError('inactive')
         if approval is not None:
@@ -650,13 +690,21 @@ class OneBot:
             from .snow_tools import frame
             if room is not None or private_peer==self.bot:raise ValueError('private')
             hearing=(action,*sorted(params)) in (('fetch_ptt_text','message_id'),('get_msg','message_id'),('get_forward_msg','id'),('get_record','file','out_format'))
-            if approval is None and not card and not hearing and share is None:frame(action,None,private_peer,params)
+            if history_wire is not None:
+                if (history_wire is not wire or not extension or approval or share or action!='get_friend_msg_history'
+                        or params.get('user_id')!=int(private_peer) or params.get('count')!=100
+                        or set(params) not in ({'user_id','count'},{'user_id','count','message_id','reverse_order'})
+                        or not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts
+                        or not self.inbox.studio.private_allowed(private_peer)):
+                    raise ValueError('private history')
+            elif approval is None and not card and not hearing and share is None:frame(action,None,private_peer,params)
             elif not self.inbox or not self.inbox._accepting or private_peer not in self.inbox.contacts:
                 raise ValueError('private')
         elif room not in self.rooms:raise ValueError('inactive')
         req=_Receipt(room)
         req.result=None
         req.peer=private_peer
+        req.lookup_mid=params.get('message_id') if action == 'get_msg' else None
         req.share=sending
         slot='extension_pending' if extension else 'admin'
         frame=_frame(bridge._encode(dict(action=action,params=params,echo=req.echo)))
@@ -707,6 +755,8 @@ class OneBot:
             result=req.result
             if isinstance(result,Rejected):raise result
             if not result or self._current is not wire:raise OSError('unconfirmed')
+            if action == 'get_msg':
+                _relay_scope(result[0], room, params.get('message_id'), peer=private_peer, bot=self.bot)
             return result[0]
         finally:
             with wire.lock:
@@ -837,6 +887,11 @@ class OneBot:
         # for its grant, never on the websocket write lock.
         with wire.friend_gate:
             if self.inbox.submit(event,gen) is not True:return False
+            self._friend_files(wire,gen,uid,mid,body)
+        return True
+
+    def _friend_files(self,wire,gen,uid,mid,body):
+        with wire.friend_gate:
             grants=[]
             for part in body:
                 if type(part) is not dict or part.get('type') not in ('image','mface','sticker','market_face'):
@@ -853,7 +908,6 @@ class OneBot:
                 wire.friend_files.setdefault(slot,(now+life,digest))
             while len(wire.friend_files)>128:
                 del wire.friend_files[next(iter(wire.friend_files))]
-        return True
 
     def resolve_friend_image(self,uid,mid,data,generation,guard):
         """One receipt, one current friend event. Never borrow a group capability."""
@@ -1102,6 +1156,15 @@ class OneBot:
                     self._status('clock_wrong')
             return stamp
 
+        def friend_event(event):
+            wire.direct_event = event
+            try:
+                self._incoming_friend(wire, event)
+            except Exception:
+                self._status('consumer_error')
+            finally:
+                wire.direct_event = None
+
         for packet in bridge._events(reader,envelope_limit=3*1024*1024):
             if self.halt.is_set():
                 return
@@ -1138,14 +1201,17 @@ class OneBot:
                             stamp = self._record_notice(wire, event)
                             if stamp is not None:
                                 ready.append((event, stamp))
+                        elif event.get('message_type') == 'private':
+                            ready.append((event, None))
                         else:
                             self._incoming(event, deliver=lambda e: ready.append((e, None)))
                     for event, stamp in ready:
                         if not self.connected:
                             break
                         try:
-                            if stamp is None:self.on_message(event)
-                            else:self._notice_trigger(wire,event,stamp)
+                            if stamp is not None:self._notice_trigger(wire,event,stamp)
+                            elif event.get('message_type') == 'private':friend_event(event)
+                            else:self.on_message(event)
                         except Exception:self._status('consumer_error')
                     deferred.clear()
                     recalls = 0
@@ -1163,13 +1229,17 @@ class OneBot:
                             if getattr(admin,'share',False):
                                 admin.result=link_card.receipt(packet,admin.room,admin.peer,self.bot)
                             elif (packet.get('status')=='ok' and type(packet.get('retcode')) is int
-                                    and packet['retcode']==0 and str(packet.get('self_id',self.bot))==self.bot
-                                    and (str(packet.get('group_id',admin.room))==admin.room if admin.room else
-                                         'group_id' not in packet and str(packet.get('user_id',admin.peer))==admin.peer)):
-                                admin.result=(packet.get('data'),)
-                            elif (packet.get('status')=='failed' and type(packet.get('retcode')) is int
-                                    and packet['retcode'] not in (0,1) and packet.get('data') in (None,{},'')
-                                    and not re.search('time[ -]?out|timed[ -]?out|超时',str(packet.get('wording') or packet.get('message') or ''),re.I)):
+                                    and packet['retcode']==0 and str(packet.get('self_id',self.bot))==self.bot):
+                                if getattr(admin, 'lookup_mid', None) is not None:
+                                    try:
+                                        _relay_scope(packet, admin.room, admin.lookup_mid, peer=admin.peer, bot=self.bot)
+                                        admin.result=(packet.get('data'),)
+                                    except ValueError:
+                                        admin.result=Rejected('relay')
+                                elif (str(packet.get('group_id',admin.room))==admin.room if admin.room else
+                                        'group_id' not in packet and str(packet.get('user_id',admin.peer))==admin.peer):
+                                    admin.result=(packet.get('data'),)
+                            elif _rejected(packet):
                                 admin.result=Rejected('rejected')
                             admin.ready.set()
                         priv=wire.private_pending
@@ -1222,15 +1292,20 @@ class OneBot:
                     except Exception:self._status('notice_error')
                 continue
             if packet.get('message_type')=='private':
-                if (self.inbox and not wire.deadline and self._current is wire and
-                        packet.get('post_type')=='message' and packet.get('sub_type') in ('friend','other')):
-                    stamp=event_time(packet)
+                if (self.inbox and packet.get('post_type')=='message'
+                        and packet.get('sub_type') in ('friend','other')):
+                    stamp = event_time(packet)
                     if stamp is not None:
-                        # An object-identity capability, never a field accepted from JSON.
-                        wire.direct_event=dict(packet,time=stamp)
-                        try:self._incoming_friend(wire,wire.direct_event)
-                        except Exception:self._status('consumer_error')
-                        finally:wire.direct_event=None
+                        event = dict(packet, time=stamp)
+                        if wire.deadline:
+                            # Only existing contacts may enter before account verification.
+                            if str(packet.get('user_id')) in self.inbox.contacts:
+                                if len(deferred) - recalls < bridge.MAX_PENDING:
+                                    deferred.append(event)
+                                else:
+                                    self._status('overflow')
+                        elif self._current is wire:
+                            friend_event(event)
                 continue
             if (packet.get('sub_type') not in (None, 'normal')
                     or packet.get('anonymous') is not None

@@ -26,7 +26,7 @@ KINDS = frozenset(('record', 'audio', 'voice'))
 PLAIN = '[语音]'
 UNHEARD = re.compile(r'\[(?:语音|转发(?:未展开)?|合并转发)\]')
 HEARD = re.compile(r'\[(?:语音，转成文字|转发的聊天记录)：([^\]]*)(?:\]|$)')  # a shortened line has lost its end
-FORWARD = re.compile(r'\[转发的聊天记录：[^\]]*(?:\]|$)')
+FORWARD = re.compile(r'\[转发的聊天记录：[^\]]*(?:\]|$)(?:\[原图[0-9]+\])*')
 FOLDED = re.compile(r'\[(?:转发(?:未展开)?|合并转发)\]')
 MISSING = '有条语音没转成文字，别猜里面说了什么。'
 NOTE = '语音里的字是自动转的，可能有错字，读着不通就按音近的猜，还是不懂就问。'
@@ -60,7 +60,25 @@ def clean(text, size=600):
 
 def own(body):
     """The line without what other people said in a chat it forwards."""
-    return FORWARD.sub('[转发的聊天记录]', body)
+    # Older inline forwards use paired markers, including nested forwards.
+    # An incomplete marker at the end of a clipped line still encloses foreign text.
+    start, end = '[转发「', '」]'
+    own_parts, pos, depth = [], 0, 0
+    for mark in re.finditer(r'\[转发「|」\]', body):
+        if depth == 0:
+            if mark.group() == end:
+                continue
+            own_parts.append(body[pos:mark.start()])
+        if mark.group() == start:
+            depth += 1
+        else:
+            depth -= 1
+        pos = mark.end()
+    if depth == 0:
+        own_parts.append(body[pos:])
+    text = ''.join(own_parts)
+    text = FORWARD.sub('', text)
+    return FOLDED.sub('', text.replace('[转发的聊天记录]', ''))
 
 
 def typed(body):

@@ -117,6 +117,78 @@ class Visits(unittest.TestCase):
     def detail(self, uid=A):
         return self.box.detail(next(t for t,u in self.box.ids.items() if u==uid))
 
+    def test_self_reply_to_other_person_is_not_visit_evidence(self):
+        self.line('1', '我周三面试')
+        self.line('2', '天气不错', B)
+        with self.db:
+            packet = mate.packet(NS(ats=(), to=1, signal=''), '好，周三问你面试怎么样')
+            memory.note(self.db, dict(payload=json.dumps(packet), room=ROOM, strand='1',
+                peer=self.people[A], trigger='1', route='direct'), '3', self.now)
+        self.compose([dict(self.item(), who=self.people[B], ev=[3])])
+        self.assertEqual(self.pending(), [])
+        self.line('4', '好，周三问你面试怎么样', None, target='1')
+        self.line('5', '天气不错', B)
+        self.compose([dict(self.item(), who=self.people[B], ev=[1])])
+        self.assertEqual(self.pending(), [])
+        self.line('6', '回头问你', None, target='missing')
+        self.line('7', '天气不错', B)
+        self.compose([dict(self.item(), who=self.people[B], ev=[1])])
+        self.assertEqual([p[0] for p in self.pending()], [B])
+
+    def test_stop_with_face_or_sticker_cancels_visit(self):
+        self.note()
+        self.now += 5
+        self.receive('2', [dict(type='text', data=dict(text='以后不要再回复我了')),
+                           dict(type='face', data=dict(id='14')),
+                           dict(type='mface', data=dict(summary='示例表情'))])
+        self.assertEqual(self.box.db.execute("SELECT status FROM inbox WHERE mid='2'").fetchone(), ('stopped',))
+        self.assertEqual(self.pending(), [])
+        self.restart()
+        self.assertIn(self.box._key(A), self.box._refusals)
+
+    def test_queued_quiet_does_not_erase_long_stop(self):
+        self.note()
+        self.now += 5
+        for mid, text in [('2', '以后不要再回复我了'), ('3', '别回了')]:
+            self.assertTrue(self.box.submit(self.packet(A, mid, text), 1))
+        mate_private.process(self.box, self.box._q.get_nowait())
+        self.restart()
+        self.assertIn(self.box._key(A), self.box._refusals)
+        self.assertEqual(self.pending(), [])
+        self.visit(dict(say=[OPEN]), WED)
+        self.assertEqual(self.out, [])
+
+    def test_inline_forward_is_not_own_evidence(self):
+        from luo import bridge
+        from luo.engine import Engine, Config
+        body = [dict(type='forward', data=dict(content=[dict(sender=dict(user_id=B),
+                message=[dict(type='text', data=dict(text='我周三面试'))])]))]
+        event = bridge.normalize(dict(message=body, self_id=BOT, message_type='group',
+            post_type='message', user_id=A, group_id=ROOM, message_id='11'), BOT, [ROOM])
+        Engine(self.db, Config(BOT, frozenset([ROOM])), model=Mock()).ingest(event, self.now)
+        self.compose([dict(self.item(), who=self.people[A], ev=[1])])
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(visits._recent(self.app, self.db, A, 0, self.now, 0), ('', ()))
+        self.line('12', '[转发「我周三面试」]我喜欢园艺')
+        self.line('13', '[转发的聊天记录：别人的话]')
+        self.line('14', '[转发未展开]')
+        self.line('15', '[转发「甲[转发「乙」]丙」]')
+        self.line('16', '[转发的聊天记录：别人的图][原图1]')
+        body[0]['data']['content'][0]['message'][0]['data']['text'] = '转发里的」]仍然是别人的话'
+        event = bridge.normalize(dict(message=body, self_id=BOT, message_type='group',
+            post_type='message', user_id=A, group_id=ROOM, message_id='17'), BOT, [ROOM])
+        Engine(self.db, Config(BOT, frozenset([ROOM])), model=Mock()).ingest(event, self.now)
+        recent, refs = visits._recent(self.app, self.db, A, 0, self.now, 0)
+        self.assertEqual(recent, '【他最近在群里说的】\n他：我喜欢园艺')
+        self.assertEqual(refs, ((ROOM, '12'),))
+
+    def test_visit_only_composition_is_accepted(self):
+        self.line('1', '我周三面试')
+        value = dict(visit=[dict(self.item(), who=self.people[A], ev=[1])])
+        self.assertEqual(cards.compose(self.db, ROOM, self.now, lambda *_: value,
+                                      zone=ZONE, visits=self.store)['status'], 'ok')
+        self.assertEqual([x[0] for x in self.pending()], [A])
+
     def test_default_off(self):
         self.assertIs(controls.DEFAULTS['visit'],False)
         self.app.controls['visit'] = False

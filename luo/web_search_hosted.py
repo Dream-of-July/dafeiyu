@@ -102,6 +102,17 @@ def _parse(result):
     return dict(answer=answer,items=list(items.values()),backend='openai')
 
 
+def _request(name, endpoint, query):
+    # The provider supplies the search context. Keep the small client prefix
+    # stable across callers, clocks and freshness modes, without padding it.
+    fields = dict(model=name, tools=[dict(type='web_search',search_context_size='low')],
+                  tool_choice='required', include=['web_search_call.action.sources'], max_tool_calls=3)
+    if endpoint[:2] == ('https', 'api.openai.com'):
+        fields['prompt_cache_key'] = model._cache_key(name, model._encode(fields).decode()+_INSTRUCTION)
+    fields['input'] = _INSTRUCTION+query
+    return model._encode(fields)
+
+
 def search(query, guard, *, fresh=False):
     """Use the caller's Studio and cancellation guard. Both modes require a live lookup."""
     from .web_lookup import safe_query
@@ -136,9 +147,7 @@ def search(query, guard, *, fresh=False):
             raise model.ModelError('unsupported_model')
         url = urlsplit(api_profiles.base_url(base))
         endpoint = url.scheme,url.hostname,url.port,url.path+'/responses'
-        body = model._encode(dict(model=name,tools=[dict(type='web_search',search_context_size='low')],
-            tool_choice='required',include=['web_search_call.action.sources'],max_tool_calls=3,
-            input=_INSTRUCTION+query))
+        body = _request(name, endpoint, query)
         meter = model.Model(app.meter,env={'LUO_DAILY_CALLS':settings['daily'],'LUO_DAILY_TOKENS':settings['tokens'],
                     'LUO_BASE_URL':base,'LUO_MODEL':name,'LUO_MAX_OUTPUT':1536})
         meter.daily_usd = settings.get('usd',meter.daily_usd)
@@ -148,8 +157,10 @@ def search(query, guard, *, fresh=False):
         if not guard():
             raise model.ModelError('interrupted')
         meter._reserve(day,reserve,search_cap=cap,now=now)
+        meter._mark_sent()
         outcome = 'bad_response'
         total = prompt = output = 0
+        interrupted = False
         try:
             response = model._post(endpoint,key,body,TIMEOUT,unsupported=_unsupported,**connection)
             total,prompt,output = model._meter(response,responses=True)
@@ -167,7 +178,11 @@ def search(query, guard, *, fresh=False):
             if outcome=='unsupported_model':
                 cooldowns[target] = time.monotonic()+3600
             raise
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            interrupted = True
+            raise
         finally:
-            charge = meter._settle(day,reserve,int(outcome!='ok'),total,prompt,output,code=outcome)
-            model.record_op(app.meter,now,'openai','自主搜索',outcome,prompt,output,charge,meter.cached,bill=meter.bill)
-            if app.meter.isolation_level is not None:app.meter.commit()
+            if not interrupted:
+                charge = meter._settle(day,reserve,int(outcome!='ok'),total,prompt,output,code=outcome)
+                model.record_op(app.meter,now,'openai','自主搜索',outcome,prompt,output,charge,meter.cached,bill=meter.bill)
+                if app.meter.isolation_level is not None:app.meter.commit()

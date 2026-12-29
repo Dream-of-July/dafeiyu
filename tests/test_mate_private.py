@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import test_private_inbox as fixture
 from test_owner_name import use_legacy_owner as setUpModule
-from luo import mate, mate_private, model, private_inbox as inbox
+from luo import mate, mate_private, model, private_inbox as inbox, scene
 
 A, B, OWNER = fixture.A, fixture.B, fixture.OWNER
 
@@ -183,7 +183,9 @@ class PrivateTurns(unittest.TestCase):
             self.feed(i,[image(png())])
             self.assertEqual(self.frames[-2],('send_private_msg',dict(user_id=int(A),message=[image(png())])))
             self.assertEqual(self.rows()[-1][2],'[转发的图片]\n喏')
-        # Asked for one message later, when she no longer has it at hand.
+        # Asked for much later, when she no longer has it at hand.
+        self.inbox._private_threads.clear()
+        self.inbox.db.execute('DELETE FROM inbox_media')
         self.script=[lambda:dict(say=['喏'],forward=self.number('[图'))]
         self.feed(3,'把这张照片重新转发给我')
         self.assertEqual(self.frames[-2],('forward_friend_single_msg',dict(user_id=int(A),message_id=2)))
@@ -483,6 +485,24 @@ class PrivateTurns(unittest.TestCase):
         self.assertNotIn('【你自己】', self.calls[-1][1].parts[-1])
         self.assertEqual(self.calls[-1][1].parts[:-1], self.calls[0][1].parts)
 
+    def test_quotes_that_fill_the_page_still_end(self):
+        lines = [scene.Line(i, i, str(i), 'p1', '阿岳', 100+i, '看看'*30, (), None, '', True) for i in range(1, 11)]
+        links = {x.mid: 'old' for x in lines}
+        hints = {x.mid: '阿岳：'+'长'*400 for x in lines}
+        shown, text = mate_private._recent(lines, links, {}, hints, set(), 'Asia/Shanghai')
+        self.assertEqual(len(shown), 10)
+        self.assertTrue(all(x.text for x in shown))
+        self.assertLess(len(scene.quote_start('[视频]'*100)), 60)
+
+    def test_receipts_are_swept_by_the_hour(self):
+        with patch.object(mate_private, 'init', wraps=mate_private.init) as swept:
+            for i, wait in enumerate((0, 10, 3700)):
+                self.seconds += wait
+                self.now = fixture.NOW + int(self.seconds)
+                self.script.append(dict(say=['好']))
+                self.feed(str(500+i))
+        self.assertEqual(swept.call_count, 2)  # the first of these turns, and the one an hour later
+
     def test_never_leak_and_retry_empty_question(self):
         self.script = [dict(say=['p1']), dict(say=['#12 安全内容']), dict(say=[]),
                        dict(say=[]), dict(say=['【现在】']), dict(say=['[图A]']), dict(say=['答复'])]
@@ -582,8 +602,53 @@ class PrivateTurns(unittest.TestCase):
         self.feed(2, '再看这张图')
         self.assertEqual(self.calls[0][2], self.calls[1][2])
         self.assertEqual(self.calls[1][1].parts[:-1], self.calls[0][1].parts)
-        self.assertIn('再看这张图[图A][图B][图C]', self.calls[1][1].parts[-1])
-        self.assertIn('沿用', str(self.view()))
+        # Still in the thread, so they are pointed at and not sent again.
+        self.assertEqual(self.calls[1][1].image_counts, (3,0))
+        self.assertIn('的图C）', self.calls[1][1].parts[-1])
+
+    def test_pictures_stay_visible_without_any_switch_or_wording(self):
+        image = dict(type='image',data=dict(file=fixture.PNG))
+        self.script = [dict(say=['看见了'])]*4
+        self.feed(1, [image])
+        self.inbox._private_threads.clear()  # As after a restart.
+        self.feed(2, '好看吗')
+        self.assertEqual(self.calls[1][2], self.calls[0][2])
+        self.assertIn('[图A]', self.prompt())
+        self.inbox._private_threads.clear()
+        for table in ('inbox', 'inbox_media'):
+            self.inbox.db.execute(f'UPDATE {table} SET ts=ts-1200')
+        self.feed(3, '在吗')
+        self.assertFalse(self.calls[2][2])
+        self.feed(4, [dict(type='reply',data=dict(id='1')),dict(type='text',data=dict(text='这个'))])
+        self.assertEqual(self.calls[-1][2], self.calls[0][2])
+
+    def test_kept_pictures_are_shown_and_go_with_the_message(self):
+        links = {}
+        def link(*key):
+            links['/media/x%d'%len(links)] = key
+            return '/media/x%d'%(len(links)-1)
+        self.studio.directory = NS(link=link)
+        image = dict(type='image',data=dict(file=fixture.PNG))
+        self.script = [dict(say=[])]*2
+        self.feed(1, [image, dict(type='text',data=dict(text='看'))])
+        self.feed(2, [image])
+        human = [x for x in self.view()['items'] if x['side']=='human']
+        self.assertEqual([len(x['images']) for x in human], [1,1])
+        self.assertNotIn('[图片]', human[0]['text'])
+        id, where, mid, index = links[human[0]['images'][0]]
+        self.assertEqual(where, 'private')
+        data, kind = self.inbox.picture(id, mid, index)
+        self.assertEqual(kind, 'image/png')
+        self.assertTrue(data)
+        count = lambda: self.inbox.db.execute('SELECT count(*) FROM inbox_media').fetchone()[0]
+        self.assertEqual(count(), 2)
+        self.inbox.withdraw(A, '1')
+        self.assertEqual(count(), 1)
+        with self.assertRaises(KeyError):
+            self.inbox.picture(id, '1', 0)
+        self.studio.timeline.forget = lambda *a: None
+        self.inbox.forget(A, inbox._now()+10)
+        self.assertEqual(count(), 0)
 
     def test_other_peer_not_blocked_by_long_typing_or_error_wait(self):
         self.events = [(1, lambda: self.submit(2, uid=B))]
@@ -682,13 +747,13 @@ class PrivateTurns(unittest.TestCase):
         self.feed(1, [dict(type='image',data=dict(file=fixture.PNG))])
         self.removed.add((A,'1'))
         self.feed(2, '这张图什么情况')
-        self.assertFalse(self.calls[-1][2])
-        self.assertNotIn('[图A]', self.calls[-1][1].parts[-1])
+        self.assertEqual(self.calls[-1][1].image_counts[-1], 0)  # What was sent stays, as in groups.
+        self.assertNotIn('图A', self.calls[-1][1].parts[-1])
         self.assertIn('撤回了', self.prompt())
         with patch.object(inbox, '_image', side_effect=ValueError):
             self.feed(3, [dict(type='image',data={})])
         self.assertIn('[图]', self.prompt())
-        self.assertFalse(self.calls[-1][2])
+        self.assertEqual(self.calls[-1][1].image_counts[-1], 0)
 
     def test_scene_window_old_quote_and_own(self):
         with self.inbox.db:

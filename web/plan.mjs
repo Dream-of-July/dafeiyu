@@ -158,14 +158,16 @@ function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
   });
   const body={model,system:plan.instructions,messages:[{role:'user',content}],max_tokens:cap,stream:false};
   if(!official)return body; // Other services may refuse the fields below.
-  // The first block is convert's JSON instruction, followed by one block per part.
-  // Only a group thread is sent again with more after it. Its new parts are short,
-  // so an hour costs little and outlasts a quiet spell.
-  if(thread&&cap!==devOutput)for(const block of content.slice(1).filter(p=>p.type==='text').slice(-2))
-    block.cache_control={type:'ephemeral',ttl:'1h'};
+  if(thread&&cap!==devOutput){
+    const cache_control={type:'ephemeral',ttl:'1h'};
+    for(const b of content.slice(1).filter((_,i,a)=>!a[i+1]||a[i+1].type==='text').slice(-2))b.cache_control=cache_control;
+    const t=content[1].text,i=t.search(/\n\n【(?:前面的聊天|群聊)】\n/);
+    if(t.startsWith('【这个群】')&&i>0){
+      content[1].text=t.slice(i);
+      content.splice(1,0,{type:'text',text:t.slice(0,i),cache_control})
+    }
+  }
   if(!noEffort.test(model))body.output_config={effort:'medium'};
-  // The instructions stay the same from call to call. Claude caches nothing that is not marked.
-  // Chats can pause for longer than the default five minutes.
   if(body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral',...(cap===devOutput?{}:{ttl:'1h'})}}];
   return body
 }
@@ -474,35 +476,40 @@ function convert(body){
   let texts=0,images=0;
   const content=parts.map(p=>{
     if(p.type==='text'&&typeof p.text==='string'){
-      requireOK(!images&&++texts<=32);
+      requireOK(++texts<=32);
       return {type:'input_text',text:p.text}
     }
-    requireOK(p.type==='image_url'&&++images<=4&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
+    requireOK(texts&&p.type==='image_url'&&++images<=4&&/^data:image\/(jpeg|png|gif|webp);base64,/.test(p.image_url.url));
     return {type:'input_image',image_url:p.image_url.url}
   });
   content.unshift({type:'input_text',text:'请按给定字段返回一个 JSON 对象，不使用代码块。下文是需要处理的数据。'});
   requireOK(texts>0);
-  const input=[];
-  for(let i=1;i<=texts;i++){
-    // Keep the JSON instruction in the first message.
-    input.push({role:'user',content:content.slice(i===1?0:i,i+1)})
+  const input=[{role:'user',content:content.slice(0,2)}];
+  for(const p of content.slice(2)){
+    if(p.type==='input_image'&&input.at(-1).content[0].type==='input_image')input.at(-1).content.push(p);
+    else input.push({role:'user',content:[p]})
   }
-  if(images)input.push({role:'user',content:content.slice(texts+1)});
   return {model,instructions:sys.content,input,store:false,stream:true}
 }
 function chatMessages(body){
   const [system,user]=body.messages;
   if(typeof user.content==='string')return body.messages;
-  const turns=user.content.filter(p=>p.type==='text').map(p=>({role:'user',content:p.text}));
-  const images=user.content.filter(p=>p.type==='image_url');
-  if(images.length)turns.push({role:'user',content:images});
+  const turns=[];
+  for(const p of user.content){
+    if(p.type==='text')turns.push({role:'user',content:p.text});
+    else if(Array.isArray(turns.at(-1)?.content))turns.at(-1).content.push(p);
+    else turns.push({role:'user',content:[p]})
+  }
   return [system,...turns]
 }
 function joined(body){
   const [system,user]=body.messages;
-  const images=user.content.filter(p=>p.type==='image_url');
-  const text=user.content.filter(p=>p.type==='text').map(p=>p.text).join('');
-  const content=images.length?[{type:'text',text},...images]:text;
+  const parts=[];
+  for(const p of user.content){
+    if(p.type==='text'&&parts.at(-1)?.type==='text')parts.at(-1).text+=p.text;
+    else parts.push({...p})
+  }
+  const content=parts.length===1?parts[0].text:parts;
   return {...body,messages:[system,{role:'user',content}]}
 }
 const planIssues=['subscription_sharing_usage_limit_exceeded','subscription_sharing_usage_unavailable',
@@ -620,6 +627,9 @@ async function dispatch(body,signal,renewed=null){
   const claude=!p&&(custom?.format??c.apiProvider)==='anthropic',responses=!p&&!claude&&(custom?.style??c.apiStyle)==='responses';
   const provider=claude?'anthropic':'openai';
   const token=p?p.access_token:apiKey(c);
+  // A host that checked the token pool must approve a paid attempt separately.
+  // This also covers a refresh timeout, a cooldown or changed settings before dispatch.
+  if(!p&&token&&['subscription','local'].includes(body.reserved_route))return [424,null,true];
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
   if(!multi&&custom&&Array.isArray(body.messages[1].content)){
     body=joined(body);

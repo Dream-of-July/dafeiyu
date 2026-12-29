@@ -120,13 +120,14 @@ class LiveThread(unittest.TestCase):
             self.assertNotIn(word, payload.text)
         return payload.text
 
-    def test_retry_replaces_last_part(self):
+    def test_retry_follows_what_was_sent(self):
         first = self.ask()
         self.w.script.append(dict(say=42))
         fixed = self.ask('海港')
         self.assertEqual(len(self.w.calls), 3)
         self.assertEqual(self.w.calls[1][1].parts[:-1], first.parts)
-        self.assertEqual(fixed.parts[:-1], first.parts)
+        self.assertEqual(fixed.parts[:-1], self.w.calls[1][1].parts)
+        self.assertEqual(fixed.text.count('海港'), 1)
         self.assertIn('请用约定的格式回答', fixed.parts[-1])
         self.assertEqual(self.ask('船票').parts[:-1], fixed.parts)
 
@@ -140,7 +141,7 @@ class LiveThread(unittest.TestCase):
         first = self.w.calls[-1][1]
         again = self.ask('小灯塔')
         self.assertEqual(len(self.w.calls), 3)
-        self.assertEqual(again.parts[:-1], first.parts)
+        self.assertEqual(again.parts[:-2], first.parts)
         self.assertEqual(again.text.count('小灯塔'), 1)
         self.assertIn('撤回了', again.parts[-1])
 
@@ -149,8 +150,10 @@ class LiveThread(unittest.TestCase):
         def cancel():
             self.w.live.mate.cancel('10')
             return dict(say=[])
-        self.ask('潮汐', answer=cancel)
-        self.assertEqual(self.w.live.mate.threads['10'].parts, first.parts)
+        sent = self.ask('潮汐', answer=cancel)
+        # The provider has read it already, so the next one continues from there.
+        self.assertEqual(sent.parts[:-1], first.parts)
+        self.assertEqual(self.w.live.mate.threads['10'].parts, sent.parts)
 
     def test_unsent(self):
         first = self.ask()
@@ -284,13 +287,16 @@ class ThreadTests(unittest.TestCase):
         a = self.send(extra='上轮标记')
         for _ in range(89):
             self.add('海风')
-        self.assertNotIn('起航', self.check_reset(a))
+        b = self.send(a)
+        self.assertEqual((b.parts[0], b.payload.text.count('起航')), (a.parts[0], 1))
 
     def test_character_window_slides(self):
         a = self.send(extra='上轮标记')
         for _ in range(50):
             self.add('风'*160)
-        self.assertNotIn('起航', self.check_reset(a))
+        # What was sent stays where it is. The rows that slid out are not sent again.
+        b = self.send(a)
+        self.assertEqual((b.parts[0], b.payload.text.count('起航')), (a.parts[0], 1))
 
     def test_history_inserted_between_old_lines(self):
         self.now += 30
@@ -307,12 +313,17 @@ class ThreadTests(unittest.TestCase):
         self.now += 1
         self.check_reset(a)
 
-    def test_thirty_parts(self):
+    def test_a_long_thread_starts_over(self):
         a = self.send(extra='上轮标记')
-        for _ in range(29):
+        for i in range(64):
+            longest = len(a.parts)
             a = self.send(a)
-        self.assertEqual(len(a.parts), 30)
-        self.check_reset(a)
+            self.assertLessEqual(len(a.parts), model.MAX_TEXT_PARTS)
+            if a.reason:
+                break
+        # It starts over because carrying on would cost more, well before the limit.
+        self.assertEqual((a.reason, len(a.parts)), ('cost', 1))
+        self.assertGreater(longest, 3)
 
     def test_characters(self):
         a = self.send(extra='上轮标记'+'字'*10800)

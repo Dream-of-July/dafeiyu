@@ -666,7 +666,7 @@ class Broker:
             folder.fingerprint = self.m.fingerprint(snapshot)
             with workshop_run.temporary() as work:
                 try:
-                    ok, passed, failed, output = run_tests(snapshot, work, cancelled)
+                    ok, passed, failed, output = run_tests(snapshot, work, cancelled, baseline=release)
                 except subprocess.TimeoutExpired:
                     ok, passed, failed, output = False, 0, 1, '测试超过 600 秒，已中止。'
             result = dict(ok=ok, passed=passed, failed=failed, output_tail=output[-6000:])
@@ -811,11 +811,17 @@ def test_groups(snapshot):
                   if p.is_file() and p.name not in TEST_EXCLUSIONS)
 
 
-def run_tests(snapshot, work, cancelled=lambda: False):
+def run_tests(snapshot, work, cancelled=lambda: False, *, baseline=None):
     snapshot = Path(snapshot)
     deadline = time.monotonic() + TEST_SECONDS
-    groups = test_groups(snapshot)
-    if not any(name.endswith('.py') for name in groups):
+    installed = Path(baseline) if baseline is not None else snapshot
+    original = test_groups(installed)
+    groups = [(name, installed) for name in original]
+    if baseline is not None:
+        groups.extend((name, snapshot) for name in test_groups(snapshot)
+                      if name not in original or
+                      (snapshot / 'tests' / name).read_bytes() != (installed / 'tests' / name).read_bytes())
+    if not any(name.endswith('.py') for name in original):
         return False, 0, 1, '这个版本里没有 tests/，无法验证补丁。'
     node = shutil.which('node')
     # Charge at least a page per file. Reserve room for databases, git and
@@ -824,7 +830,8 @@ def run_tests(snapshot, work, cancelled=lambda: False):
     size = sum((p.stat().st_size + page - 1) // page * page for p in snapshot.rglob('*') if p.is_file())
     workers = min(3, max(1, workshop_run.MAX_DISK // (size + (10 << 20))))
 
-    def run(name):
+    def run(group):
+        name, source = group
         if name.endswith('.py'):
             command = [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', name]
         elif node:
@@ -837,6 +844,9 @@ def run_tests(snapshot, work, cancelled=lambda: False):
             root = Path(temp)
             root.chmod(0o711)
             tree = shutil.copytree(snapshot, root / 'run')
+            if source != snapshot:
+                shutil.rmtree(tree / 'tests', ignore_errors=True)
+                shutil.copytree(source / 'tests', tree / 'tests')
             if name == 'test_bench.py' and not (tree / 'bench').exists():
                 # Only the image supplies these fixtures, never the installed release.
                 bench = Path(__file__).resolve().parents[1] / 'bench'
@@ -867,12 +877,12 @@ def run_tests(snapshot, work, cancelled=lambda: False):
             return max(0, total - failed), failed, output[-4000:]
         return total, 0, ''
 
-    def guarded(name):
+    def guarded(group):
         while not cancelled() and time.monotonic() < deadline:
             if not _TEST_SLOTS.acquire(timeout=.1):
                 continue
             try:
-                return run(name)
+                return run(group)
             except subprocess.TimeoutExpired:
                 return 0, 1, '测试超时，已中止。'
             except (OSError, subprocess.SubprocessError, Refused) as exc:
@@ -884,7 +894,7 @@ def run_tests(snapshot, work, cancelled=lambda: False):
     passed = failed = 0
     errors = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for name, (good, bad, detail) in zip(groups, pool.map(guarded, groups)):
+        for (name, _), (good, bad, detail) in zip(groups, pool.map(guarded, groups)):
             passed += good
             failed += bad
             if bad:
@@ -892,7 +902,7 @@ def run_tests(snapshot, work, cancelled=lambda: False):
     if cancelled() or time.monotonic() >= deadline:
         errors.append('测试已取消。' if cancelled() else '整套测试超过 600 秒。')
         failed = failed or 1
-    return not failed, passed, failed, '\n'.join(errors) if errors else '\n'.join(groups)
+    return not failed, passed, failed, '\n'.join(errors) if errors else '\n'.join(name for name, _ in groups)
 
 
 def _recv_exact(sock, count):

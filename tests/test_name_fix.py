@@ -42,6 +42,13 @@ class Fixture(unittest.TestCase):
 
 
 class Corrections(Fixture):
+    def test_rejected_name_is_not_reachable_through_group_card(self):
+        self.correct('阿桃', '松果')
+        with self.db:
+            self.db.execute("UPDATE display_names SET name='阿桃' WHERE uid='2'")
+        self.assertEqual(names.reachable(self.db, '10', '@阿桃 来看看'), {})
+        self.assertEqual(names.reachable(self.db, '10', '@松果 来看看'), {'松果': '2'})
+
     def test_longer_peer_name_is_not_rewritten(self):
         with self.db:
             names.set_aliases(self.db, '10', '4', ('小阿桃',), '小阿桃')

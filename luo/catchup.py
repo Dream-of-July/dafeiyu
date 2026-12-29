@@ -31,6 +31,12 @@ class Catchup:
     def start(self, wire):
         """Called on the reader thread, before the first new message goes on."""
         since = wire.since
+        backlog = getattr(getattr(self.app, 'inbox', None), 'backlog', None)
+        if backlog is not None:
+            try:
+                backlog.start(wire)
+            except Exception:
+                pass  # A missing or invalid private configuration must not stop group history.
         rooms = [room for room in self.app.transport.rooms if self.app.live_allowed(room)]
         with self.lock:
             self.reading = dict.fromkeys(rooms, time.monotonic())
@@ -132,6 +138,15 @@ class Catchup:
 
     def _read(self, room, start, since, valid):
         """What was said in between, oldest first, and whether that is all of it."""
+        def fetch(mid, older):
+            return [row for row in map(self._event, self.app.transport.history(room, valid, mid, older)) if row]
+        rows, whole = self.pages(fetch, start, since, valid)
+        own = self.app.transport.bot
+        return [row for row in rows if row['time'] <= since and row['group_id'] == room
+                and row['user_id'] != own], whole
+
+    @staticmethod
+    def pages(fetch, start, since, valid, *, quiet=False):
         rows, pages, whole = {}, PAGES, True
 
         def page(mid='', older=True):
@@ -139,7 +154,7 @@ class Catchup:
             if not valid() or not pages:
                 raise OSError('unfinished')
             pages -= 1
-            got = [row for row in map(self._event, self.app.transport.history(room, valid, mid, older)) if row]
+            got = fetch(mid, older)
             for row in got:
                 first = rows.setdefault(row['message_id'], row)
                 if first['time'] != row['time']:
@@ -152,14 +167,14 @@ class Catchup:
         newest = newest[-1]
         try:
             # QQ itself may have been closed too. The rest then comes after its newest message.
-            while newest['time'] < since:
+            while newest['time'] <= since:
                 later = page(newest['message_id'], older=False)
                 if not later or later[-1]['message_id'] == newest['message_id']:
                     break
                 newest = later[-1]
             # Keep the cached messages, but only count the backward scan towards the limit.
             edge, scanned, floor = newest, {newest['message_id']}, start
-            while edge['time'] > start and sum(rows[mid]['time'] < since for mid in scanned) <= KEEP+50:
+            while edge['time'] > start and sum(rows[mid]['time'] <= since for mid in scanned) <= KEEP+50:
                 earlier = page(edge['message_id'])
                 scanned.update(row['message_id'] for row in earlier)
                 if not earlier or earlier[0]['message_id'] == edge['message_id']:
@@ -170,11 +185,11 @@ class Catchup:
             if any(rows[mid]['time'] >= floor for mid in rows.keys() - scanned):
                 whole = False
         except Exception as exc:
-            _LOG.warning('错过的群消息只补到一部分：%s', type(exc).__name__)
+            if not quiet:
+                _LOG.warning('错过的群消息只补到一部分：%s', type(exc).__name__)
             whole = False
-        own = self.app.transport.bot
-        return sorted((row for row in rows.values() if start <= row['time'] < since and row['group_id'] == room
-                       and row['user_id'] != own), key=lambda row: (row['time'], row['order'])), whole
+        return sorted((row for row in rows.values() if start <= row['time']),
+                      key=lambda row: (row['time'], row['order'])), whole
 
     def _event(self, raw):
         """The shape of a live message. Her own lines stay in here, the paging needs them."""

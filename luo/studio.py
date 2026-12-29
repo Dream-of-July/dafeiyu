@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from functools import partial
 import hmac
+import hashlib
 import stat
 from http.server import BaseHTTPRequestHandler
 import json
@@ -57,6 +58,35 @@ def fenced():
 
 def raw(obj):
     return json.dumps(obj,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
+
+
+# A revision is an opt-in acknowledgement of the client's last complete reply.
+_POLL_HEADER = 'X-ALuo-Revision'
+_POLL = object()
+_POLL_ROUTES = ('state', 'persons', 'ws-state', 'ws-chat')
+
+
+class PollReply:
+    def __init__(self, revision, body):
+        self.revision, self.body = revision, body
+
+    @classmethod
+    def unchanged(cls, revision, clock=None):
+        value = {'unchanged': True}
+        if clock is not None:
+            value['now'] = clock
+        return cls(revision, raw(value))
+
+
+def _poll_reply(p, value):
+    if _POLL not in p:
+        return value
+    clock = value.get('now') if isinstance(value, dict) else None
+    stable = raw({k: v for k, v in value.items() if k != 'now'}) if clock is not None else raw(value)
+    revision = hashlib.sha256(stable).hexdigest()
+    if hmac.compare_digest(p[_POLL], revision):
+        return PollReply.unchanged(revision, clock)
+    return PollReply(revision, raw(value) if clock is not None else stable)
 
 
 class Problem(Exception):
@@ -218,7 +248,7 @@ class Pool:
 
     def generate(self,system,payload,images,now,*,seconds=None):
         if self.lane=='offline':
-            raise ModelError('not_configured')
+            raise ModelError('not_configured',unsent=True)
         writing=isinstance(payload,writer.Payload)
         gate=self.studio.meter_gate
         if self.background:gate=gate.background
@@ -229,13 +259,13 @@ class Pool:
         prepared=[preview_image.model_image(uri) for uri in images]  # outside the gate, a long animation takes seconds
         with self._place(gate,called_off) if seconds is None else writer.limited(client,gate,seconds):
             if called_off():
-                raise ModelError('interrupted')
+                raise ModelError('interrupted',unsent=True)
             # Budget changes take effect even for already queued messages.
             client.daily_calls=self.client.daily_calls=self.studio.settings['daily']
             client.daily_tokens=self.client.daily_tokens=self.studio.settings['tokens']
             client.daily_usd=self.client.daily_usd=self.studio.settings.get('usd',billing.default_usd(client.daily_tokens))
             if prepared and (self.studio.halt.is_set() or called_off()):
-                raise ModelError('interrupted')
+                raise ModelError('interrupted',unsent=True)
             start=time.monotonic()
             try:
                 return self._invoke(client,system,payload,prepared)
@@ -248,19 +278,24 @@ class Pool:
                 route=self.studio.links.status()
                 if not route.get('available') or route.get('subscription') is not False:
                     raise
+            # The first attempt has already reached the provider.
             if self.studio.halt.is_set() or called_off():
                 raise ModelError('interrupted')
             client.daily_calls=self.client.daily_calls=self.studio.settings['daily']
             client.daily_tokens=self.client.daily_tokens=self.studio.settings['tokens']
             client.daily_usd=self.client.daily_usd=self.studio.settings.get('usd',billing.default_usd(client.daily_tokens))
-            return self._invoke(client,system,payload,prepared)
+            try:
+                return self._invoke(client,system,payload,prepared)
+            except ModelError as exc:
+                exc.unsent=False
+                raise
 
     @contextmanager
     def _place(self,gate,called_off):
         # A share waits here on the group worker. It must make room as soon as somebody writes.
         with getattr(gate,'queued',nullcontext)():
             while not gate.acquire(timeout=.5):
-                if called_off():raise ModelError('interrupted')
+                if called_off():raise ModelError('interrupted',unsent=True)
         try:yield
         finally:gate.release()
 
@@ -479,7 +514,7 @@ class Pool:
         # Another program on her gateway's port must get neither the key nor the chat.
         down=getattr(getattr(self.studio,'links',None),'down',None)
         if down and self.key and self.studio.session.get('base')=='http://127.0.0.1:18766/v1' and down():
-            raise ModelError('transport')
+            raise ModelError('transport',unsent=True)
 
     def _invoke(self,client,system,payload,images):
         actual=int(time.time())
@@ -499,7 +534,8 @@ class Pool:
                 if total:self.reported=total
                 self.billed+=1
                 task='群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion')
-                record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0),bill=client.bill)
+                record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0),
+                          bill=client.bill,restart=getattr(payload,'restart',None))
             elif getattr(self,'no_charge',None):
                 self.no_charge()
             if db.isolation_level is not None:db.commit()
@@ -1105,7 +1141,7 @@ class Studio:
         opened=p.get('open') or []
         check(type(opened) is list and len(opened)<=5 and all(type(x) is str and len(x)<=40 for x in opened))
         if route=='ws-state':
-            return self._ws_state(set(opened))
+            return _poll_reply(p, self._ws_state(set(opened)))
         ws,dev=self.workshop,self.dev
         if route in ('ws-grant','ws-revoke'):
             if route=='ws-grant':
@@ -1142,7 +1178,7 @@ class Studio:
             if route=='ws-upload-drop':
                 return dev.chats.uploads.drop(p.get('id'))
             if route=='ws-chat':
-                return dev.chats.page(p.get('id'),p.get('before'))
+                return _poll_reply(p, dev.chats.page(p.get('id'),p.get('before')))
             if route=='ws-chat-open':
                 return dict(id=dev.chats.lookup(p.get('about')))
             if route=='ws-chat-send':
@@ -1854,13 +1890,13 @@ class Studio:
             return self._usage_history(number(p.get('days'),1,30))
         if route in ('persons','person','person-card'):
             write=route=='person-card'
-            if route=='persons' and not self.rooms:return []
+            if route=='persons' and not self.rooms:return _poll_reply(p, [])
             check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),
                   '请先检查接入' if write else '该群不可用',409 if write else 403)
             now=int(time.time())
             if route=='persons':
                 term=string(p.get('q',''),20,empty=True)
-                return person.listing(self.directory,self.inbox,self.live.reader,self.rooms,term,now)
+                return _poll_reply(p, person.listing(self.directory,self.inbox,self.live.reader,self.rooms,term,now))
             if route=='person' and 'id' not in p:
                 check(room in self.rooms,'该群不可用',403)
                 uid=self.directory.uid(self.live.reader,room,string(p['speaker'],48))
@@ -1961,7 +1997,7 @@ class Studio:
             return self._home_peek(room)
         if route=='state':
             check(not room or room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
-            return self.state(room)
+            return _poll_reply(p, self.state(room))
         if route=='settings':
             # A new name for the owner counts from the next start, and a persona with that name in it would prevent it.
             check(not self.plan or 'persona' not in p['patch'] or liveconfig.exists_unchanged(self.home,self.plan),'正在重新启动，请稍后再更改',409)
@@ -2110,10 +2146,25 @@ class Handler(BaseHTTPRequestHandler):
             check(origin=='http://'+host and hmac.compare_digest(
                 self._csrf().encode(),self.headers.get('X-ALuo','').encode()),'请重新打开工作台',403)
 
+    def _compress_json(self, data):
+        return data, False
+
     def send(self,data,kind='application/json',code=200):
+        revision = None
+        compressed = False
         if kind=='application/json':
-            data=raw(data)
+            if isinstance(data, PollReply):
+                revision, data = data.revision, data.body
+            else:
+                data=raw(data)
+            data, compressed = self._compress_json(data)
         self.send_response(code)
+        if revision is not None:
+            self.send_header(_POLL_HEADER, revision)
+        if self.viewer == 'phone' and kind == 'application/json':
+            self.send_header('Vary', 'Accept-Encoding')
+        if compressed:
+            self.send_header('Content-Encoding', 'gzip')
         self.send_header('Content-Type',kind if kind.startswith('image/') else kind+'; charset=utf-8')
         self.send_header('Cross-Origin-Resource-Policy','same-origin')
         self.send_header('Content-Length',str(len(data)))
@@ -2197,7 +2248,10 @@ class Handler(BaseHTTPRequestHandler):
                 with a.mutex:
                     check(a.live and not a.halt.is_set() and liveconfig.exists_unchanged(a.home,a.plan),'不可用',403)
                     try:
-                        data,kind=a.directory.media(a.live.reader,a.album,self.path[7:])
+                        token=self.path[7:]
+                        id,where,mid,index=a.directory.links[token]
+                        data,kind=(a.inbox.picture(id,mid,index) if where=='private' else
+                                   a.directory.media(a.live.reader,a.album,token))
                     except (KeyError,ValueError,AttributeError,OSError):
                         raise Problem('图片已失效',404)
                 return self.send(data,kind)
@@ -2218,7 +2272,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(self._action('ws-upload',{'upload':self} if 'X-File-Name' in self.headers else {}))
         if self.path=='/api/ws-hear':
             return self.send(self._action('ws-hear',{'sound':self._sound()}))
-        return self.send(self._action(self.path[5:],self._json()))
+        route,p = self.path[5:],self._json()
+        revision = self.headers.get(_POLL_HEADER, '')
+        if route in _POLL_ROUTES and type(p) is dict and re.fullmatch(r'0|[a-f0-9]{64}', revision):
+            p[_POLL] = revision
+        return self.send(self._action(route,p))
 
     def _sound(self):
         """What the owner just said into the workbench: up to two minutes, used once and not kept."""

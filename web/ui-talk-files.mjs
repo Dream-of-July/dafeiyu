@@ -96,10 +96,19 @@ export function remove(app, cid, key) {
   if (!item) return;
   app.files[cid] = files(app, cid).filter(f => f !== item);
   app.notes.delete('talk-file');
+  cancel(app, item);
+  app.draw();
+}
+function cancel(app, item) {
   item.gone = true;
   item.stop?.abort();
   drop(app, item);
-  app.draw();
+}
+export function discard(app, cid) {
+  const all = files(app, cid);
+  delete app.files[cid];
+  for (const item of all) cancel(app, item);
+  follow(app);
 }
 /** What went with a message is no longer waiting. What was added meanwhile stays. */
 export function clear(app, cid, gone) {

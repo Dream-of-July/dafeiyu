@@ -213,36 +213,85 @@ function object(text){
   }catch{return false}
 }
 function balanced(text){
-  // First top-level {...} that parses as an object; string and escape aware.
-  for(let start=text.indexOf('{');start>=0;start=text.indexOf('{',start+1)){
-    let depth=0,quoted=false,escaped=false;
-    for(let i=start;i<text.length;i++){
-      const ch=text[i];
-      if(quoted){
-        if(escaped)escaped=false;
-        else if(ch==='\\')escaped=true;
-        else if(ch==='"')quoted=false;
-        continue
-      }
-      if(ch==='"')quoted=true;
-      else if(ch==='{')depth++;
-      else if(ch==='}'&&--depth===0){
-        const piece=text.slice(start,i+1);
-        if(object(piece))return piece;
-        break
-      }
+  // Work backwards: every JSON value and container tail ends at a position
+  // already computed. Invalid outer text cannot hide a valid inner object,
+  // including an object starting inside an otherwise broken string.
+  const n=text.length;
+  if(text.lastIndexOf('}')<text.indexOf('{')||!text.includes('{'))return '';
+  const space=new Int32Array(n+1),digits=new Int32Array(n+1),strings=new Int32Array(n+1);
+  const values=new Int32Array(n+1),members=new Int32Array(n+1),elements=new Int32Array(n+1);
+  space[n]=digits[n]=n;
+  let first=0;
+  function number(i){
+    let j=i+(text[i]==='-'?1:0);
+    if(digits[j]===j||j===n)return 0;
+    j=text[j]==='0'?j+1:digits[j];
+    if(text[j]==='.'&&digits[j+1]>j+1)j=digits[j+1];
+    if(text[j]==='e'||text[j]==='E'){
+      const k=j+1+(['+','-'].includes(text[j+1])?1:0);
+      if(digits[k]>k)j=digits[k]
     }
+    return j
   }
-  return ''
+  function tail(end,close,rest){
+    if(!end)return 0;
+    const at=space[end];
+    if(text[at]===close)return at+1;
+    return text[at]===','?rest[space[at+1]]:0
+  }
+  for(let i=n-1;i>=0;i--){
+    const ch=text[i],code=text.charCodeAt(i);
+    space[i]=' \t\r\n'.includes(ch)?space[i+1]:i;
+    digits[i]=code>=48&&code<=57?digits[i+1]:i;
+    // strings[i] is the end of a JSON string body starting here.
+    if(ch==='"')strings[i]=i+1;
+    else if(ch==='\\'){
+      if('"\\/bfnrt'.includes(text[i+1]||'\0'))strings[i]=strings[i+2]||0;
+      else if(text[i+1]==='u'&&/^[0-9a-f]{4}$/i.test(text.slice(i+2,i+6)))strings[i]=strings[i+6];
+    }else if(code>=32)strings[i]=strings[i+1];
+
+    if(ch==='{'){
+      const j=space[i+1];
+      values[i]=text[j]==='}'?j+1:members[j];
+      if(values[i])first=i+1
+    }else if(ch==='['){
+      const j=space[i+1];
+      values[i]=text[j]===']'?j+1:elements[j]
+    }else if(ch==='"')values[i]=strings[i+1];
+    else if(ch==='-'||digits[i]>i)values[i]=number(i);
+    else if(text.startsWith('true',i)||text.startsWith('null',i))values[i]=i+4;
+    else if(text.startsWith('false',i))values[i]=i+5;
+
+    if(ch==='"'&&values[i]){
+      const colon=space[values[i]];
+      if(text[colon]===':')members[i]=tail(values[space[colon+1]],'}',members)
+    }
+    elements[i]=tail(values[i],']',elements)
+  }
+  return first?text.slice(first-1,values[first-1]):''
 }
 // Third-party models often wrap the JSON in prose or fences. Recover it; if the task wants a chat
 // packet (luo/turns.py move schema) and nothing parses, treat the plain text as an answer.
 export function tolerant(content,wantMove=false){
   if(typeof content!=='string')return content;
-  const text=content.replace(/<think>[\s\S]*?<\/think>/gi,'').trim();
+  let start=-1,after=0;
+  const parts=[];
+  for(const tag of content.matchAll(/<think>|<\/think>/gi)){
+    if(tag[0][1]!=='/'&&start<0)start=tag.index;
+    else if(tag[0][1]==='/'&&start>=0){
+      parts.push(content.slice(after,start));
+      after=tag.index+tag[0].length;
+      start=-1
+    }
+  }
+  parts.push(content.slice(after));
+  const text=parts.join('').trim();
   if(object(text))return text;
-  for(const m of text.matchAll(/```[a-z]*\s*([\s\S]*?)\s*```/gi)){
-    const inner=m[1].trim();
+  for(let open=text.indexOf('```');open>=0;){
+    const close=text.indexOf('```',open+3);
+    if(close<0)break;
+    const inner=text.slice(open+3,close).replace(/^[a-z]*/i,'').trim();
+    open=text.indexOf('```',close+3);
     if(object(inner))return inner;
     const found=balanced(inner);
     if(found)return found

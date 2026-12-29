@@ -7,6 +7,7 @@ import {works} from '../web/ui-skill-logic.mjs';
 import {readChanges, todos, todoList} from '../web/ui-todos.mjs';
 import persona from '../web/ui-persona.mjs';
 import skills from '../web/ui-skills.mjs';
+import {waitingFiles} from '../web/ui-talk-files.mjs';
 import system from '../web/ui-system.mjs';
 
 const sample = JSON.parse(readFileSync(new URL('./fixtures/ui_state.json', import.meta.url), 'utf8'));
@@ -572,6 +573,40 @@ await check('files wait beside the message, show how far they are and go with it
   assert.match(request_id, /^[0-9a-f]{32}$/);
   assert.deepEqual(gone, ['skills/chat/' + CHAT]);
   omits(chat(app), 'file-chip');
+});
+
+await check('deleting a conversation drops unsent files and cancels its upload', async () => {
+  const {app, calls} = setup(), done = [];
+  app.go = () => {};
+  app.ws.chats = [{...about}];
+  app.ws.files = {available: true};
+  chat(app, CHAT);
+  app.drafts[CHAT] = 'draft';
+  app.files = {[CHAT]: [{key: 'ready', id: 'u1', state: 'ready'}, {key: 'converting', id: 'u2', state: 'converting'}],
+    other: [{key: 'other', id: 'u3', state: 'ready'}]};
+  app.api.upload = (file, name, {signal}) => new Promise(resolve => done.push({signal, resolve, name}));
+  const file = name => ({name, size: 100, type: 'text/plain'});
+  const adding = skills.actions['talk-files'](app, {files: [file('inflight'), file('queued')]});
+  try {
+    app.answer = false;
+    await skills.actions['talk-delete'](app);
+    assert.equal(done[0].signal.aborted, false);
+    assert.equal(app.files[CHAT].length, 4);
+    app.answer = true;
+    await skills.actions['talk-delete'](app);
+    assert.equal(app.drafts[CHAT], undefined);
+    assert.equal(app.files[CHAT], undefined);
+    assert.equal(done[0].signal.aborted, true);
+    assert.deepEqual(app.files.other, [{key: 'other', id: 'u3', state: 'ready'}]);
+    done[0].resolve({id: 'late', state: 'converting'});
+    await adding;
+    assert.equal(done.length, 1, 'a queued upload for the deleted chat never starts');
+    assert.deepEqual(calls.filter(([r]) => r === 'ws-upload-drop').map(([, body]) => body.id).sort(), ['late', 'u1', 'u2']);
+    delete app.files.other;
+    assert.equal(waitingFiles(app), false);
+  } finally {
+    clearTimeout(app.filesTimer);
+  }
 });
 
 await check('too large, too many and empty files are refused here, and what was sent keeps its files', async () => {

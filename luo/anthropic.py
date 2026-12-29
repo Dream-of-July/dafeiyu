@@ -6,7 +6,7 @@ import os
 import re
 
 from . import model
-from .model import Model, ModelError, _content, _day, _encode, _check_image, _with_note
+from .model import Model, ModelError, _day, _encode, _check_image
 
 
 DEFAULT_MODEL = 'claude-sonnet-5-5'
@@ -17,6 +17,19 @@ _NO_EFFORT = re.compile(r'claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-
 def reusable(system, **options):
     """Fixed instructions marked for the provider's cache: nothing unmarked is ever cached."""
     return [dict(type='text', text=system, cache_control=dict(type='ephemeral', **options))] if system else system
+
+
+def mark_thread(content):
+    # Mark the end of the previous turn and this one, including any sheets.
+    # Reserve the fourth marker for room information shared across rebuilds.
+    ends = [i for i in range(len(content)) if i+1 == len(content) or content[i+1]['type'] == 'text']
+    for i in ends[-2:]:
+        content[i]['cache_control'] = dict(type='ephemeral', ttl='1h')
+    first = content[0]
+    text = first['text']
+    if text.startswith('【这个群】') and (cut := re.search(r'\n\n【(?:前面的聊天|群聊)】\n', text)):
+        first['text'] = text[cut.start():]
+        content.insert(0, dict(type='text', text=text[:cut.start()], cache_control=dict(type='ephemeral', ttl='1h')))
 
 
 def development(messages):
@@ -123,22 +136,20 @@ class ClaudeModel(Model):
                 map(_check_image,images))>8*1024**2:
             raise ModelError('invalid_image')
         try:
-            text = _with_note(_content(payload), images)
-            size = len(system.encode()) + len(text)
+            blocks = model._blocks(payload, images)
+            size = len(system.encode()) + sum(len(b['text'].encode()) for b in blocks if b['type']=='text')
             if size > 65536:
                 raise ModelError('input_too_large')
-            content = model._text_blocks(payload, text.decode())
-            # Only a group thread is sent again with more after it. Its new parts
-            # are short, so an hour costs little and outlasts a quiet spell.
+            content = []
+            for block in blocks:
+                if block['type'] == 'image_url':
+                    meta, data = block['image_url']['url'].split(',', 1)
+                    block = dict(type='image', source=dict(type='base64', media_type=meta[5:].split(';')[0], data=data))
+                content.append(block)
             if getattr(payload, 'parts', None):
-                for block in content[-2:]:
-                    block['cache_control'] = dict(type='ephemeral', ttl='1h')
+                mark_thread(content)
             elif not images:
                 content = content[0]['text']
-            for image in images:
-                meta,encoded=image.split(',',1)
-                content.append(dict(type='image',source=dict(
-                     type='base64',media_type=meta[5:].split(';')[0],data=encoded)))
             body = _encode({
                 'model': self.model, 'max_tokens': self.max_output, 'stream': False,
                 **({} if _NO_EFFORT.match(self.model) else {'output_config': {'effort': 'medium'}}),
@@ -151,9 +162,15 @@ class ClaudeModel(Model):
 
     def _generate(self, system, payload, images, now):
         day = _day(now)
-        body, reserve = self._request(system, payload, images)
-        self._reserve(day, reserve, len(images), now=now)
+        try:
+            body, reserve = self._request(system, payload, images)
+            self._reserve(day, reserve, len(images), now=now)
+            self._mark_sent()
+        except ModelError as error:
+            error.unsent = True
+            raise
         failed, prompt, output, code, estimate = 1, 0, 0, '', self.input_estimate
+        interrupted = False
         try:
             options = {'connect': self._connect} if self._connect is not None else {}
             result = _post(self.key, body, self.timeout, **options)
@@ -171,6 +188,10 @@ class ClaudeModel(Model):
             if error.unsent:
                 estimate = 0
             raise
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            interrupted = True
+            raise
         finally:
-            self._settle(day, reserve, failed, prompt + output, prompt, output, code=code,
-                         estimate=estimate)
+            if not interrupted:
+                self._settle(day, reserve, failed, prompt + output, prompt, output, code=code,
+                             estimate=estimate)

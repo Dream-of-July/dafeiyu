@@ -451,6 +451,48 @@ class TestConsoleProxyMethods(unittest.TestCase):
         handler.wfile = io.BytesIO()
         return handler
 
+    def test_parallel_logins_respect_the_limit_and_keep_long_token_access(self):
+        for secret, final in (('1234', 429), ('x'*32, 303)):
+            with self.subTest(secret_length=len(secret)):
+                facade = Facade(secret, 1, 'docker-uid')
+                handler = make_handler(facade, 0)
+                count = 11
+                barrier = threading.Barrier(count)
+                done = threading.Event()
+                replies = []
+                lock = threading.Lock()
+
+                def request(correct):
+                    class Body:
+                        def read(self, length):
+                            barrier.wait(timeout=5)
+                            if correct and not done.wait(5):
+                                raise TimeoutError
+                            return ('token=' + (secret if correct else 'wrong')).encode()
+
+                    h = object.__new__(handler)
+                    h.client_address = ('192.0.2.10', 0)
+                    h.headers = Message()
+                    h.headers['Content-Length'] = str(len(secret) + 6)
+                    h.rfile = Body()
+
+                    def reply(code, *args, **kwargs):
+                        with lock:
+                            replies.append(code)
+                            if len(replies) == count - 1:
+                                done.set()
+                    h._reply = reply
+                    h._login()
+
+                threads = [threading.Thread(target=request, args=(i == count-1,)) for i in range(count)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(6)
+                self.assertFalse(any(t.is_alive() for t in threads))
+                self.assertEqual((sorted(replies[:-1]), replies[-1:]), ([401]*5 + [429]*5, [final]))
+                self.assertTrue(facade.throttled('192.0.2.10'))
+
     def test_head_only_serves_health_and_login(self):
         with patch('docker.console_proxy.http.client.HTTPConnection') as connect:
             for path, authenticated, expected in (
@@ -696,6 +738,26 @@ class TestConfiguration(unittest.TestCase):
             self.assertNotIn('access', doc)
             # Another owner does not get the last one's name.
             self.assertNotIn('owner_name', self.wizard(home, ['', '100003', '', '', ''], ['', ''])[1])
+
+    def test_failed_reconfiguration_keeps_original_files(self):
+        import errno
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder) / 'data-live'
+            self.wizard(home, ['100001', '100002', '200001', 'terra'], ['k-1', 'qq-1'])
+            self.wizard(home, ['', '', '', 'terra'], ['k-2', 'qq-2'])
+            before = {p.name: p.read_bytes() for p in home.iterdir()}
+            replace = os.replace
+
+            def fail_live(source, destination, *args, **kwargs):
+                if Path(destination) == home / 'live.json':
+                    raise OSError(errno.ENOSPC, 'synthetic disk full')
+                return replace(source, destination, *args, **kwargs)
+
+            with patch.object(setup.os, 'replace', side_effect=fail_live), self.assertRaises(OSError):
+                self.wizard(home, ['', '', '', 'claude'], ['k-new', 'qq-new'])
+            self.assertEqual({p.name: p.read_bytes() for p in home.iterdir()}, before)
+            with patch.object(setup, 'HOME', home):
+                self.assertEqual(setup._saved()[1:], ('k-2', 'qq-2'))
 
     def test_subscription_setup_preserves_paid_settings_but_selects_subscription(self):
         from luo import controls

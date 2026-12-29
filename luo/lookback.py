@@ -1,10 +1,11 @@
 """The words of one day long ago: what is still on this Mac, or else asked from QQ again."""
 from datetime import date, timedelta
+from itertools import islice
 import re
 import sqlite3
 
 from platforms import native
-from . import cards, localtime, memory, storage
+from . import cards, localtime, memory, qq, storage
 
 
 RECORDED = 200  # from this many messages on, one day counts as recorded on this Mac
@@ -51,13 +52,16 @@ def stored(db, old, room, start, end, bot):
             'SELECT mid,uid,ts,body FROM archive WHERE room=? AND ts>=? AND ts<?', (room, start, end)))
     rows.update((mid, dict(mid=mid, uid=uid, ts=ts, body=body or '')) for mid, uid, ts, body in db.execute(
         """SELECT l.mid,CASE WHEN l.side='self' THEN ? ELSE h.user END,l.ts,l.body FROM lines l
-           LEFT JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
+           LEFT JOIN handles h ON h.id=CAST(substr(l.speaker,2) AS INTEGER)
+               AND h.room=l.room AND l.speaker='p'||h.id
            WHERE l.room=? AND l.ts>=? AND l.ts<? ORDER BY l.ts,l.seq""", (bot, room, start, end)))
     return sorted((r for r in rows.values() if r['uid']), key=lambda r: r['ts'])
 
 
 def _plain(message):
     parts = []
+    if isinstance(message, str):
+        message = list(islice(qq._cq(message), qq._MAX_SEGMENTS))
     for p in message if isinstance(message, list) else ():
         data = p.get('data') if isinstance(p, dict) and isinstance(p.get('data'), dict) else {}
         kind = p.get('type') if isinstance(p, dict) else ''

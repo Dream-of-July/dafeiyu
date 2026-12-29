@@ -361,6 +361,7 @@ def shape(reply, scene, *, rng) -> Reply:
 def leaks(reply, notes, rules='') -> bool:
     """Whether a bubble repeats a stretch of a private note, wording and all."""
     said = [turns.norm(text) for text in reply.say]
+    said.append(''.join(said))  # Cut into two bubbles, a note is still read as one.
     if rules:
         # parse() has already judged the links, and "https://www." alone is twelve characters.
         spoken, kept = ''.join(_URL.sub(' ', text) for text in reply.say), _URL.sub(' ', rules)
@@ -386,8 +387,14 @@ def unprompted(reply, join, *, rng) -> Reply:
     return reply if keep else replace(reply, say=(), sticker='', forward='', poke=False, need='', later='')
 
 
+def _placed(names):
+    """Where _calls() put an @. The same letters in an address are only text."""
+    names = '|'.join(re.escape('@' + name) for name in sorted(names, key=len, reverse=True))
+    return f'({names})(?= |$)'
+
+
 def packet(reply, bubble, *, first=True) -> dict:
-    called = [[name, uid] for name, uid in reply.ats if '@' + name in bubble]
+    called = [[name, uid] for name, uid in reply.ats if re.search(_placed([name]), bubble)]
     return dict(move='answer' if reply.to is not None else 'react', text=bubble,
                 topic='', point='', stance='', revision='', open='', bridge='',
                 signal=reply.signal if first else '', sticker='', **({'_at': called} if called else {}))
@@ -398,9 +405,8 @@ def spoken(packet) -> list:
     text, called = packet['text'], dict(packet.get('_at') or ())
     if not called:
         return [dict(type='text', data=dict(text=text))]
-    pattern = '|'.join(re.escape('@' + name) for name in sorted(called, key=len, reverse=True))
     segments = []
-    for part in re.split(f'({pattern})', text):
+    for part in re.split(_placed(called), text):
         uid = called.pop(part[1:], '') if part.startswith('@') else ''
         if uid:
             segments.append(dict(type='at', data=dict(qq=uid)))

@@ -46,7 +46,7 @@ _PLACEHOLDER = re.compile(r'\[[^\]]*\]|【[^】]*】')
 _LIMIT = 500
 
 
-def _archived(path,bot,room,uid,start,end):
+def _archived(path,bot,room,uid,start,end,withdrawn):
     try:
         if (not native.private_path(path) or path.parent.is_symlink()
                 or any(os.path.lexists(str(path)+part) for part in ('-wal','-shm','-journal'))):
@@ -58,8 +58,10 @@ def _archived(path,bot,room,uid,start,end):
             db.set_progress_handler(lambda:int(time.monotonic()>deadline),2000)
             if db.execute('SELECT bot FROM source LIMIT 2').fetchall()!=[(bot,)]:
                 return
+            db.create_function('visible_mid',1,lambda mid:str(mid) not in withdrawn)
             yield from db.execute("""SELECT mid,ts,CASE WHEN length(body)<=700 THEN body END FROM archive
-                WHERE room=? AND uid=? AND ts BETWEEN ? AND ? ORDER BY ts DESC,mid DESC LIMIT ?""",
+                WHERE room=? AND uid=? AND ts BETWEEN ? AND ? AND visible_mid(mid)
+                ORDER BY ts DESC,mid DESC LIMIT ?""",
                 (room,uid,start,end,_LIMIT))
     except (sqlite3.Error,OSError,ValueError):
         # An absent, locked or unusable old archive must not break live member details.
@@ -70,12 +72,14 @@ def topics(db,path,bot,room,uid,now,zone=localtime.DEFAULT):
     if not uid or uid==bot or db.execute('SELECT bot FROM owner WHERE id=1').fetchone()!=(bot,):
         return []
     start=max(now-60*86400, cards.cutoffs(db).get(uid,-1)+1)
+    withdrawn={str(mid) for mid, in db.execute('SELECT mid FROM withdrawn WHERE room=?',(room,))}
     local=db.execute("""SELECT mid,ts,CASE WHEN length(body)<=700 THEN body END FROM lines
         WHERE room=? AND side='human' AND speaker=(SELECT 'p'||id FROM handles WHERE room=? AND user=?)
-        AND ts BETWEEN ? AND ? ORDER BY ts DESC,seq DESC LIMIT ?""",(room,room,uid,start,now,_LIMIT))
+        AND ts BETWEEN ? AND ? AND NOT EXISTS(SELECT 1 FROM withdrawn w WHERE w.room=lines.room AND w.mid=lines.mid)
+        ORDER BY ts DESC,seq DESC LIMIT ?""",(room,room,uid,start,now,_LIMIT))
     seen=set()
     groups={}
-    with closing(local),closing(_archived(path,bot,room,uid,start,now)) as old:
+    with closing(local),closing(_archived(path,bot,room,uid,start,now,withdrawn)) as old:
         for mid,stamp,body in merge(local,old,key=lambda row:row[1],reverse=True):
             if str(mid) in seen:
                 continue

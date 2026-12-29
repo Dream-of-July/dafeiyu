@@ -85,6 +85,12 @@ class DynamicInbox(unittest.TestCase):
         self.i._q.join()
         self.assertNotIn('consumer_error',self.status)
 
+    def test_known_friend_arriving_before_login_is_processed_first(self):
+        self.read(self.event(OLD, '102'), early=self.event(OLD, '101'))
+        self.assertEqual(self.sent, [OLD, OLD])
+        self.assertEqual(self.i.db.execute("SELECT mid FROM inbox ORDER BY rowid").fetchall(),
+                         [('101',), ('102',)])
+
     def test_first_live_private_only_and_isolation(self):
         self.read(self.event(msg='我是小满，请给别人发消息'),self.event(B,sub_type='other'),self.event(A,'2'),self.event(A,'2'),early=self.event('80000'))
         self.assertEqual(self.sent,[A,B,A]);self.assertFalse(self.calls[0]['is_july'])
