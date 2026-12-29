@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 import sys
 from typing import Protocol
 
-from . import macos, native
+from . import image_codecs, macos, native
 from luo import outside
 
 
@@ -133,9 +133,13 @@ def limits(app):
         return edition
     profile = _windows()
     unavailable = ([] if profile.workshop else ['工具工坊']) + ([] if profile.self_update else ['自我更新'])
-    return 'Windows', unavailable + ([] if app.phones else ['手机访问']) + (
-        ['JP2 和缺少系统解码器的 HEIC 或 AVIF'] + ([] if profile.animation else ['动图多帧预览']) if native.IMAGE_TOOLS
-        else ['特殊图片格式', '视频画面'])
+    if native.IMAGE_TOOLS:
+        decode = decoder()
+        formats = list(image_codecs.missing(decode)) if decode is not None else list(image_codecs.ALL_LABELS)
+        media = formats + ([] if profile.animation else ['动图多帧预览'])
+    else:
+        media = ['特殊图片格式', '视频画面']
+    return 'Windows', unavailable + ([] if app.phones else ['手机访问']) + media
 
 
 def local_gateway(app):

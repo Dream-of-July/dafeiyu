@@ -1,5 +1,6 @@
 """Deployment markers and public gates, without a real supervisor or network."""
 import ast
+from dataclasses import replace
 from pathlib import Path
 import sys
 import threading
@@ -81,6 +82,44 @@ class Platforms(unittest.TestCase):
             media = capabilities.media()
             self.assertEqual(media.video_frames, 0)
             self.assertFalse(media.animation or media.sticker_look)
+
+    def test_windows_image_labels_follow_actual_decoder(self):
+        from platforms import image_codecs
+        app = SimpleNamespace(native_runtime=object(), phones=None)
+        profile = replace(capabilities.WINDOWS, workshop=True, self_update=True, animation=True)
+
+        def run(decode):
+            with patch.object(capabilities, '_windows', return_value=profile), \
+                    patch.object(native, 'IMAGE_TOOLS', True), \
+                    patch.object(capabilities, 'decoder', return_value=decode):
+                return capabilities.limits(app)[1]
+
+        def supported(*args):
+            return b'\xff\xd8\xff'
+
+        self.assertEqual(run(supported), ['手机访问'])
+
+        calls = []
+
+        def no_jp2(operation, blob, seconds):
+            calls.append(operation)
+            return b'' if preview_image.kind(blob) == 'jp2' else b'\xff\xd8\xff'
+
+        self.assertEqual(run(no_jp2), ['手机访问', 'JP2'])
+        self.assertEqual(len(calls), 3)
+        run(no_jp2)
+        self.assertEqual(len(calls), 3)
+
+        self.assertEqual(run(lambda *args: b''), ['手机访问'] + image_codecs.ALL_LABELS)
+
+        def broken(*args):
+            raise OSError('decoder down')
+
+        self.assertEqual(run(broken), ['手机访问'] + image_codecs.ALL_LABELS)
+        self.assertEqual(run(None), ['手机访问'] + image_codecs.ALL_LABELS)
+        with patch.object(capabilities, '_windows', return_value=profile), \
+                patch.object(native, 'IMAGE_TOOLS', False):
+            self.assertEqual(capabilities.limits(app)[1], ['手机访问', '特殊图片格式', '视频画面'])
 
     def test_shared_gates_use_the_declarations(self):
         root = Path(__file__).resolve().parents[1] / 'luo'
