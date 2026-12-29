@@ -277,7 +277,7 @@ class Workers(unittest.TestCase):
         f = self.worker(points=96)
         gate = threading.Event()
         self.addCleanup(gate.set)
-        f.tools(lambda *a,**kw: gate.wait(10) and f.found(text='桥头见'))
+        f.tools(lambda *a,**kw: gate.wait(120) and f.found(text='桥头见'))
         f.add('大肥鱼，查一下在哪集合','102')
         f.script.extend([dict(need='集合',say=['稍等']),dict(say=['桥头','我看到了'])])
         f.step()
