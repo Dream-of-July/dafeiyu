@@ -384,6 +384,31 @@ class Worker(TestCase):
         self.drain()
         return [[p['type'] for p in parts] for _,parts in self.sent]
 
+    def crowd(self, answer):
+        self.add('大肥鱼，第一句')
+        self.add('第二句',uid='102')
+        self.add('第三句',uid='103')
+        self.add('第四句',uid='102')
+        self.script.append(answer)
+        self.drain()
+        return self.sent[0][1]
+
+    def test_no_quote_when_she_names_no_message(self):
+        # The message that woke her used to be quoted here, whatever her words were about.
+        self.assertEqual(self.crowd(dict(say=['好痛'],to=None)),[dict(type='text',data=dict(text='好痛'))])
+
+    def test_the_message_she_names_is_quoted(self):
+        parts = self.crowd(dict(say=['好痛'],to=1))
+        self.assertEqual([p['type'] for p in parts],['reply','at','text'])
+        self.assertEqual(parts[0]['data']['id'],'1')
+
+    def test_words_that_call_one_person_do_not_quote_another(self):
+        self.add('在呢',uid='103')
+        with patch.object(mate_live.mate,'_calls',side_effect=lambda text,people,called:(called.append(('丙','103')) or '@丙 '+text,False)):
+            parts = self.crowd(dict(say=['你看这个'],to=2))
+        self.assertNotIn('reply',[p['type'] for p in parts])
+        self.assertEqual([p['data']['qq'] for p in parts if p['type']=='at'],['103'])
+
     def test_a_quote_calls_its_author_once_a_turn(self):
         self.assertEqual(self.quoted(['（回#1）真的','（回#1）假的']),[['reply','at','text'],['reply','text']])
         self.assertEqual([body for body, in self.db.execute("SELECT body FROM lines WHERE side='self' ORDER BY seq")],['真的','假的'])

@@ -276,6 +276,7 @@ class _Turn:
     hearing: dict = field(default_factory=dict)
     opened: set = field(default_factory=set)  # forwarded chats she chose to read
     greeted: set = field(default_factory=set)  # already called by the @ in front of a quote
+    aim: str = ''  # the message her words answer, as she or the lookup says. Only this one may be quoted
 
     @property
     def look(self):
@@ -1445,6 +1446,7 @@ class MateLive:
         target = view.by_n(reply.to)
         if target and target.away:  # Long over. What she says goes to whoever is talking now.
             target, reply = None, replace(reply,quote=False,react='',poke=False)
+        chosen = target
         if reply.need and not t.found:
             target = None
         t.crisis = t.crisis or self._marked(room,t.peer) or any(
@@ -1463,8 +1465,12 @@ class MateLive:
             if target.who==t.peer or t.look.reason in _UNPROMPTED:
                 return self._finish(t,'paused')
             target, reply = None, replace(reply,quote=False,react='',poke=False)  # The answer is for the person who asked.
+            chosen = None
         if not t.found:
             t.target,t.speaker = (target.mid,target.who) if target and target.who!='self' else (t.mid,t.peer)
+        # What woke her is not what she answers, unless somebody asked and she comes back with the result.
+        asked = t.found and (t.look.reason not in _UNPROMPTED or t.look.dialogue)
+        t.aim = t.mid if asked or t.look.reason=='missed' else chosen.mid if chosen and chosen.who!='self' else ''
         t.relay,t.source = {},''
         if reply.forward:
             t.relay = self._relay(t,view,images,reply.forward)
@@ -1748,10 +1754,12 @@ class MateLive:
         return True
 
     def _quote(self,t,packet):
-        mid = t.mid if t.look.reason=='missed' else t.target
-        if packet.get('_quote_mid') or t.echo or mid.startswith('notice.') or packet.get('_sticker_only') or packet.get('_picture') or packet.get('_relay'):
+        mid = t.aim
+        if not mid or packet.get('_quote_mid') or t.echo or mid.startswith('notice.') or packet.get('_sticker_only') or packet.get('_picture') or packet.get('_relay'):
             return
         target = self._line(t.room,mid)
+        if packet.get('_at') and self._uid(t.room,target['speaker']) not in dict(packet['_at']).values():
+            return  # These words call somebody else.
         timeline = getattr(self.app,'timeline',None)
         rows = self.db.execute("""SELECT mid FROM lines WHERE room=? AND seq>? AND side='human'
             AND kind<>'history' AND speaker!=?""",(t.room,target['seq'],target['speaker']))
