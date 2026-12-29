@@ -1241,6 +1241,8 @@ from unittest.mock import patch
 from platforms import native
 from platforms.base import atomic_write
 from windows import lifecycle, supervisor
+if os.name == 'nt' and native.fenced():
+    native.set_sandbox_roots(Path(sys.argv[1]).parent)  # As every sandboxed program does when it starts.
 app = lifecycle.Installation(Path(sys.argv[1]))
 class Vault:
     def set(self, name, value):
