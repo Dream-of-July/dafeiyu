@@ -4,7 +4,7 @@
 
 ## 安装和首次设置
 
-到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.0-windows-x64-preview.zip`，完整解压后运行 `Install-Dafeiyu.cmd`。开发版由 Windows CI 在原生安装检查通过后上传，名字是 `Dafeiyu-Windows-x64`。安装包自带 x64 CPython 标准库、Node.js 22 和 IANA 时区数据，普通用户无需安装 Python、WSL2、Docker 或额外的 Python 包。构建机的 Python 来自 GitHub Actions 的 `actions/setup-python`，时区文件来自构建环境已有的 `tzdata`。网关运行时来自 `actions/setup-node` 的官方 Windows Node.js 22。
+到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.1-windows-x64-preview.zip`，完整解压后运行 `Install-Dafeiyu.cmd`。开发版由 Windows CI 在原生安装检查通过后上传，名字是 `Dafeiyu-Windows-x64`。安装包自带 x64 CPython 标准库、Node.js 22 和 IANA 时区数据，普通用户无需安装 Python、WSL2、Docker 或额外的 Python 包。构建机的 Python 来自 GitHub Actions 的 `actions/setup-python`，时区文件来自构建环境已有的 `tzdata`。网关运行时来自 `actions/setup-node` 的官方 Windows Node.js 22。
 
 默认安装在 `%LOCALAPPDATA%\Dafeiyu`。在开始菜单中打开 Dafeiyu，或双击安装目录里的 `Dafeiyu.lnk`。浏览器会打开工作台 `http://127.0.0.1:8000/`，照着页面填 OneBot 11 的本机 WebSocket 地址，选主人和群聊，再连 ChatGPT 订阅、OpenAI、Anthropic 或兼容的 HTTPS 模型接口。要用本机模型，或想在命令窗口里填，运行 `Manage-Dafeiyu.cmd setup`。
 

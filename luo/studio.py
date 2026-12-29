@@ -29,7 +29,7 @@ from platforms.base import atomic_write
 from . import __version__, billing, character, character_pictures, character_qq, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import dev_files, official
-from . import forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
+from . import fatigue, forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
 from . import api_profiles, card_page, card_worker, cards, mate_live, person, self_voice, writer
@@ -1367,6 +1367,12 @@ class Studio:
     def online_until(self):
         return self.manual['onlineUntil']
 
+    def _check_rest(self,now):
+        fatigue.meter(self).state(now)
+        if self.live:
+            with self.live._cv:
+                self.live._cv.notify_all()
+
     def _background(self):
         while not self.halt.is_set():
             with self.mutex:
@@ -1607,6 +1613,7 @@ class Studio:
                     providers=controls.configured(self.home,self.controls),hearing=hearing.choices(self),apiProfiles=controls.public_profiles(self.home,self.controls),
                     controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
                     session=dict(lane=self.session['lane'],model=self.session.get('model','')),
+                    fatigue=fatigue.meter(self).state(now),
                     mediaPaused=self.manual['mediaPaused'],onlineOverride=dict(until=until),
                     schedulePhase=rhythm.effective_phase(self.settings['schedule'],now,self.settings['timezone'],until),
                     usage=usage,recent=recent,feeling=feeling,operations=ops,feed=self.feed_state,alarm=self.alarm,
@@ -1883,6 +1890,8 @@ class Studio:
                 except LookupError:raise Problem('请先填写所选 API 的密钥。',409) from None
                 except ValueError:raise Problem('请检查供应商、密钥格式和模型名。',400) from None
                 else:
+                    if before['fatigue']!=self.controls['fatigue']:
+                        self._check_rest(int(time.time()))
                     # Invalidate pending work before a queued request can see the new recipient.
                     if gated or any(before[k]!=self.controls[k] for k in controls.REVOKE_KEYS):
                         self.moderator.revoke()
@@ -2140,6 +2149,7 @@ class Studio:
             else:
                 until=now+hours*3600 if hours else 0
             self._save_manual(onlineUntil=until)
+            self._check_rest(now)
         elif route=='learn':
             check(self.live and room in self.rooms and self.settings['auto'],'自动学习未开启',409)
             mode=p['mode']

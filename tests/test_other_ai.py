@@ -24,6 +24,10 @@ class Conversation(unittest.TestCase):
 
     def play(self, dm, choice, verdict, total):
         a, b = self.side(dm), self.side(dm)
+        if choice == 'auto' and not verdict:
+            # Keep both programs online for the full 60-round human recognition test.
+            for f in (a,b):
+                (f.studio if dm else f.app).online_until = f.now+3600
         if choice != 'auto':
             self.choose(a, dm, choice)
             self.choose(b, dm, 'no')

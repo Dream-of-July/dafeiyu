@@ -28,6 +28,7 @@ class Backlog:
             for uid in peers:
                 box.db.execute('INSERT OR REPLACE INTO inbox_since VALUES(?,?)',(box._key(uid),base._now()+1))
                 box.db.execute('DELETE FROM inbox_away WHERE uid=?',(uid,))
+                box.db.execute('DELETE FROM inbox_rest WHERE uid=?',(uid,))
                 box.db.execute('DELETE FROM inbox_owed WHERE uid=?',(uid,))
 
     def _valid(self, wire, uid, epoch):
@@ -173,6 +174,7 @@ class Backlog:
                     box._keep_person(j)
                     ai = box._observe(j)
                     box.visits.received(j)
+                    if j.stop:box.db.execute('DELETE FROM inbox_rest WHERE uid=?',(uid,))
                     if j.boundary=='stop':
                         box.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
                         box._refusals.add(peer)

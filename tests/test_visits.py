@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from luo import (card_worker, cards, controls, localtime, mate, mate_private, mate_text, mate_tools,
+from luo import (card_worker, cards, controls, fatigue, localtime, mate, mate_private, mate_text, mate_tools,
                  memory, model, phones, private_inbox, studio, visits)
 import test_private_inbox as fixture
 
@@ -312,6 +312,20 @@ class Visits(unittest.TestCase):
         self.assertIn('已核实',self.calls[-1][1])
         self.assertFalse(self.pending())
         self.assertFalse(self.out)
+
+    def test_rest_postpones_visit(self):
+        self.note()
+        self.now = WED
+        meter = fatigue.meter(self.app)
+        for _ in range(25):
+            meter.begin(self.now).finish(self.now,True)
+        self.visit()
+        self.assertFalse(self.out)
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(len(self.pending()),1)
+        self.visit(dict(say=OPEN),WED+1200)
+        self.assertEqual(self.out,[(A,OPEN)])
+        self.assertTrue(meter.back)
 
     def test_gates(self):
         self.note()

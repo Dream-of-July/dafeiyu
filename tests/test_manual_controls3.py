@@ -195,6 +195,16 @@ class ManualControls(unittest.TestCase):
         app.album.trim.assert_called_once_with()
         app.album.fill_looks.assert_called_once()
 
+    def test_fatigue_switch_in_polled_state(self):
+        first = self.post('state')
+        self.assertEqual(first['fatigue'],dict(on=True,value=0,resting=False,until=0))
+        with patch.object(studio.liveconfig,'exists_unchanged',return_value=True):
+            self.post('controls',dict(controls=dict(fatigue=False),version=first['controlVersion']))
+        state = self.post('state')
+        self.assertFalse(state['controls']['fatigue'])
+        self.assertEqual(state['fatigue'],dict(on=False,value=0,resting=False,until=0))
+        self.assertFalse(self.restart().state('')['fatigue']['on'])
+
     def test_online_override_durations_expiry_and_live_away(self):
         app = self.app
         zone = 'Asia/Tokyo'

@@ -10,7 +10,7 @@ import re
 import threading
 from types import SimpleNamespace
 
-from . import character, other_ai
+from . import character, fatigue, other_ai
 from . import storage, emoji_library, mate_live, owner as owner_info
 from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, preview_image, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
@@ -507,6 +507,7 @@ _FACE = {'赞':'76','爱心':'66','笑哭':'182','吃瓜':'271','捂脸':'264','
 class Turn:
     def __init__(self, box, jobs, waiting, *, opening=None):
         self.opening = opening
+        self.delivered = False
         self.encounter = None
         self.final_visit = self.visit_epoch = None
         self.box, self.app = box, box.studio
@@ -599,6 +600,7 @@ class Turn:
     def _add(self, jobs):
         box = self.box
         for j in jobs:
+            if getattr(j,'defer',False):continue
             j.raw = getattr(j, 'packet', None)  # _admit hands it to the timeline and drops it
             rows = box._admit(j)
             if rows is None:
@@ -841,7 +843,7 @@ class Turn:
             inputs = dict(clock=localtime.now_line(now, self.zone),
                 why=(f"对方{self.last.text.strip('[]') or '戳了戳你'}。" if self.last.notice else
                      f'你刚才不在，对方 {localtime.local(self.last.ts,self.zone):%H:%M} 发来的，你现在才看到。'
-                     if getattr(self.last,'recovery',False)
+                     if getattr(self.last,'recovery',False) or getattr(self.last,'rested',False)
                      else '对方刚发来最后几条。'),
                 people=(person,
                         *([names.CHOOSING] if '也可以叫' in person else []),
@@ -867,7 +869,7 @@ class Turn:
                                      stickers_on=stickers_on, collect=collect, visit=visit_on,
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
-                tail = mate.ai_tail(self.encounter,self.name)
+                tail = mate.ai_tail(self.encounter,self.name) + self.energy.tail(self.name)
                 candidate = self.prior.prepare(view, system, now, zone=self.zone, epoch=self.last.epoch,
                     reserve=len(tail.encode()),
                     contact=self.contact, notes=shared['notes'], relation=relation, address=address,
@@ -884,6 +886,7 @@ class Turn:
                         return
                     raw = self.pool.generate(system, mate.request(candidate,tail), candidate.images, now)
                     self.encounter.extract(raw)
+                self.energy.extract(raw)
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -982,7 +985,8 @@ class Turn:
                     guard = self.guard
                     if action == 'friend_poke':
                         guard = lambda: self.guard() and extensions.mate_poke(self.app, '', self.last.text)
-                    self.app._broker().execute(action, params, ctx, guard=guard)
+                    result = self.app._broker().execute(action, params, ctx, guard=guard)
+                    self.delivered |= isinstance(result,dict) and result.get('status') == 'ok'
             except Exception:
                 pass
 
@@ -1027,6 +1031,7 @@ class Turn:
                 album,key = sticker
                 album.used(self.box.db,self.place,key,self.sent_at)
         self.sent.append(message)
+        self.delivered = True
 
     def _send(self, reply):
         box = self.box
@@ -1268,6 +1273,30 @@ class Turn:
                 found.urls if isinstance(found.urls, str) else '\n'.join(found.urls))
 
     def run(self):
+        if not self.opening and all(j.stop or getattr(j,'defer',False) for j in self.jobs):
+            self._add(self.jobs)
+            return
+        urgent = any(mate_live._CRISIS.search(turns.norm(j.text)) for j in self.jobs)
+        self.energy = fatigue.meter(self.app).begin(base._now(),owner=not self.opening and self.uid==str(self.app.july),
+                                                    urgent=urgent,normal=not self.opening)
+        if not self.energy:
+            if not self.opening:
+                for j in self.jobs:
+                    if not getattr(j,'defer',False):
+                        j.defer = True
+                        self.box._admit(j)
+            return
+        try:
+            yield from self._run()
+        finally:
+            try:
+                if any(getattr(j,'rested',False) for j in self.burst) and self.box._allowed(self.last):
+                    with self.box._sql,self.box.db:
+                        self.box.db.execute('DELETE FROM inbox_rest WHERE uid=?',(self.uid,))
+            finally:
+                self.energy.finish(base._now(),self.delivered)
+
+    def _run(self):
         if self.opening:
             self.burst = self.jobs
         else:
@@ -1279,7 +1308,8 @@ class Turn:
         if not self.opening:
             with other_ai.private(self.box) as db, db:
                 self.encounter = other_ai.begin(db,self.place,self.uid,self.app.july,self.last.ts,
-                                                missed=getattr(self.last,'recovery',False),mid=self.last.mid)
+                                                missed=getattr(self.last,'recovery',False) or getattr(self.last,'rested',False),
+                                                mid=self.last.mid)
             if not self.encounter:
                 return self.box._update(self.last,'silent')
         settings = character.settings(self.app)
@@ -1289,7 +1319,7 @@ class Turn:
         self.rules = mate.overlay(self.app)
         self.pool = self.opening.pool if self.opening else self.box.pool()
         self.pool.guard = self.guard
-        if getattr(self.last, 'recovery', False):
+        if getattr(self.last, 'recovery', False) or getattr(self.last,'rested',False):
             j = self.last
             self.pictures[j.mid] = self.box.stored(self.uid,j.mid)
         if getattr(self.last, 'need', ''):
@@ -1435,7 +1465,9 @@ def process(box, first):
                 group.append(j)
         due = {uid: entry[0] for uid, entry in active.items()}
         for uid, group in groups.items():
-            due[uid] = 0 if group[0].stop else _due(group[0], group[-1])
+            immediate = group[0].stop or any(getattr(j,'interrupt',False) or getattr(j,'rested',False)
+                                             or getattr(j,'defer',False) for j in group)
+            due[uid] = 0 if immediate else _due(group[0], group[-1])
         for uid in due:
             first_job = active[uid][1][0] if uid in active else groups[uid][0]
             if not enabled or box._halt() or box._epoch[uid] != first_job.epoch:

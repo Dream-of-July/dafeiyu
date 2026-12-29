@@ -15,7 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from . import character, other_ai
+from . import character, fatigue, other_ai
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
                mate, mate_thread, memory, model, names, onebot, person, preview_image, public_feed, qq, qq_faces, qq_policy,
@@ -240,6 +240,7 @@ class _Turn:
     row: live._Turn | None = None
     cancel: str = ''
     encounter: other_ai.Turn | None = None
+    energy: fatigue.Turn | None = None
     relook: bool = False
     passed_gate: bool = False
     crisis: bool = False
@@ -294,6 +295,7 @@ class _Turn:
 class MateLive:
     def __init__(self, owner, db):
         self.live, self.app, self.db = owner, owner.app, db
+        self.energy = fatigue.meter(self.app)
         self.engine_schema = None
         # Dashboard snapshots can pin an older WAL view. Guards always need
         # the newest committed pause, even from the card builder thread.
@@ -323,6 +325,8 @@ class MateLive:
         self.connection = self._connection()
         self.share_at = time.monotonic() + live._IDLE_CHECK
         with db:
+            db.execute('CREATE TABLE IF NOT EXISTS rest_calls(room TEXT,mid TEXT,peer TEXT,PRIMARY KEY(room,mid))')
+            self.deferred = bool(db.execute('SELECT 1 FROM rest_calls LIMIT 1').fetchone())
             cards.init(db)
             directory.init(db)
             evolution.init(db)
@@ -362,6 +366,33 @@ class MateLive:
             self.db.execute('DELETE FROM owed WHERE room=? AND mid IN (?,?)',(t.room,t.target,t.mid))
         self.owed -= {(t.room,t.target),(t.room,t.mid)}
 
+    def _defer(self,room,mid,peer):
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO rest_calls VALUES(?,?,?)',(room,mid,peer))
+        self.deferred = True
+
+    def _after_rest(self,now):
+        # Retain the keys until the actual look. A restart between dispatch and
+        # generation can still recover them. A withdrawn last call reveals the prior one.
+        with self.db:
+            self.db.execute("""DELETE FROM rest_calls WHERE NOT EXISTS
+                (SELECT 1 FROM lines l WHERE l.room=rest_calls.room AND l.mid=rest_calls.mid AND l.ts>?
+                """ + scene._VISIBLE + ')',(now-36000,))
+        withdrawn = []
+        for room,mid,peer,ts,seq in self.db.execute("""SELECT c.room,c.mid,c.peer,l.ts,l.seq
+                FROM rest_calls c JOIN lines l USING(room,mid)
+                WHERE NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=c.room AND p.peer=c.peer AND p.until_ts>?)
+                ORDER BY l.seq""",(now,)):
+            if self._withdrawn(room)(mid):
+                withdrawn.append((room,mid))
+            elif room in self.live.rooms:
+                state = self.attention._rooms[room]
+                state.pending['missed',peer] = attention._Pending('missed',mid,peer,ts,seq,now,ts)
+        if withdrawn:
+            with self.db:
+                self.db.executemany('DELETE FROM rest_calls WHERE room=? AND mid=?',withdrawn)
+        self.deferred = False
+
     def _overnight(self):
         """Calls she has slept through. Attention keeps them in memory only, and that ends with the process."""
         now = live._now()
@@ -393,6 +424,8 @@ class MateLive:
     def close(self):
         self.cancel()
         for t in self._items():
+            if t.energy:
+                t.energy.finish(live._now(),bool(t.sent or t.gesture))
             if t is not self.current:
                 b = t.batch
                 self.attention.looked(t.room,live._now(),'said' if b.answered else 'pass',
@@ -449,6 +482,8 @@ class MateLive:
             return False
         state = self.attention._rooms[room]
         return (now - self.called.get((room,peer), -1e12) <= 180 or peer in state.missed or
+                self.deferred and self.reader.execute('SELECT 1 FROM rest_calls WHERE room=? AND peer=?',
+                                                      (room,peer)).fetchone() is not None or
                 any(p.peer == peer for p in (*state.pending.values(), *state.retries.values())) or
                 any(t.room == room and (peer in (t.peer,t.speaker) or peer in t.look.peers)
                     for t in self._items()))
@@ -521,7 +556,19 @@ class MateLive:
                 state = self.attention._rooms[t.room]
                 if state.active == t.look:
                     state.busy_until = now+120
-        for look in self.attention.due(now, awake=self._awake(now), optional_ok=optional, modes=modes, held=held):
+        awake = self._awake(now)
+        resting = self.energy.blocked(now)
+        if resting:
+            # Someone may already have called just before another room finished a turn.
+            for room,state in self.attention._rooms.items():
+                for queue in (state.pending,state.retries):
+                    for key,p in list(queue.items()):
+                        if p.reason == 'addressed' and not p.crisis and p.peer != state.owner:
+                            self._defer(room,p.mid,p.peer)
+                            self.attention._clear(state,key,p)
+        elif self.deferred and awake:
+            self._after_rest(now)
+        for look in self.attention.due(now, awake=awake, optional_ok=optional, modes=modes, held=held, resting=resting):
             asks = look.asks or ((self._line(look.room,look.mid).get('speaker',''), look.mid),)
             batch = _Batch(look,len(asks),self.seen.get(look.room,0))
             for peer,mid in asks:
@@ -564,7 +611,8 @@ class MateLive:
         waits = [wait, *(t.due-now for t in replies)]
         if held:
             waits.append(1)
-        deadline = self.attention.next_at(held) if calm else None
+        rest = self.energy.state(now)
+        deadline = rest['until'] if rest['resting'] else self.attention.next_at(held) if calm else None
         if deadline is not None:
             waits.append(deadline-now)
         return None, max(.05,min(waits))
@@ -689,6 +737,8 @@ class MateLive:
         self._trim(now)
         if blocked or self.live._blocked(job):
             return
+        if ev.notice != 'recall' and not job.away:
+            self.energy.heard(now)
         if track_images:
             listeners.submit(self.live, job, engine, result)
         if self.films and set(message['missing']).intersection(('video','short_video')):
@@ -713,7 +763,11 @@ class MateLive:
             awake = self._awake(now)
             if awake != self.attention._awake:
                 self.attention._update_clock(now,awake)
+            if uid == engine.cfg.july:
+                state.owner = peer
             if result['route'] == 'stop':
+                with self.db:
+                    self.db.execute('DELETE FROM rest_calls WHERE room=? AND peer=?',(room,peer))
                 self.attention.stop(room,peer,now+1800)
                 for t in self._items():
                     if t.room == room and peer in (t.peer,t.speaker):
@@ -725,6 +779,16 @@ class MateLive:
                     self.attention.stop(room,peer,0)
             if not ev.ignorable and ev.crisis and (ev.addressed or talking):
                 self.crisis[room,peer] = now+900  # said to her, not just said out loud
+            if awake and self.energy.blocked(now):
+                if not ev.ignorable:
+                    if ev.crisis:
+                        state.arm('talk',ev,0,crisis=True)
+                    elif ev.addressed:
+                        if peer == state.owner:
+                            state.arm('addressed',ev,0)
+                        else:
+                            self._defer(room,mid,peer)
+                return
             self.attention.heard(ev)
             t = self.outbox.get(room)
             if (t and t.row and t.speaker == peer and not self._marked(room,peer)
@@ -779,7 +843,17 @@ class MateLive:
         if first or t.ask and t.found is None:  # the queue wait is not the message's age
             self._start(t)
         try:
-            if first and t.look.reason == 'addressed':
+            if first:
+                state = self.attention._rooms[t.room]
+                urgent = bool(state.active_trigger and state.active_trigger.crisis)
+                owner = t.look.reason == 'addressed' and t.peer == state.owner
+                t.energy = self.energy.begin(live._now(),owner=owner,urgent=urgent)
+                if not t.energy:
+                    if t.look.reason in ('addressed','missed') and not t.cancel:
+                        self._defer(t.room,t.mid,t.peer)
+                    return self._finish(t,'blocked')
+            if first and t.look.reason == 'addressed' and not self.db.execute(
+                    'SELECT 1 FROM rest_calls WHERE room=? AND mid=?',(t.room,t.mid)).fetchone():
                 row = memory.first(self.db,'SELECT done FROM live_turns WHERE room=? AND mid=?',t.room,t.mid)
                 if row.get('done') and live._now()-row['done'] > live.limits.get(
                         getattr(self.app,'home',None),'message_age_seconds'):
@@ -844,6 +918,13 @@ class MateLive:
                 continue  # The gallery must never interrupt a chat.
 
     def _finish(self,t,why='',*,failed=False):
+        if t.energy:
+            t.energy.finish(live._now(),bool(t.sent or t.gesture))
+        if t.look.reason in ('missed','addressed') and t.energy and t.cancel != 'revoked' and not failed:
+            with self.db:
+                self.db.execute('''DELETE FROM rest_calls WHERE room=? AND peer=? AND mid IN
+                    (SELECT mid FROM lines WHERE room=? AND seq<=(SELECT seq FROM lines WHERE room=? AND mid=?))''',
+                    (t.room,t.peer,t.room,t.room,t.mid))
         if not why and not failed and not t.cancel and t.saves:
             self._save_images(t)
         if t.encounter:
@@ -1387,7 +1468,8 @@ class MateLive:
             if retry == 'need':
                 allow = False
         inputs['extra'] = '\n'.join(extra)
-        tail = mate.ai_tail(t.encounter,self._who(t,cfg,source))
+        who = self._who(t,cfg,source)
+        tail = mate.ai_tail(t.encounter,who) + (t.energy.tail(who) if t.energy else '')
         reserve = len(tail.encode())
         view,full = _prompt(system,source,note_images,cfg.timezone,trigger=t.mid,whole=t.opened,reserve=reserve,
                             live=True,people=people,**inputs)
@@ -1422,6 +1504,8 @@ class MateLive:
             if not self._guard(t):
                 return self._finish(t,'blocked')
             raw = e.model.generate(system,payload,outgoing,live._now())
+            if t.energy:
+                t.energy.extract(raw)
             if t.encounter:
                 t.encounter.extract(raw)
             sent_request = True

@@ -594,6 +594,13 @@ await check('quota, sleep and quiet groups', () => {
   assert.equal(wakesAt(calm({now: Date.UTC(2023, 10, 14, 15) / 1000, settings: {timezone: ZONE, schedule: [['00:00', 'chat'], ['07:30', 'wake'], ['22:00', 'sleep']]}})), '00:00');
   assert.equal(wakesAt({settings: {}}), '');
   assert.equal(wakesAt(calm({settings: {timezone: ZONE, schedule: [['00:00', 'sleep']]}})), '');
+  const resting = {fatigue: {on: true, value: 81, resting: true, until: Date.UTC(2023, 10, 14, 14) / 1000}}, rest = status(calm(resting));
+  assert.deepEqual([rest.head, rest.tone, rest.mood], ['聊累了，歇会儿', 'ok', 'awake']);
+  has(rest.line, '22:00 左右回来');
+  assert.equal(look(calm(resting)), 'rest');
+  assert.equal(status(calm({...resting, schedulePhase: 'sleep'})).head, '她睡着了');
+  assert.equal(look(calm({...resting, schedulePhase: 'sleep'})), 'asleep');
+  assert.equal(status(calm({...resting, connected: false})).tone, 'bad');
   const none = status(calm({enabled: 0}));
   assert.deepEqual([none.head, none.tone], ['所有群聊均已暂停', 'warn']);
   assert.equal(status(calm({enabled: 0, paused: true})).head, '已暂停发言');

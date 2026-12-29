@@ -91,6 +91,7 @@ def old_state(self,room):
                 providers=controls.configured(self.home,self.controls),hearing=hearing.choices(self),apiProfiles=controls.public_profiles(self.home,self.controls),
                 controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
                 session=dict(lane=self.session['lane'],model=self.session.get('model','')),
+                fatigue=dict(on=True,value=0,resting=False,until=0),
                 mediaPaused=self.manual['mediaPaused'],onlineOverride=dict(until=until),
                 schedulePhase=rhythm.effective_phase(self.settings['schedule'],now,self.settings['timezone'],until),
                 usage=usage,recent=recent,feeling=feeling,operations=ops,feed=self.feed_state,alarm=self.alarm,

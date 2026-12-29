@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 
-from . import character
+from . import character, fatigue
 from . import storage, bili_card, commands, conversation_flow, member_details, bridge, curiosity, events, learning, limits, localtime, media_repair, memory, onebot, pacing, qq, qq_media, rhythm, turns
 from .model import ModelError
 from . import billing
@@ -96,6 +96,7 @@ class _Turn:
     sending: bool = False
     share: dict | None = None
     mate_guard: object = None
+    away: bool = False
     sequence: int = 0
     loading: bool | None = None  # None until its pictures were asked for
     parsed: dict | None = None
@@ -387,8 +388,11 @@ class Live:
                 return False
             self._idle.pop(room, None)
             if self._member() and not history:
-                if not job.cancel and self.mate:
-                    self.mate.submitted(job)
+                if not job.cancel:
+                    job.away = (not fatigue.awake(self.app,job.received)
+                                or fatigue.meter(self.app).blocked(job.received))
+                    if self.mate:
+                        self.mate.submitted(job)
             elif stop and not self._stop_reader.execute(
                     'SELECT 1 FROM live_turns WHERE room=? AND mid=? UNION ALL '
                     'SELECT 1 FROM lines WHERE room=? AND mid=?', (*job.key, *job.key)).fetchone():
@@ -457,7 +461,7 @@ class Live:
         seed the timer. Every attempt, including a lost receipt, reserves its
         room and fingerprint in live_turns before any model or QQ operation.
         """
-        if self.busy():
+        if self.busy() or self._member() and fatigue.meter(self.app).blocked(_now()):
             return None
         settings = getattr(self.app, 'settings', {})
         feed=getattr(self.app,'browse',None)
@@ -629,11 +633,17 @@ class Live:
 
     def _process(self, db, room, mode, job):
         parked = False
+        share_turn = None
         try:
             if mode == 'share':
                 job = self._share_job(db)
                 if not job:
                     return
+                if self._member():
+                    share_turn = fatigue.meter(self.app).begin(_now(),normal=False)
+                    if not share_turn:
+                        self._record(db,job,'skipped','away')
+                        return
                 room, mode = job.key[0], ''
                 with self._cv:
                     self._active, self._phase = room, 'thinking'
@@ -662,6 +672,8 @@ class Live:
             if mode == 'mate':
                 self.mate.failed(job)
         finally:
+            if share_turn:
+                share_turn.finish(_now(),bool(getattr(job,'delivered',False)))
             with self._cv:
                 if job and mode != 'mate' and not parked:
                     self._pending.pop(job.key, None)
@@ -861,6 +873,7 @@ class Live:
               and engine.settle(token, out_id, _now())):
             self._record(db, job, 'sent', result.get('route', ''), out_id)
             if job.share and self._member():
+                job.delivered = True
                 from .mate_live import _QUESTION
                 with self._cv:
                     if self.mate and job.epoch == self._epoch[room]:

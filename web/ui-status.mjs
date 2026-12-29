@@ -61,6 +61,7 @@ export function status(S) {
   const said = (S.rooms || []).reduce((n, r) => n + Number(r.sent || 0), 0), read = (S.rooms || []).reduce((n, r) => n + Number(r.received || 0), 0);
   if (!S.rooms?.length) return {tone: 'warn', mood, head: '暂无群聊', line: '加入群聊后，动态将显示在这里。', short: '暂无群聊', also: []};
   if (asleep) return {tone: 'ok', mood, head: '她睡着了', line: `群聊中暂不发言，私聊照常回复。${wakesAt(S) ? wakesAt(S) + ' 起床。' : ''}`, short: '睡着了', also: []};
+  if (S.fatigue?.resting) return {tone: 'ok', mood, head: '聊累了，歇会儿', line: `${clock(S.fatigue.until, zone)} 左右回来。期间只回复你和急事，其他消息等她回来再看。`, short: '在休息', also: []};
   if (S.enabled === 0) return {tone: 'warn', mood, head: '所有群聊均已暂停', line: '私聊照常回复。可在各群聊中恢复。', short: '所有群聊均已暂停', also: []};
   return {tone: 'ok', mood, head: phaseText(S), line: `${feels(S) && feels(S) + '。'}今天阅读了 ${num(read)} 条消息，发言 ${num(said)} 次。`, short: phaseText(S), also: []};
 }

@@ -64,6 +64,12 @@
 
 <img src="docs/images/day.webp" alt="大肥鱼的四种状态：闲聊、专注、休息、睡觉。">
 
+### 聊累了，她会去刷会儿新闻
+
+聊得越久越累。攒满了她就去歇二十分钟，刷完新闻再回来，刷到有意思的，搭得上话也会提一句。歇着的时候只回你和急事，别人 @ 她、私聊她都先记着，回来再看。
+
+累到什么程度，「作息」页看得到。不想让她歇，把「疲劳值」关掉就行。
+
 ### 离开一会儿，回来先补看
 
 电脑关机、断网的时候，群里和私聊里的话她没看到。重新连上，她会先往回翻，再看要不要接。QQ 那边没给到的，就补不回来。
@@ -208,7 +214,7 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 **三步入群**
 
-1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.0.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
+1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.1.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
 2. 双击 `Install.command`，等工作台自动打开。
 3. 照着网页走完三步：填 OneBot 的地址和口令，点选主人和群聊，连上模型。中间她会重启一两次，页面自己接着往下走。
 

@@ -1,7 +1,7 @@
 // Her day: the tide of a whole day, the times it is made of, staying up for a while, and whose clock she keeps.
 import {html, attr, clock} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {button, group, row, said, text} from './ui-kit.mjs';
+import {button, group, row, said, text, toggle} from './ui-kit.mjs';
 import {phaseText} from './ui-status.mjs';
 import {minutes, pieces, span, tide} from './ui-tide.mjs';
 import {place, zoneActions} from './ui-zones.mjs';
@@ -70,6 +70,7 @@ function headline(app, time) {
   const next = [...day.slice(here + 1), ...day.slice(0, here)].find(p => p.phase !== day[here].phase);
   const name = p => S.phases?.[p?.phase] || '';
   if (late > app.now) return ['临时在线', `在线至 ${clock(late, app.zone)}，之后恢复作息。`];
+  if (S.fatigue?.resting && S.schedulePhase !== 'sleep') return ['聊累了，歇会儿', `${clock(S.fatigue.until, app.zone)} 左右回来。`];
   if (!next) return [phaseText(S), '全天保持此状态。'];
   return S.schedulePhase === 'sleep' ? [phaseText(S), `${next.at} 醒来。`] : [phaseText(S), next.phase === 'sleep' ? `${next.at} 入睡。` : `至 ${next.at}，之后${name(next)}。`];
 }
@@ -80,6 +81,15 @@ function awake(app, time) {
   const starts = app.S.settings.schedule.map(([at]) => at).sort(), next = starts.find(at => at > time) || starts[0];
   return row('临时在线', html`${said(app, 'online')}<span class="acts">${[[1, '1 小时'], [3, '3 小时'], ['next', '到 ' + next]].map(([v, t]) => button(t, 'online', v, {disabled: busy}))}</span>`,
     {sub: `在此期间保持清醒${app.S.settings.share ? '，并可主动分享' : ''}。`, key: 'online', cls: 'online'});
+}
+
+/** Talking wears her out. How far along she is, and whether it counts at all. */
+function tired(app) {
+  const {fatigue: f, controls} = app.S;
+  if (typeof controls.fatigue !== 'boolean') return '';
+  return group('', html`${toggle(app, 'controls.fatigue', '疲劳值', {sub: '聊得越久越高。满了她会去歇约 20 分钟，期间只回复你和急事，其他消息等她回来再看。'})}
+    ${controls.fatigue && f?.on ? html`<div class="row col" data-key="tired"><span class="main tired"><span>${f.resting ? '正在恢复' : '现在'}</span><b class="num">${f.value}</b></span>
+      <div class="bar-track ${f.resting || f.value >= 70 ? 'warn' : ''}" role="progressbar" aria-label="疲劳值" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${f.value}"><i style="width:${f.value}%"></i></div></div>` : ''}`, {key: 'fatigue'});
 }
 
 export default {
@@ -95,6 +105,7 @@ export default {
         ${tide(app, time, S.phases || {})}
         ${awake(app, time)}
       </div></section>
+      ${tired(app)}
       ${group('每日安排', html`${rows.map(r => slot(app, r, time))}
         <div class="row" data-key="slot-more">${button('添加时段', 'slot-add', '', {disabled: rows.length >= MOST})}<span class="main sub">${rows.length >= MOST ? `最多 ${MOST} 个时段。` : ''}</span></div>`,
       {key: 'slots', aside: html`${app.ui.mark === 'all' ? said(app, PATH) : ''}${changed ? text('恢复默认', 'slot-first') : ''}`,

@@ -26,6 +26,7 @@ export function look(S) {
   if (drained(u)) return 'drained';
   if (S.rooms?.some(r => r.phase === 'thinking' || r.phase === 'sending')) return 'think';
   if (S.schedulePhase === 'sleep') return 'asleep';
+  if (S.fatigue?.resting) return 'rest';
   return FEELING[S.feeling?.kind] || (S.feeling?.mood === 'low' ? 'blue' : PHASE[S.schedulePhase] || '');
 }
 /** Shown until the service has said who she is. */

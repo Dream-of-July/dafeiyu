@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from platforms import native
-from . import character, other_ai
+from . import character, fatigue, other_ai
 from . import storage, owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, link_card, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
@@ -210,12 +210,19 @@ class Inbox:
                         (self._key(uid) not in self._legacy or self.choices.allowed(uid,explicit=True))):
                     self._add(uid,name)
             self.db.execute('DELETE FROM inbox_tools WHERE ts<?',(_now()-14*86400,))
+            self.db.execute('''CREATE TABLE IF NOT EXISTS inbox_rest(
+                uid TEXT,mid TEXT,quoted TEXT,notice TEXT,PRIMARY KEY(uid,mid))''')
             self.db.execute('CREATE INDEX IF NOT EXISTS inbox_time ON inbox(uid,ts DESC)')
             self.db.execute('DELETE FROM inbox WHERE ts<?',(_now()-14*86400,))
             self.db.execute("UPDATE inbox SET status='unknown' WHERE status='sending'")
             self.db.execute("UPDATE inbox SET status='skipped' WHERE status='thinking'")
             self._receipts_ready = bool(self.db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_receipts'").fetchone())
+
+            self.db.execute('''DELETE FROM inbox_rest WHERE NOT EXISTS
+                (SELECT 1 FROM inbox i WHERE i.uid=inbox_rest.uid AND i.mid=inbox_rest.mid
+                 AND i.receipt IS NULL AND i.status IN ('silent','skipped'))''')
+            self.rest_waiting = bool(self.db.execute('SELECT 1 FROM inbox_rest LIMIT 1').fetchone())
 
         from .private_catchup import Backlog
         self.backlog = Backlog(self)
@@ -329,6 +336,7 @@ class Inbox:
                             DO UPDATE SET ts=max(ts,excluded.ts)""",(uid,cutoff))
             cutoff=self._cutoff(uid)
             self.visits.drop(uid,cutoff=cutoff)
+            self.db.execute('DELETE FROM inbox_rest WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute("UPDATE inbox SET text='',answer='' WHERE uid=? AND ts<=?",(uid,cutoff))
             self.db.execute('DELETE FROM inbox_tools WHERE uid=? AND ts<=?',(uid,cutoff))
@@ -352,6 +360,7 @@ class Inbox:
             other_ai.recalled(db,'private:'+uid,mid)
         with self._sql,self.db:
             self.visits.drop(uid,mid)
+            self.db.execute('DELETE FROM inbox_rest WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.db.execute("UPDATE inbox SET text='' WHERE uid=? AND mid=?",(uid,mid))
             self.db.execute('DELETE FROM inbox_media WHERE uid=? AND mid=?',(uid,mid))
@@ -378,13 +387,15 @@ class Inbox:
 
     def _allowed(self, j, *, ignore_age=False):
         try:
+            rested=getattr(j,'rested',False)
+            if rested and (j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,j.quoted)):return False
             recovery=getattr(j,'recovery',False)
             if recovery and not self.backlog.allowed(j,ignore_age):return False
             age=self._age()
             if not (self._accepting and not self._closed and not self._halt() and j.uid in self.contacts
                     and self._epoch[j.uid]==j.epoch and j.wire is self.studio.transport
                     and j.wire.connected and j.wire.generation==j.generation
-                    and -15<=_now()-j.ts and (ignore_age or recovery or
+                    and -15<=_now()-j.ts and (ignore_age or recovery or rested or
                         _now()-j.ts<=age and time.monotonic()-j.queued<=age)
                     and bool(self.studio.private_allowed(j.uid))
                     and not self._recalled(j.uid,j.mid)
@@ -393,7 +404,7 @@ class Inbox:
                 return False
             with self._lock:
                 return (self._accepting and not self._closed and not self._halt()
-                        and (recovery or j.ts>=self._since) and self._epoch[j.uid]==j.epoch
+                        and (recovery or rested or j.ts>=self._since) and self._epoch[j.uid]==j.epoch
                         and j.wire.connected and j.wire.generation==j.generation)
         except Exception:
             return False
@@ -514,6 +525,8 @@ class Inbox:
                 duplicate = self.db.execute('SELECT 1 FROM inbox WHERE uid=? AND mid=?', key).fetchone()
                 if job.stop:
                     if duplicate:return False
+                    with self.db:
+                        self.db.execute('DELETE FROM inbox_rest WHERE uid=?',(uid,))
                     self.revoke(uid)
                     job.epoch = self._epoch[uid]
                 if job.boundary == 'stop' and job.ts > self._cutoff(uid):
@@ -528,6 +541,17 @@ class Inbox:
                         self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
                     self._refusals.add(peer)
                     job.persisted_stop = True
+                if member and not duplicate:
+                    energy = fatigue.meter(self.studio)
+                    energy.heard(_now())
+                    resting = not job.stop and energy.blocked(_now())
+                    job.interrupt = resting and self.interrupt(job)
+                    if resting and not job.interrupt:
+                        # Persist before returning to the transport, even when the model queue is full.
+                        job.defer = True
+                        self._admit(job)
+                        if not job.images or self._q.full():
+                            return True
                 if (self._q.full() or (not (member and job.stop) and
                         (sum(k[0]==uid for k in self._pending)>=(20 if member else 8) or member and len(self._pending)>=64))):
                     return getattr(job, 'persisted_stop', False)
@@ -540,6 +564,39 @@ class Inbox:
         except Exception:
             return False
 
+    def interrupt(self,j):
+        from . import mate_live
+        return j.uid == str(self.studio.july) or bool(mate_live._CRISIS.search(turns.norm(j.text)))
+
+    def resume_rests(self):
+        if not self.rest_waiting or not getattr(self.studio,'controls',{}).get('mate'):
+            return
+        now = _now()
+        if fatigue.meter(self.studio).blocked(now) or not fatigue.awake(self.studio,now):
+            return
+        wire = self.studio.transport
+        with self._sql,self._lock:
+            if self._closed or self._halt() or not self._accepting or not wire.connected:
+                return
+            with self.db:
+                self.db.execute('DELETE FROM inbox_rest WHERE EXISTS (SELECT 1 FROM inbox i WHERE i.uid=inbox_rest.uid AND i.mid=inbox_rest.mid AND i.ts<?)',(now-36000,))
+            rows = self.db.execute('''SELECT r.uid,r.mid,i.ts,i.text,r.quoted,r.notice FROM inbox_rest r
+                JOIN inbox i USING(uid,mid) ORDER BY i.ts,i.rowid''').fetchall()
+            self.rest_waiting = bool(rows)
+            # The scene includes the whole burst. Claim just the last surviving line per person.
+            for uid,mid,ts,text,quoted,notice in reversed(rows):
+                if self._q.full():break
+                if (uid not in self.contacts or any(u==uid for u,_ in self._pending)
+                        or self._key(uid) in self._refusals or not self.choices.allowed(uid)
+                        or self._recalled(uid,mid) or not text or self._recalled(uid,quoted)):
+                    continue
+                packet = dict(message=[dict(type='text',data=dict(text=text))],_notice=notice)
+                j = self._job(packet,uid,mid,ts,self._epoch[uid],wire.generation,wire)
+                j.packet,j.quoted,j.pace_plain,j.rested = None,quoted,False,True
+                if not self._allowed(j):continue
+                self._pending.add((uid,mid))
+                self._q.put_nowait(j)
+
     def _loop(self):
         from . import visits
         next_visit = 0
@@ -551,6 +608,11 @@ class Inbox:
                     if self._since is not None and self._since>_now()+15:self._since=_now()
                     for key,entry in list(self._visual.items()):
                         if entry[0]<time.monotonic():self._visual.pop(key,None)
+                if self.rest_waiting:
+                    try:
+                        self.resume_rests()
+                    except (ValueError,OSError,sqlite3.Error):
+                        pass
                 if self.visits.enabled() and time.monotonic() >= next_visit:
                     next_visit = time.monotonic()+visits.INTERVAL
                     try:
@@ -768,7 +830,11 @@ class Inbox:
                 self._keep_person(j)
                 return
             saved = j.text + '[图片]'*len(j.images)
-            if getattr(j,'recovery',False):
+            rested = getattr(j,'rested',False)
+            if rested:
+                if not self.db.execute('SELECT 1 FROM inbox_rest WHERE uid=? AND mid=?',(j.uid,j.mid)).fetchone():return
+                self.db.execute("UPDATE inbox SET status='thinking' WHERE uid=? AND mid=?",(j.uid,j.mid))
+            elif getattr(j,'recovery',False):
                 if not self.backlog.claim(j):return
             elif not persisted_stop and not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                  VALUES(?,?,?,?,'thinking')""",(j.uid,j.mid,j.ts,saved)).rowcount:
@@ -777,9 +843,15 @@ class Inbox:
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
             self._keep_person(j)
-            if not persisted_stop and not getattr(j,'recovery',False):
+            if not rested and not persisted_stop and not getattr(j,'recovery',False):
                 self._observe(j)
-            self.visits.received(j)
+            if not rested:
+                self.visits.received(j)
+            if getattr(j,'defer',False):
+                self.db.execute("UPDATE inbox SET status='silent' WHERE uid=? AND mid=?",(j.uid,j.mid))
+                self.db.execute('INSERT OR IGNORE INTO inbox_rest VALUES(?,?,?,?)',(j.uid,j.mid,j.quoted,j.notice))
+                self.db.execute('DELETE FROM inbox_owed WHERE uid=?',(j.uid,))
+                self.rest_waiting = True
             if j.boundary=='stop' and not persisted_stop:
                 self.visits.drop(j.uid)
                 self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))

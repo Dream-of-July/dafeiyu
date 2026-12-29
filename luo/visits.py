@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import character
 from . import bridge, cards, localtime, mate, mate_live, memory, rhythm, storage, voice_text
-from . import private_inbox as base, other_ai
+from . import private_inbox as base, fatigue, other_ai
 
 _NOTE = """再多想一步：这批话里，有没有哪件事值得{character}过阵子单独私聊谁说一句。多数时候没有，没有就不写。
 值得的像这些：{pronoun}答应过他、还没办的；他说过的大事到日子了，考试、面试、搬家；他问过{pronoun}、当时没答上来的；只适合跟他本人说的，比如玩笑开过头了去道个歉。想找人聊天、好久没说话、群里正聊着的事都不算。
@@ -358,7 +358,7 @@ class Store:
             self.box.db.execute('DELETE FROM visits WHERE due<?', (now-LIFETIME,))
             rows = self.box.db.execute("""SELECT id,uid,why,due,made,evidence,tries FROM visits
                 WHERE status='pending' AND due<=? AND retry<=? ORDER BY due,rowid""", (now, now)).fetchall()
-        if not rows or not self._awake(now):
+        if not rows or not self._awake(now) or fatigue.meter(self.app).blocked(now):
             return
         pool = self.box.pool()
         pool.background = True

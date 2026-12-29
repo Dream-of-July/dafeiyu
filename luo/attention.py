@@ -175,6 +175,7 @@ class _Pending:
 
 @dataclass
 class _Room:
+    owner: str = ''
     people: OrderedDict = field(default_factory=OrderedDict)
     pending: dict = field(default_factory=dict)
     missed: dict = field(default_factory=dict)
@@ -639,7 +640,7 @@ class Attention:
         if mode == 'off':
             room.missed.clear()
 
-    def due(self, now, *, awake=True, optional_ok=True, modes=None, held=()) -> list[Look]:
+    def due(self, now, *, awake=True, optional_ok=True, modes=None, held=(), resting=False) -> list[Look]:
         self._update_clock(now, awake)
         self._optional_ok = optional_ok
         for name, mode in (modes or {}).items():
@@ -658,7 +659,9 @@ class Attention:
             room.prune_volume(now)
             settled = [(key, pending) for key, pending in room.pending.items() if pending.due <= now]
             settled.extend((key, retry) for key, retry in room.retries.items() if retry.due <= now)
-            if room.lull is not None and room.lull.due <= now:
+            if resting:
+                settled = [(k,p) for k,p in settled if p.crisis or p.reason == 'addressed' and p.peer == room.owner]
+            elif room.lull is not None and room.lull.due <= now:
                 opening = _lull_time(now, self._zone)
                 if opening > now:
                     room.lull.due = opening

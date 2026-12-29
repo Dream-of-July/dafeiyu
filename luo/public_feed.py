@@ -37,7 +37,8 @@ class Feed:
                 self.results.pop(k,None)
                 self.state.pop(k,None)
             else:self.wake.set()
-            self.app.live.revoke()
+        # The live scheduler may refresh the feed while holding its own lock.
+        self.app.live.revoke()
 
     def refresh(self):
         with self.lock:
