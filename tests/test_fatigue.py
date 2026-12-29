@@ -129,14 +129,14 @@ class Meter(unittest.TestCase):
         feed.refresh.assert_not_called()
         self.now += 1200
         t = self.m.begin(self.now)
-        self.assertEqual(t.tail('云').strip(),'你刚歇完回来。')
+        self.assertEqual(t.tail('云').strip(),mate_text.BACK_SHORT)
         t.finish(self.now,False)
         feed.active.update(feed.channels)
         self.fill(70)
         feed.refresh.assert_called_once()
         self.now += 1200
         t = self.m.begin(self.now)
-        self.assertEqual(t.tail('云').strip(),'你刚歇完回来。')
+        self.assertEqual(t.tail('云').strip(),mate_text.BACK_SHORT)
         t.finish(self.now,False)
         for k, source in feed.channels.items():
             feed.results[k] = [dict(source=source,title=title) for title in
@@ -237,6 +237,27 @@ class Workers(unittest.TestCase):
             self.assertTrue(f.m.state(f.now)['resting'])
             self.assertEqual(f.m.state(f.now)['value'],76)
 
+    def test_leaves_without_a_word(self):
+        for private in (True,False):
+            f = self.worker(private,96)
+            f.script.append(dict(say=[]))
+            if private:
+                f.feed(1,'哈哈')
+                self.assertFalse(f.out)
+            else:
+                f.add('大肥鱼，哈哈','102')
+                f.drain()
+                self.assertFalse(f.texts())
+            self.assertIn(mate_text.LAST,f.calls[0][1].text)
+            self.assertTrue(f.m.state(f.now)['resting'])
+
+    def test_failed_look_does_not_send_her_away(self):
+        m = self.worker(points=96).m
+        t = m.begin(m.at)
+        self.assertEqual(t.tail('云').strip(),mate_text.LAST)
+        t.finish(m.at,False)
+        self.assertFalse(m.state(m.at)['resting'])
+
     def test_two_programs_stop(self):
         a,b = self.worker(True,0),self.worker(True,0)
         text = '出发了吗？'
@@ -285,8 +306,8 @@ class Workers(unittest.TestCase):
         f.add('我不想活了','106')
         f.pump(30)
         self.assertEqual(len(f.calls),2)
-        self.assertIn('你正歇着刷新闻',f.calls[0][1].text)
-        self.assertNotIn('歇着刷新闻',f.calls[1][1].text)
+        self.assertIn('你正歇着',f.calls[0][1].text)
+        self.assertNotIn('你正歇着',f.calls[1][1].text)
         self.assertEqual(f.m.state(f.now),dict(on=True,value=round(100-3.5*(f.now-end+1200)/60),resting=True,until=end))
         f.live.mate.close()
         del f.app._fatigue
@@ -333,8 +354,8 @@ class Workers(unittest.TestCase):
         f.script.extend([dict(say=['看到了']),dict(say=['我在这里'])])
         f.feed(5,'找你',dm.OWNER)
         f.feed(6,'我不想活了',dm.B)
-        self.assertIn('你正歇着刷新闻',f.prompt(0))
-        self.assertNotIn('歇着刷新闻',f.prompt(1))
+        self.assertIn('你正歇着',f.prompt(0))
+        self.assertNotIn('你正歇着',f.prompt(1))
         self.assertEqual(f.m.state(f.now)['until'],end)
         f.end()
         del f.studio._fatigue

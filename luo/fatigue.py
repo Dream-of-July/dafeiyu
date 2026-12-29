@@ -192,7 +192,7 @@ class Turn:
     def __init__(self, clock, regular, normal, hint):
         self.clock, self.regular, self.normal, self.hint = clock, regular, normal, hint
         self.serial = clock.serial
-        self.requested = self.offered = False
+        self.requested = self.offered = self.answered = False
         self.back = None
 
     def tail(self, who):
@@ -206,6 +206,7 @@ class Turn:
 
     def extract(self, raw):
         if isinstance(raw,dict):
+            self.answered = True
             value = raw.pop('rest',None)
             self.requested |= self.offered and value is True
 
@@ -221,7 +222,7 @@ class Turn:
                 return
             if sent:
                 m.points = min(TOP,m.points+4*POINT)
-            if (m.pending or self.requested or m.points == TOP or sent and self.hint == mate_text.LAST
+            if (m.pending or self.requested or m.points == TOP or (sent or self.answered) and self.hint == mate_text.LAST
                     ) and awake(m.app,m.at) and m.at >= getattr(m.app,'online_until',0):
                 m._start()
             if sent or m.until or m.pending:
