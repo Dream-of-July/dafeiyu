@@ -130,6 +130,7 @@ class QQ(unittest.TestCase):
 
     def test_update_only_selected_and_only_nickname(self):
         self.connect()
+        self.enterContext(patch('luo.character_qq.CARD_INTERVAL', .05))  # The Windows clock moves in steps of 16 ms.
         self.assertEqual(self.state(), dict(phase='idle', avatar='', nickname='', error='',
                                              cards=dict(total=0, done=0, failed=0)))
         self.reply['get_login_info'] = dict(user_id=87878, nickname='旧名', personal_note='保留')
@@ -142,7 +143,7 @@ class QQ(unittest.TestCase):
             *[('set_group_card', dict(group_id=int(r), user_id=87878, card=self.name)) for r in self.app.rooms]])
         self.assertTrue(all(room in self.app.rooms for _, room, _, _ in self.calls))
         times = [t for a, _, _, t in self.calls if a == 'set_group_card']
-        self.assertGreaterEqual(times[1]-times[0], .009)
+        self.assertGreaterEqual(times[1]-times[0], .03)
         self.app.avatar_worker.request_self.assert_called_once_with()
 
     def test_same(self):
