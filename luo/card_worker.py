@@ -106,6 +106,7 @@ class Worker:
                 self.turn = index + 1
                 timeline = app.timeline
                 result = cards.compose(db, room, now, self._ask(now), owner=app.july, zone=zone,
+                                       visits=app.inbox.visits if app.controls.get("visit") and app.inbox else None,
                                        enabled=lambda: (app.controls["mate"] and app.controls["background"]
                                                         and app.settings["auto"] and app.live_allowed(room)
                                                         and not app.halt.is_set() and not app.stop.is_set()),

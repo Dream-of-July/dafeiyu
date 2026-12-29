@@ -4,6 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {button, choose, empty, glass, group, link, picture, row, said, search, sideBar, tech, toggle, waiting} from './ui-kit.mjs';
 import {content, ending, local, marking, thread, typing} from './ui-bubbles.mjs';
 import {basis, prepare} from './ui-private-why.mjs';
+import {visit, visiting, visits} from './ui-private-visit.mjs';
 import {timeName} from './ui-zones.mjs';
 
 const LIMITS = [20, 40, 60, 100, 200, 500];
@@ -55,10 +56,11 @@ function lineSide(app, contact, lines) {
   if (!line) return html`${sideBar('消息详情')}${empty('找不到此消息', '私聊记录仅保留 14 天。')}`;
   const mine = line.side === 'self', points = basis(line);
   let from = [];
-  if (mine) for (let i = at - 1; i >= 0 && from.length < 3; i--) { if (lines[i].side === 'self') { if (from.length) break; } else if (lines[i].side === 'human') from.unshift(lines[i]); }
+  if (mine && !line.about) for (let i = at - 1; i >= 0 && from.length < 3; i--) { if (lines[i].side === 'self') { if (from.length) break; } else if (lines[i].side === 'human') from.unshift(lines[i]); }
   const reply = !mine && ['sent', 'unknown'].includes(line.status) && lines.slice(at).find(l => l.side === 'self');
   const shown = list => html`<div class="pad said-lines">${list.map(l => l.recalled ? html`<p class="sub">撤回了一条消息</p>` : content(l))}</div>`;
-  return html`${sideBar(mine ? '回复依据' : line.head || '消息详情')}
+  return html`${sideBar(line.about ? '主动私聊' : mine ? '回复依据' : line.head || '消息详情')}
+    ${line.about ? group('想起的事', html`<div class="pad">${line.about}</div>`) : ''}
     ${from.length ? group('回复的消息', shown(from)) : ''}
     ${!mine && line.more ? html`<p class="aside-text">${line.more}</p>` : ''}
     ${points.length ? group(mine ? '参考信息' : '当时', html`<ul class="points pad">${points.map(p => html`<li>${p}</li>`)}</ul>`) : mine ? group('参考信息', html`<div class="pad">没有更多记录。</div>`) : ''}
@@ -75,19 +77,21 @@ function personSide(app, contact) {
       ${row('今日收到', html`<span class="value num">${contact.received} 条</span>`)}
       ${row('今日回复', html`<span class="value num">${contact.sent} 次${capped && cap && !apart ? `，最多 ${cap} 次` : ''}</span>`)}
       ${apart ? row('本次额度', html`<span class="value num">已用 ${contact.used} 次，最多 ${cap} 次</span>`) : ''}`)}
+    ${app.S.controls.visit && typeof contact.visit === 'boolean' ? visiting(app, contact) : ''}
     ${group('对方的偏好', notes.length ? notes.map(m => row(NOTED[m.title] || m.title, html`<span class="value">${m.text}</span>`, {sub: when(m.ts, app.now, app.zone)})) : html`<div class="pad sub">暂无</div>`)}`;
 }
 
 function settingsSide(app, box) {
   const S = app.S, stuck = hindered(app, box), on = box.accepting === true, now = S.settings.privatePerPersonDaily, limits = [...LIMITS, ...(LIMITS.includes(now) ? [] : [now])].sort((a, b) => a - b);
   return html`${sideBar('私聊设置')}
-    ${typeof box.accepting === 'boolean' ? group('', html`<label class="row"><span class="main">回复私聊<small>${on ? '仅回复收到的私聊，不会主动联系他人。' : '重新打开后，不会补回关闭期间的消息。'}</small></span>${said(app, 'dm-switch')}<input class="switch" type="checkbox" role="switch" data-change="switch" aria-label="回复私聊"${attr('checked', on)}${attr('disabled', app.note('dm-switch').busy)}></label>
+    ${typeof box.accepting === 'boolean' ? group('', html`<label class="row"><span class="main">回复私聊${on ? '' : html`<small>重新打开后，不会补回关闭期间的消息。</small>`}</span>${said(app, 'dm-switch')}<input class="switch" type="checkbox" role="switch" data-change="switch" aria-label="回复私聊"${attr('checked', on)}${attr('disabled', app.note('dm-switch').busy)}></label>
       ${link('settings/chats/friends', '允许私聊的人', !box.choices ? '' : !box.choices.others ? '仅选中的人' : box.choices.off ? `已关闭 ${box.choices.off} 人` : '所有人')}
       ${stuck ? row(html`<span class="warn">已打开，但暂时无法回复</span>`, S.paused ? html`${said(app, 'pause')}${button('恢复发言', 'pause')}` : '', {sub: stuck, key: 'stuck'}) : ''}`) : group('', html`<div class="pad">私聊尚未连接。<span class="sub">连接 QQ 后可更改此设置。</span></div>`)}
+    ${visits(app, on)}
     ${typeof S.settings.privateDailyLimit !== 'boolean' ? '' : group('每个人每天', html`${toggle(app, 'settings.privateDailyLimit', '限制回复次数')}
       ${S.settings.privateDailyLimit ? choose(app, 'settings.privatePerPersonDaily', '最多', limits.map(n => [n, n + ' 次']), {kind: 'number'}) : ''}`,
       {note: S.settings.privateDailyLimit ? `按${timeName(app.zone)}每天零点重置。${box.limitExtended ? `刚更改过时区，本次额度将在${when(box.limitResets, app.now, app.zone)} 重置。` : ''}` : '不限次数时，仍受每日总额度限制。'})}
-    <p class="aside-text sub">私聊不受作息影响。聊天记录保留 14 天，图片查看后不保存。</p>`;
+    <p class="aside-text sub">回复私聊不受作息影响。聊天记录保留 14 天，图片查看后不保存。</p>`;
 }
 
 function conversation(app) {
@@ -128,5 +132,6 @@ export default {
     'again-record': app => { app.ui.error = ''; app.draw(); readRecord(app); },
     'again-inbox': app => { app.dm.error = ''; app.draw(); readInbox(app); },
     switch: (app, el) => app.run('dm-switch', async () => { const dm = app.dm, on = el.checked; dm.turn = (dm.turn || 0) + 1; try { dm.box = await app.api('private-switch', {enabled: on}); } finally { dm.turn++; } }, el.checked ? '已打开' : '已关闭'),
+    visit,
   },
 };

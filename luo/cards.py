@@ -955,7 +955,7 @@ class Unavailable(Exception):
     """Raised by ask() when no answer was produced, so the batch is not to blame."""
 
 
-def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=localtime.DEFAULT):
+def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=localtime.DEFAULT, visits=None):
     """Summarize one batch and commit its updates together with the room cursor."""
     cursor = _cursor(db, _id(room))
     with _write(db):
@@ -999,7 +999,13 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
             line["instruction"] = bool(_INSTRUCTIONS.search(unicodedata.normalize("NFKC", cleaned)))
             line["text"] = cleaned[:120]
         payload = _payload(db, room, lines, now, owner, zone)
-        answer = ask(SYSTEM, payload)
+        system = SYSTEM
+        visit_epoch = None
+        if visits is not None and visits.enabled():
+            from .visits import NOTE
+            visit_epoch = visits.epoch
+            system += "\n\n" + NOTE.replace("{now}", localtime.now_line(now, zone))
+        answer = ask(system, payload)
         updates, room_update, diary_update = _validated(_tolerant(answer), lines, now)
         room_sources = _item_sources(answer.get("room"), *room_update, lines)
         diary_sources = _item_sources(answer.get("me"), *diary_update, lines, diary=True, zone=zone)
@@ -1026,6 +1032,11 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
         return {"status": "unavailable", "cursor": cursor}
     except sqlite3.Error:
         return _failed(db, room, now, cursor, batch_end, recheck)
+    if visit_epoch is not None and answer.get("visit"):
+        try:
+            visits.group(room, lines, answer["visit"], zone, visit_epoch)
+        except Exception:
+            pass  # The cards and cursor are already committed. Never redo the batch.
     return {"status": "ok", "cursor": batch_end, "people": count}
 
 

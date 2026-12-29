@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import privately from '../web/ui-private.mjs';
+import {prepare} from '../web/ui-private-why.mjs';
 import usage from '../web/ui-usage.mjs';
 import {createApp} from '../web/ui-store.mjs';
 
@@ -26,6 +27,7 @@ async function openInbox(limitEnabled = true, contacts = [contact]) {
     if (route === 'inbox') return {...responses.inbox, contacts, enabled: true, accepting: true, limit: 60, limitEnabled};
     if (route === 'private') return {contact, items: [], memories: []};
     if (route === 'private-switch') return {...app.dm.box, accepting: body.enabled};
+    if (route === 'private-visit') return {...app.dm.box, contacts: [{...contact, visit: body.on}]};
     if (route === 'settings') return {};
     throw Error('意外的请求 ' + route);
   }});
@@ -60,7 +62,8 @@ await check('private replies can be paused without reading a conversation', asyn
   has(privately.view(app).tools, '私聊设置');
   privately.actions.side(app, el('set'));
   const on = privately.view(app).side;
-  has(on, '回复私聊', '仅回复收到的私聊，不会主动联系他人');
+  has(on, '回复私聊');
+  lacks(on, '不会主动联系他人', '主动私聊');  // An older server has no such switch.
   assert.match(String(on), /<input[^>]*data-change="switch"[^>]* checked/);
   assert.deepEqual(calls.splice(0), [['inbox', {}]]);
   await privately.actions.switch(app, {checked: false});
@@ -69,6 +72,38 @@ await check('private replies can be paused without reading a conversation', asyn
   assert.doesNotMatch(String(off), /<input[^>]*data-change="switch"[^>]* checked/);
   await privately.actions.switch(app, {checked: true});
   assert.deepEqual(calls, [['private-switch', {enabled: false}], ['private-switch', {enabled: true}]]);
+});
+
+await check('she may write first only where the owner lets her', async () => {
+  const {app, calls} = await openInbox(true, [{...contact, visit: true}]);
+  app.S.controls.visit = false;
+  privately.actions.side(app, el('set'));
+  assert.match(String(privately.view(app).side), /data-save="controls\.visit"(?![^>]* checked)/);
+  app.dm.box.accepting = false;
+  assert.match(String(privately.view(app).side), /data-save="controls\.visit"[^>]* disabled/);
+  app.dm.box.accepting = true;
+  app.route.part = contact.id;
+  app.ui = {side: 'who', contact: {...contact, visit: true}, lines: [], memories: []};
+  lacks(privately.view(app).side, '主动私聊对方');
+  app.S.controls.visit = true;
+  assert.match(String(privately.view(app).side), /data-change="visit"[^>]* checked/);
+  calls.length = 0;
+  await privately.actions.visit(app, {dataset: {arg: contact.id}, checked: false});
+  assert.deepEqual(calls, [['private-visit', {id: contact.id, on: false}]]);
+  assert.doesNotMatch(String(privately.view(app).side), /data-change="visit"[^>]* checked/);
+});
+
+await check('what she wrote first says why, and answers nobody', async () => {
+  const {app} = await openInbox();
+  const lines = prepare([{side: 'human', text: '早', ts: 1, status: 'sent', basis: []},
+    {side: 'self', text: '面试咋样了', ts: 900, status: 'sent', basis: ['想起：周三<面试>', '已发 1 条', '已收到平台回执。']}], contact);
+  assert.equal(lines[1].quiet, '想起：周三<面试>');
+  app.route.part = contact.id;
+  app.ui = {side: 'line', line: lines[1].mid, contact, lines, memories: []};
+  const {side, body} = privately.view(app);
+  has(side, '主动私聊', '想起的事', '周三&lt;面试&gt;');
+  lacks(side, '回复依据', '回复的消息');
+  has(body, '想起：周三&lt;面试&gt;');
 });
 
 await check('daily limit, all contacts, Beijing reset and shared budget', async () => {

@@ -41,9 +41,12 @@ function line(text) {
   if (m = text.match(/^(.{1,16}) · (.+)$/)) return `${m[1]}${DONE[m[2]] ? '，' + DONE[m[2]] : ''}。`;
   return /[\u4e00-\u9fff]/.test(text) ? text : '';
 }
+// What she had on her mind when she wrote first. Nobody asked, so there is no message it answers.
+const ABOUT = '想起：';
+const about = x => x.side === 'self' && x.basis?.find?.(s => typeof s === 'string' && s.startsWith(ABOUT))?.slice(ABOUT.length) || '';
 /** The kept lines in words. The tool named first is listed once more by the server, so that repeat is left out. */
 export function basis(item) {
-  const list = (item.basis || []).filter(x => typeof x === 'string'), used = list.map(x => x.match(/^刚才用了(.+?)(，没查成)?$/)?.[1]).find(Boolean);
+  const list = (item.basis || []).filter(x => typeof x === 'string' && !x.startsWith(ABOUT)), used = list.map(x => x.match(/^刚才用了(.+?)(，没查成)?$/)?.[1]).find(Boolean);
   return [...new Set(list.filter(x => !used || !x.startsWith(used + ' · ')).map(line).filter(Boolean))];
 }
 
@@ -67,7 +70,7 @@ export function prepare(items, contact) {
   });
   return lines.map((x, i) => {
     const state = joined(lines, i) ? 'joined' : x.status === 'failed' && x.basis?.includes('模型失败：budget') ? 'budget' : x.status;
-    const [quiet, head, tone] = x.side === 'human' ? STATES[state] || [] : [];
-    return {...x, quiet, head, tone, more: MORE[state] || ''};
+    const [quiet, head, tone] = x.side === 'human' ? STATES[state] || [] : [about(x) && ABOUT + about(x)];
+    return {...x, about: about(x), quiet, head, tone, more: MORE[state] || ''};
   });
 }

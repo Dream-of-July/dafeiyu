@@ -30,6 +30,7 @@ class Ask:
     zone: str | None = None
     quote_id: str = ""
     quote_images: int | None = None
+    opening: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,8 @@ def _private_permitted(s, ask, action, params, rooms):
 
 def _permitted(s, ask, action, params, owner, rooms, *, workshop=False):
     if type(action) is not str or type(params) is not dict:
+        return False
+    if getattr(ask, 'opening', False) and not qq_policy.is_read(action):
         return False
     if action == 'get_group_list' and owner and ask.room:
         return False  # The owner gets every name, which does not belong in a group. Others get a count.
@@ -266,6 +269,7 @@ def _host(url):
 def _restrict(s, ask, owner, clock, urls, given):
     s.tools = {key: tool for key, tool in s.tools.items()
                if (owner or key in _MEMBER or key.startswith(('ws_', 'custom_qq_')))
+               and (not ask.opening or key in _MEMBER and key not in ('fix_name', 'reply_delay'))
                and not (ask.room and key == 'continuity')}
     built = False
     rooms = set()
@@ -424,7 +428,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         if hasattr(s, 'read_programs'):
             # Auto-readers may start repairs and can fetch links without web_search.
             read = s.read_programs
-            if owner and not search_policy.OPT_OUT.search(ask.text):
+            if owner and not ask.opening and not search_policy.OPT_OUT.search(ask.text):
                 s.read_programs = lambda body: clock.call(read, body)
             else:
                 del s.read_programs

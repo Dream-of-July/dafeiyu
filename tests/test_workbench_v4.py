@@ -114,10 +114,17 @@ class Workbench(unittest.TestCase):
             self.app.meter.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?)', (now-1,'x','群聊','ok',0,0,10))
             self.app.meter.commit()
             out = self.post('usage-history', dict(days=3))
+            # These rows were written before dollars were recorded, so no amount is invented for them.
+            old = dict(usd=None, usd_chat=None, usd_notes=None, usd_other=None, cached=None, cacheable=None)
             self.assertEqual(out, dict(resets_hour_utc=0, days=[
-                dict(day='2025-12-21', calls=0, tokens=0, chat=0, notes=0, other=0),
-                dict(day='2025-12-22', calls=1, tokens=10, chat=10, notes=0, other=0),
-                dict(day='2025-12-23', calls=5, tokens=15, chat=6, notes=4, other=5)]))
+                dict(day='2025-12-21', calls=0, tokens=0, chat=0, notes=0, other=0, unpriced=None, **old),
+                dict(day='2025-12-22', calls=1, tokens=10, chat=10, notes=0, other=0, unpriced=10, **old),
+                dict(day='2025-12-23', calls=5, tokens=15, chat=6, notes=4, other=5, unpriced=15, **old)]))
+            # Recording began part way through today: 300 input tokens before it, then 200 read back out of 250.
+            for prompt, cached in ((300,0), (200,200), (50,0)):
+                studio.record_op(self.app.meter, now, 'x', '群聊', 'ok', prompt, 0, 0, cached)
+            days = self.post('usage-history', dict(days=3))['days']
+            self.assertEqual([(d['cached'], d['cacheable']) for d in days], [(None, None), (None, None), (200, 250)])
             for days in (0,31,True,'3'):
                 self.post('usage-history', dict(days=days), 400)
             for amount,spent in ((92,92),(93,0),(0,93)):

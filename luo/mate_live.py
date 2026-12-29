@@ -158,8 +158,7 @@ def classify(engine, m, peer, quote, notice, at, now, *, active=False, talking=F
 
 
 def quiet(usage):
-    return (usage['calls'] > .92*usage['daily_calls'] or
-            usage['charged_tokens'] > .92*usage['daily_tokens'])
+    return model.share(usage) > .92
 
 
 def _prompt(system, view, images, zone, *, trigger='', whole=(), **inputs):

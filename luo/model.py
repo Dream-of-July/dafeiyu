@@ -17,7 +17,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from . import model_facts, preview_image
+from . import billing, model_facts, preview_image
+from .billing import share
 
 
 class ModelError(Exception):
@@ -27,6 +28,7 @@ class ModelError(Exception):
         super().__init__(code)
         self.code = code
         self.unsent = unsent  # certain that no model was asked
+        self.billing_info = None
         self.meter = None  # sanitized provider counts, even when the reply was rejected
 
 
@@ -227,7 +229,7 @@ class DevReply(tuple):
         reply.model, reply.route = model, route
         reply.prompt, reply.cached, reply.cache_write, reply.output = prompt, cached, cache_write, output
         reply.subscription = route == 'subscription'
-        reply.usd = (model_facts.cost(model, prompt, cached, cache_write, output, entry)
+        reply.usd = (model_facts.development_cost(model, prompt, cached, cache_write, output, entry)
                      if tokens == prompt + output else None)
         return reply
 
@@ -323,6 +325,34 @@ def _dial(address, timeout, source_address=None):
     raise last
 
 
+def _failure_usage(exc, issue, endpoint, key):
+    """Keep only counts and safe model metadata from a provider error."""
+    from .api_profiles import model_id
+    _, host, port, path = endpoint
+    # A proxy can serve an unrelated success body on an HTTP refusal. Only
+    # accept its counts if it identifies the body as an error receipt.
+    if not isinstance(issue, dict) or not (host in billing.OFFICIAL or (host, port) == ('127.0.0.1', 18766)
+                                          or 'error' in issue or issue.get('status') in ('failed', 'incomplete')):
+        return
+    style = 'messages' if path.endswith('/messages') else 'responses' if path.endswith('/responses') else 'chat'
+    counts = _dev_usage(issue, style)
+    if not counts:
+        return
+    name = issue.get('model')
+    if not model_id(name) or key and key in name:
+        name = None
+    meta = dict(model=name)
+    if issue.get('route') in ('subscription', 'profile', 'openai', 'anthropic'):
+        meta.update(route=issue['route'], official=issue.get('official') is True)
+        ident = issue.get('profile')
+        if isinstance(ident, str) and re.fullmatch('[a-f0-9]{32}', ident):
+            meta['profile'] = ident
+    rows = issue.get('output')
+    searches = sum(isinstance(r, dict) and r.get('type') == 'web_search_call' for r in rows) if isinstance(rows, list) else 0
+    exc.meter = counts
+    exc.billing_info = meta, billing.writes(issue.get('usage')), searches
+
+
 def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, connection=None, auth=None, catalog=False):
     scheme, host, port, path = endpoint
     client = http.client.HTTPSConnection if scheme == 'https' else http.client.HTTPConnection
@@ -349,7 +379,9 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
                 # A development context refusal takes precedence over a format retry.
                 # Do not expose the response body in exceptions or logs.
                 own = (host, port) == ('127.0.0.1', 18766) and response.getheader('X-Not-Sent')
-                if ((unsupported or development) and 400 <= response.status < 500
+                failure = ModelError('http_' + str(response.status), unsent=bool(own))
+                if (not development and not catalog and not own
+                        or (unsupported or development) and 400 <= response.status < 500
                         or development and own and response.status == 503):
                     try:
                         error = bytearray()
@@ -368,12 +400,15 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
                                 raise ModelError('images_unsupported')
                             if own and issue == {'error': {'code': 'not_configured'}}:
                                 raise ModelError('not_configured', unsent=True)
-                        rejected = unsupported and unsupported(error)
+                        rejected = unsupported and 400 <= response.status < 500 and unsupported(error)
+                        if rejected:
+                            failure = ModelError('unsupported_model')
+                        if not development and not catalog and not own:
+                            header = response.getheader('X-Model-Usage') if (host, port) == ('127.0.0.1', 18766) else None
+                            _failure_usage(failure, json.loads(header or error), endpoint, key)
                     except (OSError, http.client.HTTPException, ValueError, RecursionError):
-                        rejected = False
-                    if rejected:
-                        raise ModelError('unsupported_model')
-                raise ModelError('http_' + str(response.status), unsent=bool(own))
+                        pass
+                raise failure
             body = bytearray()
             while True:
                 if time.monotonic() - start > timeout:
@@ -413,8 +448,10 @@ def _meter(result, *, responses=False):
         return value if type(value) is int and 0 <= value <= 10**10 else 0
     prompt, output = map(count, ('input_tokens','output_tokens') if responses else ('prompt_tokens','completion_tokens'))
     total = count('total_tokens')
-    if not responses and not total and not (prompt and output):
-        return 0, 0, 0
+    if not responses and not total:
+        completion = usage.get('completion_tokens')
+        if not prompt or type(completion) is not int or not 0 <= completion <= 10**10:
+            return 0, 0, 0
     return max(total, prompt + output), prompt, output
 
 
@@ -429,13 +466,14 @@ def _cached(result):
     return value if type(value) is int and 0 <= value <= 10**10 else 0
 
 
-_ops_lock = threading.Lock()
+_ops_lock = billing._LOCK
 
 
 def init_ops(db):
     db.execute("""CREATE TABLE IF NOT EXISTS ops(
         ts INTEGER,lane TEXT,task TEXT,outcome TEXT,prompt INTEGER,completion INTEGER,charged INTEGER)""")
     _init_cached(db)
+    billing.init_ops(db)
 
 
 def _init_cached(db):
@@ -443,14 +481,15 @@ def _init_cached(db):
     db.execute('CREATE TABLE IF NOT EXISTS ops_cached(op INTEGER PRIMARY KEY,cached INTEGER NOT NULL)')
 
 
-def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0):
+def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *, bill=None):
     # Threads share this connection. Not lastrowid: an insert into another table can change it.
-    with _ops_lock:
+    with billing.atomic(db):
         (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
                             (ts, lane, task, outcome, prompt, output, charged)).fetchall()
         if cached:
             _init_cached(db)
             db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
+        billing.record(db, op, task, bill)
 
 
 def _answer(result):
@@ -474,12 +513,32 @@ def _answer(result):
 _REFUSED = frozenset('http_%d' % n for n in (400, 401, 402, 403, 404, 413, 422, 424, 429)) | {'unsupported_model'}
 
 
+class _Result(threading.local):
+    receipt = bill = None
+    cached = 0
+
+
 class Model:
     """The caller owns transactions. Keep charge records even after a ModelError."""
-    receipt = None  # total, prompt, output and charged tokens of the last call that was counted
+    @property
+    def receipt(self):
+        return self._result.receipt
+
+    @receipt.setter
+    def receipt(self, value):
+        self._result.receipt = value
+
+    @property
+    def bill(self):
+        return self._result.bill
+
+    @property
+    def cached(self):
+        return self._result.cached
 
     def __init__(self, db: sqlite3.Connection, *, env=None, connect=None):
         self.db = db
+        self._result = _Result()
         self._connect = connect
         config = os.environ if env is None else env
         self.base = config.get('LUO_BASE_URL', '')
@@ -490,6 +549,9 @@ class Model:
         try:
             self.daily_calls = int(config.get('LUO_DAILY_CALLS', '120'))
             self.daily_tokens = int(config.get('LUO_DAILY_TOKENS', '250000'))
+            self.daily_usd = float(config.get('LUO_DAILY_USD', billing.default_usd(self.daily_tokens)))
+            if 'LUO_DAILY_USD' in config and not billing.valid_usd(self.daily_usd):
+                raise ValueError
             self.max_output = int(config.get('LUO_MAX_OUTPUT', '768'))
             self.timeout = float(config.get('LUO_TIMEOUT', '20'))
             if not (0 <= self.daily_calls <= 10**6 and 0 <= self.daily_tokens <= 10**10
@@ -497,25 +559,30 @@ class Model:
                 raise ValueError
         except (ValueError, TypeError, OverflowError):
             raise ModelError('bad_config') from None
-        self.db.execute("""CREATE TABLE IF NOT EXISTS luo_model_usage (
-            day TEXT PRIMARY KEY, calls INTEGER DEFAULT 0, failures INTEGER DEFAULT 0,
-            reserved_tokens INTEGER DEFAULT 0, actual_tokens INTEGER DEFAULT 0,
-            charged_tokens INTEGER DEFAULT 0, metered_calls INTEGER DEFAULT 0,
-            prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0,
-            images INTEGER DEFAULT 0, search_calls INTEGER DEFAULT 0,
-            cached_tokens INTEGER DEFAULT 0)""")
-        present = {c[1] for c in db.execute('PRAGMA table_info(luo_model_usage)')}
-        for column in ('search_calls', 'cached_tokens'):
-            if column not in present:
-                db.execute(f'ALTER TABLE luo_model_usage ADD COLUMN {column} INTEGER DEFAULT 0')
+        with _ops_lock:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS luo_model_usage (
+                day TEXT PRIMARY KEY, calls INTEGER DEFAULT 0, failures INTEGER DEFAULT 0,
+                reserved_tokens INTEGER DEFAULT 0, actual_tokens INTEGER DEFAULT 0,
+                charged_tokens INTEGER DEFAULT 0, metered_calls INTEGER DEFAULT 0,
+                prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0,
+                images INTEGER DEFAULT 0, search_calls INTEGER DEFAULT 0,
+                cached_tokens INTEGER DEFAULT 0)""")
+            present = {c[1] for c in db.execute('PRAGMA table_info(luo_model_usage)')}
+            for column in ('search_calls', 'cached_tokens'):
+                if column not in present:
+                    db.execute(f'ALTER TABLE luo_model_usage ADD COLUMN {column} INTEGER DEFAULT 0')
+
+            billing.init(db)
+
+    def _line(self, images=0):
+        if getattr(self, 'selection_line', None):
+            return self.selection_line()
+        name = self.vision if images and self.vision else self.model
+        return billing.direct(self.base, '' if self.key and self.key in name else name)
 
     def usage(self, now: int) -> dict:
-        day = _day(now)
-        cur = self.db.execute('SELECT * FROM luo_model_usage WHERE day=?', (day,))
-        row = cur.fetchone()
-        values = {col[0]: (row[i] if row else 0) for i, col in enumerate(cur.description)}
-        values.update(day=day, daily_calls=self.daily_calls, daily_tokens=self.daily_tokens)
-        return values
+        return billing.usage(self.db, _day(now), now, self._line(), self.daily_calls,
+                             self.daily_tokens, self.daily_usd, self.max_output)
 
     def _request(self, system, payload, images, *, split=None):
         if not self.base or not self.model:
@@ -558,40 +625,97 @@ class Model:
         reserve = 96 + size + 2048 * len(images) + self.max_output
         return endpoint, body, reserve
 
-    def _reserve(self, day, reserve, images=0, *, search_cap=None):
-        self.db.execute('INSERT OR IGNORE INTO luo_model_usage(day) VALUES (?)', (day,))
-        # rowcount belongs to the connection, so a call on another thread could change it before it is read.
-        granted = self.db.execute("""UPDATE luo_model_usage SET calls=calls+1,
-            reserved_tokens=reserved_tokens+?, charged_tokens=charged_tokens+?, images=images+?,
-            search_calls=search_calls+? WHERE day=? AND calls<? AND charged_tokens+?<=?
-            AND (? IS NULL OR search_calls<?) RETURNING day""",
-            (reserve, reserve, images, int(search_cap is not None), day, self.daily_calls,
-             reserve, self.daily_tokens, search_cap, search_cap)).fetchall()
-        if not granted:
-            raise ModelError('budget')
-        self.cached = 0
+    def _reserve(self, day, reserve, images=0, *, search_cap=None, now=None):
+        self.line = self._line(images)
+        self.started = time.time() if now is None else now
+        self.tick = time.monotonic()
+        self.written, self.hours, self.searches = 0, None, 0
+        self.input_estimate = self._estimate(reserve, images)
+        self.hold = self.line.quote(self.input_estimate, self.max_output, self.started,
+                                    searches=3 if search_cap is not None else 0)
+        priced = self.hold is not None
+        with billing.atomic(self.db):
+            self.db.execute('INSERT OR IGNORE INTO luo_model_usage(day) VALUES (?)', (day,))
+            self.db.execute('INSERT OR IGNORE INTO luo_daily_cost(day) VALUES (?)', (day,))
+            # The first insert has already acquired the write lock for this transaction.
+            budget = self.db.execute("""SELECT calls,search_calls,unpriced_tokens,spent+reserved
+                FROM luo_daily_budget WHERE day=?""", (day,)).fetchone()
+            calls, searches, unpriced, money = budget
+            # Check this attempt against its own pool only. Both dollar values
+            # here are integer micros, so the projection does not add floats.
+            projected = dict(calls=calls+1, daily_calls=self.daily_calls, mode='usd' if priced else 'tokens',
+                             daily_usd=round(self.daily_usd * billing.MILLION), daily_tokens=self.daily_tokens,
+                             usd=money + self.hold if priced else 0, unpriced_tokens=0 if priced else unpriced + reserve)
+            if (not self.daily_calls or not projected['daily_' + projected['mode']] or share(projected) > 1
+                    or search_cap is not None and searches >= search_cap):
+                raise ModelError('budget')
+            self.db.execute("""UPDATE luo_model_usage SET calls=calls+1,
+                reserved_tokens=reserved_tokens+?, charged_tokens=charged_tokens+?, images=images+?,
+                search_calls=search_calls+? WHERE day=?""",
+                (reserve, reserve, images, int(search_cap is not None), day))
+            if priced:
+                self.db.execute("""UPDATE luo_daily_cost SET reserved=reserved+?,
+                    priced_tokens=priced_tokens+? WHERE day=?""", (self.hold, reserve, day))
+        self._result.cached = 0
+        self._result.bill = None
         self.receipt = 0, 0, 0, reserve  # stays if the disk refuses the settlement
 
-    def _estimate(self, reserve, images):
+    def _estimate(self, reserve, image_count):
         """What a call without reported usage probably cost: three bytes a token, and its pictures."""
-        pictures = 2048 * len(images)
+        pictures = 2048 * image_count
         return (reserve - self.max_output - pictures) // 3 + pictures
 
+    def _actual_line(self, name, key):
+        return self.line.actual(name, key)
+
+    def _capture(self, result, key=None):
+        if self.base == billing.GATEWAY and key is None:
+            self.line = billing.gateway(result, self.line, self.key, getattr(self, 'profile_line', None))
+        else:
+            self.line = self._actual_line(result.get('model'), self.key if key is None else key)
+        self.written, self.hours = billing.writes(result.get('usage'))
+
+    def _failure(self, error):
+        total, prompt, self._result.cached, self.written, output = error.meter
+        if error.billing_info:
+            meta, (written, self.hours), self.searches = error.billing_info
+            if self.base == billing.GATEWAY and getattr(self, 'selection_line', None):
+                self.line = billing.gateway(meta, self.line, self.key, getattr(self, 'profile_line', None))
+            else:
+                self.line = self._actual_line(meta.get('model'), self.key)
+            self.written = max(self.written, written)
+        return total, prompt, output
+
     def _settle(self, day, reserve, failed, total, prompt, output, *, code='', estimate=None):
-        # Known usage counts as reported. A refused request used nothing. Otherwise estimate.
+        # Preserve the legacy token receipt even for calls billed in dollars.
         charge = total or (0 if code in _REFUSED else reserve if estimate is None else min(estimate, reserve))
-        self.db.execute("""UPDATE luo_model_usage SET failures=failures+?,
-            reserved_tokens=max(0,reserved_tokens-?),actual_tokens=actual_tokens+?, charged_tokens=charged_tokens+?,
-            metered_calls=metered_calls+?, prompt_tokens=prompt_tokens+?,
-            completion_tokens=completion_tokens+? WHERE day=?""",
-            (failed, reserve, total, charge - reserve, int(total > 0), prompt, output, day))
+        end = self.started + max(0, time.monotonic() - self.tick)
+        band = self.line.rate(self.started, end)
+        estimated = bool(charge and (not prompt or total != prompt + output))
+        if not charge and not self.searches:
+            micros = 0 if self.line.priced else None
+        else:
+            inputs = prompt or max(0, total - output) or self.input_estimate
+            extra = max(0, total - inputs - output)
+            micros = self.line.quote(inputs, output + extra, self.started, end, cached=self.cached,
+                                     written=self.written, hours=self.hours, searches=self.searches)
+        self._result.bill = billing.Bill(self.line, micros, band and band['period'], estimated and micros is not None)
+        with billing.atomic(self.db):
+            self.db.execute("""UPDATE luo_model_usage SET failures=failures+?,
+                reserved_tokens=max(0,reserved_tokens-?),actual_tokens=actual_tokens+?, charged_tokens=charged_tokens+?,
+                metered_calls=metered_calls+?, prompt_tokens=prompt_tokens+?,
+                completion_tokens=completion_tokens+?, cached_tokens=cached_tokens+? WHERE day=?""",
+                (failed, reserve, total, charge - reserve, int(total > 0), prompt, output, self.cached, day))
+            self.db.execute("""UPDATE luo_daily_cost SET spent=spent+?,reserved=reserved-?,
+                priced_tokens=priced_tokens+?,estimated=estimated+? WHERE day=?""",
+                (micros or 0, self.hold or 0, (charge if micros is not None else 0)
+                 - (reserve if self.hold is not None else 0), (micros or 0) if estimated else 0, day))
         self.receipt = total, prompt, output, charge
         return charge
 
     def _count_cached(self, day, result):
-        self.cached = cached = _cached(result)
-        if cached:
-            self.db.execute('UPDATE luo_model_usage SET cached_tokens=cached_tokens+? WHERE day=?', (cached, day))
+        self._result.cached = _cached(result)
+        self._capture(result)
 
     def _send(self, endpoint, body, timeout, limit=131072):
         if self._connect is None:
@@ -604,11 +728,16 @@ class Model:
         return _post(endpoint, self.key, body, timeout, limit, connection=connection)
 
     def generate(self, system: str, payload: dict, images: list[str], now: int) -> dict:
+        # The direct client can be shared, just like Pool. Hold, selected route
+        # and timing belong to one invocation. Only its thread sees the receipt.
+        return copy.copy(self)._generate(system, payload, images, now)
+
+    def _generate(self, system, payload, images, now):
         day = _day(now)
         endpoint, body, reserve = self._request(system, payload, images)
-        self._reserve(day, reserve, len(images))
+        self._reserve(day, reserve, len(images), now=now)
         failed, total, prompt, output, code = 1, 0, 0, 0, ''
-        estimate = self._estimate(reserve, images)
+        estimate = self.input_estimate
         try:
             result = self._send(endpoint, body, self.timeout)
             total, prompt, output = _meter(result)
@@ -619,10 +748,7 @@ class Model:
         except ModelError as error:
             code = error.code
             if error.meter is not None:
-                total, prompt, self.cached, _, output = error.meter
-                cached = self.cached
-                if cached:
-                    self.db.execute('UPDATE luo_model_usage SET cached_tokens=cached_tokens+? WHERE day=?', (cached, day))
+                total, prompt, output = self._failure(error)
             if error.unsent:
                 estimate = 0
             raise
@@ -670,8 +796,10 @@ def complete(client, system, text, *, max_output=DEV_MAX_OUTPUT, timeout=DEV_MAX
             prompt = development_estimate(system, messages, provider)
             output = output or max(1, len(reply)//3)
             tokens = prompt + output
-        return DevReply(reply, tokens, model=used, route=route, prompt=prompt, cached=cached,
-                        cache_write=written, output=output, entry=entry)
+        receipt = DevReply(reply, tokens, model=used, route=route, prompt=prompt, cached=cached,
+                           cache_write=written, output=output, entry=entry)
+        receipt.profile = profile
+        return receipt
 
     try:
         if len(prepared) == 3:

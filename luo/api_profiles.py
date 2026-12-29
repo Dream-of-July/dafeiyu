@@ -525,6 +525,14 @@ class PaidModel(client.Model):
         self.selection = selection
         self.connect = connect
 
+    def _line(self, images=0):
+        selected = getattr(self, '_selected', None) or self.selection or paid_route(self.app.home, self.app.controls)
+        if not selected:
+            return client.billing.Line('local', self.model)
+        row = selected[0]
+        entry = self.price_entry(row) if getattr(self, 'price_entry', None) else None
+        return client.billing.direct(row.get('base', ''), row['model'], row.get('id'), entry)
+
     def _request(self, system, payload, images):
         # Check authorization before reserving any of the daily chat budget.
         selected = self.selection if self.selection is not None else paid_route(self.app.home, self.app.controls)
@@ -533,7 +541,19 @@ class PaidModel(client.Model):
         route, _ = selected
         split = 'id' not in route
         _, body, reserve = super()._request(system, payload, images, split=split)
+        self._selected = selected
         return selected, body, reserve
+
+    def _actual_line(self, name, key):
+        line = super()._actual_line(name, key)
+        if line is self.line or not line.profile or not getattr(self, 'price_entry', None):
+            return line
+        row = dict(self._selected[0], model=line.model)
+        return client.billing.direct(row['base'], line.model, line.profile, self.price_entry(row))
+
+    def _count_cached(self, day, result):
+        # _send already captured the original response before format normalization.
+        self._result.cached = client._cached(result)
 
     def _send(self, selected, body, timeout, limit=131072):
         route, key = selected
@@ -544,6 +564,8 @@ class PaidModel(client.Model):
         request = _paid_request(request, route, long=long, multi=getattr(self, 'multi_turn', False))
         options = {'connect': self.connect} if self.connect is not None else {}
         result = _ask(route, key, request, timeout, limit, **options)
+        if not long:
+            self._capture(result, key)
         try:
             if long:
                 # complete() uses a per-call clone. Keep only the sanitized
@@ -574,4 +596,7 @@ class PaidModel(client.Model):
                 error.meter = client._dev_usage(result, style)
             raise
         except (AttributeError, KeyError, IndexError, TypeError):
-            raise client.ModelError('invalid_output') from None
+            error = client.ModelError('invalid_output')
+            if not long:
+                error.meter = client._dev_usage(result, style)
+            raise error from None

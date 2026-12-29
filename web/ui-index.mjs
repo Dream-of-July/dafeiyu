@@ -8,6 +8,7 @@ import {phaseText, status} from './ui-status.mjs';
 import {face} from './ui-sea.mjs';
 import {readInbox} from './ui-private.mjs';
 import {fresh, short} from './ui-update.mjs';
+import {halted, share} from './ui-spend.mjs';
 
 const MODE = {mute: '已暂停', direct: '点名回复'};
 const place = (hash, pic, label, line, end = '', tail = '') => html`<a class="row" href="#${hash}" data-key="${hash}">${pic}<span class="main"><span class="line"><b class="cut">${label}</b>${end}</span>${line ? html`<small class="cut">${line}</small>` : ''}</span>${tail}</a>`;
@@ -29,8 +30,8 @@ const FACTS = {
   interests: S => S.settings.share ? '将感兴趣的内容分享到群聊' : '仅浏览，不分享',
   chats: S => S.rooms.length ? `${S.rooms.length} 个群聊` : '未选择群聊',
   usage: S => {
-    const u = S.usage || {}, share = Math.max(u.daily_calls ? u.calls / u.daily_calls : 0, u.daily_tokens ? u.charged_tokens / u.daily_tokens : 0);
-    return u.daily_calls === 0 || u.daily_tokens === 0 ? '每日额度为 0，已停止回复' : `今日已用 ${Math.min(100, Math.round(share * 100))}%`;
+    const u = S.usage || {};
+    return halted(u) ? '每日额度为 0，已停止回复' : `今日已用 ${Math.min(100, Math.round(share(u) * 100))}%`;
   },
   model: S => {
     const m = S.modelLink;

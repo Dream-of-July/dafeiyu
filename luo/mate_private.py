@@ -165,7 +165,7 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=(), s
         job = current.get(mid)
         if ts <= cutoff and (not job or job.video or getattr(job,'voice',False) or getattr(job,'chat','')):
             continue
-        if not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
+        if not mid.startswith(base.VISIT_PREFIX) and not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
             body = _clean(voice_text.fill(job.text, job.heard, bool(getattr(job,'chat',''))) if getattr(job,'heard','') else job.text if job else text)
             if not job and mid in opened and pictures.get(mid):
                 for i in pictures[mid]:
@@ -423,9 +423,9 @@ def _diary(box, first, now):
     with box._sql:
         cutoff = box._cutoff(first.uid)
         rows = box.db.execute("""SELECT i.mid,i.status,i.answer,i.ts,t.summary FROM inbox i
-            LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.ts>? AND i.rowid<
-            (SELECT rowid FROM inbox WHERE uid=? AND mid=?) ORDER BY i.rowid DESC""",
-            (first.uid, cutoff, first.uid, first.mid)).fetchall()
+            LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.ts>? AND
+            (? OR i.rowid<(SELECT rowid FROM inbox WHERE uid=? AND mid=?)) ORDER BY i.rowid DESC""",
+            (first.uid, cutoff, first.mid.startswith(base.VISIT_PREFIX), first.uid, first.mid)).fetchall()
     result, silent, tool = [], False, ''
     previous = True
     for mid, status, answer, ts, summary in rows:
@@ -489,7 +489,9 @@ _FACE = {'赞':'76','爱心':'66','笑哭':'182','吃瓜':'271','捂脸':'264','
 
 
 class Turn:
-    def __init__(self, box, jobs, waiting):
+    def __init__(self, box, jobs, waiting, *, opening=None):
+        self.opening = opening
+        self.final_visit = self.visit_epoch = None
         self.box, self.app = box, box.studio
         self.zone = self.app.settings.get('timezone', localtime.DEFAULT)
         self.jobs, self.waiting = jobs, waiting
@@ -521,6 +523,8 @@ class Turn:
         # Once she has gone to look something up, the wait no longer expires the answer.
         waited = self.lookup is not None
         return (self.app.controls.get('mate') and self.box._allowed(self.last, ignore_age=waited)
+                and (not self.opening or self.opening.current() and (
+                    not hasattr(self, 'prior') or self._same_thread()))
                 and all(entry.sent > self.box._cutoff(self.uid) for entry in self.used_films.values())
                 and all(not (j.video or getattr(j,'voice',False) or getattr(j,'chat','')) or j.ts > self.box._cutoff(self.uid) for j in self.burst)
                 and all(not self.box._recalled(self.uid, getattr(j, 'used_quote', ''))
@@ -595,6 +599,8 @@ class Turn:
                 self.request = request
 
     def _take_new(self, started):
+        if self.opening:
+            return False
         _drain(self.box, self.waiting)
         more = [j for j in self.waiting if j.uid == self.uid and j.epoch == self.last.epoch and not j.stop]
         if not more or more[0].queued < started:
@@ -734,7 +740,7 @@ class Turn:
         finally:
             with self.box._lock:
                 threads = self.box._private_threads
-                if self.uid not in self.box.contacts or (self.uid in threads and not threads[self.uid].parts):
+                if not self.opening and (self.uid not in self.box.contacts or (self.uid in threads and not threads[self.uid].parts)):
                     threads.pop(self.uid, None)
 
     def _attempts(self, facts, sources):
@@ -742,7 +748,8 @@ class Turn:
         failures = 0
         while self.guard():
             self._hear()
-            self._images()
+            if not self.opening:
+                self._images()
             self.pictures.update(self.earlier)
             now = base._now()
             view, own = self._scene(now)
@@ -783,7 +790,7 @@ class Turn:
                 return
             diary, silent = _diary(self.box, self.burst[0], now)
             question = any(_QUESTION.search(j.text) for j in self.burst)
-            required = bool(facts or silent and question)
+            required = not self.opening and bool(facts or silent and question)
             allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
             mixed = (names.hint('\n'.join(j.text for j in self.burst))
                      if allow and self.uid == str(self.app.july) else '')
@@ -807,6 +814,9 @@ class Turn:
                     extensions.poke_known(self.app, ''), extensions.mate_poke(self.app, '', self.last.text)),mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
+            if self.opening:
+                inputs['why'] = self.opening.prompt(now, self.zone)
+                inputs['extra'] = mate._sections(('', inputs['extra']), ('', self.opening.extra))
             self.attached = tuple(images)
             self.view = view
             if not self.guard():
@@ -814,8 +824,10 @@ class Turn:
             started = base.time.monotonic()
             error = ''
             try:
+                visit_on = self.app.controls.get('visit', False)
+                self.visit_epoch = self.box.visits.epoch if visit_on else None
                 system = mate.system('大肥鱼', self.persona, self.tastes, private=True, rules=self.rules,
-                                     stickers_on=stickers_on, collect=collect,
+                                     stickers_on=stickers_on, collect=collect, visit=visit_on,
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
                 candidate = self.prior.prepare(view, system, now, zone=self.zone, epoch=self.last.epoch,
@@ -826,7 +838,10 @@ class Turn:
                 with self.box._lock:
                     if not self._same_thread():
                         continue
-                raw = self.pool.generate(system, candidate.payload, images, now)
+                if self.opening:
+                    raw = yield from _wait_for_model(self, system, candidate.payload, images, now)
+                else:
+                    raw = self.pool.generate(system, candidate.payload, images, now)
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -850,6 +865,9 @@ class Turn:
             else:
                 reply, reason = self._parse(raw, view, own, sources, allow, question, extra == _ERRORS['repeat'],
                                             available=available, attached=attached if collect else ())
+                if reply and self.opening:
+                    reply = replace(reply, forward='', poke=False, react='', quote=False, to=None, cites=(),
+                                    say=() if reply.need else reply.say, sticker=reply.sticker if reply.say else '')
                 if isinstance(raw,dict) and raw.get('keep') and collect and not (reply and reply.keep):
                     self.trace.append('想存表情包，但没说清是哪张')
                 saves = []
@@ -884,12 +902,14 @@ class Turn:
                     else:
                         # Tool requests, opening a forward and retries all replace
                         # this tentative suffix with the final answer's request.
-                        if not reply.need:
+                        if not reply.need and not self.opening:
                             self._publish(candidate, view)
                         self.saves = (self.saves+tuple(saves))[:2]
                         return reply
             failures += 1
             self.trace.append(('模型失败：' if error else '回复无效：') + reason)
+            if self.opening and (error or failures >= 2):
+                return
             if failures >= 2:
                 if facts:
                     return self._fallback(facts, view, own, sources)
@@ -976,14 +996,18 @@ class Turn:
             if self._prune():
                 return 'refresh'
             j = self.last
-            quote = self._quote(reply, text)
+            quote = '' if self.opening else self._quote(reply, text)
             def guard():
                 return self.guard() and not box._recalled(self.uid, quote)
             if not guard():
                 return 'skipped'
-            with box._sql, box.db:
-                box.db.execute("UPDATE inbox SET status='sending',sent_at=? WHERE uid=? AND mid=?",
-                               (base._now(), self.uid, j.mid))
+            if self.opening:
+                if not self.opening.reserve():
+                    return 'skipped'
+            else:
+                with box._sql, box.db:
+                    box.db.execute("UPDATE inbox SET status='sending',sent_at=? WHERE uid=? AND mid=?",
+                                   (base._now(), self.uid, j.mid))
             target = SimpleNamespace(uid=self.uid, mid=quote, wire=j.wire) if quote else j
             self.card_url = (bili_card.video_link(text) or (text,))[0]
             status, rid, quoted_id, note = box._deliver(target, text, guard, bool(quote),
@@ -1129,6 +1153,7 @@ class Turn:
         images = self.attached
         ask = mate_tools.Ask(room='', uid=self.uid, mid=j.mid, name=self.name, speaker='',
             text='\n'.join(job.text for job in self.burst), need=need, recent=recent, quote=quote,
+            opening=bool(self.opening),
             quote_id=quote_id, quote_images=quote_images, images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
         self.lookup = self.app.controls.get('lookup','off')
         if self.lookup == 'off':
@@ -1188,7 +1213,10 @@ class Turn:
                 found.urls if isinstance(found.urls, str) else '\n'.join(found.urls))
 
     def run(self):
-        self._add(self.jobs)
+        if self.opening:
+            self.burst = self.jobs
+        else:
+            self._add(self.jobs)
         if not self.burst:
             return
         if not self.box._under_limit(self.uid):
@@ -1198,7 +1226,7 @@ class Turn:
         self.tastes = settings.get('tastes', ())
         self.relationship = settings.get('relationship') or ''
         self.rules = mate.overlay(self.app)
-        self.pool = self.box.pool()
+        self.pool = self.opening.pool if self.opening else self.box.pool()
         self.pool.guard = self.guard
         reply = yield from self._generate()
         while True:
@@ -1206,13 +1234,17 @@ class Turn:
                 return self.finish('skipped')
             if reply is None:
                 return self.finish('unsupported' if self.unsupported else 'failed')
-            self._social(reply)
+            if not self.opening:
+                if not reply.need and self.visit_epoch is not None:
+                    self.final_visit = reply.visit
+                self._social(reply)
             if self.relay:
                 status = self._forward()
                 if status:
                     return self.finish(status)
             status = yield from self._send(reply)
             if status == 'refresh':
+                self.final_visit = self.visit_epoch = None
                 reply = yield from self._generate()
                 continue
             if status:
@@ -1249,9 +1281,58 @@ class Turn:
         if self.sent and status != 'sent':
             self.trace.append('后续消息中止：'+status)
             status = 'sent'
+        if self.opening:
+            self.opening.finish(status)
+            if self.sent:
+                self.box._trace(self.last, ['想起：'+self.opening.why]+self.trace)
+            return
         self.box._update(self.last, status)
         trace = self.trace if len(self.trace)<=13 else self.trace[:6]+self.trace[-7:]
         self.box._trace(self.last, [f'已发 {len(self.sent)} 条']+trace)
+        if self.final_visit and (status != 'skipped' or self.final_visit.get('stop') is True):
+            self.box.visits.private(self.burst, self.final_visit, self.zone, self.visit_epoch)
+
+
+def _wait_for_model(turn, *args):
+    # Only the blocking provider request leaves the consumer, as for _collect.
+    # A late result has no path to publish a thread, grant a send or write history.
+    result = Future()
+    def request():
+        try:
+            result.set_result(turn.pool.generate(*args))
+        except Exception as exc:
+            result.set_exception(exc)
+    threading.Thread(target=request, name='private-visit-request', daemon=True).start()
+    while not result.done():
+        if turn.box._pending or not turn.box.visits.enabled() or turn.box._halt():
+            turn.opening.cancelled = True
+            return
+        yield .1
+    return result.result()
+
+
+def visit(box):
+    opening = box.visits.next()
+    if not opening:
+        return
+    init(box)
+    turn = Turn(box, [opening.job], [], opening=opening)
+    work = turn.run()
+    try:
+        for delay in work:
+            until = base.time.monotonic()+delay
+            while (remaining := until-base.time.monotonic()) > 0:
+                if box._pending or box._halt() or not box.visits.enabled():
+                    break
+                base.time.sleep(min(.1, remaining))
+    except Exception:
+        # An exception after reservation may have crossed the wire.
+        turn.finish('unknown' if opening.reserved else 'failed')
+    finally:
+        with box._lock:
+            prior = box._private_threads.get(turn.uid)
+            if prior and not prior.parts:
+                box._private_threads.pop(turn.uid, None)
 
 
 def process(box, first):

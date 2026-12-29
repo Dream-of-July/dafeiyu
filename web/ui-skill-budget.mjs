@@ -4,8 +4,8 @@ import {button, group, row, said} from './ui-kit.mjs';
 import {flip, pick} from './ui-settings-kit.mjs';
 import {midnight} from './ui-skill-logic.mjs';
 import {absorb} from './ui-skill-work.mjs';
+import {usd} from './ui-spend.mjs';
 
-const usd = n => n > 0 && n < .01 ? '不到 $0.01' : '$' + n.toFixed(2);
 const tokens = n => n >= 10000 ? `${num(Math.round(n / 10000))} 万 Token` : `${num(n)} Token`;
 /** One line under the message field. */
 export function money(s) {

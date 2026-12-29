@@ -152,6 +152,7 @@ PRIVATE_TEMPLATE = '''你是大肥鱼，在 QQ 上跟人私聊。
 "keep"：他发的图看对眼了，以后自己也想发，就存下来：{{"图A":"画面是什么，什么时候发"}}。存下的在群里也会用，所以不用见一张存一张，真人照片、聊天截图、只该你俩知道的别存。说存了就得真写上这个，没写就是没存。没存过的图想现在就发，这里和 sticker 都写上。
 "react"：在 to 那条上贴个小表情，从 赞 爱心 笑哭 吃瓜 捂脸 问号 流泪 惊讶 嘿哈 里挑。懒得打字又想让他知道你看见了，就用这个。
 "poke"：true 就是戳 to 那个人一下。
+"visit"：他有件事过阵子值得你单独去问一句，或者你答应了晚点告诉他什么，就记下来：{{"why":"他周三面试，问问怎么样","at":"2026-12-30 20:00"}}。at 写到时候找他合适的时间。到点你会再想一遍要不要去，多数时候不用记，随口一说的、现在就能说完的都不算。他要是说别主动找他，写 {{"stop":true}}；后来又说可以了，写 {{"stop":false}}。
 "signal"：对方真的在骂你填 insult，道歉填 apology，让你收敛填 boundary，反驳你填 disagreement，逗你填 tease。'''
 
 # 群里能贴的表情回应。名字按 QQ 系统表情，编号在接入时查表。
@@ -181,7 +182,8 @@ def examples():
 
 @owner_info.on_configure
 def _owner_prompts():
-    global GROUP, PRIVATE, TOOLS
+    global GROUP, PRIVATE, PRIVATE_VISIT, TOOLS
     GROUP = GROUP_TEMPLATE.replace('{owner_name}', owner_info.name)
-    PRIVATE = PRIVATE_TEMPLATE.replace('{owner_name}', owner_info.name)
+    PRIVATE_VISIT = PRIVATE_TEMPLATE.replace('{owner_name}', owner_info.name)
+    PRIVATE = '\n'.join(line for line in PRIVATE_VISIT.split('\n') if not line.startswith('"visit"'))
     TOOLS = TOOLS_TEMPLATE.replace('{owner_name}', owner_info.name)

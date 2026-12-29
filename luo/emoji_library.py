@@ -12,7 +12,7 @@ from collections import Counter
 from platforms import native
 from platforms.base import atomic_write
 from . import limits, qq, stickers, preview_image
-from .model import ModelError, _day
+from .model import ModelError, _day, share
 
 _INTENTS = stickers._INTENTS
 _STATES = ('approved', 'pending', 'disabled')
@@ -645,8 +645,7 @@ class _Deferred(Exception):
 
 def _available(app,pool,now):
     usage=pool.usage(now)
-    return (usage['calls']<app.settings['daily']*.8 and
-            usage['charged_tokens']<app.settings['tokens']*.8)
+    return share(dict(usage, daily_calls=app.settings['daily'], daily_tokens=app.settings['tokens'])) < .8
 
 
 def _idle(app):

@@ -2,7 +2,7 @@
 const wait = ms => new Promise(r => setTimeout(r, ms));
 export function createApi(data) {
   data.owner_name ??= '小满'; data.owner_pronoun ??= '她'; data.owner ??= {tail: '1000', avatar: ''};
-  const {inbox, record} = privateChats(data);
+  const {inbox, record, visits} = privateChats(data);
   const w = data.responses['ws-state'], reply = data.responses;
   const other = room => ({...data.current, moderation: orderElsewhere(data, room), ...data.rooms.find(r => r.room === room), lines: reply.lines?.[room] || data.current.lines, room});
   // As in the service, the current group carries no name or picture of its own.
@@ -24,7 +24,7 @@ export function createApi(data) {
     state: p => state(p.room), 'forge-qq': () => ({qq: data.forge.qq}),
     pause: p => { data.paused = p.paused; return state(p.room); },
     mode: p => { data.rooms.find(r => r.room === p.room).mode = p.mode; if (data.current.room === p.room) data.current.mode = p.mode; return state(p.room); },
-    settings: p => { const {moderation, ...rest} = p.patch; Object.assign(data.settings, rest); Object.assign(data.settings.moderation, moderation); data.usage.daily_calls = data.settings.daily; data.usage.daily_tokens = data.settings.tokens; return state(p.room); },
+    settings: p => { const {moderation, ...rest} = p.patch; Object.assign(data.settings, rest); Object.assign(data.settings.moderation, moderation); data.usage.daily_calls = data.settings.daily; data.usage.daily_tokens = data.settings.tokens; if ('usd' in rest) { data.usage.daily_usd = rest.usd; data.usage.share = Math.max(data.usage.usd / rest.usd, data.usage.calls / data.usage.daily_calls); } return state(p.room); },
     'online-override': p => { data.onlineOverride.until = p.hours ? data.now + (p.hours === 'next' ? 7200 : p.hours * 3600) : 0; return state(p.room); },
     'failures-seen': p => { data.recent = data.recent.filter(r => r.status !== 'failed' || p.room && r.room !== p.room); return state(p.room); },
     'forge-search': p => { data.forge.autonomy.search = p.enabled; return state(); },
@@ -41,6 +41,7 @@ export function createApi(data) {
     'ws-repair': p => { w.repairs = w.repairs.filter(x => x.signature !== p.signature); w.needs_human = w.repairs.filter(x => x.needs_human); return w; },
     'forge-qq-confirm': p => { const r = w.qq.requests.find(x => x.id === p.id); w.qq.requests = w.qq.requests.filter(x => x !== r); if (p.allow) w.qq.grants.push({action: r.action, title: r.title, scope: p.scope || r.scope_id, scope_label: p.scope ? '全部会话' : r.scope, at: data.now}); data.forge.qq = w.qq; return state(p.room); },
     'forge-qq-revoke': p => { w.qq.grants = w.qq.grants.filter(x => x.action !== p.action || x.scope !== p.scope); data.forge.qq = w.qq; return state(p.room); },
+    'private-visit': p => { visits[p.id] = p.on; return inbox(); },
     'private-switch': p => { reply.inbox.accepting = p.enabled; return inbox(); },
     inbox: () => inbox(), private: p => record(p.id),
     'diary-clear': p => { data.current.notes.diary = []; return state(p.room); },
@@ -167,12 +168,14 @@ function privateChats(data) {
   const box = data.responses.inbox, live = Boolean(data.responses.people), at = minutes => data.now - minutes * 60;
   const them = (text, minutes, status, ...basis) => ({side: 'human', text, ts: at(minutes), images: [], basis, status});
   const her = (text, minutes, ...basis) => ({side: 'self', text, ts: at(minutes) + 9, images: [], basis: [...basis, '已收到平台回执。'], status: 'sent'});
+  const visits = {'demo-dm-2': false};
+  if (live) data.controls.visit ??= true;
   const talks = {
     'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), her('行 八点\n别赖', 30.7, '已发 2 条', '使用 9 行，模型 3120 毫秒')], notes: [['本人指定的称呼', '小七', 5000]]},
-    'demo-dm-1': {mood: '很亲近', name: '小满', avatar: '/demo-icon/1.svg', items: [them('周末见！', 1500, 'sent'), her('你先把拼图带上', 1500, '已发 1 条', '使用 4 行，模型 1890 毫秒'), them('[图片]', 66, 'silent', '这次没有接话。'), them('这个手柄咋样', 65.8, 'sent'), her('摇杆会飘的那款吧', 65.8, '刚才用了搜网页', '已发 1 条', '搜网页 · 已核对', '使用 12 行，模型 5400 毫秒'), them('那买哪个', 64, 'sent'), her('等周末去店里摸一下再说', 64, '回复无效：long', '已发 1 条', '使用 14 行，模型 2600 毫秒'), them('好', 63, 'silent', '已发 0 条', '使用 15 行，模型 1500 毫秒', '这次没有接话。')], notes: [['本人指定的称呼', '满满', 8000], ['本人指定的语气', '直接一点', 8000]]},
+    'demo-dm-1': {mood: '很亲近', name: '小满', avatar: '/demo-icon/1.svg', items: [them('周末见！', 1500, 'sent'), her('你先把拼图带上', 1500, '已发 1 条', '使用 4 行，模型 1890 毫秒'), them('[图片]', 66, 'silent', '这次没有接话。'), them('这个手柄咋样', 65.8, 'sent'), her('摇杆会飘的那款吧', 65.8, '刚才用了搜网页', '已发 1 条', '搜网页 · 已核对', '使用 12 行，模型 5400 毫秒'), them('那买哪个', 64, 'sent'), her('等周末去店里摸一下再说', 64, '回复无效：long', '已发 1 条', '使用 14 行，模型 2600 毫秒'), them('好', 63, 'silent', '已发 0 条', '使用 15 行，模型 1500 毫秒', '这次没有接话。'), her('手柄摸到了没\n摇杆飘不飘', 12, '想起：周末要去店里试手柄', '已发 2 条')], notes: [['本人指定的称呼', '满满', 8000], ['本人指定的语气', '直接一点', 8000]]},
     'demo-dm-2': {mood: '普通朋友', name: '一个名字特别特别长的朋友', avatar: '/demo-icon/5.svg', items: [them('在吗', 900, 'limit', '今天已达到私聊回复上限。'), them('帮我看看这个文件', 880, 'unsupported', '消息内容无法完整读取，未回复。'), them('别回我了', 870, 'stopped', '已遵守停止回复的请求。'), them('可以继续回复我了', 860, 'resumed', '对方已明确恢复私聊，自下一条新消息生效。'), them('海边今天风大吗', 850, 'failed', '模型失败：timeout', '处理失败，未再尝试。'), them('？', 840, 'skipped', '已停止或本次授权失效。'), them('那晚安', 830, 'unknown', '没有确认送达，不会重发。'), them('在忙啊', 0.2, 'thinking', '已核对发送者身份，正在处理新私信。')], notes: []},
   };
-  const card = ([id, t]) => ({id, name: t.name, avatar: t.avatar, mood: t.mood, is_july: !!t.is_july, last: t.items.at(-1).ts, received: t.items.filter(x => x.side === 'human' && x.ts > at(720)).length, sent: t.items.filter(x => x.side === 'self' && x.ts > at(720)).length});
+  const card = ([id, t]) => ({id, ...(live ? {visit: visits[id] ?? true} : {}), name: t.name, avatar: t.avatar, mood: t.mood, is_july: !!t.is_july, last: t.items.at(-1).ts, received: t.items.filter(x => x.side === 'human' && x.ts > at(720)).length, sent: t.items.filter(x => x.side === 'self' && x.ts > at(720)).length});
   if (live) box.contacts = Object.entries(talks).map(card).sort((a, b) => b.last - a.last);
   const inbox = () => ({...box, enabled: box.accepting && !data.paused && data.connected, limit: data.settings.privatePerPersonDaily, limitEnabled: data.settings.privateDailyLimit, limitExtended: false});
   const record = id => {
@@ -181,7 +184,7 @@ function privateChats(data) {
     return t ? {contact: card([id, t]), items: t.items, memories: [{title: '相处方式', text: t.mood, ts: 0}, ...t.notes.map(([title, text, ago]) => ({title, text, ts: data.now - ago}))]}
       : {...small, items: small.items.map(({body, ...x}) => ({text: body, status: 'sent', basis: ['已收到平台回执。'], images: [], ...x})), memories: []};
   };
-  return {inbox, record};
+  return {inbox, record, visits};
 }
 
 /** Model, usage and upkeep: what the settings pages send. No key is kept, only that there is one. */
@@ -192,6 +195,12 @@ function settingsRoutes(data, w, state) {
     range('tool_results_bytes', 48000, 8000, 200000), range('calls_per_lookup', 6, 1, 8), range('message_age_seconds', 180, 30, 900), range('reply_chars', 560, 40, 2000),
     range('sticker_reviews_per_day', 10, 0, 5000), range('sticker_space_mb', 1000, 100, 20480)];
   reply['usage-history'] ||= {resets_hour_utc: 0, days: Array.from({length: 14}, (_, i) => ({day: new Date((data.now - (13 - i) * 86400) * 1000).toISOString().slice(0, 10), calls: 0, tokens: 0, chat: 0, notes: 0, other: 0}))};
+  if (data.responses.people) { // The connected scenario pays by the token. Its first five days are from before prices were kept.
+    const usd = tokens => Math.round(tokens * .42) / 1e6;
+    reply['usage-history'].days = reply['usage-history'].days.map((d, i) => i < 5 ? {...d, usd: null, usd_chat: null, usd_notes: null, usd_other: null} : {...d, usd: usd(d.tokens), usd_chat: usd(d.chat), usd_notes: usd(d.notes), usd_other: usd(d.other), unpriced: i === 8 ? 42000 : 0, cached: Math.round(d.tokens * (.6 + i * .02)), cacheable: d.tokens});
+    const today = reply['usage-history'].days.at(-1).usd;
+    Object.assign(data.usage, {mode: 'usd', usd: today, daily_usd: 10, usd_reserved: 0, unpriced_tokens: 0, estimated_usd: .01, share: Math.max(today / 10, data.usage.calls / data.usage.daily_calls), rate: {model: 'deepseek-flash', period: 'peak', until: data.now + 5400}});
+  }
   const check = (ok, text) => { if (!ok) throw Error(text); };
   const fresh = p => check(p.version === data.controlVersion, '设置已被更新，请刷新后再改。');
   const own = id => data.apiProfiles.find(x => x.id === id);

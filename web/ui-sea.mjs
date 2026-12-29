@@ -1,5 +1,6 @@
 // The sea she stands in: its light follows the hour, and she follows her own state.
 import {html} from './ui-dom.mjs';
+import {drained} from './ui-spend.mjs';
 
 const STARS = [[6, 18], [13, 42], [21, 12], [28, 31], [34, 55], [41, 16], [47, 38], [55, 9], [61, 27], [67, 48], [74, 14], [82, 33], [88, 11], [94, 44], [17, 64], [52, 62], [78, 60]];
 const WAVES = {
@@ -25,7 +26,7 @@ export function look(S) {
   const u = S.usage || {}, link = S.modelLink;
   if (S.paused) return 'hush';
   if (!S.connected || link && (link.available === false || link.selected === 'blocked')) return 'lost';
-  if (u.daily_calls >= 0 && (u.calls >= u.daily_calls || u.charged_tokens >= u.daily_tokens)) return 'drained';
+  if (drained(u)) return 'drained';
   if (S.rooms?.some(r => r.phase === 'thinking' || r.phase === 'sending')) return 'think';
   if (S.schedulePhase === 'sleep') return 'asleep';
   return FEELING[S.feeling?.kind] || (S.feeling?.mood === 'low' ? 'blue' : PHASE[S.schedulePhase] || '');

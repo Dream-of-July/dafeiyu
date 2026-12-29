@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 
 from . import learning
-from .model import Model
+from .model import Model, share
 
 
 class Harness(Model):
@@ -37,7 +37,8 @@ class Harness(Model):
         read = getattr(self.delegate, 'usage', None)
         if callable(read):
             return read(now)
-        return dict(daily_calls=0, calls=0, daily_tokens=0, charged_tokens=0)
+        empty = dict(daily_calls=0, calls=0, daily_tokens=0, charged_tokens=0, mode='tokens', unpriced_tokens=0)
+        return dict(empty, share=share(empty))
 
     def status(self):
         return learning.status(self.db, self.room)

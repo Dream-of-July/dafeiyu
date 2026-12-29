@@ -254,11 +254,22 @@ function devUsage(u={}){
   return {...usage,...cachedCount(u.prompt_tokens_details?.cached_tokens??u.input_tokens_details?.cached_tokens??
     u.cache_read_input_tokens??u.prompt_cache_hit_tokens)}
 }
+function chatUsage(u={}){
+  const usage=devUsage(u||{});
+  const written=u?.input_tokens_details?.cache_write_tokens;
+  if(Number.isSafeInteger(written)&&written>=0&&written<=1e10)usage.cache_creation_input_tokens??=written;
+  for(const key of ['ephemeral_5m_input_tokens','ephemeral_1h_input_tokens']){
+    const n=u?.cache_creation?.[key];
+    if(Number.isSafeInteger(n)&&n>=0&&n<=1e10)(usage.cache_creation??={})[key]=n
+  }
+  return usage
+}
 const cachedCount=n=>Number.isSafeInteger(n)&&n>=0&&n<=1e10?{prompt_tokens_details:{cached_tokens:n}}:{};
-async function parseClaude(stream,dev=false){
+async function parseClaude(stream,dev=false,capture){
   const chunks=[];let size=0;
   for await(const part of stream){size+=part.length;requireOK(size<=524288);chunks.push(Buffer.from(part))}
   const obj=JSON.parse(Buffer.concat(chunks).toString());
+  capture?.(obj);
   if(dev&&(obj.stop_reason==='model_context_window_exceeded'||profiles.contextError(obj.error)))throw Error('context_too_large');
   if(dev&&profiles.imagesUnsupported(obj.error))throw Error('images_unsupported');
   requireOK(obj.type==='message'&&obj.role==='assistant'&&Array.isArray(obj.content));
@@ -270,12 +281,13 @@ async function parseClaude(stream,dev=false){
     usage.total_tokens=usage.prompt_tokens+u.output_tokens;
     Object.assign(usage,cachedCount(u.cache_read_input_tokens??0))
   }
-  if(dev&&Number.isSafeInteger(u.cache_creation_input_tokens)&&u.cache_creation_input_tokens>=0&&u.cache_creation_input_tokens<=1e10)
+  if(Number.isSafeInteger(u.cache_creation_input_tokens)&&u.cache_creation_input_tokens>=0&&u.cache_creation_input_tokens<=1e10)
     usage.cache_creation_input_tokens=u.cache_creation_input_tokens;
   const ok=['end_turn','max_tokens'].includes(obj.stop_reason)&&obj.content.every(b=>['thinking','redacted_thinking'].includes(b?.type)||(b?.type==='text'&&typeof b.text==='string'));
   let content=ok?obj.content.filter(b=>b.type==='text').map(b=>b.text).join('').trim():'';
   content=content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
-  return {...(dev&&{model:obj.model}),choices:[{finish_reason:ok&&obj.stop_reason==='end_turn'?'stop':'length',message:{role:'assistant',content}}],usage}
+  if(!dev&&u.cache_creation)usage.cache_creation=chatUsage(u).cache_creation;
+  return {model:obj.model,choices:[{finish_reason:ok&&obj.stop_reason==='end_turn'?'stop':'length',message:{role:'assistant',content}}],usage}
 }
 function ready(p){
   return Boolean(p?.eligible&&scopeOK(p)&&p.access_token&&!(p.blockedUntil>now())&&
@@ -512,7 +524,7 @@ function cooldown(p,seconds){
     return true
   }catch{return false}
 }
-async function parseStream(stream,diag={},dev=false){
+async function parseStream(stream,diag={},dev=false,capture){
   const decoder=new TextDecoder();
   const parts=[];
   let size=0,raw='',tail='';
@@ -529,6 +541,7 @@ async function parseStream(stream,diag={},dev=false){
   let completed=null,items=[],deltas=[],texts=[],usage=null,cut=false;
   const parse=e=>{
     requireOK(e&&typeof e==='object');
+    capture?.(e.response||e);
     if(/^response\.(?:output|content|reasoning|refusal|completed)/.test(e.type)||e.response?.output?.length||e.response?.usage?.output_tokens||e.output?.length||e.usage?.output_tokens||e.output_text||e.response?.output_text||[e.status,e.response?.status].includes('completed'))diag.started=true;
     const open=e.type==='response.incomplete'?e.response:e.status==='incomplete'?e:null;
     if(open&&!open.error&&!e.error&&open.incomplete_details?.reason==='max_output_tokens'){completed=open;cut=true;return}
@@ -579,7 +592,7 @@ async function parseStream(stream,diag={},dev=false){
   if(!cut&&(typeof value!=='string'||!value.trim())){diag.reason='empty_text';throw Error('missing text')}
   const u=completed.usage||usage||{};
   if(dev)return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:devUsage(u)};
-  return {choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:{prompt_tokens:u.input_tokens,completion_tokens:u.output_tokens,total_tokens:u.total_tokens,...cachedCount(u.input_tokens_details?.cached_tokens)}}
+  return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:chatUsage(u)}
 }
 const notSent=[503,null,true]; // refused here, before any provider was asked
 async function dispatch(body,signal,renewed=null){
@@ -614,6 +627,12 @@ async function dispatch(body,signal,renewed=null){
     planBody.input=[{role:'user',content:planBody.input.flatMap(m=>m.content)}]
   }
   // The subscription route is never sent an output cap.
+  function chatReceipt(name){
+    const route=p?'subscription':custom?'profile':provider;
+    const actual=profiles.customModel(name)&&!name.includes(token)?name:upstream;
+    const official=!p&&(!custom||['api.openai.com','api.anthropic.com','api.deepseek.com'].includes(new URL(custom.base).hostname));
+    return {route,model:actual,official,...(custom&&{profile:custom.id})}
+  }
   const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom,Array.isArray(body.messages?.[1]?.content)):
     responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
@@ -640,58 +659,66 @@ async function dispatch(body,signal,renewed=null){
     try{save('route-status.json',summary);if(p)save('plan-issue.json',summary)}catch{}
     throw err
   }
-  let parsed=false;
+  let parsed=false,receipt=null;
+  // Preserve only the meter when the provider charged for a rejected answer.
+  function capture(raw){
+    if(multi||!raw?.usage)return;
+    const usage=chatUsage(raw.usage);
+    if(claude&&usage.prompt_tokens!==undefined)
+      usage.prompt_tokens+=(usage.cache_creation_input_tokens??0)+(usage.prompt_tokens_details?.cached_tokens??0);
+    if(Object.keys(usage).length)receipt={...chatReceipt(raw.model),usage}
+  }
   const diag={};
   try{
     if(!result.ok){
-      if(p||multi){
-        try{
-          let buf=result.detail||'';
-          for await(const part of result.body||[]){
-            if(buf.length+part.length>65536)break;
-            buf+=Buffer.from(part).toString('utf8')
-          }
-          const issue=JSON.parse(buf)?.error;
-          if(multi&&profiles.contextError(issue))return tooLarge;
-          if(multi&&profiles.imagesUnsupported(issue))return noImages;
-          const code=issue?.code;
-          if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
-        }catch{}
-        if(!p)return [result.status===424?503:result.status,null];
-        if(result.status===401){
-          await rejectLogin(p);
-          let fresh=null;
-          if(!renewed){try{fresh=await patient()}catch{}}
-          // The rejected request generated nothing. Only retry once on a renewed subscription.
-          if(fresh&&ready(fresh))return dispatch(body,signal,fresh);
-          // A paid retry is still reserved and metered by the host, never here.
-          if(backoff())return [424,null];
-          return [401,null]
+      try{
+        let buf=result.detail||'';
+        for await(const part of result.body||[]){
+          if(buf.length+part.length>65536)break;
+          buf+=Buffer.from(part).toString('utf8')
         }
-        const quota=result.status===429&&(!diag.category||diag.category==='subscription_sharing_usage_limit_exceeded');
-        if((quota||(result.status===503&&allowBackup(diag)))&&backoff())return [424,null];
+        const raw=JSON.parse(buf),issue=raw?.error;
+        capture(raw);
+        if(multi&&profiles.contextError(issue))return tooLarge;
+        if(multi&&profiles.imagesUnsupported(issue))return noImages;
+        const code=issue?.code;
+        if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
+      }catch{}
+      if(!p)return [result.status===424?503:result.status,receipt];
+      if(result.status===401){
+        await rejectLogin(p);
+        let fresh=null;
+        if(!renewed){try{fresh=await patient()}catch{}}
+        // The rejected request generated nothing. Only retry once on a renewed subscription.
+        if(fresh&&ready(fresh))return dispatch(body,signal,fresh);
+        // A paid retry is still reserved and metered by the host, never here.
+        if(backoff())return [424,receipt];
+        return [401,receipt]
       }
-      return [result.status===424?503:result.status,null]
+      const quota=result.status===429&&(!diag.category||diag.category==='subscription_sharing_usage_limit_exceeded');
+      if((quota||(result.status===503&&allowBackup(diag)))&&backoff())return [424,receipt];
+      return [result.status===424?503:result.status,receipt]
     }
     let response;
     try{
-      if(claude)response=await parseClaude(result.body,multi);
-      else if(p||responses)response=await parseStream(result.body,diag,multi);
+      if(claude)response=await parseClaude(result.body,multi,capture);
+      else if(p||responses)response=await parseStream(result.body,diag,multi,capture);
       else{
         const raw=await result.json();
+        capture(raw);
         if(multi&&profiles.contextError(raw?.error))return tooLarge;
         if(multi&&profiles.imagesUnsupported(raw?.error))return noImages;
         response=custom?profiles.chatReply(raw):raw;
-        if(multi){
+        if(custom||multi){
           response.model=raw.model;
-          response.usage=devUsage(raw.usage||{})
+          response.usage=multi?devUsage(raw.usage||{}):chatUsage(raw.usage)
         }
       }
     }catch(err){
       if(multi&&err.message==='context_too_large')return tooLarge;
       if(multi&&err.message==='images_unsupported')return noImages;
-      if(p&&allowBackup(diag)&&backoff())return [424,null];
-      if(diag.reason==='provider_error')return [503,null];
+      if(p&&allowBackup(diag)&&backoff())return [424,receipt];
+      if(diag.reason==='provider_error')return [503,receipt];
       throw err
     }
     if(custom){
@@ -704,12 +731,6 @@ async function dispatch(body,signal,renewed=null){
         requireOK(!content.includes(token));
         response.choices[0].message.content=content
       }
-      const usage={};
-      for(const name of ['prompt_tokens','completion_tokens','total_tokens']){
-        const n=response.usage?.[name];
-        if(Number.isSafeInteger(n)&&n>=0&&n<=1e10)usage[name]=n
-      }
-      response.usage=multi?devUsage(response.usage):{...usage,...cachedCount(response.usage?.prompt_tokens_details?.cached_tokens)}
     }
     // Only a self-development step can use the start of a longer answer.
     parsed=Boolean(response.choices?.[0]?.message?.content)&&(dev||response.choices[0].finish_reason!=='length');
@@ -719,7 +740,10 @@ async function dispatch(body,signal,renewed=null){
       const actual=valid(response.model)&&!response.model.includes(token)?response.model:upstream;
       return [200,{route,model:actual,...(custom&&{profile:custom.id}),choices:response.choices,usage:response.usage}]
     }
-    return [200,response]
+    return [200,{...response,...chatReceipt(response.model)}]
+  }catch(err){
+    if(receipt)return [502,receipt];
+    throw err
   }finally{
     if(p&&!parsed&&result.ok){
       diag.reason??='format_error';
@@ -737,8 +761,12 @@ function handler(){
   const key='Bearer '+read('model.secret');
   return async(req,res)=>{
     function respond(status,body={},unsent=false){
+      // Keep error bodies identical for older hosts, including rejected content.
+      const meter=status!==200&&body.route&&body.usage;
       const payload=JSON.stringify(body);
-      res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','connection':'close',...(unsent?{'x-not-sent':'1'}:{})});res.end(payload)
+      res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','connection':'close',
+        ...(unsent&&{'x-not-sent':'1'}),...(meter&&{'x-model-usage':payload})});
+      res.end(meter?'{}':payload)
     }
     if(req.headers.host==='127.0.0.1:18766'&&req.method==='GET'&&req.url.startsWith('/auth/callback?'))return callback(req,res).catch(()=>res.destroy());
     if(req.headers.host!=='127.0.0.1:18766'||req.headers.origin||!same(req.headers.authorization,key))return respond(403);

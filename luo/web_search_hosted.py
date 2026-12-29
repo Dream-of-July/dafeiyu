@@ -139,28 +139,35 @@ def search(query, guard, *, fresh=False):
         body = model._encode(dict(model=name,tools=[dict(type='web_search',search_context_size='low')],
             tool_choice='required',include=['web_search_call.action.sources'],max_tool_calls=3,
             input=_INSTRUCTION+query))
-        meter = model.Model(app.meter,env={'LUO_DAILY_CALLS':settings['daily'],'LUO_DAILY_TOKENS':settings['tokens']})
+        meter = model.Model(app.meter,env={'LUO_DAILY_CALLS':settings['daily'],'LUO_DAILY_TOKENS':settings['tokens'],
+                    'LUO_BASE_URL':base,'LUO_MODEL':name,'LUO_MAX_OUTPUT':1536})
+        meter.daily_usd = settings.get('usd',meter.daily_usd)
         now = int(time.time())
         day = model._day(now)
         reserve = 96+len(body)+1536
         if not guard():
             raise model.ModelError('interrupted')
-        meter._reserve(day,reserve,search_cap=cap)
+        meter._reserve(day,reserve,search_cap=cap,now=now)
         outcome = 'bad_response'
         total = prompt = output = 0
         try:
             response = model._post(endpoint,key,body,TIMEOUT,unsupported=_unsupported,**connection)
             total,prompt,output = model._meter(response,responses=True)
             meter._count_cached(day,response)
+            rows = response.get('output')
+            if isinstance(rows,list):
+                meter.searches = sum(isinstance(item,dict) and item.get('type')=='web_search_call' for item in rows)
             result = _parse(response)
             outcome = 'ok'
             return result
         except model.ModelError as exc:
             outcome = exc.code
+            if exc.meter is not None:
+                total,prompt,output = meter._failure(exc)
             if outcome=='unsupported_model':
                 cooldowns[target] = time.monotonic()+3600
             raise
         finally:
             charge = meter._settle(day,reserve,int(outcome!='ok'),total,prompt,output,code=outcome)
-            model.record_op(app.meter,now,'openai','自主搜索',outcome,prompt,output,charge,meter.cached)
-            app.meter.commit()
+            model.record_op(app.meter,now,'openai','自主搜索',outcome,prompt,output,charge,meter.cached,bill=meter.bill)
+            if app.meter.isolation_level is not None:app.meter.commit()

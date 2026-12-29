@@ -100,9 +100,10 @@ class ClaudeModel(Model):
 
     def __init__(self, db, *, env=None, connect=None):
         config = os.environ if env is None else env
-        names = ('LUO_ALLOW_REMOTE', 'LUO_DAILY_CALLS', 'LUO_DAILY_TOKENS',
+        names = ('LUO_ALLOW_REMOTE', 'LUO_DAILY_CALLS', 'LUO_DAILY_TOKENS', 'LUO_DAILY_USD',
                  'LUO_MAX_OUTPUT', 'LUO_TIMEOUT')
         super().__init__(db, env={k: config[k] for k in names if k in config}, connect=connect)
+        self.base = 'https://api.anthropic.com/v1'
         self.model = config.get('LUO_CLAUDE_MODEL', DEFAULT_MODEL).strip()
         self.key = config.get('ANTHROPIC_API_KEY', '')
         self.vision_enabled = config.get('LUO_INLINE_IMAGES')=='1'
@@ -148,11 +149,11 @@ class ClaudeModel(Model):
             raise ModelError('bad_input') from None
         return body, 96 + size + self.max_output + 2048*len(images)
 
-    def generate(self, system: str, payload: dict, images: list[str], now: int) -> dict:
+    def _generate(self, system, payload, images, now):
         day = _day(now)
         body, reserve = self._request(system, payload, images)
-        self._reserve(day, reserve, len(images))
-        failed, prompt, output, code = 1, 0, 0, ''
+        self._reserve(day, reserve, len(images), now=now)
+        failed, prompt, output, code, estimate = 1, 0, 0, '', self.input_estimate
         try:
             options = {'connect': self._connect} if self._connect is not None else {}
             result = _post(self.key, body, self.timeout, **options)
@@ -165,7 +166,11 @@ class ClaudeModel(Model):
             return answer
         except ModelError as error:
             code = error.code
+            if error.meter is not None:
+                _, prompt, output = self._failure(error)
+            if error.unsent:
+                estimate = 0
             raise
         finally:
             self._settle(day, reserve, failed, prompt + output, prompt, output, code=code,
-                         estimate=self._estimate(reserve, images))
+                         estimate=estimate)

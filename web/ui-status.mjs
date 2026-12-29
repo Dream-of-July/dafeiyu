@@ -1,5 +1,6 @@
 // One honest answer to "is she all right?", used everywhere. The worst problem comes first.
 import {clock, num} from './ui-dom.mjs';
+import {drained, halted} from './ui-spend.mjs';
 
 const WIRE = {
   missing: ['未连接 QQ', '连接 QQ 后，她才能接收群消息。'], disabled: ['QQ 接入已关闭', '请在本机配置中打开，然后重新启动。'],
@@ -49,8 +50,8 @@ export function status(S) {
   else if (link?.status === 'node_missing') add('bad', 'ChatGPT 订阅不可用', link.message, 'model');
   else if (link && link.available === false) add('bad', '模型未连接', '可以接收消息，但无法生成回复。请在“模型”中检查。', 'model');
   else if (link?.selected === 'blocked') add('bad', '模型未授权', '可以接收消息，但无法生成回复。请在“模型”中登录或更换线路。', 'model');
-  if (u.daily_calls === 0 || u.daily_tokens === 0) add('bad', '每日额度为 0', '已停止所有回复。可在“用量”中调高额度。', 'usage');
-  else if (u.daily_calls && (u.calls >= u.daily_calls || u.charged_tokens >= u.daily_tokens)) add('bad', '今日额度已用完', `${reset} 恢复。在此之前不会回复。`, 'usage');
+  if (halted(u)) add('bad', '每日额度为 0', '已停止所有回复。可在“用量”中调高额度。', 'usage');
+  else if (drained(u)) add('bad', '今日额度已用完', `${reset} 恢复。在此之前不会回复。`, 'usage');
   else if (u.quiet) add('warn', '今日额度即将用完', `已停止主动发言，${reset} 恢复。`);
   if (S.connected && !S.paused && S.rooms?.some(r => r.error)) add('warn', '部分群消息处理失败', '可能遗漏了几条消息。');
   for (const name of [S.alarm].flat().filter(x => ALARM[x])) add('warn', ALARM[name], '其他功能不受影响。可重新启动后再试。', 'system');

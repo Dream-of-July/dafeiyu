@@ -46,6 +46,7 @@ class Reply:
     ats: tuple[tuple[str, str], ...] = ()  # the name as written after @, and whose account it is
     forward: str = ''  # a message from the chat, passed on as it is
     cites: tuple[tuple[str, int], ...] = ()  # a bubble, and the line it quotes
+    visit: dict | None = None
 
 
 def overlay(app):
@@ -53,8 +54,10 @@ def overlay(app):
     return shop.overlay().strip() if shop else ''
 
 
-def system(name, persona, tastes, *, private=False, rules='', poke=True, stickers_on=True, collect=True, grown=None) -> str:
+def system(name, persona, tastes, *, private=False, rules='', poke=True, stickers_on=True, collect=True, grown=None, visit=False) -> str:
     template = mate_text.PRIVATE if private else mate_text.GROUP
+    if private and visit:
+        template = mate_text.PRIVATE_VISIT
     if not poke or not stickers_on or not collect:
         template = '\n'.join(line for line in template.split('\n')
                              if (poke or not line.startswith('"poke"')) and
@@ -300,7 +303,8 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
                  stickers.short_note(raw.get('sticker')) if stickers_on else '', choice('react', mate_text.REACTS), raw.get('poke') is True,
                  short('need') if allow_need else '', short('later'), choice('signal', _SIGNALS),
                  worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved, tuple(ats),
-                 forward[:12] if isinstance(forward := raw.get('forward'), str) else '', tuple(cites)), ''
+                 forward[:12] if isinstance(forward := raw.get('forward'), str) else '', tuple(cites),
+                 raw.get('visit') if type(raw.get('visit')) is dict else None), ''
 
 
 def _outside_quotes(text, index):

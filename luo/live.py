@@ -18,6 +18,7 @@ import time
 
 from . import storage, bili_card, commands, conversation_flow, member_details, bridge, curiosity, events, learning, limits, localtime, media_repair, memory, onebot, pacing, qq, qq_media, rhythm, turns
 from .model import ModelError
+from . import billing
 from .engine import Config
 
 
@@ -505,8 +506,7 @@ class Live:
         # Leave a margin for normal conversation even when a new opinion is
         # needed in addition to the short share itself.
         usage = engine.model.usage(_now())
-        if (usage['daily_calls'] - usage['calls'] < 3
-                or usage['daily_tokens'] - usage['charged_tokens'] < 24000):
+        if billing.low(usage, 3):
             return dict(status='silent', reason='budget')
         with db:
             db.execute('BEGIN IMMEDIATE')

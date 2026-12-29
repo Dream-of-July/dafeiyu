@@ -325,7 +325,7 @@ ALLOWED = frozenset("""
     chat-choices chat-groups chat-friend
     cooldown-clear diary-clear failures-seen forget govern inbox learn lookup-check
     media-pause member member-prefs mode model-options online-override pause people persons person person-card
-    private private-switch reconnect release-mute retire review-sticker search-history
+    private private-switch private-visit reconnect release-mute retire review-sticker search-history
     self-voice settings state home-peek usage-history
     forge-bonus forge-cancel forge-compile forge-config forge-design forge-detail
     forge-discover forge-docs forge-example forge-extend forge-grant forge-mend

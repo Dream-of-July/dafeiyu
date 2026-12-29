@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo, available_timezones
 
 from platforms import capabilities, native
 from platforms.base import atomic_write
-from . import __version__, storage, owner as owner_info
+from . import __version__, billing, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import dev_files, official
 from . import forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
@@ -80,7 +80,7 @@ def number(x,lo,hi):
 
 
 def validate_settings(current,patch):
-    check(type(patch) is dict and not set(patch)-DEFAULTS.keys())
+    check(type(patch) is dict and not set(patch)-DEFAULTS.keys()-{'usd'})
     s={**DEFAULTS,**current,**patch}
     check(type(s['timezone']) is str,'不支持的时区')
     try:
@@ -124,6 +124,7 @@ def validate_settings(current,patch):
     check(s['persona']==voice.CHARACTER or owner_info.name not in s['persona'],f'请将与{owner_info.name}有关的内容写在“与主人的关系”中')
     number(s['daily'],0,2000)
     number(s['tokens'],0,8000000)
+    check(billing.valid_usd(s.setdefault('usd', billing.default_usd(s['tokens']))))
     for attr in ('join','bridge'):
         number(s[attr],0,100)
     for attr in ('curiosity','auto','share','privateDailyLimit'):
@@ -204,8 +205,16 @@ class Pool:
             connect={'connect': runtime.model} if runtime is not None else {}
             self.client=cls(studio.meter,env=options,**connect)
 
-    def usage(self,now):
-        return self.client.usage(now)
+        self.client.daily_usd=opts.get('usd',self.client.daily_usd)
+        self.client.price_entry=partial(billing.profile_entry,self)
+        if self._gateway():
+            self.client.selection_line=partial(billing.selected,self)
+            self.client.profile_line=partial(billing.profile_line,self)
+
+    def usage(self,now,status=None):
+        client=copy.copy(self.client)
+        if self._gateway():client.selection_line=partial(billing.selected,self,status)
+        return client.usage(now)
 
     def generate(self,system,payload,images,now,*,seconds=None):
         if self.lane=='offline':
@@ -224,6 +233,7 @@ class Pool:
             # Budget changes take effect even for already queued messages.
             client.daily_calls=self.client.daily_calls=self.studio.settings['daily']
             client.daily_tokens=self.client.daily_tokens=self.studio.settings['tokens']
+            client.daily_usd=self.client.daily_usd=self.studio.settings.get('usd',billing.default_usd(client.daily_tokens))
             if prepared and (self.studio.halt.is_set() or called_off()):
                 raise ModelError('interrupted')
             start=time.monotonic()
@@ -242,6 +252,7 @@ class Pool:
                 raise ModelError('interrupted')
             client.daily_calls=self.client.daily_calls=self.studio.settings['daily']
             client.daily_tokens=self.client.daily_tokens=self.studio.settings['tokens']
+            client.daily_usd=self.client.daily_usd=self.studio.settings.get('usd',billing.default_usd(client.daily_tokens))
             return self._invoke(client,system,payload,prepared)
 
     @contextmanager
@@ -488,10 +499,23 @@ class Pool:
                 if total:self.reported=total
                 self.billed+=1
                 task='群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion')
-                record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0))
+                record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0),bill=client.bill)
             elif getattr(self,'no_charge',None):
                 self.no_charge()
-            db.commit()
+            if db.isolation_level is not None:db.commit()
+
+
+class NotePool(Pool):
+    def develop(self,system,messages,**options):
+        start=time.time()
+        try:
+            reply=super().develop(system,messages,**options)
+        except ModelError as error:
+            if error.code not in card_worker.UNSENT:
+                billing.note_receipt(self,getattr(error,'receipt',None),start,system,messages)
+            raise
+        billing.note_receipt(self,reply,start,system,messages)
+        return reply
 
 
 def _conn(path):
@@ -499,7 +523,8 @@ def _conn(path):
     # The client meter is used from the UI and the model worker. Do not
     # share cached cursors across those threads while network calls are active.
     native.prepare_database(path)
-    db=storage.connect(path,check_same_thread=False,cached_statements=0)
+    db=storage.connect(path,check_same_thread=False,cached_statements=0,
+                       factory=billing.MeterConnection if path.name=='meter.sqlite' else sqlite3.Connection)
     native.enforce_private_path(path)
     db.execute('PRAGMA busy_timeout=4000')
     return db
@@ -570,6 +595,7 @@ class Studio:
         if isinstance(saved,dict) and voice.is_stock_relationship(saved.get('relationship')):
             saved.pop('relationship')
         self.settings=validate_settings(DEFAULTS,saved)
+        self.settings['usd']=billing.load_limit(self.home,self.settings['tokens'])
         self.settings['moderation'].update(moderation.load_counts(self.home,self._preferences))
         self.settings['voiceLines']=voice_lines.seed(self.home)
         self.meter=_conn(self.home/'meter.sqlite')
@@ -681,7 +707,7 @@ class Studio:
         if capabilities.for_app(self).workshop:
             self._open_dev()
         from . import avatars
-        for target in (self._listen,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,Pool,_conn).run,lambda:avatars.worker(self)):
+        for target in (self._listen,self.forge.run,self._watch,self._discover,self._reviews,self.browse.run,self._background,self.moderator.run,self.review.run,lambda:media_repair.worker(self),card_worker.Worker(self,NotePool,_conn).run,lambda:avatars.worker(self)):
             t=threading.Thread(target=target,daemon=True)
             t.start()
             self.threads.append(t)
@@ -1516,11 +1542,11 @@ class Studio:
             current['notes']=card_page.overview(db,selected,now,self.controls['mate'])
             recent=self.live.recent(now)
             feeling=rhythm.feeling(db,self.rooms,now)
-        usage=Pool(self).usage(now)
-        usage.update(resets_at=(now//86400+1)*86400,quiet=mate_live.quiet(usage))
-        ops=memory.rows(self.meter,'SELECT ts,lane,task,outcome,prompt,completion,charged FROM ops ORDER BY rowid DESC LIMIT 20')
-        until=self.online_until if self.online_until>now else 0
         model_link=self.links.status() if self.links else None
+        usage=Pool(self).usage(now,model_link)
+        usage.update(resets_at=(now//86400+1)*86400,quiet=mate_live.quiet(usage))
+        ops=memory.rows(self.meter,billing.OPERATIONS)
+        until=self.online_until if self.online_until>now else 0
         if getattr(self,'without_node',False):
             paid=api_profiles.paid_route(self.home,self.controls)
             if paid:
@@ -1544,18 +1570,7 @@ class Studio:
     def _usage_history(self,count):
         end=(int(time.time())//86400+1)*86400
         start=end-count*86400
-        days=[dict(day=datetime.fromtimestamp(ts,timezone.utc).date().isoformat(),
-                   calls=0,tokens=0,chat=0,notes=0,other=0) for ts in range(start,end,86400)]
-        for day,task,calls,charged in self.meter.execute("""
-                SELECT (ts-?)/86400 AS idx,task,count(*),sum(charged)
-                FROM ops WHERE ts>=? AND ts<? GROUP BY idx,task""",(start,start,end)):
-            row=days[day]
-            category=('chat' if task in ('群聊','群聊写稿','私聊') else
-                      'notes' if task in (card_worker.TASK,self_voice.TASK) else 'other')
-            row['calls']+=calls
-            row['tokens']+=charged
-            row[category]+=charged
-        return dict(days=days,resets_hour_utc=0)
+        return billing.history(self.meter,start,end,(card_worker.TASK,self_voice.TASK))
 
     def _restart_info(self):
         u=getattr(self,'updates',None)
@@ -1573,16 +1588,21 @@ class Studio:
         if save_seed:check(not seed_path.is_symlink(),'说法样本路径无效')
         if save_prefs:
             check(not self.config.is_symlink(),'偏好设置路径无效')
-            prefs={k:v for k,v in s.items() if k!='voiceLines'
+            prefs={k:v for k,v in s.items() if k not in ('voiceLines','usd')
                    and not (k=='relationship' and v==voice.RELATIONSHIP)}
             prefs['moderation']={k:min(v,moderation.DEFAULTS[k]) for k,v in s['moderation'].items()}
             data=raw(prefs)
             atomic(self.config,data)
-        counts_saved=False
+        counts_saved=limit_saved=False
+        path=self.home/'daily-usd.json'
         try:
             if save_prefs:
                 moderation.save_counts(self.home,data,s['moderation'])
                 counts_saved=True
+                if path.is_symlink():raise OSError()
+                previous=path.read_bytes() if path.exists() else None
+                atomic(path,raw(dict(usd=s['usd'])))
+                limit_saved=True
             if save_seed:
                 emoji_library._write(seed_path,raw(dict(v=1,lines=s['voiceLines'])))
         except (OSError,ValueError):
@@ -1590,6 +1610,9 @@ class Studio:
             if save_prefs:
                 if self._preferences is None:self.config.unlink()
                 else:atomic(self.config,self._preferences)
+                if limit_saved:
+                    if previous is None:path.unlink()
+                    else:atomic(path,previous)
                 if counts_saved:moderation.save_counts(self.home,self._preferences,self.settings['moderation'])
             raise Problem('无法保存设置，请检查数据目录权限',500) from None
         if save_seed:
@@ -1806,7 +1829,7 @@ class Studio:
                 else:self.live.revoke(room)
                 if route in ('forget','amend','card'):return self.directory.member(self.live.reader,room,speaker,zone=self.settings['timezone'])
             return self.state(room)
-        if route in ('inbox','private','private-switch','browse','browse-refresh','browse-toggle'):
+        if route in ('inbox','private','private-switch','private-visit','browse','browse-refresh','browse-toggle'):
             check(self.live and not self.halt.is_set() and liveconfig.exists_unchanged(self.home,self.plan),'授权已变化',403)
             if route.startswith('browse'):
                 if route=='browse-toggle':
@@ -1816,6 +1839,11 @@ class Studio:
                 return self.browse.status()
             if not self.inbox and route=='inbox':return dict(enabled=False,limit=60,contacts=[])
             check(self.inbox and self.inbox.binding_current(),'私聊配置已变更',403)
+            if route=='private-visit':
+                uid=self.inbox.ids.get(string(p['id'],48))
+                check(uid is not None and type(p.get('on')) is bool)
+                self.inbox.visits.switch(uid,p['on'])
+                return self.inbox.summary()
             if route=='private-switch':
                 check(type(p.get('enabled')) is bool)
                 self.inbox.toggle(p['enabled'])
@@ -1942,7 +1970,7 @@ class Studio:
             stopped=before['auto'] and not self.settings['auto']
             if stopped:self.forge.invalidate()
             if (stopped or any(before[k]!=self.settings[k] for k in ('moderation','privateDailyLimit'))
-                    or any(self.settings[k]<before[k] for k in ('privatePerPersonDaily','daily','tokens'))):
+                    or any(self.settings[k]<before[k] for k in ('privatePerPersonDaily','daily','tokens','usd'))):
                 if self.inbox:self.inbox.revoke()
                 if self.live:
                     self.moderator.revoke()

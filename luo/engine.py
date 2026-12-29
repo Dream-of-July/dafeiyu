@@ -15,6 +15,7 @@ from . import voice_lines, threads, limits, workshop_tools, research, controls, 
 from .memory import first
 from . import agent_loop, bili_card, mate, preview_image, writer
 from .model import Model, ModelError
+from . import billing
 
 
 @dataclass(frozen=True)
@@ -125,8 +126,7 @@ class Engine:
         if gate and not gate.acquire(blocking=False):return False
         try:
             used=usage(now)
-            return (used['calls'] < used['daily_calls']*.8 and
-                    used['charged_tokens'] < used['daily_tokens']*.8)
+            return billing.share(used) < .8
         finally:
             if gate:gate.release()
 
@@ -793,8 +793,7 @@ class Engine:
         # One attempt per revision per UTC day. Leave capacity for ordinary replies.
         if isinstance(self.model,Model):
             used = self.model.usage(now)
-            if (used['daily_calls']-used['calls']<2 or
-                used['daily_tokens']-used['charged_tokens']<24000):
+            if billing.low(used, 2):
                 return
         self.db.execute("""CREATE TABLE IF NOT EXISTS reflections(
                       day INTEGER,event TEXT,revision INTEGER,PRIMARY KEY(day,event,revision))""")

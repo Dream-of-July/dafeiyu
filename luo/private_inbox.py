@@ -62,6 +62,10 @@ def _now():
     return int(time.time())
 
 
+# A colon cannot occur in an incoming OneBot mid.
+VISIT_PREFIX = 'visit:'
+
+
 def _day(now, zone=localtime.DEFAULT):
     return localtime.day_start(localtime.day(now, zone), zone)
 
@@ -208,6 +212,8 @@ class Inbox:
             self._receipts_ready = bool(self.db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_receipts'").fetchone())
 
+        from . import visits
+        self.visits = visits.Store(self)
         if getattr(self.studio,'controls',{}).get('mate'):
             from . import mate_private
             mate_private.init(self)
@@ -314,6 +320,7 @@ class Inbox:
             self.db.execute("""INSERT INTO inbox_forgotten VALUES(?,?) ON CONFLICT(uid)
                             DO UPDATE SET ts=max(ts,excluded.ts)""",(uid,cutoff))
             cutoff=self._cutoff(uid)
+            self.visits.drop(uid,cutoff=cutoff)
             self.db.execute("UPDATE inbox SET text='',answer='' WHERE uid=? AND ts<=?",(uid,cutoff))
             self.db.execute('DELETE FROM inbox_tools WHERE uid=? AND ts<=?',(uid,cutoff))
             self.db.execute('DELETE FROM inbox_pacing WHERE peer=? AND ts<=?',(self._key(uid),cutoff))
@@ -332,6 +339,7 @@ class Inbox:
             last=self._visual.get(uid)
             if last and (len(last)<5 or last[4]==mid):self._visual.pop(uid,None)
         with self._sql,self.db:
+            self.visits.drop(uid,mid)
             self.db.execute("UPDATE inbox SET text='' WHERE uid=? AND mid=?",(uid,mid))
             if self._receipts_ready:
                 from . import mate_private
@@ -452,6 +460,8 @@ class Inbox:
                 video=member and any(k in ('video','short_video') for k in kinds),
                 voice=member and voice_text.spoken(body),chat=member and forwarded.number(body) or '',
                 notice='poke' if packet.get('_notice')=='poke' else '',
+                direct_text=any(x['type']=='text' and type(x['data'].get('text')) is str
+                                and x['data']['text'].strip() for x in parts),
                 pace_plain=uid==str(self.studio.july) and all(k=='text' for k in kinds),
                 generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
                 queued=time.monotonic(),stop=bool(boundary))
@@ -476,6 +486,8 @@ class Inbox:
             return False
 
     def _loop(self):
+        from . import visits
+        next_visit = 0
         while not self._halt():
             try:
                 j = self._q.get(timeout=.2)
@@ -484,6 +496,13 @@ class Inbox:
                     if self._since is not None and self._since>_now()+15:self._since=_now()
                     for key,entry in list(self._visual.items()):
                         if entry[0]<time.monotonic():self._visual.pop(key,None)
+                if self.visits.enabled() and time.monotonic() >= next_visit:
+                    next_visit = time.monotonic()+visits.INTERVAL
+                    try:
+                        from . import mate_private
+                        mate_private.visit(self)
+                    except Exception:
+                        pass  # Optional work must never take down the inbox.
                 continue
             if getattr(self.studio,'controls',{}).get('mate'):
                 from . import mate_private
@@ -690,7 +709,9 @@ class Inbox:
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
             self._keep_person(j)
+            self.visits.received(j)
             if j.boundary=='stop':
+                self.visits.drop(j.uid)
                 self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
                 self._refusals.add(peer)
             if j.boundary=='resume':
@@ -1027,7 +1048,7 @@ class Inbox:
             avatar=self.studio.directory.avatar(self.studio.rooms[0],'u:'+uid)
         except (AttributeError,IndexError,OSError):
             avatar=info.get('avatar','')
-        return dict(id=token,name=owner_info.name if july else _label(info.get('name'),'好友'),
+        return dict(id=token,visit=self.visits.allowed(uid),name=owner_info.name if july else _label(info.get('name'),'好友'),
             avatar=avatar if isinstance(avatar,str) and re.fullmatch('/media/[a-f0-9]{64}',avatar) else '',
             is_july=july,last=stats[0] or 0,received=stats[1],sent=stats[2] or 0,used=stats[3] or 0,mood=owner_info.name if july else rhythm.closeness_label(closeness) or '初次接触')
 
@@ -1039,10 +1060,10 @@ class Inbox:
             start, end = self.allowance(now)
             where, params = ('', ()) if uid is None else (' AND uid=?', (uid,))
             stats = {r[0]:r[1:] for r in self.db.execute("""SELECT uid,max(max(ts,sent_at)),
-                     sum(ts>=? AND ts<?),sum(status='sent' AND sent_at>=? AND sent_at<?),
+                     sum(mid NOT LIKE ? AND ts>=? AND ts<?),sum(status='sent' AND sent_at>=? AND sent_at<?),
                      sum(status IN ('sent','unknown') AND sent_at>=? AND sent_at<?)
                      FROM inbox WHERE ts>=?""" + where + " GROUP BY uid",
-                     (today,tomorrow,today,tomorrow,start,end,now-14*86400,*params))}
+                     (VISIT_PREFIX+'%',today,tomorrow,today,tomorrow,start,end,now-14*86400,*params))}
         return stats, today, tomorrow, start, end
 
     def summary(self):
@@ -1078,10 +1099,12 @@ class Inbox:
         items = []
         for ts,text,status,answer,sent,summary,mid,receipt in reversed(rows):
             trace=json.loads(summary or '[]')
-            items.append(dict(side='human',name=contact['name'],_mid=mid,text=text,ts=ts,images=[],basis=(trace if status!='sent' else [])+[_BASIS[status]],status=status))
+            if not mid.startswith(VISIT_PREFIX):
+                items.append(dict(side='human',name=contact['name'],_mid=mid,text=text,ts=ts,images=[],basis=(trace if status!='sent' else [])+[_BASIS[status]],status=status))
             if answer and self._receipts_ready:
                 from . import mate_private
                 receipt,answer=mate_private.visible(self,uid,mid,receipt,answer)
+            if mid.startswith(VISIT_PREFIX) and not answer and status!='sent':continue
             if status=='sent' or (status=='unknown' and answer and self._receipts_ready):
                 items.append(dict(side='self',_mid=receipt,text=answer,ts=sent,images=[],basis=trace+[_BASIS['sent']],status='sent'))
         timeline=getattr(self.studio,'timeline',None)

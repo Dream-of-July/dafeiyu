@@ -8,6 +8,7 @@ import {words as spokenWords} from './ui-bubbles.mjs';
 import {todoList} from './ui-todos.mjs';
 import {readSetup, setupActions, setupTick, setupView, waiting} from './ui-setup.mjs';
 import {fresh, lookForUpdate, short} from './ui-update.mjs';
+import {share} from './ui-spend.mjs';
 
 /** Her latest lines in one group, each with the message that made her speak. */
 export function spoken(room, lines) {
@@ -59,7 +60,6 @@ export default {
     if (waiting(app)) return setupView(app);
     if (app.S.wiring === 'missing' && app.setup === undefined && !app.phone) return {flush: true, body: html`<div class="boot"><i class="spin"></i></div>`};
     const S = app.S, now = status(S), list = todoList(app), turns = recent(app), u = S.usage;
-    const share = Math.max(u.daily_calls ? u.calls / u.daily_calls : 0, u.daily_tokens ? u.charged_tokens / u.daily_tokens : 0);
     const more = now.also.length ? html`<p class="hero-also">${icon('warn')}${now.also.join('，')}</p>` : '';
     const pause = html`<button type="button" class="${S.paused ? 'btn go big' : 'clear'}" data-lens data-do="pause">${S.paused ? '恢复发言' : '暂停发言'}</button>`;
     const ways = (now.ways || []).map(id => html`<a class="clear" data-lens href="#settings/${id}">打开“${SETTINGS.find(x => x[0] === id)[1]}”</a>`);
@@ -67,7 +67,7 @@ export default {
         <section class="hero"><h2>${now.head}</h2><p>${now.line}</p>${more}<div class="hero-act">${pause}${ways}${said(app, 'pause')}</div></section>
         ${list.length ? html`<section class="group"><header><h2>待处理</h2></header><div class="block clear">${list.slice(0, 3)}${list.length > 3 ? fold(`另外 ${list.length - 3} 项`, list.slice(3), {key: 'more-todos'}) : ''}</div></section>` : ''}
         <section class="group"><header><h2>最近发言</h2></header><div class="block clear">${turns.length ? turns.map(t => talk(app, t)) : html`<div class="row"><span class="main">今天暂无发言。</span></div>`}</div></section>
-        <section class="group"><div class="block clear">${fresh(app) ? html`<a class="row" href="#settings/system" data-key="update"><span class="main">大肥鱼 ${short(app.news.version)} 可供更新</span>${icon('go', 'go')}</a>` : ''}<a class="row" href="#settings/usage" data-key="usage"><span class="main">${list.length ? '' : '没有待处理事项。'}今日额度已用 ${num(Math.min(100, Math.round(share * 100)))}%</span>${icon('go', 'go')}</a></div></section>
+        <section class="group"><div class="block clear">${fresh(app) ? html`<a class="row" href="#settings/system" data-key="update"><span class="main">大肥鱼 ${short(app.news.version)} 可供更新</span>${icon('go', 'go')}</a>` : ''}<a class="row" href="#settings/usage" data-key="usage"><span class="main">${list.length ? '' : '没有待处理事项。'}今日额度已用 ${num(Math.min(100, Math.round(share(u) * 100)))}%</span>${icon('go', 'go')}</a></div></section>
       </div>`};
   },
 };
