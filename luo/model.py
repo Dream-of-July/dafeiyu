@@ -150,6 +150,32 @@ class TextPayload(dict):
             raise ModelError('bad_input')
 
 
+def growing(body):
+    """A lookup's request, the same text as before, cut after each result already found.
+
+    Every step repeats all of it with one more result, and Claude reuses only whole blocks."""
+    head, found, tail = {}, None, {}
+    for key, value in body.items():
+        if key == 'tool_results':
+            found = [_encode(item).decode() for item in value]
+        else:
+            (head if found is None else tail)[key] = value
+    start = _encode(dict(head, tool_results=[])).decode()[:-2]
+    parts = [start, *(',' * bool(i) + item for i, item in enumerate(found))]
+    while len(parts) >= MAX_TEXT_PARTS:
+        parts[:2] = [''.join(parts[:2])]
+    rest = _encode(tail).decode()[1:]
+    parts.append(']' + (',' if tail else '') + rest)
+    payload = TextPayload(''.join(parts), parts=parts)
+    payload.update(body)
+    return payload
+
+
+def lookup(text):
+    """Is this the first text of such a request? A group or private thread starts with 【."""
+    return text.startswith('{')
+
+
 def _text_blocks(payload, text):
     # A note describing attached frames belongs to the variable last block.
     parts = payload.parts if isinstance(payload, TextPayload) else None
@@ -180,6 +206,10 @@ def _blocks(payload, images, split=True):
 
 def _turns(parts, text_type):
     """One turn per text part or consecutive run of images, in original order."""
+    if parts[0]['type'] == text_type and lookup(parts[0]['text']):
+        # The cut is only for Claude. The others find a repeated beginning by themselves.
+        texts = [part['text'] for part in parts if part['type'] == text_type]
+        parts = [dict(parts[0], text=''.join(texts)), *(part for part in parts if part['type'] != text_type)]
     turns = []
     for part in parts:
         if part['type'] != text_type and turns and turns[-1][0]['type'] != text_type:

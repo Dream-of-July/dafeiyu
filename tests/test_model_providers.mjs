@@ -99,6 +99,11 @@ try {
  }
  assert.equal(await call(segmented(32,4)),200);
  assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control).map(p=>p.text||p.type),['30','image']);
+ const steps=(...texts)=>({...body,messages:[body.messages[0],{role:'user',content:[...texts.map(text=>({type:'text',text})),image]}]});
+ const lookup=steps('{"found":[','1','],"left":2}');
+ assert.equal(await call(lookup),200);
+ assert.deepEqual(seen.at(-1).request.messages[0].content.filter(p=>p.cache_control),
+   [{type:'text',text:'1',cache_control:{type:'ephemeral'}}]);
  const sent=seen.length;
  for(const invalid of [segmented(33,0),segmented(2,5)])assert.notEqual(await call(invalid),200);
  assert.equal(seen.length,sent);
@@ -108,6 +113,17 @@ try {
    assert.deepEqual(seen.at(-1).request,{model:route==='api'?'o3':'gpt-5.1',input:splitInput,store:false,
      prompt_cache_key:cacheKey(route==='api'?'o3':'gpt-5.1'),
      stream:route==='subscription',...(route==='api'?{max_output_tokens:1536,text:{format:{type:'json_object'}}}:{})});
+ }
+ config('api');
+ assert.equal(await call(lookup),200);
+ assert.deepEqual(seen.at(-1).request.messages.map(m=>m.content),['format','{"found":[1],"left":2}',[image]]);
+ for(const route of ['api','subscription']){
+   config(route,{apiStyle:'responses',apiModel:'o3'});
+   const whole=steps('{"found":[1],"left":2}');
+   assert.equal(await call(whole),200);
+   const before=seen.at(-1).request;
+   assert.equal(await call(lookup),200);
+   assert.deepEqual(seen.at(-1).request,before);
  }
  config('api');
  assert.equal(await call(segmented()),200);

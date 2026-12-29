@@ -149,6 +149,7 @@ async function claudeCatalog(key,facts){
 const chatOutput=1536,devOutput=8000;
 // These answer 400 to an effort setting. Keep in sync with _NO_EFFORT in luo/anthropic.py.
 const noEffort=/^claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))/;
+const lookup=text=>text.startsWith('{');
 function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
   const content=plan.input.flatMap(m=>m.content).map(p=>{
     if(p.type==='input_text')return {type:'text',text:p.text};
@@ -160,7 +161,10 @@ function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
   if(!official)return body; // Other services may refuse the fields below.
   if(thread&&cap!==devOutput){
     const cache_control={type:'ephemeral',ttl:'1h'};
-    for(const b of content.slice(1).filter((_,i,a)=>!a[i+1]||a[i+1].type==='text').slice(-2))b.cache_control=cache_control;
+    const ends=content.slice(1).filter((_,i,a)=>!a[i+1]||a[i+1].type==='text').slice(-2);
+    // The next step of a lookup follows in seconds and repeats all but the last text. See luo/anthropic.py.
+    if(lookup(content[1].text)){if(ends[1])ends[0].cache_control={type:'ephemeral'}}
+    else for(const b of ends)b.cache_control=cache_control;
     const t=content[1].text,i=t.search(/\n\n【(?:前面的聊天|群聊)】\n/);
     if(t.startsWith('【这个群】')&&i>0){
       content[1].text=t.slice(i);
@@ -631,10 +635,11 @@ async function dispatch(body,signal,renewed=null){
   // This also covers a refresh timeout, a cooldown or changed settings before dispatch.
   if(!p&&token&&['subscription','local'].includes(body.reserved_route))return [424,null,true];
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
-  if(!multi&&custom&&Array.isArray(body.messages[1].content)){
+  const parts=body.messages[1]?.content;
+  if(!multi&&Array.isArray(parts)&&(custom||!claude&&lookup(parts[0].text))){
     body=joined(body);
     planBody=convert(body);
-    planBody.input=[{role:'user',content:planBody.input.flatMap(m=>m.content)}]
+    if(custom)planBody.input=[{role:'user',content:planBody.input.flatMap(m=>m.content)}]
   }
   // The subscription route is never sent an output cap.
   function chatReceipt(name){

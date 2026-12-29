@@ -23,6 +23,11 @@ def mark_thread(content):
     # Mark the end of the previous turn and this one, including any sheets.
     # Reserve the fourth marker for room information shared across rebuilds.
     ends = [i for i in range(len(content)) if i+1 == len(content) or content[i+1]['type'] == 'text']
+    if model.lookup(content[0]['text']):
+        # The next step follows in seconds and repeats all but the last text.
+        if len(ends) > 1:
+            content[ends[-2]]['cache_control'] = dict(type='ephemeral')
+        return
     for i in ends[-2:]:
         content[i]['cache_control'] = dict(type='ephemeral', ttl='1h')
     first = content[0]

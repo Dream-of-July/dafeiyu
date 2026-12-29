@@ -435,6 +435,36 @@ class CacheHits(unittest.TestCase):
         self.assertEqual(parts[0]['text'], '【这个群】\n船坞')
         self.assertEqual(str(req).count('cache_control'), 4)
 
+    def test_lookup_steps(self):
+        """Each step of a lookup repeats the last one with one more result before the end."""
+        base = dict(task='群聊', text='查一下'*60, toolbox=dict(web_search='搜索'*400))
+        found = [dict(op='web_search', result=dict(text='虚构资料'*100, n=i)) for i in range(2)]
+        bodies = [dict(base, tool_results=found[:i], remaining_steps=5-i) for i in range(3)]
+        pictures = [photo(7)]
+        for images in ([], pictures):
+            calls = [('固定'*600, model.growing(body), images) for body in bodies]
+            for body, (_, payload, _) in zip(bodies, calls):
+                self.assertEqual(payload.text, model._encode(body).decode())
+                self.assertEqual(payload, body)
+            cache = cache_sim.Cache(minimum=1024)
+            reqs = next(wires(calls, ('Claude',)))[1]
+            sent = [cache.charge(req, 5*i) for i, req in enumerate(reqs)]
+            for before, after in zip(sent, sent[1:]):
+                self.assertGreaterEqual(after['read'], before['read']+before['written'])
+            for req in reqs:
+                marks = [b['cache_control'] for b in req['messages'][0]['content'] if 'cache_control' in b]
+                self.assertEqual(marks, [dict(type='ephemeral')])
+            plain = [sum(x.values()) for x in sent]
+            cost = [x['read']*.1+x['written']*1.25+x['plain'] for x in sent]
+            self.assertLess(sum(cost[:2]), sum(plain[:2]))
+            # Everyone else gets the text whole, as before.
+            for route, new in wires(calls, ('DeepSeek', 'WS')):
+                texts = [b for m in new[-1].get('messages', new[-1].get('input')) if m['role'] == 'user'
+                         for b in ([dict(text=m['content'])] if isinstance(m['content'], str) else m['content'])
+                         if 'text' in b and b['text'].startswith('{')]
+                if route != 'WS':
+                    self.assertEqual(texts[0]['text'].split('\n\n')[0], calls[-1][1].text)
+
     def test_interleaved_wires(self):
         mid = self.add('波浪[原图1]')
         a = self.send(pictures=[mid], images=[photo(4, True)])

@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import json,time
 from . import owner as owner_info
-from .model import ModelError
+from .model import ModelError, growing
 from . import behavior, flow_program, harness_policy, limits, search_policy, stage_runtime, tone
 
 # Flow programs and stage programs were tested against this contract. Turns they
@@ -220,6 +220,7 @@ class _Turn:
             # Stage programs were verified with a round counter of 0 to 3.
             body,extra=self.stages.before(body,min(i,3))
             instruction+=extra
+        if self.facts_only and session.tools:body=growing(body)
         self.guard()
         self.count+=1
         out=self.model.generate(instruction,body,self.images,self.now)
