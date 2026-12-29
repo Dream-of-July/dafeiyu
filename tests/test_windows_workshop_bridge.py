@@ -306,7 +306,8 @@ class Limits(unittest.TestCase):
         (base/'going').mkdir()
         scan = os.scandir
         answers = [PermissionError(13, 'going'), FileNotFoundError(2, 'gone')]
-        with patch.object(workspace.os, 'scandir', side_effect=lambda path: scan(path) if path == base else self.fail_with(answers)):
+        # Other threads read folders too, and must not use up an answer.
+        with patch.object(workspace.os, 'scandir', side_effect=lambda path: self.fail_with(answers) if path == base/'going' else scan(path)):
             workspace.disk_check(base)
         self.assertEqual(answers, [])
         with patch.object(workspace.os, 'scandir', side_effect=PermissionError(13, 'locked')):

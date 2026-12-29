@@ -129,18 +129,18 @@ class Updates(unittest.TestCase):
         capabilities.activate_docker(None, True)
         with patch('sys.platform', 'linux'):
             app = official.Official()
-        doc = dict(tag_name='v1.10.0', html_url=feed.RELEASES + 'tag/v1.10.0',
+        doc = dict(tag_name='v99.0.0', html_url=feed.RELEASES + 'tag/v99.0.0',
                    draft=False, prerelease=False, assets=[])
         with patch.object(feed, 'chunks', return_value=[json.dumps(doc).encode()]):
             result = app.check()
         self.assertTrue(result['available'])
         self.assertFalse(result['installable'])
         self.assertIn('docker compose up -d --build', result['notes'])
-        self.assertRaisesRegex(ValueError, 'docker compose', app.start, '1.10.0')
+        self.assertRaisesRegex(ValueError, 'docker compose', app.start, '99.0.0')
         self.assertEqual(app.state()['phase'], 'idle')
-        self.assertFalse(linux.Updates.parse(doc, '1.10.1')['newer'])
+        self.assertFalse(linux.Updates.parse(doc, '99.0.1')['newer'])
         for change in (dict(html_url='https://example.com'), dict(draft=True),
-                       dict(prerelease=True), dict(tag_name='v01.10.0')):
+                       dict(prerelease=True), dict(tag_name='v099.0.0')):
             self.assertRaises(ValueError, linux.Updates.parse, dict(doc, **change), '1.5.0')
         for args in ({'side_effect': OSError('private')}, {'return_value': [b'x' * (1 + (2 << 20))]}):
             with patch.object(feed, 'chunks', **args):
