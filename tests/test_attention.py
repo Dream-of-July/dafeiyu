@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from luo import character
 from luo.attention import Attention, Heard, taste_words
 from luo.memory import init
 
@@ -585,12 +586,48 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual((look.reason, look.mid, look.due), ('addressed', '0', NOON + 3))
 
     def test_taste_aliases_have_latin_boundaries(self):
-        words = taste_words([{'topic': 'DeepSeek、Claude，绝绝 轻音/动画'}, {'topic': '显卡 求职 oai'}])
+        old = [{'topic': 'DeepSeek、Claude，绝绝 轻音/动画'}, {'topic': '显卡 求职 oai'}]
+        words = taste_words(character.migrate_tastes(old))
         self.assertTrue({'ds', 'a/', 'anthropic', 'gpt', 'openai', 'zzz', '番', '老黄', 'offer', '面试'} <= set(words))
         for body, expected in (('汉字ds就在这里', True), ('这是一段cards内容', False)):
-            policy = self.policy(tastes=[{'topic': 'DeepSeek'}])
+            policy = self.policy(tastes=character.migrate_tastes([{'topic': 'DeepSeek'}]))
             self.line(policy, 0, body)
             self.assertEqual(bool(self.due(policy, 12)), expected)
+
+    def test_migrated_taste_scores(self):
+        # Scores captured from the pre-migration Attention with identical lines.
+        for topic, body, expected in (
+            ('DeepSeek', 'ds', 1.9), ('DeepSeek', 'CARDS', .4),
+            ('a/', 'a/', 1.9), ('a/', 'CLAUDE', 1.9), ('a/', 'anthropic', 1.9),
+            ('A/模型', 'Claude', 1.9), ('A/模型', 'a/', 1.9), ('ba/模型', 'Claude', .4),
+            ('claude', 'A/', 1.9), ('claude', 'anthropic', 1.9),
+            ('oai', 'GPT', 1.9), ('oai', 'OpenAI', 1.9),
+            ('绝绝', '绝区零', 1.9), ('绝绝', 'ZZZ', 1.9),
+            ('轻音', 'K-ON', 1.9), ('轻音', '轻音少女', 1.9),
+            ('动画', '番', 1.9), ('番', '动画', .4), ('番', '番', .4),
+            ('显卡', '老黄', 1.9), ('求职', 'offer', 1.9), ('求职', '面试', 1.9),
+            ('ds a/ gpt zzz 轻音 动画', '番', 1.9),
+        ):
+            with self.subTest(topic=topic, body=body):
+                tastes = character.migrate_tastes([dict(topic=topic, stance='喜欢')])
+                policy = self.policy(tastes=tastes)
+                self.line(policy, 0, '今天看见'+body+'的新消息')
+                room = policy._rooms['r']
+                self.assertEqual(policy._score(room, room.pending['glance', 'p1'], NOON+12), expected)
+
+    def test_other_names_are_literal_and_only_explicit(self):
+        self.assertEqual(taste_words([dict(topic='DeepSeek')]), {'deepseek'})
+        tastes = [dict(topic='显卡', also=['x.y', 'a+b', '星', '[.*]', 'dS', 'two words', 'ß'])]
+        for body, expected in (
+            ('X.Y', True), ('xey', False), ('a+b', True), ('aaab', False), ('星', True),
+            ('[.*]', True), ('老黄', False), ('DS', True), ('_ds', False), ('ds9', False),
+            ('cds', False), ('ds_', False), ('two words', True), ('words', False),
+            ('ß', True), ('ss', False),
+        ):
+            with self.subTest(body=body):
+                policy = self.policy(tastes=tastes)
+                self.line(policy, 0, '今天看见'+body+'的新消息')
+                self.assertEqual(bool(self.due(policy, 12)), expected)
 
     def test_daily_refill_and_evening_budget(self):
         # Drain the bucket as each whole unit appears so the capacity does not

@@ -1378,6 +1378,29 @@ await check('the page is put straight once the keyboard is gone', async () => {
   const zoomed = fake({visualViewport: {scale: 2}}); straighten(zoomed); assert.deepEqual(zoomed.moves, [], 'never while zoomed in');
 });
 
+await check('a sheet is lifted above the keyboard and comes down with it', async () => {
+  const {lift} = await import('../web/ui-keyboard.mjs'), kept = {};
+  const page = visualViewport => ({visualViewport, document: {documentElement: {clientHeight: 760, style: {setProperty: (k, v) => { kept[k] = v; }}}}});
+  assert(lift(page({scale: 1, offsetTop: 40, height: 380}))); assert.deepEqual(kept, {'--keys': '340px', '--seen': '380px'});
+  assert(!lift(page({scale: 1, offsetTop: 0, height: 760}))); assert.deepEqual(kept, {'--keys': '0px', '--seen': '100dvh'});
+  assert(!lift(page({scale: 2, offsetTop: 0, height: 380})), 'zooming in is no keyboard');
+});
+
+await check('her QQ follows the character chosen at the start, also when it connects later', async () => {
+  const {setupActions, setupTick} = await import('../web/ui-setup.mjs'), sent = [];
+  globalThis.Image = class { decode() { return Promise.resolve(); } naturalWidth = 1; naturalHeight = 1; };
+  globalThis.document ||= {}; const make = document.createElement;
+  document.createElement = () => ({getContext: () => ({createLinearGradient: () => ({addColorStop() {}}), fillRect() {}, drawImage() {}}), toDataURL: () => ',AAAA'});
+  const one = {id: 'dragon', name: '囤囤龙', theme: {scene: 'nest'}, pictures: {her: {'': '/ui-dragon-her.webp'}}, uploaded: {}};
+  const app = {picked: true, S: {connected: false, character: one}, cast: {characters: [one]}, ui: {}, draw() {}, refresh: async () => {}, run: (_, f) => f(), api: async (route, body) => { if (route === 'character-to-qq') sent.push(body); return route === 'characters' ? {characters: [one]} : {phase: 'done', avatar: 'done'}; }};
+  try {
+    await setupActions['setup-finish'](app); assert.deepEqual(sent, []);
+    app.S.connected = true; setupTick(app); setupTick(app);
+    await new Promise(done => setTimeout(done, 20));
+    assert.deepEqual(sent, [{id: 'dragon', avatar: 'AAAA'}], 'once');
+  } finally { document.createElement = make; }
+});
+
 await check('she has a picture for every state', () => {
   const states = [{}, {paused: true}, {connected: false}, {usage: {calls: 1, daily_calls: 1}}, {schedulePhase: 'sleep'}, {feeling: {kind: '', mood: 'low'}}, {rooms: [{phase: 'thinking'}]},
     ...['wake', 'focus', 'free', 'late', 'chat'].map(schedulePhase => ({schedulePhase})), ...['angry', 'upset', 'amused', 'happy', 'touched', 'serious'].map(kind => ({feeling: {kind}}))];

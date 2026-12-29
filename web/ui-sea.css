@@ -5,7 +5,7 @@
 .sea[data-light=dawn] { --sky1: #3d5aa2; --sky2: #ffc9b3; --orb: #fff3d6; --far: #a79fd2; --mid: #6279c4; --near: #3553a0; --isle-far: #a99cc0; --isle: #6f6da6; --orb-y: 44%; --glint: 1; --air1: rgb(255 226 188/.7); --air2: rgb(255 158 176/.5); --air3: rgb(158 140 255/.5); }
 .sea[data-light=dusk] { --sky1: #2c3a7c; --sky2: #ff9f83; --orb: #ffe3b0; --far: #ab7fb0; --mid: #5a5cab; --near: #2c3679; --isle-far: #8a7299; --isle: #4c4982; --star: .4; --orb-y: 46%; --glint: 1; --air1: rgb(255 196 120/.55); --air2: rgb(236 94 150/.5); --air3: rgb(116 92 236/.55); --crest: rgb(255 214 190/.5); }
 .sea[data-light=night] { --sky1: #0c1740; --sky2: #3a62ab; --orb: #f6f3dd; --far: #35609f; --mid: #21427f; --near: #13285a; --isle-far: #2f4a80; --isle: #1b3063; --tower: #c3c9dd; --tower-band: #96586a; --star: 1; --orb-y: 9%; --glint: .7; --air1: rgb(66 214 226/.3); --air2: rgb(92 92 255/.5); --air3: rgb(38 190 208/.34); --crest: rgb(150 200 255/.45); }
-.sea::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgb(8 22 70/.6), rgb(8 22 70/.4) 40%, transparent 68%); }
+.sea::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, rgb(var(--shade, 8 22 70)/var(--deep, .6)), rgb(var(--shade, 8 22 70)/var(--deep2, .4)) 40%, transparent 68%); }
 .sea[data-mood=paused] > :not(.sea-her), .sea[data-mood=paused]::before { filter: saturate(.3) brightness(.82); } /* the colour drains from the sea, never from her */
 .sea > * { position: absolute; }
 .sea-stars { inset: 0; width: 100%; height: 72%; fill: #fff; opacity: var(--star); transition: opacity .8s; }
@@ -28,7 +28,7 @@
 #scene:not(.near) :is(.sea-her, .sea-ripple, .sea-isles) { display: none; }
 @media (max-width: 999px) {
   .sea { --mid-x: calc(50% - var(--lane) / 2); }
-  .sea::after { background: linear-gradient(transparent 34%, rgb(10 26 74/.5) 66%); }
+  .sea::after { background: linear-gradient(transparent 34%, rgb(var(--shade, 10 26 74)/var(--deep3, .5)) var(--deep-at, 66%)); }
   .sea-her { right: var(--mid-x); translate: 50% 0; bottom: 49%; height: 39vh; } .sea[data-mood=asleep] .sea-her { translate: 50% 0; }
   .sea-ripple { right: var(--mid-x); translate: 50% 0; bottom: 51%; width: 39vh; }
   .sea-isles { right: -6%; bottom: 56%; width: 210px; height: 107px; } .sea-glint { bottom: 50%; }

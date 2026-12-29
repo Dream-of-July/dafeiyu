@@ -328,6 +328,7 @@ ALLOWED = frozenset("""
     media-pause member member-prefs mode model-options online-override pause people persons person person-card
     private private-switch private-visit reconnect release-mute retire review-sticker search-history
     self-voice settings state home-peek usage-history
+    characters character-activate character-to-qq character-qq-state character-save character-create character-put-picture character-remove-picture
     forge-bonus forge-cancel forge-compile forge-config forge-design forge-detail
     forge-discover forge-docs forge-example forge-extend forge-grant forge-mend
     forge-now forge-poke-mode forge-qq forge-qq-confirm forge-qq-revoke forge-request

@@ -10,7 +10,7 @@ import secrets
 import shutil
 from contextlib import closing, nullcontext
 
-from . import dev_files, selfupdate, storage
+from . import character, dev_files, selfupdate, storage
 from .dev_ledger import atomic_write, read_json
 from .workshop import WorkshopError
 
@@ -807,7 +807,7 @@ class Chats:
                     for item in row.get("files", []):
                         text += f'\n附件：{item["name"]}（{item["kind"]}）'
                     if row["n"] in questions:
-                        prefix = "她当时问的问题（她问的）：\n" + questions[row["n"]] + "\n主人的回答：\n"
+                        prefix = f"{character.pronoun}当时问的问题（{character.pronoun}问的）：\n" + questions[row["n"]] + "\n主人的回答：\n"
                         if len(prefix) < limit:
                             text = prefix + text[-(limit-len(prefix)):]
                     words.append(text[-limit:])

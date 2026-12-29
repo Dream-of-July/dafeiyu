@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+from . import character
 from . import voice_lines, threads, limits, workshop_tools, research, controls, recall, chat_style, biography, evolution, public_feed, cards, emoji_library, directory, room_context, group_memory, events, memory, qq, rhythm, turns, tone, voice, learning, curiosity
 from .memory import first
 from . import agent_loop, bili_card, mate, preview_image, writer
@@ -23,7 +24,7 @@ from . import billing
 class Config:
     bot: str
     rooms: frozenset[str]
-    name: str = '大肥鱼'
+    name: str = field(default_factory=lambda: character.name)
     persona: str = field(default_factory=lambda: voice.DEFAULT)
     timezone: str = 'Asia/Shanghai'
     bridge_rate: float = .22  # accepted for older workspaces, no turn lottery
@@ -691,6 +692,8 @@ class Engine:
 
     def _stage(self,room,peer,now,strand,mid,route,packet):
         token = uuid.uuid4().hex
+        if character.id != character.DEFAULT:
+            packet = dict(packet, _character=character.id)
         self.db.execute("INSERT INTO drafts VALUES(?,?,?,?,?,?,?,?,'ready')",
              (token,room,peer,now,strand,mid,route,json.dumps(packet,ensure_ascii=False)))
         return dict(status='draft',room=room,token=token,text=packet['text'],route=route,

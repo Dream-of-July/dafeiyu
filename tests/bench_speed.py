@@ -461,7 +461,6 @@ class Base:
             def run():
                 parsed, reason = mate.parse(raw, view)
                 assert parsed is not None, reason
-                parsed = mate.shape(parsed, view, rng=random.Random(1))
                 return [mate.spoken(mate.packet(parsed, bubble, first=i==0))
                         for i, bubble in enumerate(parsed.say)]
             yield run

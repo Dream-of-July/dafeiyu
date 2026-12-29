@@ -5,9 +5,9 @@ import re
 import unicodedata
 from itertools import islice
 
+from . import character
 from . import qq, recall
 
-_NAME = re.compile(r'@?大肥鱼(?:[\s,:]+|(?=[#/]))')
 _TALK = {'include', 'define', 'pragma', 'import', 'ifdef', 'ifndef', 'endif', 'todo', 'fixme',  # code and notes
          'tmp', 'usr', 'etc', 'var', 'bin', 'sbin', 'opt', 'dev', 'home', 'root', 'proc', 'mnt', 'api', 'login',  # paths, routes
          'ok', 'no', 'doge', 'emm', 'wink'}  # QQ writes some of its faces as /doge
@@ -48,7 +48,7 @@ def _inside(value, room, depth=0):
 
 def command(words):
     words = _plain(words).strip()
-    name = _NAME.match(words)
+    name = re.match(r'@?'+character.snapshot().pattern+r'(?:[\s,:]+|(?=[#/]))', words)
     words = words[name.end():] if name else words
     found = _COMMAND.fullmatch(words)
     return bool(found) and not _COLOUR.match(words) and (found['slash'] or found['other'] or '').lower() not in _TALK

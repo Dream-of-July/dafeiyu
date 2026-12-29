@@ -10,6 +10,7 @@ import re
 import time
 from contextlib import closing
 
+from . import character
 from . import cards, localtime, self_voice, voice
 from .model import ModelError, record_op
 
@@ -84,6 +85,7 @@ class Worker:
                         self.app.dev.ledger.charge(spent, reply=reply)
         return ask
 
+    @character.pinned
     def step(self, now=None):
         """Update at most one room; returns its result, or None when nothing was due."""
         now = time.time() if now is None else now
@@ -115,14 +117,15 @@ class Worker:
             return result
         return self._voice(now)
 
+    @character.pinned
     def _voice(self, now):
         """Once a day, let her renew the examples she talks by."""
         app = self.app
-        persona = voice.visible_persona(app.settings.get("persona") or voice.CHARACTER)
+        persona = voice.visible_persona(character.settings(app).get("persona") or voice.CHARACTER)
         zone = app.settings.get("timezone", localtime.DEFAULT)
-        if self.paused.get(self_voice.TASK, 0) > now or not self_voice.due(app, persona, now, zone):
+        if self.paused.get((self_voice.TASK, character.id), 0) > now or not self_voice.due(app, persona, now, zone):
             return None
-        self.paused[self_voice.TASK] = now + 6 * 3600  # whatever happens, no second try before that
+        self.paused[self_voice.TASK, character.id] = now + 6 * 3600  # whatever happens, no second try before that
 
         def enabled():
             return (app.controls["mate"] and app.controls["background"] and app.settings["auto"]

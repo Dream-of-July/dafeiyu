@@ -8,4 +8,26 @@
     <path fill="var(--isle)" d="M998 101h27v2l-6 4h-15l-6-4zM1000 89q3-7 11-9 8 2 12 9z"/>
     <path fill="var(--lamp)" d="M1005 89h13v12h-13z"/>
   </symbol>
+  <!-- Two floating rocks, the nearer one heaped with what she collected. -->
+  <symbol id="nest-isles" viewBox="0 0 220 112">
+    <path fill="var(--isle-far)" d="M146 40q18-9 40-5t28 7q-6 12-16 16-8 14-16 20-8-8-14-20-14-6-22-18z"/>
+    <path fill="var(--isle)" d="M14 58q30-12 62-9t58 11q-10 15-26 19-14 18-32 28-16-10-28-27-22-6-34-22z"/>
+    <path fill="var(--thing)" d="M38 52q14-24 34-27 24 3 38 28-36 9-72-1z"/>
+    <path fill="var(--thing2)" d="M50 47a5 5 0 1 1 10 0 5 5 0 0 1-10 0zM68 36a5 5 0 1 1 10 0 5 5 0 0 1-10 0zM86 46a5 5 0 1 1 10 0 5 5 0 0 1-10 0zM72 22l6-8 6 8-6 8z"/>
+  </symbol>
+  <!-- A small glass house with a round roof. -->
+  <symbol id="glass-house" viewBox="0 0 220 112">
+    <path fill="var(--isle-far)" fill-opacity=".62" d="M34 112V62q8-34 76-46 68 12 76 46v50z"/>
+    <path fill="var(--thing2)" d="M50 112q2-26 14-30 14 6 14 30zM150 112q0-20 12-26 14 8 14 26z" fill-opacity=".5"/>
+    <path fill="none" stroke="var(--thing)" stroke-width="2.4" d="M34 112V62q8-34 76-46 68 12 76 46v50M34 62h152M110 16v46M72 62v50M148 62v50M72 62q4-34 38-46M148 62q-4-34-38-46M34 88h38M148 88h38"/>
+    <path fill="var(--isle)" stroke="var(--thing)" stroke-width="2.4" d="M92 112V80q4-12 18-14 14 2 18 14v32z"/>
+    <path fill="var(--thing)" d="M106 8h8v9h-8z"/>
+  </symbol>
+  <!-- A water tank on a roof, with a paper star left hanging on it. -->
+  <symbol id="roof-tower" viewBox="0 0 120 120">
+    <path fill="var(--isle-far)" d="M8 120V84h34v36zM84 120V70h28v50z"/>
+    <path fill="var(--isle)" d="M34 52h44v34H34zM31 52l25-20 25 20zM38 86l-6 34h5l5-34zM74 86l6 34h-5l-5-34zM54 86h4v34h-4z"/>
+    <path stroke="var(--isle)" stroke-width="2" d="M97 70V40M89 48h16M92 41h10"/>
+    <path fill="var(--thing)" d="M84 57l3 6 6 1-4.5 4.5 1 6.5-5.5-3-5.5 3 1-6.5-4.5-4.5 6-1z"/>
+  </symbol>
 </svg>

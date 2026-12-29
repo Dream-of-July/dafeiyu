@@ -4,7 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {picture} from './ui-kit.mjs';
 import {HER, ICONS, SETTINGS} from './ui-router.mjs';
 import {status} from './ui-status.mjs';
-import {face} from './ui-sea.mjs';
+import {hers, inUse} from './ui-sea.mjs';
 import {unread} from './ui-talk-log.mjs';
 import {todos} from './ui-todos.mjs';
 import {fresh} from './ui-update.mjs';
@@ -13,7 +13,7 @@ export function nav(app) {
   const S = app.S, now = status(S), here = app.route, count = todos(app).length;
   const entry = (hash, label, pic, mark = '') => html`<a class="nav" href="#${hash}"${attr('aria-current', here.hash === hash || here.hash.startsWith(hash + '/') && hash !== 'chat', 'page')}>${pic}<span class="cut">${label}</span>${mark ? html`<em>${mark}</em>` : ''}</a>`;
   const rooms = [...S.rooms].sort((a, b) => a.room < b.room ? -1 : 1);
-  return html`<a class="her" href="#home">${face(44, app.look)}<span class="cut"><b>大肥鱼</b><small class="cut ${now.tone}">${now.short}</small></span></a>
+  return html`<a class="her" href="#home">${hers(44, app)}<span class="cut"><b>${inUse(S).name}</b><small class="cut ${now.tone}">${now.short}</small></span></a>
     <i class="nav-pill"></i>
     ${entry('home', '首页', icon('home'), count || '')}
     <span class="nav-head">聊天</span>

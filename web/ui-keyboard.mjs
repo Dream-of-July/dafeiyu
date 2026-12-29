@@ -11,9 +11,20 @@ export function straighten(win = window) {
   return true;
 }
 
+/** Safari slides its keyboard over the page without telling the layout, so a sheet at the bottom has to be lifted. */
+export function lift({document, visualViewport: seen}) {
+  const root = document.documentElement, hidden = seen.scale > 1.01 ? 0 : Math.round(root.clientHeight - seen.offsetTop - seen.height), open = hidden > 80;
+  root.style.setProperty('--keys', open ? hidden + 'px' : '0px');
+  root.style.setProperty('--seen', open ? Math.round(seen.height) + 'px' : '100dvh');
+  return open;
+}
+
 export function watchKeyboard(win = window) {
   if (!win.matchMedia('(hover: none)').matches) return;
-  let timer;
+  let timer, up = false;
+  const seen = win.visualViewport, field = () => win.document.activeElement;
+  const fit = () => { const open = lift(win); if (open && !up && field()?.matches?.('dialog :is(input, textarea)')) win.requestAnimationFrame(() => field()?.scrollIntoView({block: 'nearest'})); up = open; };
+  for (const change of ['resize', 'scroll']) seen?.addEventListener(change, fit);
   const soon = () => { win.clearTimeout(timer); timer = win.setTimeout(() => straighten(win), 400); }; // after the keyboard has slid away
   win.document.addEventListener('focusout', e => { if (e.target.matches?.(FIELD)) soon(); });
   win.addEventListener('pageshow', soon);

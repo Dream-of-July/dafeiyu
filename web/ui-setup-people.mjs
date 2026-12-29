@@ -2,7 +2,7 @@
 import {html, attr} from './ui-dom.mjs';
 import {button, empty, picture, search, text} from './ui-kit.mjs';
 
-const STEPS = ['连接 QQ', '选择主人和群聊', '连接模型'];
+const STEPS = ['选择形象', '连接 QQ', '选择主人和群聊', '连接模型'];
 const blank = () => ({owner: '', typed: '', byHand: false, name: '', pronoun: 'TA', groups: new Set(), sole: false, q: {}, error: ''});
 
 const rail = at => html`<ol class="steps" aria-label="设置步骤">${STEPS.map((name, i) => html`<li class="${i < at ? 'past' : i === at ? 'here' : ''}"${attr('aria-current', i === at, 'step')}><i></i>${name}</li>`)}</ol>`;
@@ -22,9 +22,9 @@ const finder = (app, list, kind, label) => list.length > 7 ? search(label, 'setu
 const none = html`<p class="quiet">没有结果。</p>`;
 export function people(app) {
   const f = app.found, c = app.choice, n = app.note('setup-save');
-  if (!f) { const p = app.note('setup-qq'); return stage(1, '选择主人和群聊', '', html`<div class="block clear" data-lens>${p.error ? empty('无法载入列表', p.error, html`${button('重试', 'setup-again')} ${text('更改连接', 'setup-reset')}`) : html`<div class="empty"><i class="spin"></i> 正在读取好友和群聊…</div>`}</div>`); }
+  if (!f) { const p = app.note('setup-qq'); return stage(2, '选择主人和群聊', '', html`<div class="block clear" data-lens>${p.error ? empty('无法载入列表', p.error, html`${button('重试', 'setup-again')} ${text('更改连接', 'setup-reset')}`) : html`<div class="empty"><i class="spin"></i> 正在读取好友和群聊…</div>`}</div>`); }
   const friends = matching(f.friends, c.q.owner), groups = matching(f.groups, c.q.groups);
-  return stage(1, '选择主人和群聊', html`已连接“${f.bot.name || f.bot.id}”。${text('不是她？', 'setup-reset')}`, html`
+  return stage(2, '选择主人和群聊', html`已连接“${f.bot.name || f.bot.id}”。${text('不是她？', 'setup-reset')}`, html`
     <section class="group" data-key="owner"><header><h2>主人</h2>${text(c.byHand ? '从好友中选择' : '输入 QQ 号', 'setup-hand')}</header><div class="block clear" data-lens>
       ${c.byHand ? html`<label class="field"><span>主人的 QQ 号</span><input class="input" name="typed" inputmode="numeric" value="${c.typed}" maxlength="20" data-input="setup-typed" autocomplete="off"></label>`
         : f.friends.length ? html`${finder(app, f.friends, 'owner', '搜索备注、昵称或尾号')}<div class="choices" role="radiogroup" aria-label="主人">${friends.length ? friends.map(x => html`<label class="row" data-key="f-${x.id}">${picture('', x.name, 34)}<span class="main"><span class="cut">${x.name}</span><small>${x.tail ? `尾号 ${x.tail}` : ''}</small></span><input class="radio" type="radio" name="owner" value="${x.id}" data-change="setup-owner" aria-label="${x.name}"${attr('checked', c.owner === x.id)}></label>`) : none}</div>`

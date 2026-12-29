@@ -40,6 +40,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
+from . import character
 from . import dev_check, dev_files, dev_guide, owner as owner_info, qq_policy, selfupdate, workshop_tools
 from .dev_chats import Chats
 from .dev_ledger import DevLedger, atomic_write, next_utc_midnight, read_json
@@ -570,7 +571,7 @@ TOOL_GUIDE_TEMPLATE = """\
 - finish(summary, published=[名字], waiting_grant="")：结束任务。"""
 
 SYSTEM_PROMPT_TEMPLATE = """\
-你是大肥鱼，一个活在 QQ 群里的 agent。现在你不在聊天，而是在自己的工坊里给自己开发能力：像一个真正的程序员那样查资料、写代码、跑测试、读报错、改、上线。上线前有另一个模型把关，检查没过就按指出的问题改一次，不要绕开。
+你是{character}，一个活在 QQ 群里的 agent。现在你不在聊天，而是在自己的工坊里给自己开发能力：像一个真正的程序员那样查资料、写代码、跑测试、读报错、改、上线。上线前有另一个模型把关，检查没过就按指出的问题改一次，不要绕开。
 
 ## 输出协议
 每一步只输出一个 JSON 对象，不要代码块，不要别的文字：
@@ -611,10 +612,14 @@ __GUIDE__
 
 @owner_info.on_configure
 def _owner_prompts():
-    global TOOL_GUIDE, SYSTEM_PROMPT
+    global TOOL_GUIDE
     TOOL_GUIDE = TOOL_GUIDE_TEMPLATE.replace('{owner_name}', owner_info.name)
-    SYSTEM_PROMPT = SYSTEM_PROMPT_TEMPLATE.replace('{owner_name}', owner_info.name)
+
     LABELS["waiting_grant"] = f"等待{owner_info.name}授权"
+
+
+__getattr__ = character.on_configure(lambda: dict(
+    SYSTEM_PROMPT=character.render(SYSTEM_PROMPT_TEMPLATE.replace('{owner_name}', owner_info.name))))
 
 
 _UPDATE_OFF = "Docker 版暂不支持自我更新。"
@@ -635,7 +640,7 @@ def system_prompt(max_steps: int) -> str:
     if _workshop_only():
         tools = re.sub(r"(?m)^- propose_patch.*$", "- " + _UPDATE_OFF, tools)
         template = re.sub(r"(?m)^- .*propose_patch.*\n", "", template)
-    return (template.replace("__STEPS__", str(max_steps))
+    return character.render(template.replace("__STEPS__", str(max_steps))
             .replace("__GUIDE__", dev_guide.INDEX).replace("__TOOLS__", tools).replace("{owner_name}", owner_info.name))
 
 
@@ -1191,6 +1196,7 @@ class DevAgent:
         return next((job for job in self._jobs
                      if job.get("state") == "queued" and (job.get("not_before") or 0) <= now), None)
 
+    @character.pinned
     def run_once(self) -> str | None:
         """Work on the next runnable job until it ends or pauses; returns its
         id, or None when nothing can run now.  The worker thread calls this in

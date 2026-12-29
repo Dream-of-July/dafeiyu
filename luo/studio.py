@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo, available_timezones
 
 from platforms import capabilities, native
 from platforms.base import atomic_write
-from . import __version__, billing, storage, owner as owner_info
+from . import __version__, billing, character, character_pictures, character_qq, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import dev_files, official
 from . import forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
@@ -38,7 +38,7 @@ from .model import DEV_MAX_OUTPUT, CallGate, Model, ModelError, complete as mode
 
 ROOT=Path(__file__).resolve().parents[1]
 VERSION='1.0'
-DEFAULTS=dict(name='大肥鱼',timezone='Asia/Shanghai',persona=voice.CHARACTER,
+DEFAULTS=dict(name=character.LEGACY_NAME,timezone='Asia/Shanghai',persona=voice.CHARACTER,
               relationship=voice.RELATIONSHIP,followSeconds=Config.follow_seconds,
               privatePerPersonDaily=private_inbox._LIMIT,replyLength=Config.reply_length,writerSeconds=writer.TIMEOUT,voiceLines=[],tastes=[],
               shareDaily=Config.public_daily,moderation=moderation.DEFAULTS,searchDaily=80,searchModel='',
@@ -109,6 +109,11 @@ def number(x,lo,hi):
     return x
 
 
+def check_persona(text,*saved):
+    """Only for words being written now. What was saved, or came with a character, may hold a name the owner took later."""
+    check(text in saved or text in character.SHIPPED_PERSONAS or owner_info.name not in text,
+          f'请将与{owner_info.name}有关的内容写在“与主人的关系”中')
+
 def validate_settings(current,patch):
     check(type(patch) is dict and not set(patch)-DEFAULTS.keys()-{'usd'})
     s={**DEFAULTS,**current,**patch}
@@ -148,10 +153,8 @@ def validate_settings(current,patch):
     s['moderation']={**moderation.DEFAULTS,**current.get('moderation',{}),**limits}
     for key,cap in moderation.MAXIMUM.items():
         number(s['moderation'][key],1,cap)
-    check(re.fullmatch(r'[\w·-]{1,12}',string(s['name'],12)),'昵称应为 1 到 12 个汉字、字母或数字')
-    check(s['name']=='大肥鱼','正式版昵称固定为大肥鱼')
+    check(s['name'] == current.get('name', character.LEGACY_NAME))
     s['persona']=string(s['persona'],900)
-    check(s['persona']==voice.CHARACTER or owner_info.name not in s['persona'],f'请将与{owner_info.name}有关的内容写在“与主人的关系”中')
     number(s['daily'],0,2000)
     number(s['tokens'],0,8000000)
     check(billing.valid_usd(s.setdefault('usd', billing.default_usd(s['tokens']))))
@@ -612,6 +615,7 @@ class Studio:
     def _open(self):
         from .chats import Chats
         self.chats=Chats(self)
+        character.configure()
         display={}
         runtime=capabilities.runtime(self)
         read=getattr(runtime,'secret',None)
@@ -634,6 +638,14 @@ class Studio:
         self.settings['usd']=billing.load_limit(self.home,self.settings['tokens'])
         self.settings['moderation'].update(moderation.load_counts(self.home,self._preferences))
         self.settings['voiceLines']=voice_lines.seed(self.home)
+        self.characters=character.Store(self.home,self.settings,self._character_fields)
+        self.character_qq=character_qq.Sync(self)
+        active=self.characters.items[self.characters.active]
+        try:
+            self._apply_character(active)
+        except (OSError,Problem):
+            self.characters.note='unavailable'
+            self.settings.update(name=active['name'],**character.shared(active))
         self.meter=_conn(self.home/'meter.sqlite')
         self.meter.isolation_level=None
         init_ops(self.meter)
@@ -1463,10 +1475,10 @@ class Studio:
                     and (self.settings['sources'] or self.browse.active))
 
     def engine(self,room,db):
-        s=self.settings
+        s=character.settings(self)
         with db:
             rhythm.set_schedule(db,s['schedule'])
-        cfg=Config(self.bot,frozenset({room}),name='大肥鱼',timezone=s['timezone'],
+        cfg=Config(self.bot,frozenset({room}),name=s['name'],timezone=s['timezone'],
                    persona=s['persona'],bridge_rate=s['bridge']/100,join_rate=s['join']/100,
                    relationship=s['relationship'],reply_length=s['replyLength'],tastes=s['tastes'],
                    follow_seconds=s['followSeconds'],public_daily=s['shareDaily'],
@@ -1495,6 +1507,8 @@ class Studio:
         connected=bool(self.transport and self.transport.connected and code=='ready' and not readiness)
         limits=self.limits()
         details={} if limits is None else {'platform':limits[0],'unavailable':limits[1]}
+        if hasattr(self,'characters') and self.characters.note:
+            details['characterHealth']=self.characters.note
         return dict(app='ALuo',version=__version__ if capabilities.for_app(self).supervisor_binding else VERSION,fenced=fenced(),wiring=code,connected=connected,
                     connection=self.wsstate,paused=self.paused,groups=len(self.rooms),
                     enabled=sum(self.modes.get(r)!='mute' for r in self.rooms),**details)
@@ -1589,7 +1603,7 @@ class Studio:
                 model_link.update(available=True,selected='api',activeModel=paid[0]['model'])
         # The installer compares /health with the prefix of its releases, so only the page gets the public number.
         result = dict(self.health(),version=__version__,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
-                    forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
+                    forge=self.forge.snapshot(),modelLink=model_link,now=now,character=self.characters.worn(),settings=self.settings,relation=self.settings['relationship'],
                     providers=controls.configured(self.home,self.controls),hearing=hearing.choices(self),apiProfiles=controls.public_profiles(self.home,self.controls),
                     controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
                     session=dict(lane=self.session['lane'],model=self.session.get('model','')),
@@ -1616,8 +1630,30 @@ class Studio:
         except Exception:
             return None
 
+    def _character_fields(self,fields):
+        try:
+            return validate_settings(self.settings,fields)
+        except Problem:
+            raise ValueError('invalid character settings') from None
+
+    def _apply_character(self,item):
+        patch={k:v for k,v in character.shared(item).items() if v!=self.settings[k]}
+        if patch:
+            self._write_settings(dict(validate_settings(self.settings,patch), name=item['name']),patch)
+        elif self.settings['name']!=item['name']:
+            self.settings=dict(self.settings,name=item['name'])
+
     def _save_settings(self,patch):
         s=validate_settings(self.settings,patch)
+        check_persona(s['persona'],self.settings['persona'])
+        if hasattr(self,'characters') and any(s[k]!=self.settings[k] for k in character.SHARED):
+            try:
+                return self.characters.edit_settings(s,lambda:self._write_settings(s,patch))
+            except (OSError,ValueError):
+                raise Problem('无法保存设置，请检查数据目录权限',500) from None
+        Studio._write_settings(self,s,patch)
+
+    def _write_settings(self,s,patch):
         seed_path=self.home/'voice-lines.json'
         save_seed='voiceLines' in patch
         save_prefs=bool(patch.keys()-{'voiceLines'})
@@ -1626,6 +1662,8 @@ class Studio:
             check(not self.config.is_symlink(),'偏好设置路径无效')
             prefs={k:v for k,v in s.items() if k not in ('voiceLines','usd')
                    and not (k=='relationship' and v==voice.RELATIONSHIP)}
+            # Earlier releases require this exact name and reject unknown keys.
+            prefs['name']=character.LEGACY_NAME
             prefs['moderation']={k:min(v,moderation.DEFAULTS[k]) for k,v in s['moderation'].items()}
             data=raw(prefs)
             atomic(self.config,data)
@@ -1658,10 +1696,35 @@ class Studio:
         inbox = getattr(self, 'inbox', None)
         if inbox and s['timezone'] != self.settings['timezone']: inbox.keep_allowance()
         self.settings=s
-        if inbox: inbox.keep_allowance()
+        if inbox and patch.keys()-set(character.SHARED): inbox.keep_allowance()
 
     def action(self,route,p):
         check(type(p) is dict and not self.stop.is_set(),'服务已关闭',409)
+        if route=='character-qq-state':
+            check(not p)
+            with self.mutex:
+                return self.character_qq.snapshot()
+        if route=='character-to-qq':
+            with self.mutex:
+                reason=character_qq.unavailable(self)
+                check(not reason,reason,409)
+                try:
+                    return self.character_qq.submit(p)
+                except ValueError:
+                    raise Problem('请检查形象和头像图片') from None
+        if route in ('characters','character-activate','character-save','character-create',
+                     'character-delete','character-restore','character-put-picture','character-remove-picture'):
+            with self.mutex:
+                check(route=='characters' or not self.plan or liveconfig.exists_unchanged(self.home,self.plan),
+                      '正在重新启动，请稍后再更改',409)
+                if type(fields:=p.get('patch')) is dict and type(fields.get('persona')) is str:
+                    check_persona(fields['persona'],*(c['persona'] for c in self.characters.items.values()))
+                try:
+                    return self.characters.action(route,p,self._apply_character,self.bot)
+                except ValueError:
+                    raise Problem('请检查填写的内容') from None
+                except OSError:
+                    raise Problem('无法保存设置，请检查数据目录权限',500) from None
         if route in ('update-check','update-start','update-state'):
             try:
                 if route=='update-check':
@@ -2208,6 +2271,15 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     workshop_tools=0
                 return self.send(dict(a.health(),workshop_tools=workshop_tools))
+            if self.path.startswith(character_pictures.PREFIX):
+                with a.mutex:
+                    self._still()
+                    try:
+                        data=character_pictures.read(a.home,a.characters.kept_pictures(),
+                                                     self.path[len(character_pictures.PREFIX):])
+                    except (OSError,ValueError):
+                        raise Problem('找不到此图片',404) from None
+                return self.send(data,character_pictures.mime(data))
             thumb=re.fullmatch(r'/api/ws-upload-thumb/(?:([a-f0-9]{24})/)?([a-f0-9]{24})',self.path)
             if thumb:
                 check(a.dev and not forge.port(a),'找不到小图',404)
@@ -2298,6 +2370,10 @@ class Handler(BaseHTTPRequestHandler):
                                self.viewer,self._still)
 
     def _json(self,limit=None,**options):
+        if self.path in ('/api/character-put-picture','/api/character-to-qq'):
+            limit=4*((character_pictures.MAX_BYTES+2)//3)+1024
+        elif self.path in ('/api/character-create','/api/character-save'):
+            limit=524288
         limit=limit or (131072 if self.path=='/api/ws-chat-send' else 32768)  # 20000 characters in a chat
         check(self.headers.get_content_type()=='application/json','请使用 JSON',415)
         check(not self.headers.get('Transfer-Encoding') and len(self.headers.get_all('Content-Length',[]))==1,'需要明确的长度')

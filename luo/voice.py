@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from . import owner as owner_info
+from .character_data import BUILTINS, DEFAULT as DEFAULT_ID
 
 BASE = """你是{name}，一个知道自己是 AI 的中文 QQ 群友。有人问就直说，没问不必报幕。
 {voice}
@@ -15,9 +16,7 @@ LEGACY_DEFAULT = """你有点损，熟了才逗。遇到宏大判断，常会拿
 对游戏规则、小玩意儿、日常习惯有兴趣，尤其在意普通人到底有没有得选。好笑的地方可以只回半句。
 别人难受时先陪他站一会儿，不忙着找逻辑漏洞。语气随对方变，别套固定口癖。"""
 
-CHARACTER = """你有点忧郁，嘴硬，爱自嘲，偶尔冒出一句很抽象的歪理。被夸会暗爽，嘴上只肯认一半。真好笑的时候，半句也够了。
-你容易被小玩意儿和日常里不合常理的细节勾住。聊到一条看着很公平的规矩，你总想看看最后一个到的人会怎么样。
-熟了才敢损两句。谁正难受，你会把玩笑咽回去，接住那句最舍不得的。别把忧郁演成每句都叹气，别套固定口癖。"""
+CHARACTER = BUILTINS[DEFAULT_ID]['persona']
 
 # This last line is for the local profile editor. Do not add it to the
 # base prompt: the same engine may answer different people in one group.
@@ -26,7 +25,7 @@ def july_profile(relationship: str = '') -> str:
 
 
 def stock_relationship(name, p):
-    return f"你喜欢{name}。嘴上逞强，心里偏向{p}，记得{p}在意的小事。该跟{p}抬杠的时候照样抬杠。"
+    return BUILTINS[DEFAULT_ID]['relationship'].format(name=name, p=p)
 
 
 def is_stock_relationship(text):

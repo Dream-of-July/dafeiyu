@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 
+from . import character
 from . import storage, bili_card, commands, conversation_flow, member_details, bridge, curiosity, events, learning, limits, localtime, media_repair, memory, onebot, pacing, qq, qq_media, rhythm, turns
 from .model import ModelError
 from . import billing
@@ -78,7 +79,7 @@ def _stop_request(event, bot):
             parts.append(text)
         elif seg.get('type') == 'at' and str(data.get('qq')) != bot:
             return False
-    return turns.stopping(''.join(parts), '大肥鱼')
+    return turns.stopping(''.join(parts), character.name)
 
 
 @dataclass
@@ -687,6 +688,7 @@ class Live:
         else:
             self._record(db, job, 'unknown' if job.sending else 'failed', 'worker_error')
 
+    @character.pinned
     def _run(self, db, job):
         """True when the message went back to the head of its queue to wait for its pictures."""
         room, mid = job.key

@@ -309,9 +309,12 @@ class Chats:
                 owner_info.validate(name, pronoun)
             except ValueError:
                 raise Problem('称呼不能超过 12 个字，且不能包含括号、引号或“管理员”等身份词') from None
-            persona = a.settings['persona']
+            profiles = [a.settings]
+            if hasattr(a, 'characters'):
+                profiles.extend(a.characters.items.values())
             # Settings with the owner's name in the persona are refused at startup.
-            check(persona == voice.CHARACTER or name not in persona, f'“性格”中包含“{name}”，请先修改“性格”再使用此称呼')
+            check(all(item['persona'] == voice.CHARACTER or name not in item['persona'] for item in profiles),
+                  f'“性格”中包含“{name}”，请先修改“性格”再使用此称呼')
             uid = a.july
             if 'id' in p:
                 check(type(p['id']) is str and p['id'] in self.ids, _EXPIRED, 409)

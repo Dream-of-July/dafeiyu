@@ -10,10 +10,11 @@ import re
 import threading
 from types import SimpleNamespace
 
+from . import character
 from . import storage, emoji_library, mate_live, owner as owner_info
 from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, preview_image, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
-from .quote import request_quote
+from .quote import refuses_quote, request_quote
 
 _QUERIES = threading.BoundedSemaphore(2)
 
@@ -304,7 +305,7 @@ def _card(box, uid, name, relationship, now, shared):
         relation = owner_info.verified() + relationship
     else:
         familiar = box._closeness(uid, now) or 0
-        relation = '很熟，随便闹' if familiar >= rhythm.CLOSE else '常聊' if familiar >= rhythm.KNOWN else ''
+        relation = '很熟' if familiar >= rhythm.CLOSE else '常聊' if familiar >= rhythm.KNOWN else ''
     prefs = box._preferences(uid)
     address = '要你叫他'+prefs['address'][0] if 'address' in prefs else ''
     if not address and shared:
@@ -441,7 +442,7 @@ def _diary(box, first, now):
             LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.ts>? AND
             (? OR i.rowid<(SELECT rowid FROM inbox WHERE uid=? AND mid=?)) ORDER BY i.ts DESC,i.rowid DESC""",
             (first.uid, cutoff, first.mid.startswith(base.VISIT_PREFIX), first.uid, first.mid)).fetchall()
-    result, silent, tool = [], False, ''
+    result, tool = [], ''
     previous = True
     for mid, status, answer, ts, summary in rows:
         if box._recalled(first.uid, mid):
@@ -449,7 +450,6 @@ def _diary(box, first, now):
         trace = json.loads(summary or '[]')
         if previous:
             previous = False
-            silent = status == 'silent'
             reason = ''
             if '已应声，等待查询结果' in trace:
                 result.append('刚才说去查，没查完')
@@ -474,7 +474,7 @@ def _diary(box, first, now):
         result.append(job)
         if len(result) == 4:
             break
-    return '\n'.join(result), silent
+    return '\n'.join(result)
 
 
 def _farewell(box, uid):
@@ -708,7 +708,8 @@ class Turn:
         if reply:
             if mate.leaks(reply, self.shared_notes, self.rules):
                 return None, 'note'
-            reply = mate.shape(reply, view, rng=random)
+            if mate.echo(reply, view):
+                reply = replace(reply, quote=False)
             if any(_MARKER.search(s) for s in reply.say):
                 return None, 'marker'
         return reply, reason
@@ -814,9 +815,9 @@ class Turn:
                     j.mid in used or getattr(j,'heard','') or getattr(j,'voice',False) for j in self.burst)):
                 self.unsupported = True
                 return
-            diary, silent = _diary(self.box, self.burst[0], now)
+            diary = _diary(self.box, self.burst[0], now)
             question = any(_QUESTION.search(j.text) for j in self.burst)
-            required = not self.opening and bool(facts or silent and question)
+            required = not self.opening and bool(facts)
             allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
             mixed = (names.hint('\n'.join(j.text for j in self.burst))
                      if allow and self.uid == str(self.app.july) else '')
@@ -855,7 +856,7 @@ class Turn:
             try:
                 visit_on = self.app.controls.get('visit', False)
                 self.visit_epoch = self.box.visits.epoch if visit_on else None
-                system = mate.system('大肥鱼', self.persona, self.tastes, private=True, rules=self.rules,
+                system = mate.system(character.name, self.persona, self.tastes, private=True, rules=self.rules,
                                      stickers_on=stickers_on, collect=collect, visit=visit_on,
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
@@ -971,14 +972,15 @@ class Turn:
                 pass
 
     def _quote(self, reply, text=''):
+        if refuses_quote(self.last.text):
+            return ''
         cited = self.view.by_n(dict(reply.cites).get(text))
         if cited and not cited.mid.startswith('notice.') and not self.box._recalled(self.uid, cited.mid):
             return cited.mid
         if self.sent or self.last.notice:
             return ''
-        explicit = request_quote(self.last.text)
-        if explicit is not None:
-            return self.last.mid if explicit else ''
+        if request_quote(self.last.text):
+            return self.last.mid
         target = self.view.by_n(reply.to)
         if target and target.who != 'self' and target.mid != self.last.mid and not target.mid.startswith('notice.'):
             return target.mid
@@ -1229,7 +1231,7 @@ class Turn:
                 break
             if not started and _QUERIES.acquire(blocking=False):
                 try:
-                    threading.Thread(target=query, name='private-lookup', daemon=True).start()
+                    threading.Thread(target=character.worker(query), name='private-lookup', daemon=True).start()
                 except RuntimeError:
                     _QUERIES.release()
                     raise
@@ -1259,7 +1261,7 @@ class Turn:
             return
         if not self.box._under_limit(self.uid):
             return self.box._update(self.last, 'limit')
-        settings = self.app.settings
+        settings = character.settings(self.app)
         self.persona = voice.visible_persona(settings.get('persona') or voice.CHARACTER)
         self.tastes = settings.get('tastes', ())
         self.relationship = settings.get('relationship') or ''
@@ -1358,7 +1360,7 @@ def _wait_for_model(turn, *args):
             result.set_result(turn.pool.generate(*args))
         except Exception as exc:
             result.set_exception(exc)
-    threading.Thread(target=request, name='private-visit-request', daemon=True).start()
+    threading.Thread(target=character.worker(request), name='private-visit-request', daemon=True).start()
     while not result.done():
         if turn.box._pending or not turn.box.visits.enabled() or turn.box._halt():
             turn.opening.cancelled = True
@@ -1373,7 +1375,7 @@ def visit(box):
         return
     init(box)
     turn = Turn(box, [opening.job], [], opening=opening)
-    work = turn.run()
+    work = character.cooperative(turn.run())
     try:
         for delay in work:
             until = base.time.monotonic()+delay
@@ -1430,7 +1432,7 @@ def process(box, first):
                     continue
                 if base._now()-getattr(box, '_receipts_pruned', 0) > 3600:
                     init(box)
-                work = Turn(box, jobs, waiting).run()
+                work = character.cooperative(Turn(box, jobs, waiting).run())
             delay = next(work, None)
             if delay is not None:
                 active[uid] = (base.time.monotonic()+delay, jobs, work)

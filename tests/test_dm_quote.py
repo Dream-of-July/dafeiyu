@@ -2,12 +2,22 @@
 import unittest
 from unittest.mock import patch
 import test_dm_live as live
-from luo.quote import request_quote
+from luo.quote import refuses_quote, request_quote
 
 ASK='你能回复我这一个消息吗？用QQ的那个回复引用功能。'
 A,B=live.A,live.B
 
 class QuotePolicy(unittest.TestCase):
+    def test_a_short_name_stops_her_too(self):
+        from luo import character, mate_live, private_inbox, turns
+        self.addCleanup(character.configure)
+        character.configure(character.shipped('dragon'))
+        for text in ('囤囤龙，别回了','囤囤，别回了','别回了'):
+            self.assertEqual(private_inbox._boundary(text),'quiet',text)
+        self.assertTrue(mate_live._stop('囤囤，别回了',character.name,'1',[],'',False,(),False))
+        self.assertFalse(mate_live._stop('别回了',character.name,'1',[],'',False,(),False))
+        self.assertFalse(turns.stop_request('囤囤乐别回了',character.name))
+
     def test_intent(self):
         for text in (ASK,'请引用这条消息','引用回复一下我','用原生引用回复我','只要引用我现在发的这一条',
                      '你能不能用 QQ 的引用功能回我一下','引用本条','引用回复','把这句话引用一下','能引用我这条吗？'):
@@ -20,6 +30,12 @@ class QuotePolicy(unittest.TestCase):
             self.assertIs(request_quote(text),False,text)
         for text in ('好吧','你在吗','正常的消息','你能回复我这一个消息吗？','看一下这条信息','',None):
             self.assertIsNone(request_quote(text),text)
+
+    def test_only_a_plain_no_overrules_her(self):
+        for text in ('别引用我这条消息','请别再引用','禁止引用回复','不要引用我之前的话','只发文字就行'):
+            self.assertTrue(refuses_quote(text),text)
+        for text in ('请引用上一条','引用他发的那条','请引用这条回复我，解释一下第二步','引用功能怎么用','别闹','',None):
+            self.assertFalse(refuses_quote(text),text)
 
 class Quotes(unittest.TestCase):
     setUp=live.DynamicInbox.setUp

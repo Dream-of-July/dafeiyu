@@ -8,6 +8,7 @@ import secrets
 import stat
 from contextlib import closing, ExitStack
 from platforms import native
+from . import character
 from . import storage, owner as owner_info
 from . import biography, localtime, relationships, rhythm
 import re
@@ -214,7 +215,7 @@ class Directory:
             name=clean(names.get(uid)) or clean(info.get('name')) or clean(info.get('nickname'))
             role=clean(info.get('role')) or '成员'
             if uid==self.owner:role=owner_info.name
-            if uid==self.bot:role=name='大肥鱼'
+            if uid==self.bot:role=name=character.name
             if not name or re.fullmatch(r'\d{5,}',name):
                 name=owner_info.name if uid==self.owner else '昵称未同步'
             out[speaker]=dict(speaker=speaker,name=name,role=role,is_july=uid==self.owner,

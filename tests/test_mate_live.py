@@ -195,14 +195,14 @@ class Worker(TestCase):
                 ('10','12341',self.now,.755), ('10','12342',self.now,.425),
                 ('10','12343',self.now,.125), ('20','12343',self.now,.955),
             ])
-        for index, (uid, expected) in enumerate([('12341','很熟，随便闹'), ('12342','常聊'), ('12343','很熟，随便闹')], 1):
+        for index, (uid, expected) in enumerate([('12341','很熟'), ('12342','常聊'), ('12343','很熟')], 1):
             with self.subTest(level=expected):
                 self.now += 60
                 self.script.append(dict(say=[]))
                 self.add(uid=uid)
                 self.drain()
                 prompt = self.calls[-1][1].text
-                for label in ('很熟，随便闹','常聊'):
+                for label in ('很熟','常聊'):
                     self.assertEqual(f'群友{index}：{label}' in prompt, label == expected)
                 for field in (uid, '.755', '.425', '.125', '.955', '不太对付，少惹'):
                     self.assertNotIn(field, prompt)
@@ -371,6 +371,18 @@ class Worker(TestCase):
                                   dict(type='text',data=dict(text=' '+text))]
         self.assertEqual([x[1] for x in self.sent],
                          [reply('1','本命'),[dict(type='text',data=dict(text='（回家了）真的'))]])
+
+    def test_somebody_who_asks_not_to_be_quoted_is_not(self):
+        for say in (['好'],['（回#1）好']):
+            with self.subTest(say=say):
+                self.sent.clear()
+                self.add('大肥鱼，别引用我这条消息')
+                self.add('第二句',uid='102')
+                self.add('第三句',uid='103')
+                self.add('第四句',uid='102')
+                self.script.append(lambda: dict(say=say,to=1))
+                self.drain()
+                self.assertEqual(self.sent[0][1],[dict(type='text',data=dict(text='好'))])
 
     def quoted(self, say, *, quiet=False):
         self.add('第一句')
@@ -731,7 +743,7 @@ class Worker(TestCase):
             self.script.append(dict(say=['回应'+str(i)],sticker='赞同',react='赞'))
             self.drain()
         self.assertEqual(len(self.sent),5)
-        self.assertNotIn('可以让他收尾',self.calls[-1][1].text)
+        self.assertNotIn('来回好几轮',self.calls[-1][1].text)
         counts = self.live.mate.attention.snapshot('10')['counts']
         self.assertEqual((counts['talk'], counts['addressed']), (1,4))
 
@@ -1292,7 +1304,7 @@ class Worker(TestCase):
         self.drain()
         self.assertEqual(self.texts(), ['合成回应'])
         self.assertEqual(self.live.mate.attention.snapshot('10')['last_reason'], 'talk')
-        self.assertNotIn('多半是在跟别人说',self.calls[-1][1].text)
+        self.assertNotIn('你刚插了',self.calls[-1][1].text)
 
     def test_shouting_it_in_passing_does_not_make_every_later_line_hers(self):
         self.add('我不想活了')
@@ -1357,7 +1369,7 @@ class Worker(TestCase):
         self.add('合成消息乙')
         self.script.append(dict(say=['不该发出'], worth=0))
         self.drain()
-        self.assertIn('多半是在跟别人说', self.calls[-1][1].text)
+        self.assertRegex(self.calls[-1][1].text, r'你刚插了群友1一句，群友1又说话了（#\d+）。')
         self.assertEqual(self.texts(), ['插话测试'])
 
     def test_gate_respects_pending_mention_and_true_talk(self):

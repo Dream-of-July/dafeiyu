@@ -6,7 +6,7 @@ export function createApi(data) {
   const w = data.responses['ws-state'], reply = data.responses;
   const other = room => ({...data.current, moderation: orderElsewhere(data, room), ...data.rooms.find(r => r.room === room), lines: reply.lines?.[room] || data.current.lines, room});
   // As in the service, the current group carries no name or picture of its own.
-  const state = room => ({...structuredClone(data), now: data.now, current: data.current && structuredClone(room && room !== data.current.room ? other(room) : data.current)});
+  const state = room => ({...structuredClone({...data, cast: undefined}), now: data.now, current: data.current && structuredClone(room && room !== data.current.room ? other(room) : data.current)});
   // Rhythm, stickers and reading need more than the shared state file holds: all phases and zones, 57 stickers, seven sources.
   data.phases = {sleep: '睡觉', wake: '刚醒', focus: '专注', free: '休息', chat: '闲聊', late: '准备休息'};
   data.zones = [...new Set([...data.zones, ...Intl.supportedValuesOf('timeZone')])].sort();
@@ -58,6 +58,7 @@ export function createApi(data) {
     ...phoneRoutes(data),
     ...chatRoutes(data, reply),
     ...firstRoutes(data),
+    ...characters(data),
   };
   return Object.assign(async (route, body = {}) => {
     (window.sent ||= []).push([route, structuredClone(body)]);
@@ -392,5 +393,34 @@ function firstRoutes(data) {
     'update-check': () => news, 'update-state': () => job,
     'update-start': p => { Object.assign(job, {phase: 'downloading', version: p.version, received: 0}); clearInterval(timer);
       timer = setInterval(() => { if (job.phase === 'downloading') { job.received = Math.min(job.total, job.received + 1e6); if (job.received === job.total) job.phase = 'installing'; } else { job.phase = 'done'; clearInterval(timer); news.available = false; } }, 700); return job; },
+  };
+}
+
+/** The characters, as luo/character.py keeps them. Pictures that are added stay the ones they were copied with. */
+function characters(data) {
+  const list = data.cast || [], cast = {active: data.character?.id || list[0]?.id || '', limit: 20, health: '', characters: list};
+  const fields = ['persona', 'relationship', 'tastes'], at = id => { const c = list.find(x => x.id === id); if (!c) throw Error('请检查填写的内容'); return c; };
+  const first = structuredClone(list);
+  const told = more => {
+    const c = list.find(x => x.id === cast.active);
+    if (c) data.character = structuredClone({id: c.id, name: c.name, theme: c.theme, pictures: c.pictures});
+    return structuredClone({...cast, ...more});
+  };
+  const own = list.find(x => x.id === cast.active);
+  if (own) for (const f of fields) own[f] = data.settings[f] ?? own[f];
+  told();
+  const wear = c => { for (const f of fields) data.settings[f] = structuredClone(c[f]); };
+  let made = 0, synced = {phase: 'idle', avatar: '', nickname: '', cards: {total: 0, done: 0, failed: 0}, error: ''};
+  return {
+    characters: () => { const c = list.find(x => x.id === cast.active); if (c) for (const f of fields) c[f] = structuredClone(data.settings[f]); return told(); },
+    'character-activate': ({id}) => { wear(at(id)); cast.active = id; return told(); },
+    'character-create': ({id, patch = {}}) => { const c = {...structuredClone(at(id)), ...patch, id: String(++made).padStart(32, '0'), builtin: false, uploaded: {her: [], face: [], qq: []}}; list.push(c); return told({created: c.id}); },
+    'character-save': ({id, patch}) => { const c = Object.assign(at(id), structuredClone(patch)); if (id === cast.active) wear(c); return told(); },
+    'character-delete': ({id}) => { list.splice(list.indexOf(at(id)), 1); return told(); },
+    'character-restore': ({id}) => { Object.assign(at(id), structuredClone(first.find(x => x.id === id))); if (id === cast.active) wear(at(id)); return told(); },
+    'character-to-qq': ({avatar}) => !data.connected ? Promise.reject(Error('尚未连接 QQ，连接后再同步。')) : (synced = {phase: 'done', avatar: avatar ? 'done' : '', nickname: 'done', cards: {total: 3, done: 3, failed: 0}, error: ''}, {...synced, phase: 'running'}),
+    'character-qq-state': () => synced,
+    'character-put-picture': ({id, kind, state, data: file}) => { const c = at(id); (c.pictures[kind] ||= {})[state] = 'data:image/webp;base64,' + file; c.uploaded[kind] = [...new Set([...c.uploaded[kind] || [], state])]; return told(); },
+    'character-remove-picture': ({id, kind, state}) => { const c = at(id); if (kind === 'qq') c.pictures.qq = {}; else c.pictures[kind][state] = first[0].pictures[kind][state]; c.uploaded[kind] = c.uploaded[kind].filter(x => x !== state); return told(); },
   };
 }

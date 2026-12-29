@@ -87,7 +87,7 @@ def old_state(self,room):
             model_link.update(available=True,selected='api',activeModel=paid[0]['model'])
     # The installer compares /health with the prefix of its releases, so only the page gets the public number.
     result = dict(self.health(),version=__version__,owner_name=owner_info.name,owner_pronoun=owner_info.pronoun,owner=self.chats.owner_summary(),
-                forge=self.forge.snapshot(),modelLink=model_link,now=now,settings=self.settings,relation=self.settings['relationship'],
+                forge=self.forge.snapshot(),modelLink=model_link,now=now,character=self.characters.worn(),settings=self.settings,relation=self.settings['relationship'],
                 providers=controls.configured(self.home,self.controls),hearing=hearing.choices(self),apiProfiles=controls.public_profiles(self.home,self.controls),
                 controls=controls.visible(self.controls),controlDefaults=controls.visible(controls.DEFAULTS),controlVersion=controls.version(self.controls),defaults=DEFAULTS,zones=ZONES,phases=SCHEDULE,rooms=rooms,current=current,
                 session=dict(lane=self.session['lane'],model=self.session.get('model','')),

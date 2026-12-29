@@ -5,6 +5,7 @@ import hashlib, json, os, re, secrets, threading, time
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from platforms import capabilities
+from . import character
 from . import storage, owner as owner_info
 from . import qq_policy as policy,repair_cycle,emoji_library, tool_runtime, liveconfig, extensions, open_lab
 from .model import ModelError, _day
@@ -30,7 +31,7 @@ DESIGN=('你是独立测试员，只输出 JSON {"tests":[{"input":"…","expect
 PICK=('可选择全流程编排，输出 {"kind":"flow","title":"短中文名","spec":"6至100字描述自己设计的整轮分支和停止条件"}。'
       '也可开发新格式解析器，输出 {"kind":"reader","action":"local 或 www.bilibili.com 二选一","title":"短中文名","spec":"6至100字解析目标"}。'
       '也可以从 protocols 中自主选择需补齐底层接入的接口，输出 {"kind":"protocol","action":"英文接口名","spec":"6至100字请求及回执目标"}。'
-      '你是大肥鱼的工具开发者。审视已有工具，在日常中文群聊中选一个你还缺少、值得反复使用的小工具。'
+      '你是'+character.name+'的工具开发者。审视已有工具，在日常中文群聊中选一个你还缺少、值得反复使用的小工具。'
       '可在现有能力以外新增任意命名的对话程序，位置从 positions 选，after 可指向 nodes 的已有节点或留空。'
       '只输出 {"kind":"stage","name":"英文标识","title":"短中文名称","point":"位置","after":"","spec":"6至100字指标计算或成稿排版目标"}。'
       '或按 research 中的真实文档补新的底层接入，只输出 {"kind":"driver","action":"接口名","spec":"6至100字请求及计数目标"}，实际使用遵循接口档位。'

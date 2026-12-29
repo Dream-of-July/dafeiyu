@@ -871,7 +871,7 @@ class PromptBoundary(unittest.TestCase):
         person.use(db, uid, False)
         self.assertEqual(f.inbox._shared(uid, f.now), empty)
         f.feed(2)
-        self.assertIn('很熟，随便闹', f.prompt())
+        self.assertIn('很熟', f.prompt())
         for marker in ('他很怕狗', '喜欢安静的地方', '折纸', '青果'):
             self.assertNotIn(marker, f.prompt())
         person.use(db, uid, True)
@@ -911,7 +911,7 @@ class PromptBoundary(unittest.TestCase):
         f.add(uid=UID)
         f.drain()
         text = f.calls[-1][1].text
-        self.assertIn('很熟，随便闹', text)
+        self.assertIn('很熟', text)
         for word in ('折纸', '轻声一点', '青果'):
             self.assertNotIn(word, text)
         f.add()
@@ -1589,7 +1589,7 @@ try:
         w.drain()
         getattr(w.live.mate, 'threads', {}).clear()
     assert len(w.calls) == 2
-    assert '很熟，随便' in w.calls[0][1].text and '减肥餐' in w.calls[0][1].text
+    assert '很熟' in w.calls[0][1].text and '减肥餐' in w.calls[0][1].text
     assert '账号核实过' in w.calls[1][1].text
     sys.stdout.buffer.write(json.dumps([(s, p.text) for s,p,_ in w.calls], ensure_ascii=False).encode())
 finally:
@@ -1604,7 +1604,7 @@ finally:
             expected = expected.replace(before, before + addition).decode()
             # Her manner was softened on purpose. Every changed sentence is listed; the rest must match byte for byte.
             self.assertIn('很熟，随便损', expected)
-            for old, new in [('很熟，随便损', '很熟，随便闹'), *MANNER]:
+            for old, new in [('很熟，随便损', '很熟'), *MANNER]:
                 expected = expected.replace(*(json.dumps(part, ensure_ascii=False)[1:-1] for part in (old, new)))
             # For the prompt cache people keep a fixed order, and the note about the
             # one speaking has its own section after the chat. Nothing else moved.

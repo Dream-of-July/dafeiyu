@@ -5,7 +5,7 @@ import {empty, picture} from './ui-kit.mjs';
 import {local} from './ui-bubbles.mjs';
 import {ICONS, HER, SETTINGS} from './ui-router.mjs';
 import {phaseText, status} from './ui-status.mjs';
-import {face} from './ui-sea.mjs';
+import {hers, inUse} from './ui-sea.mjs';
 import {readInbox} from './ui-private.mjs';
 import {fresh, short} from './ui-update.mjs';
 import {halted, share} from './ui-spend.mjs';
@@ -54,7 +54,7 @@ const FACTS = {
 function rooms(app) {
   const {S} = app, list = [...S.rooms].sort((a, b) => b.latest - a.latest);
   return list.map(r => place('chat/' + r.room, picture(local(r.avatar), r.alias, 52), r.alias,
-    r.mode === 'mute' ? '不读取新消息，也不发言' : r.preview ? (r.side === 'self' ? '大肥鱼：' : '') + r.preview : '暂无新消息',
+    r.mode === 'mute' ? '不读取新消息，也不发言' : r.preview ? (r.side === 'self' ? inUse(S).name + '：' : '') + r.preview : '暂无新消息',
     html`${MODE[r.mode] ? html`<em>${MODE[r.mode]}</em>` : ''}<time>${when(r.latest, app.now, app.zone)}</time>`));
 }
 function dms(app) {
@@ -74,7 +74,7 @@ export default {
         <div class="card">${dms(app)}</div></div>`};
     }
     const pages = page === 'her' ? HER : SETTINGS;
-    return {body: html`<div class="page dir">${page === 'her' ? html`<div class="id">${face(104, app.look)}<b>大肥鱼</b></div>` : ''}
+    return {body: html`<div class="page dir">${page === 'her' ? html`<div class="id">${hers(104, app)}<b>${inUse(S).name}</b></div>` : ''}
       <div class="card">${pages.map(([id, name]) => place(page + '/' + id, icon(ICONS[id]), name, id === 'system' && fresh(app) ? `${short(app.news.version)} 可供更新` : FACTS[id](S), '', icon('go', 'go')))}</div></div>`};
   },
 };

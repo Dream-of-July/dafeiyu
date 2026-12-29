@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace as Obj
 
+from . import character
 from . import bridge, emoji_library, onebot, turns
 
 _CAP = dict(seconds=600, per_user=2, global_hour=5)
@@ -20,10 +21,10 @@ _ACTIONS = ('mute','release','recall')
 _CONTROLS = dict(mute='moderateMute',recall='moderateRecall',release='moderateRelease')
 _ROLES = ('owner','admin','member')
 _EVIDENCE = re.compile(r'傻[逼比屄]|煞笔|蠢[货逼猪]|脑残|废物|垃圾|去死|畜生|贱[人货]|王八蛋|死全家|妈死了|全家去死|[操草艹]你妈|fuck +you',re.I)
-_DIRECT = re.compile(
-    r'(?:大肥鱼[，,：: ]*)?'
-    r'(?:(?:你|大肥鱼)(?:他妈的?)?(?:就|真|简直|纯粹)?(?:是|这|是个|这个|个|就是个|真是个|给我)?'
-    r'(?:'+_EVIDENCE.pattern+r')|[操草艹]你妈|fuck +you)(?:吧|啊|了)?[!！。.]*',re.I)
+_DIRECT = (
+    r'(?:{character}[，,：: ]*)?'
+    r'(?:(?:你|{character})(?:他妈的?)?(?:就|真|简直|纯粹)?(?:是|这|是个|这个|个|就是个|真是个|给我)?'
+    r'(?:'+_EVIDENCE.pattern+r')|[操草艹]你妈|fuck +you)(?:吧|啊|了)?[!！。.]*')
 _INDIRECT = re.compile(r'[“”「」『』"@＠]|\[CQ:|禁言|解禁|撤回|转述|有人说|他说|她说|别骂|不要骂|如果|假设|举例|翻译|示例|复述|引用|不是骂|不要说|别说|机器人指令',re.I)
 
 
@@ -110,7 +111,7 @@ def is_attack(text):
     """Accept a whole, direct personal attack, never an embedded keyword."""
     from .recall import AMBIG
     return bool(type(text) is str and 2<=len(text)<=96 and not AMBIG.search(text)
-                and not _INDIRECT.search(text) and _DIRECT.fullmatch(text.strip()))
+                and not _INDIRECT.search(text) and re.fullmatch(_DIRECT.replace('{character}', character.snapshot().pattern), text.strip(), re.I))
 
 
 def _suggest(text,route,packet,state):
@@ -125,7 +126,7 @@ def _suggest(text,route,packet,state):
         if packet['category']=='spam':
             _check(type(packet.get('_repeat')) is int and packet['_repeat']>=3)
         return action if recall.eligible(text,packet) else ''
-    if route=='review' or state.get('available') is not True or turns.stopping(text,'大肥鱼'):
+    if route=='review' or state.get('available') is not True or turns.stopping(text,character.name):
         return ''
     if action=='mute' and signal=='insult' and state.get('emotion')=='生气':
         if is_attack(text) and _EVIDENCE.search(evidence):

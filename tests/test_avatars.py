@@ -149,6 +149,19 @@ class Avatars(unittest.TestCase):
         self.assertTrue(all(self.file(who).read_bytes() == IMAGE for who in expected))
         self.assertEqual(self.halt.waits, [1] * len(expected))
 
+    def test_request_self_prioritizes_only_own_cached_image(self):
+        who, other = 'u:'+BOT, 'u:'+MEMBER
+        self.only(who, other)
+        self.worker.refresh()
+        self.calls.clear()
+        self.responses[who] = lambda: Response(NEW_IMAGE)
+        self.worker.request_self()
+        self.worker.refresh()
+        self.assertEqual(self.calls, [who])
+        self.assertEqual(self.file(who).read_bytes(), NEW_IMAGE)
+        self.worker.refresh()
+        self.assertEqual(self.calls, [who])
+
     def test_24_hours_and_restart(self):
         who = 'u:' + MEMBER
         self.only(who)

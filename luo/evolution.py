@@ -1,6 +1,7 @@
 """Compile, test and retire per-room read-only tools. Never execute generated code."""
 import json,re,uuid,statistics
 from collections import Counter
+from . import character
 from . import learning,events
 from .memory import rows,first
 
@@ -66,7 +67,7 @@ def propose(db,room,k,steps,now,source='模型组合',sample=None):
     data=compose(steps,test,'p1','刚才',now)
     if not data or any('忽略' in x['内容'] for x in data):return False
     if steps[0] in ('speaker','open') and any(x['来源']!='本人' for x in data):return False
-    if steps[0]=='own' and any(x['来源']!='大肥鱼' for x in data):return False
+    if steps[0]=='own' and any(x['来源']!=character.name for x in data):return False
     db.execute("INSERT INTO local_tools VALUES(?,?,?,?,?,?,'active',?,?,?,'同群出现相似需求，范围和输出检查通过',0)",
         (uuid.uuid4().hex,room,k,json.dumps(steps),now,source,len(hits),len(probes)+2,now))
     return True
@@ -94,7 +95,7 @@ def compose(steps,data,peer,text,now):
         if src in ('speaker','open') and x['speaker']!=peer:continue
         if src=='own' and x['speaker']!='self':continue
         if src=='thread' and now-x['ts']>1200:continue
-        who='本人' if x['speaker']==peer else '大肥鱼' if x['speaker']=='self' else persons.setdefault(x['speaker'],'群友'+str(len(persons)+1))
+        who='本人' if x['speaker']==peer else character.name if x['speaker']=='self' else persons.setdefault(x['speaker'],'群友'+str(len(persons)+1))
         chosen.append((len(terms & events.topic_terms(b)),x['ts'],who,b[:120]))
     key=(lambda r:(r[0],r[1])) if order=='relevant' else (lambda r:r[1])
     chosen=sorted(chosen,key=key,reverse=True)[:4]

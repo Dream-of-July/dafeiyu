@@ -10,6 +10,7 @@ import re
 import sqlite3
 
 from platforms import native
+from . import character
 from . import localtime
 from .autowire import _private_file, _unique
 
@@ -88,7 +89,7 @@ def profile(db, room, peer, now, identity=None, zone=localtime.DEFAULT):
     if row['images']:
         facts.append(f"{row['images']} 条带图")
     if row['answered']:
-        facts.append(f"其中 {row['answered']} 条有大肥鱼的对应回复")
+        facts.append(f"其中 {row['answered']} 条有{character.name}的对应回复")
     result = [dict(title='旧版本群记录 · 互动', text='，'.join(facts) + '。', ts=row['last'])]
     for label, count, days, stamp in topics:
         result.append(dict(title='旧版本群记录 · 话题',
@@ -104,7 +105,7 @@ def context(db, room, peer, now, zone=localtime.DEFAULT):
     row, topics, broad = data
     result = {'来源': '旧版本群发言统计', '上次记录日期': _day(row['last'], zone)}
     if row['answered']:
-        result['与大肥鱼有过对话'] = True
+        result[f'与{character.name}有过对话'] = True
     fresh = [label for label, _, _, ts in topics if now - ts <= 30 * 86400]
     if fresh:
         result['此人在本群多次提及的话题（不代表偏好）'] = fresh[:3]

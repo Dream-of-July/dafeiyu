@@ -6,7 +6,8 @@ import {status} from './ui-status.mjs';
 import {SETTINGS} from './ui-router.mjs';
 import {words as spokenWords} from './ui-bubbles.mjs';
 import {todoList} from './ui-todos.mjs';
-import {readSetup, setupActions, setupTick, setupView, waiting} from './ui-setup.mjs';
+import {picking, readSetup, setupActions, setupTick, setupView, waiting} from './ui-setup.mjs';
+import {viewed} from './ui-cast.mjs';
 import {fresh, lookForUpdate, short} from './ui-update.mjs';
 import {share} from './ui-spend.mjs';
 
@@ -54,6 +55,7 @@ export default {
   title: '首页',
   enter(app) { readSetup(app); lookForUpdate(app); return peek(app); },
   tick(app) { setupTick(app); return peek(app); },
+  her: app => picking(app) ? viewed(app) : null,
   actions: setupActions,
   unsaved: app => waiting(app) && Boolean(app.choice?.groups.size),
   view(app) {

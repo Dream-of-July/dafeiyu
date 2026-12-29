@@ -41,7 +41,7 @@
 /* The hour decides how much the clear glass has to hold the light back. */
 :root[data-light=night] { --pane-a: .9; --tint: rgb(126 164 255/.13); --tint-block: rgb(26 48 132/.36); }
 :root[data-light=dusk] { --pane-a: .86; --tint: rgb(74 48 128/.3); --tint-block: rgb(44 28 96/.54); }
-:root[data-light=dawn] { --pane-a: .84; --tint: rgb(48 58 128/.32); --tint-block: rgb(34 42 106/.56); }
+:root[data-light=dawn] { --pane-a: .84; --tint: rgb(48 58 128/.32); --tint-block: rgb(34 42 106/.64); }
 *, ::before, ::after { box-sizing: border-box; }
 html { height: 100%; -webkit-text-size-adjust: 100%; background: #16305f; }
 body { margin: 0; height: 100%; overflow: hidden; font: 14px/1.5 var(--font); color: var(--label); -webkit-font-smoothing: antialiased; }

@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib,json,re,sqlite3,threading,time
 from itertools import islice
+from . import character
 from . import storage, commands,qq,qq_faces,emoji_library,memory
 
 VIDEO_MARKER = re.compile(r'\[视频(?: · [^\]]*)?\]')
@@ -279,7 +280,7 @@ class Timeline:
         self.enrich(scope,items,{key(scope,uid):name},True)
 
     def enrich(self,scope,lines,names,private):
-        names[key(scope,self.app.bot)]='大肥鱼'
+        names[key(scope,self.app.bot)]=character.name
         text='text' if private else 'body'
         byref={key(scope,x.get('_mid' if private else 'mid','')):x for x in lines}
         with self.lock:
@@ -302,7 +303,7 @@ class Timeline:
                     target=byref.get(s['ref'])
                     if s['ref'] in removed:part.update(label='引用',detail='原消息已撤回')
                     elif not target:part.update(label='引用',detail='原消息不在当前记录内')
-                    else:part.update(label='大肥鱼' if target['side']=='self' else target.get('name') or ('对方' if private else '群友'),
+                    else:part.update(label=character.name if target['side']=='self' else target.get('name') or ('对方' if private else '群友'),
                          detail=target.get(text,'')[:150] or ('[图片]' if target.get('images') else '[非文字消息]'))
                 elif kind in ('audio','video'):
                     url=media.get((h,i),'')

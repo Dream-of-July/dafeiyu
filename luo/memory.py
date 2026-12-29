@@ -279,8 +279,16 @@ def context(db,room,peer,strand,query,now,history):
 
 def note(db, draft, mid, now):
     out = json.loads(draft['payload'])
-    db.execute('INSERT INTO lines VALUES (NULL,?,?,?,?,?,?,?,?)',
-               (draft['room'],mid,'self',out['text'],now,draft['strand'],'self',draft['route']))
+    seq = db.execute('INSERT INTO lines VALUES (NULL,?,?,?,?,?,?,?,?)',
+               (draft['room'],mid,'self',out['text'],now,draft['strand'],'self',draft['route'])).lastrowid
+    if out.get('_character'):
+        # Leave a single-character store identical to the previous schema.
+        db.execute('''CREATE TABLE IF NOT EXISTS line_character(
+            seq INTEGER PRIMARY KEY, character TEXT NOT NULL)''')
+        db.execute('''CREATE TRIGGER IF NOT EXISTS delete_line_character AFTER DELETE ON lines BEGIN
+            DELETE FROM line_character WHERE seq=OLD.seq;
+        END''')
+        db.execute('INSERT INTO line_character VALUES(?,?)', (seq,out['_character']))
     db.execute('INSERT INTO notes VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                (draft['room'],draft['strand'],draft['peer'],now,mid,draft['trigger'],out['topic'],
                 out['point'],out['stance'],out['revision'],out['open'],out['bridge'],out['move']))

@@ -19,6 +19,17 @@ POLICY = (
 )
 
 
+def cast(owner, pronoun):
+    """The shipped characters as the service describes them. Only data is read, nothing of the studio starts."""
+    sys.path.insert(0, str(ROOT))
+    try:
+        from luo import character_pictures
+        from luo.character_data import BUILTINS
+    finally:
+        sys.path.remove(str(ROOT))
+    return [dict(item, id=key, builtin=True, relationship=item["relationship"].format(name=owner, p=pronoun), **character_pictures.view(ROOT, key, {})) for key, item in BUILTINS.items()]
+
+
 def scenario(state, name):
     """Only synthetic in-memory variations. The default exercises all four inbox types."""
     if name in ("live", "asleep"):
@@ -77,6 +88,7 @@ def assets(name="full"):
     # Real group numbers are digits, and the addresses accept nothing else.
     state = json.loads((FIXTURES / "ui_state.json").read_text(encoding="utf-8").replace("sample-room-", "9000"))
     state["version"] = re.search(r"__version__ = '(.+)'", (ROOT / "luo" / "__init__.py").read_text())[1]
+    state["cast"] = cast(state.get("owner_name", "小满"), state.get("owner_pronoun", "她"))
     script = "window.localView = " + json.dumps(scenario(state, name), ensure_ascii=False) + ";"
     files["/local-view.js"] = ("text/javascript", script.encode())
     html = (WEB / "index.html").read_text(encoding="utf-8")

@@ -1,5 +1,6 @@
 """One local delay, before the existing reply claim. Never sends anything."""
 import re
+from . import character
 import time
 import unicodedata
 
@@ -80,7 +81,7 @@ def preference(text):
     if type(text) is not str or not 1 <= len(text) <= 80:
         return None
     s = re.sub(r'[ \t,，]', '', unicodedata.normalize('NFKC', text)).rstrip('。!')
-    s = re.sub(r'^(?:大肥鱼)?(?:请)?(?:你)?', '', s)
+    s = re.sub(r'^(?:'+character.snapshot().pattern+r')?(?:请)?(?:你)?', '', s)
     if re.fullmatch(r'(?:以后|今后|从现在起|从现在开始)?(?:请)?(?:你)?(?:回复我?(?:时|前)?)?'
                     r'(?:(?:别再?|不要再?|不用再?|不需要再?|取消|关闭|关掉)(?:给我)?(?:模拟打字(?:的?延迟)?|打字延迟|回复延迟|延迟回复)(?:了)?'
                     r'|恢复(?:默认|正常)回复速度|忘掉我的回复节奏)', s):

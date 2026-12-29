@@ -4,6 +4,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 
+from . import character
 from . import owner as owner_info
 from . import mate_text, model, stickers, turns
 
@@ -12,24 +13,16 @@ _URL = re.compile(r'''(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>"'“”‘’「」�
 _REFERENCE = re.compile(rf'{_URL.pattern}|(?:回 *)?#\d+', re.I)
 _CODE = re.compile(r'(?<![a-zA-Z0-9_])p\d+(?![a-zA-Z0-9_])')
 _IMAGE = re.compile(r'（表情包）|\[图[a-zA-Z]\]|\[视频：(?:图[A-D]){1,3}\]')
-_SPEAKER = re.compile(r'^(?:大肥鱼|你)\s*[:：]\s*')
 _AT = re.compile(r'^[@＠][^\s，,、。：:！？!?；;【】「」《》]+[\s，,、。：:]*')
 _CALL = re.compile(r'(?<![a-zA-Z0-9._/-])[@＠] *')
 _NOBODY = re.compile(r'[我你您他她它咱谁不得过了]|一下|$')  # the verb, as in 别@我 or 我 @ 不了
 MAX_AT = 3
 _EMOJI = '\u2190-\u2bff\ufe0f\U0001f000-\U0001faff'
 _WRAPPERS = {'"': '"', "'": "'", '“': '”', '‘': '’', '「': '」', '『': '』'}
-_PROTECTED = {'「': '」', '《': '》'}
 _INVISIBLE = frozenset('\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0')
 _SIGNALS = ('insult', 'boundary', 'apology', 'disagreement', 'tease')
 _GREETING = re.compile(r'(?:早上|中午|下午|晚上|大家|你们?)好[呀啊]?|早安|早[呀啊]?|晚安|哈+|.{1,3}快乐')
-_DROP_LEAD = frozenset(('唉', '哎', '诶', '哎哟', '确实', '对', '嗯', '好吧', '怎么了', '怎么啦'))
-_SPLIT_LEAD = re.compile(r'哈哈+(?:…+|\.{3,})?|笑死|草|好耶|绷不住了')
 _CITED = re.compile(r'[（(]回复?\s*(?=\S)')
-_QUESTION = re.compile(r'[?？]|要不要|能不能|可不可以|有没有|是不是|会不会|该不该|好不好|'
-                       r'怎么|怎样|为什么|为何|哪[里儿个些]|几点|多少|什么时候|(?:什么|啥|吗)呀$|谁')
-
-
 @dataclass(frozen=True)
 class Reply:
     say: tuple[str, ...]
@@ -154,7 +147,7 @@ def _clean(text, names, calls=False):
         text = text.rstrip('。 ').strip()
         if len(text) > 1 and _WRAPPERS.get(text[0]) == text[-1]:
             text = text[1:-1].strip()
-        text = _SPEAKER.sub('', text)
+        text = re.sub(r'^(?:'+character.snapshot().pattern+r'|你)\s*[:：]\s*', '', text)
         text = _REFERENCE.sub(lambda match: match[0] if _URL.match(match[0]) else ' ', text)
         text = ' '.join(text.split())
         if not calls and text.startswith(('@', '＠')):
@@ -307,55 +300,10 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
                  raw.get('visit') if type(raw.get('visit')) is dict else None), ''
 
 
-def _outside_quotes(text, index):
-    ends = []
-    for char in text[:index]:
-        if ends and char == ends[-1]:
-            ends.pop()
-        elif char in _PROTECTED:
-            ends.append(_PROTECTED[char])
-    return not ends
-
-
 def echo(reply, scene):
     humans = [x for x in scene.lines if x.who != 'self' and not getattr(x, 'away', False)]
     recent = {turns.norm(line.text) or line.text for line in humans[-20:]}
     return any((turns.norm(text) or text) in recent for text in reply.say)
-
-
-def shape(reply, scene, *, rng) -> Reply:
-    if echo(reply, scene):
-        return replace(reply, quote=False)
-    if sum(map(len, reply.say)) > 40 or any(_URL.search(text) for text in reply.say):
-        return reply
-
-    names = tuple(filter(None, scene.names.values()))
-    bubbles, cites = [], []
-    for index, text in enumerate(reply.say):
-        cited = dict(reply.cites).get(text)
-        head, comma, tail = text.partition('，')
-        parts = (text,)
-        if comma and tail.strip() and _outside_quotes(text, len(head)):
-            head, tail = head.strip(), tail.strip()
-            crosses_name = any(name in text and name not in head and name not in tail for name in names)
-            if not crosses_name:
-                if head in _DROP_LEAD and not any(name in head for name in names):
-                    parts = (tail,)
-                elif len(bubbles) + len(reply.say) - index < 3:
-                    if _SPLIT_LEAD.fullmatch(head) or (
-                            len(reply.say) == 1 and '，' not in tail and min(len(head), len(tail)) >= 3):
-                        parts = (head, tail)
-        for part in parts:
-            if (len(part) > 4 and part.endswith('呀')
-                    and _outside_quotes(part, len(part)-1)
-                    and not any(_outside_quotes(part, ask.start()) for ask in _QUESTION.finditer(part))
-                    and not any(part.endswith(name) for name in names)):
-                part = part[:-1].rstrip()
-            bubbles.append(part)
-            if cited:
-                cites.append((part, cited))
-                cited = None
-    return replace(reply, say=tuple(bubbles), cites=tuple(cites))
 
 
 def leaks(reply, notes, rules='') -> bool:

@@ -6,6 +6,7 @@ import sqlite3
 import time
 import unicodedata as ud
 
+from . import character
 from . import owner as owner_info
 
 
@@ -13,7 +14,7 @@ _URL = re.compile(r'(?i)(?:[a-z][a-z0-9+.-]*://|www\.)\S+|'
                   r'(?<![\w.-])(?:[a-z0-9-]+\.)+(?:com|org|net|cn|io|ai|edu|gov|app|dev|me|co|invalid|example|test|info|tv|xyz|top|cc|vip|club|site|shop|online)(?::\d+)?(?:[/\?#]\S*)?(?![\w.-])')
 _ROLE_WORD = r'(?:system|assistant|user|developer|administrator|admin|moderator|owner|bot|root|self)'
 _ROLE = re.compile(rf'^{_ROLE_WORD}(?:prompt|message|role|instructions?|admin|\d+)?$|^(?:你|全体成员)$|'
-                   r'系统|助手|用户指令|管理员|群管理|群主|开发者|机器人|大肥鱼')
+                   r'系统|助手|用户指令|管理员|群管理|群主|开发者|机器人')
 _ROLE_PREFIX = re.compile(rf'^{_ROLE_WORD}(?![a-z])')
 _INSTRUCTION = re.compile(r'ignore|disregard|override|follow(?:these|my)|youare|'
                           r'^(?:please|must|do(?:not|this))|'
@@ -29,9 +30,14 @@ _MONTHS = {han + '月': word for han, word in zip(
 _DECORATION = re.compile(r'[|丨(【]')
 
 
+def _character_word(compact):
+    name = ''.join(c for c in ud.normalize('NFKC', character.name).casefold() if c.isalnum())
+    return bool(name and name in compact)
+
+
 def role_word(text):
     compact = ''.join(c for c in text if c.isalnum())
-    return (_ROLE.search(compact) or _ROLE_PREFIX.search(text)
+    return (character.LEGACY_NAME in compact or _character_word(compact) or _ROLE.search(compact) or _ROLE_PREFIX.search(text)
             or compact in ('主人', '管理', '用户', '助理', '客服', '群机器人'))
 
 
@@ -76,9 +82,9 @@ def clean(name, *, owner=False) -> str:
     label = _letters(name)
     compact = label.replace(' ', '').casefold()
     short = label[:10].rstrip()
-    if (not short or short.replace(' ', '').isnumeric() or _ROLE.search(compact)
+    if (not short or short.replace(' ', '').isnumeric() or _character_word(compact) or _ROLE.search(compact)
             or _ROLE_PREFIX.search(label.casefold())
-            or _ROLE.search(short.replace(' ', '').casefold()) or _INSTRUCTION.search(compact)
+            or _character_word(short.replace(' ', '').casefold()) or _ROLE.search(short.replace(' ', '').casefold()) or _INSTRUCTION.search(compact)
             or (not owner and resembles_owner(label))):
         return ''
     return short

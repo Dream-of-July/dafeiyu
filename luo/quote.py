@@ -1,5 +1,6 @@
 """Decide whether to quote the verified current message, never resolve a target."""
 import re
+from . import character
 from .turns import norm
 
 # Keep this independent of platform IDs, prior messages, nicknames and model output.
@@ -18,6 +19,12 @@ _META = re.compile(
     r'说过|提到|比如|例如|假如|假设|如果|能否开发|添加|实现|开发|升级|以后|下次|将来')
 _HERE = re.compile(r'本(?:条|句|消息)|这(?:一)?(?:条|句|段|则|封|个消息|个信息|张图)|当前(?:的)?(?:消息|信息|这条)')
 
+def refuses_quote(text):
+    """Whether this message plainly asks not to be quoted. What else it means is hers to read."""
+    s = norm(text or '')
+    return bool(re.search(r'只发文字|别带原文', s)
+                or '引用' in s and _NO.search(s.replace('能不能', '能').replace('可不可以', '可以')))
+
 def request_quote(text):
     """True requests this reply, False vetoes a new quote, None leaves it optional."""
     if not isinstance(text,str) or not text:return None
@@ -34,6 +41,6 @@ def request_quote(text):
         return True
     if re.search(r'引用(?:回复|回我|我|一下|答复|消息回)',s):
         return True
-    if re.fullmatch(r'(?:大肥鱼)?(?:请|帮我|你|能|可以|试试)*(?:回复)?引用(?:一下|试试|吧|呀|吗|呗|谢谢)*',s):
+    if re.fullmatch(r'(?:'+character.snapshot().pattern+r')?(?:请|帮我|你|能|可以|试试)*(?:回复)?引用(?:一下|试试|吧|呀|吗|呗|谢谢)*',s):
         return True
     return False

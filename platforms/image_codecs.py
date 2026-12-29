@@ -1,6 +1,7 @@
 """Tiny real images used to detect which WIC formats this Windows machine decodes."""
 import base64
-import functools
+import threading
+import time
 
 _ENCODED = {
     'jp2': (
@@ -58,15 +59,39 @@ LABELS = (
 ALL_LABELS = [label for _, label in LABELS]
 
 
-@functools.lru_cache(maxsize=8)
+AGAIN = 600  # seconds until a format that failed is tried again: the codec may have been installed since
+_lock = threading.Lock()
+_results = {}  # decoder: [labels, when to look again, whether a check is running]
+
+
+def _opens(decode, kind):
+    try:
+        return bool(decode('still', _SAMPLES[kind], 10))
+    except Exception:
+        return False
+
+
+def _check(decode, state, known):
+    found = tuple(label for kind, label in LABELS if (known is None or label in known) and not _opens(decode, kind))
+    with _lock:
+        state[:] = [found, time.monotonic() + AGAIN, False]
+
+
 def missing(decode):
-    """Labels of formats `decode("still", ...)` cannot turn into a JPEG, checked once per decoder."""
-    out = []
-    for kind, label in LABELS:
+    """Labels of the formats `decode("still", ...)` cannot open; empty until the first check has ended.
+
+    This never waits. The page and the supervisor ask on every poll, and the supervisor gives
+    /health well under a second, while each check starts a sandboxed process."""
+    with _lock:
+        state = _results.setdefault(decode, [None, 0, False])
+        known, again, running = state
+        start = not running and known != () and time.monotonic() >= again
+        if start:
+            state[2] = True
+    if start:
         try:
-            ok = bool(decode('still', _SAMPLES[kind], 10))
-        except Exception:
-            ok = False
-        if not ok:
-            out.append(label)
-    return tuple(out)
+            threading.Thread(target=_check, args=(decode, state, known), name='image-codecs', daemon=True).start()
+        except RuntimeError:
+            with _lock:
+                state[2] = False
+    return known or ()

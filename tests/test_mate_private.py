@@ -447,7 +447,7 @@ class PrivateTurns(unittest.TestCase):
         self.script = [dict(say=[])]*3
         self.feed(1, '以后叫我测试员')
         self.feed(2, '以后说短点')
-        self.assertIn('很熟，随便闹，要你叫他测试员，要你说短点', self.prompt())
+        self.assertIn('很熟，要你叫他测试员，要你说短点', self.prompt())
         self.assertNotIn('小满', self.prompt())
         self.assertNotIn('身份专属关系', self.prompt())
         self.assertNotIn('小满专属', self.calls[0][0])
@@ -457,11 +457,11 @@ class PrivateTurns(unittest.TestCase):
 
     def test_people_prompt_reads_highest_closeness_each_turn(self):
         self.script = [dict(say=[])]*3
-        for mid, value, expected in [(1,.129,''), (2,.429,'常聊'), (3,.759,'很熟，随便闹')]:
+        for mid, value, expected in [(1,.129,''), (2,.429,'常聊'), (3,.759,'很熟')]:
             with self.subTest(level=expected):
                 self.familiarity(('10',A,.104), ('20',A,value))
                 self.feed(mid)
-                for label in ('很熟，随便闹','常聊'):
+                for label in ('很熟','常聊'):
                     self.assertEqual(f'样例：{label}' in self.calls[-1][1].parts[-1], label == expected)
                 if mid > 1:
                     self.assertEqual(self.calls[-1][1].parts[:-1], self.calls[-2][1].parts)
@@ -503,17 +503,15 @@ class PrivateTurns(unittest.TestCase):
                 self.feed(str(500+i))
         self.assertEqual(swept.call_count, 2)  # the first of these turns, and the one an hour later
 
-    def test_never_leak_and_retry_empty_question(self):
+    def test_never_leak_and_a_question_may_go_unanswered(self):
         self.script = [dict(say=['p1']), dict(say=['#12 安全内容']), dict(say=[]),
-                       dict(say=[]), dict(say=['【现在】']), dict(say=['[图A]']), dict(say=['答复'])]
+                       dict(say=[]), dict(say=['【现在】']), dict(say=['[图A]'])]
         self.feed(1)
         self.feed(2)
         self.feed(3,'怎么回事？')
         self.feed(4)
-        self.assertEqual(self.out, [(A,'安全内容'), (A,'答复')])
-        self.assertEqual(self.rows()[2][1], 'failed')
-        self.assertNotIn('empty', self.prompt(4))
-        self.assertIn('直接告诉对方结果，没查到也说一声。', self.prompt(4))
+        self.assertEqual(self.out, [(A,'安全内容')])
+        self.assertEqual([row[1] for row in self.rows()[1:]], ['silent', 'silent', 'failed'])
 
     def stub(self, *, error='', during=None):
         self.studio.controls['lookup'] = 'local'
@@ -567,6 +565,13 @@ class PrivateTurns(unittest.TestCase):
         self.feed(2)
         self.assertEqual([text for _,text in self.out][-2:],['接着说','（回家了）真的'])
         self.assertEqual(linked,['1'])
+
+    def test_somebody_who_asks_not_to_be_quoted_is_not(self):
+        linked = []
+        self.studio.timeline.quoted = lambda *a: linked.append(a[-1])
+        self.script = [lambda: dict(say=[f"（回{self.number('别引用我这条')}）知道了"])]
+        self.feed(1,'别引用我这条')
+        self.assertEqual((self.out[-1][1],linked),('知道了',[]))
 
     def test_one_message_is_quoted_once_a_turn(self):
         linked = []
@@ -1381,7 +1386,7 @@ class PrivateTurns(unittest.TestCase):
         self._fresh(31)
 
     def test_thread_character_limit(self):
-        with patch.object(mate_private, '_diary', return_value=('云' * 5500, False)):
+        with patch.object(mate_private, '_diary', return_value='云' * 5500):
             first = self._ask(1)
             self.assertLess(len(first.text), 11000)
             self._fresh(2)

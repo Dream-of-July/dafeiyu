@@ -168,7 +168,12 @@ async function first() {
   const dim = async where => { const seen = await lowContrast(page); if (seen.length) fail(where, 'contrast ' + seen.join('; ')); };
   try {
     await visit(page, at, 'home');
-    await head('连接 QQ');
+    await head('选择她的形象');
+    await page.click('.cast-one[data-arg=dragon]');
+    await dim('setup who');
+    await page.click('[data-do=setup-pick]'); await head('连接 QQ');
+    assert.deepEqual(await sent('character-activate'), [{id: 'dragon'}]);
+    assert.deepEqual(await sent('character-to-qq'), [], 'no QQ account is connected yet');
     await dim('setup 1');
     await page.fill('[name=url]', 'ws://192.168.1.2:3001/'); await page.click('.setup form .go');
     await page.getByText('请输入以 ws://127.0.0.1: 开头的地址。').waitFor();
@@ -260,6 +265,52 @@ async function actions() {
     await box.click();
     assert.deepEqual((await one())[1].patch, {share: !was});
     assert.equal(await box.isChecked(), !was);
+  });
+  await step('try a character on, then become her', 'her/persona', async () => {
+    await page.evaluate(() => { localView.connected = app.S.connected = true; app.draw(); });
+    const title = page.locator('.hero h2'), news = page.locator('[data-key=qq-news]');
+    for (const [id, name, place] of [['dragon', '囤囤龙', 'nest'], ['kitten', '呆呆喵', 'rooftop'], ['lady', '大小姐', 'glasshouse']]) {
+      await page.click(`.cast-one[data-arg=${id}]`);
+      await page.waitForFunction(p => document.documentElement.dataset.scene === p, place); // Her pictures are fetched first.
+      assert.equal(await title.textContent(), name);
+      await page.waitForTimeout(500);
+      const seen = await lowContrast(page); assert(!seen.length, `${name}: ${seen.join('; ')}`);
+    }
+    await nothing(); // Only a look: the chats still have the one before.
+    assert.equal(await page.evaluate(() => app.S.character.id), 'dafeiyu');
+    await page.getByRole('button', {name: '切换为大小姐'}).click();
+    await news.getByText('QQ 资料已更新。').waitFor();
+    const [first, second] = (await sent()).filter(([r]) => !/^character(s|-qq-state)$/.test(r));
+    assert.deepEqual(first, ['character-activate', {id: 'lady'}]);
+    assert.deepEqual([second[0], second[1].from, second[1].avatar.slice(0, 4)], ['character-to-qq', 'dafeiyu', '/9j/']);
+    await page.locator('[data-do=cast-name]').click();
+    await sheet.locator('[name=name]').fill('小姐姐');
+    await sheet.getByRole('button', {name: '保存'}).click();
+    await page.waitForFunction(() => window.sent.some(([r]) => r === 'character-to-qq'));
+    await news.getByText('QQ 资料已更新。').waitFor();
+    assert.deepEqual((await sent()).find(([r]) => r === 'character-to-qq')[1], {id: 'lady'}, 'a new name leaves her picture on QQ alone');
+    await page.evaluate(() => { localView.connected = false; return app.api('character-restore', {id: 'lady'}).then(() => app.api('character-activate', {id: 'dafeiyu'})).then(() => app.refresh()); });
+  });
+  await step('a character of one\'s own', 'her/persona', async () => {
+    await page.click('.cast-one.new');
+    await sheet.getByRole('button', {name: '创建'}).click();
+    await sheet.getByRole('alert').getByText('请填写名字。').waitFor();
+    await sheet.locator('[name=name]').fill('小团子');
+    await sheet.getByRole('button', {name: '创建'}).click();
+    await page.locator('.hero h2').getByText('小团子').waitFor();
+    await sent();
+    const file = async (button, answer) => { const [ask] = await Promise.all([page.waitForEvent('filechooser'), page.locator(button).click()]); await ask.setFiles(new URL('../web/ui-icon.png', import.meta.url).pathname); await page.waitForFunction(r => window.sent.some(x => x[0] === r), answer); await idle(); return sent(); };
+    const [[, shot]] = await file('.shots [data-do=cast-shot][data-arg=laugh]', 'character-put-picture');
+    assert.deepEqual([shot.kind, shot.state, shot.data.length > 100], ['her', 'laugh', true]);
+    const saved = await file('[data-do=qq-pick]', 'character-put-picture');
+    assert.deepEqual(saved.map(([r, b]) => [r, b.kind, b.state]), [['character-put-picture', 'qq', '']], 'QQ hears nothing about one that is not in use');
+    await page.locator('input.tone').evaluate(el => { el.value = '#ffee00'; el.dispatchEvent(new Event('change', {bubbles: true})); });
+    await idle();
+    assert.equal((await one())[1].patch.theme.accent, '#ffee00');
+    const seen = await lowContrast(page); assert(!seen.length, seen.join('; ')); // A pale colour is darkened behind white words.
+    await page.locator('[data-do=cast-drop]').click();
+    await ask.locator('.bad, .go').last().click();
+    await page.waitForFunction(() => !app.cast.characters.some(c => c.name === '小团子'));
   });
   await step('edit her personality', 'her/persona', async () => {
     await page.locator('[data-do="edit"]').first().click();
@@ -373,7 +424,7 @@ async function actions() {
   await step('change the owner only after a yes', 'her/persona', async () => {
     await page.evaluate(() => { window.localView.connected = true; });
     const calls = async () => (await sent()).filter(([route]) => route === 'chat-owner');
-    await page.getByRole('button', {name: '更换'}).click();
+    await page.locator('[data-do=owner]').click();
     await page.getByRole('button', {name: '更换主人'}).click();
     assert(await page.locator('#sheet .owner-pick h2').evaluate(el => el === document.activeElement), 'the keyboard follows');
     await page.getByRole('searchbox', {name: '搜索备注、昵称或尾号'}).fill('蓝莓');
@@ -391,7 +442,7 @@ async function actions() {
   });
   await step('check the same owner again', 'her/persona', async () => {
     await page.evaluate(() => { window.localView.connected = true; app.ownerAway = null; app.draw(); });
-    await page.getByRole('button', {name: '更换'}).click();
+    await page.locator('[data-do=owner]').click();
     await page.getByRole('button', {name: '更换主人'}).click();
     await page.locator('#sheet .owner-list button').filter({hasText: '当前主人'}).click();
     await page.locator('#sheet').getByRole('button', {name: '保存'}).click();

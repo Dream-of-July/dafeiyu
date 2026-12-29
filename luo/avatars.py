@@ -24,17 +24,17 @@ def _key(who):
     return hashlib.sha256(who.encode()).hexdigest()
 
 
-def _target(who):
+def _target(who, *, large=False):
     if not isinstance(who, str) or not re.fullmatch(r'[ug]:[1-9][0-9]{0,19}', who):
         raise ValueError('invalid avatar identity')
     kind, uid = who.split(':')
     if kind == 'u':
-        return HOSTS[0], '/g?b=qq&nk=' + uid + '&s=100'
+        return HOSTS[0], '/g?b=qq&nk=' + uid + ('&s=640' if large else '&s=100')
     return HOSTS[1], '/gh/' + uid + '/' + uid + '/100'
 
 
-def _fetch(who, allowed):
-    host, path = _target(who)
+def _fetch(who, allowed, *, large=False):
+    host, path = _target(who, large=large)
     if not allowed():
         return b''
     conn = http.client.HTTPSConnection(host, port=443, timeout=4)
@@ -155,6 +155,10 @@ class Worker:
         self.app = app
         self.clock = clock
         self.halt = app.halt
+        self.requested = threading.Event()
+
+    def request_self(self):
+        self.requested.set()
 
     def allowed(self):
         return (not self.halt.is_set() and self.app.transport.connected
@@ -197,9 +201,15 @@ class Worker:
                 return
             with _folder(base, parent) as folder:
                 due = []
-                for who in _targets(self.app):
+                targets = _targets(self.app)
+                force = self.requested.is_set()
+                if force:
+                    self.requested.clear()
+                for who in targets:
                     key = _key(who)
-                    if state['due'].get(key, 0) <= now:
+                    if force and who == 'u:' + self.app.bot:
+                        due.append((-1, key, who))
+                    elif state['due'].get(key, 0) <= now:
                         try:
                             present = _present(folder, key)
                         except (OSError, ValueError):
@@ -226,20 +236,25 @@ class Worker:
                         state['failures'] = 0
                         state['pause_until'] = now + BREAK
                     atomic_write(native, STATE, json.dumps(state, separators=(',', ':')).encode(), parent=parent)
-                    if stop_round or self.halt.wait(1):
+                    if stop_round or self.halt.wait(1) or self.requested.is_set():
                         return
 
     def run(self):
         if self.halt.wait(10):
             return
         while not self.halt.is_set():
+            pending = self.requested.is_set()
             try:
                 self.refresh()
             except Exception:
                 _log.warning('avatar refresh unavailable')
-            if self.halt.wait(60):
-                return
+            # New requests cut the normal wait short. Keep the backoff if a
+            # previous request could not run (paused media, offline, etc.).
+            for _ in range(60):
+                if self.halt.wait(1) or (not pending and self.requested.is_set()):
+                    break
 
 
 def worker(app):
-    Worker(app).run()
+    app.avatar_worker = Worker(app)
+    app.avatar_worker.run()

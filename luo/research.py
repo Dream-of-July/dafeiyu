@@ -2,6 +2,7 @@
 from contextlib import closing, nullcontext
 import json,os,re,sqlite3,threading,time
 from platforms import native
+from . import character
 from . import storage, cards, limits, localtime, lookback, memory, names, search_policy, topic_trace
 from .agent_loop import Session
 from .member_details import _text
@@ -51,7 +52,7 @@ class Tools(Session):
         pacing.attach(self)
         if room or self.mode=='adaptive':
             self.register('groups','核对会话','无参数。返回可查的群、会话序号 scope、最近活动和近一小时发言统计。先核对再判断哪个群。',self.groups)
-            self.register('find','查找发言','q 为2–36字符原话或截图关键词，scope 为会话序号，0 查可见群。可选 hours 小时数、by 为 me 本人、bot 大肥鱼或 all。不填 hours 就从头找到现在，只含本机还留着的原话。',self.find)
+            self.register('find','查找发言',f'q 为2–36字符原话或截图关键词，scope 为会话序号，0 查可见群。可选 hours 小时数、by 为 me 本人、bot {character.name}或 all。不填 hours 就从头找到现在，只含本机还留着的原话。',self.find)
             self.register('recent','回看对话','scope、hours、by 同 find，默认近24小时。按群返回最近发言，保留作者和时间。',self.recent)
             self.register('around','展开前后文','ref 填命中结果的数字序号。取该条消息同群前后十分钟内的相邻发言。',self.around)
             self.register('history','翻以前的日子','scope 为单个群序号。day 写 2026-11-03 看那天的日记和原话，本机没有就去 QQ 里翻，多久以前都行；去年的今天这种先自己算出日期。day 只写到月，或者只给 q，就从日记里找是哪天。可选 at 从几点看起(0–23)、q 2–36字关键词、by 同 find。',self.history)
@@ -198,7 +199,7 @@ class Tools(Session):
                     ref=len(self.refs)+1
                     self.refs[ref]=(i,r,ts)
                     nick=self.app.directory.roster.get(r,{}).get('members',{}).get(author,{})
-                    label='大肥鱼' if author==self.app.bot else '提问者本人' if author==self.uid else safe(nick.get('name') or nick.get('nickname'),16) or '群友'
+                    label=character.name if author==self.app.bot else '提问者本人' if author==self.uid else safe(nick.get('name') or nick.get('nickname'),16) or '群友'
                     items.append(dict(scope=i,群=self.name(r),ref=ref,时间=self.date(ts),发言者=label,发言=body))
                 if len(items)>=24:break
         if len(items)>12:
@@ -263,7 +264,7 @@ class Tools(Session):
             said=said[n:]
         members=self.app.directory.roster.get(room,{}).get('members',{})
         def who(uid):
-            if uid==self.app.bot:return '大肥鱼'
+            if uid==self.app.bot:return character.name
             if uid==self.uid:return '提问者本人'
             m=members.get(uid,{})
             return safe(m.get('name') or m.get('nickname'),16) or '群友'

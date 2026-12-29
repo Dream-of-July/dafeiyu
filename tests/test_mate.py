@@ -53,8 +53,7 @@ class MateTests(unittest.TestCase):
                 self.assertEqual((reply.say,reply.cites),((said,),((said,line),) if line else ()))
         self.assertEqual(mate.parse(dict(say=['（回样例甲）']),view)[0].say,())
         reply,_ = mate.parse(dict(say=['（回样例乙）先看看这个，然后再说吧']),view)
-        shaped = mate.shape(reply,view,rng=random.Random(1))
-        self.assertEqual((shaped.say,shaped.cites),(('先看看这个','然后再说吧'),(('先看看这个',3),)))
+        self.assertEqual((reply.say,reply.cites),(('先看看这个，然后再说吧',),(('先看看这个，然后再说吧',3),)))
 
     def test_system_slots_order_length_and_determinism(self):
         tastes = [dict(topic='测试'+str(i), stance='丙'*90) for i in range(12)]
@@ -104,9 +103,8 @@ class MateTests(unittest.TestCase):
         rows = [('p1', 1, '哈哈，谁来了呀？')] + [('p2', i, str(i)) for i in range(2, 21)]
         view = scene(*rows)
         reply, _ = mate.parse(dict(to=1, say=['哈哈，谁来了呀？']), view)
-        shaped = mate.shape(reply, view, rng=random.Random(2))
-        self.assertEqual(shaped.say, ('哈哈，谁来了呀？',))
-        self.assertFalse(shaped.quote)
+        self.assertEqual(reply.say, ('哈哈，谁来了呀？',))
+        self.assertTrue(mate.echo(reply, view))
 
     def test_say_cleanup_and_limit(self):
         raw = {'say': '  “大肥鱼：回#12 @样例甲，  合成　句子。”\r\n。\n'
@@ -199,38 +197,9 @@ class MateTests(unittest.TestCase):
         for signal in ('insult', 'boundary', 'apology', 'disagreement', 'tease'):
             self.assertEqual(mate.parse({'signal': signal}, context)[0].signal, signal)
 
-    def test_casual_shape(self):
-        def shaped(*say, context=None):
-            reply = replace(EMPTY, say=say, signal='tease', poke=True)
-            result = mate.shape(reply, context or scene(), rng=random.Random(0))
-            self.assertEqual(result, replace(reply, say=result.say))
-            return result.say
-
-        for phrase in ('唉', '哎', '诶', '哎哟', '确实', '对', '嗯', '好吧', '怎么了', '怎么啦'):
-            self.assertEqual(shaped(phrase+'，合成内容呀'), ('合成内容',))
-        for phrase in ('哈哈哈', '哈哈…', '笑死', '草', '好耶', '绷不住了'):
-            self.assertEqual(shaped(phrase+'，合成内容'), (phrase, '合成内容'))
-        self.assertEqual(shaped('笑死，合成内容', '甲', '乙'), ('笑死，合成内容', '甲', '乙'))
-        self.assertEqual(shaped('这是前半段，这是后半段'), ('这是前半段', '这是后半段'))
-        self.assertEqual(shaped('这是前半段，这是后半段', '合成内容'),
-                         ('这是前半段，这是后半段', '合成内容'))
-        self.assertEqual(shaped('甲，乙丙丁'), ('甲，乙丙丁',))
-        self.assertEqual(shaped('要不要出发呀', '合成内容呀？', '短句呀'),
-                         ('要不要出发呀', '合成内容呀？', '短句呀'))
-        self.assertEqual(shaped('哈哈，编号37号呀'), ('哈哈', '编号37号'))
-        self.assertEqual(shaped('确实，10分钟就到了呀'), ('10分钟就到了',))
-        self.assertEqual(shaped('这是「里面呀，后面」'), ('这是「里面呀，后面」',))
-        self.assertEqual(shaped('好了《里面呀，后面》'), ('好了《里面呀，后面》',))
-        self.assertEqual(shaped('是《为什么下雨》这本书呀'), ('是《为什么下雨》这本书',))
-        self.assertEqual(shaped('笑死，「样例甲呀」'), ('笑死', '「样例甲呀」'))
-        context = scene(names={'p1': '样例甲呀', 'p2': '样例甲，样例乙', 'p3': '嗯'})
-        self.assertEqual(shaped('来找样例甲呀', context=context), ('来找样例甲呀',))
-        self.assertEqual(shaped('来找样例甲，样例乙', context=context), ('来找样例甲，样例乙',))
-        self.assertEqual(shaped('嗯，合成内容', context=context), ('嗯，合成内容',))
-        self.assertEqual(shaped('笑死，'+'甲'*37), ('笑死', '甲'*37))
-        self.assertEqual(shaped('笑死，'+'甲'*38), ('笑死，'+'甲'*38,))
-        link = '笑死，https://example.invalid/a'
-        self.assertEqual(shaped(link), (link,))
+    def test_what_she_wrote_is_what_she_says(self):
+        for text in ('对，周五交', '嗯，合成内容呀', '暗号是好呀', '笑死，合成内容', '这是前半段，这是后半段'):
+            self.assertEqual(mate.parse(dict(say=[text]), scene())[0].say, (text,))
 
     def test_packet_round_trip_through_memory_note(self):
         reply = replace(EMPTY, say=('合成首句', '合成次句'), to=1, signal='tease')
@@ -284,15 +253,13 @@ class MateTests(unittest.TestCase):
                 continue
             valid += 1
             self.assertEqual(reason, '')
-            shaped = mate.shape(reply, context, rng=rng)
-            for result in (reply, shaped):
-                self.assertLessEqual(len(result.say), 3)
-                self.assertTrue(all(0 < len(bubble) <= 20 for bubble in result.say))
-                self.assertLessEqual(len(result.need), 120)
-                self.assertLessEqual(len(result.later), 120)
-                self.assertIn(result.to, (1, None))
-                expected = raw['sticker'].strip() if isinstance(raw['sticker'],str) else ''
-                self.assertEqual(result.sticker,expected if len(expected)<=40 else '')
-                self.assertIn(result.react, ('', *mate_text.REACTS))
-                self.assertIs(type(result.poke), bool)
+            self.assertLessEqual(len(reply.say), 3)
+            self.assertTrue(all(0 < len(bubble) <= 20 for bubble in reply.say))
+            self.assertLessEqual(len(reply.need), 120)
+            self.assertLessEqual(len(reply.later), 120)
+            self.assertIn(reply.to, (1, None))
+            expected = raw['sticker'].strip() if isinstance(raw['sticker'],str) else ''
+            self.assertEqual(reply.sticker,expected if len(expected)<=40 else '')
+            self.assertIn(reply.react, ('', *mate_text.REACTS))
+            self.assertIs(type(reply.poke), bool)
         self.assertGreater(valid, 50)

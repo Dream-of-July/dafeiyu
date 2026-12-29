@@ -917,6 +917,7 @@ function character(tastes = []) {
   Object.assign(app.S.settings, {persona: '旧性格', tastes: structuredClone(tastes)});
   app.open = view => { app.sheet = {view}; };
   app.close = only => { if (!only || only === app.sheet) app.sheet = null; };
+  app.refresh = async () => {};
   return {app, calls, sheet: () => app.sheet ? String(app.sheet.view()) : '', act: (name, arg) => persona.actions[name](app, arg)};
 }
 const taste = (topic, stance) => ({elements: {topic: {value: topic}, stance: {value: stance}}});
@@ -963,8 +964,7 @@ await check('a like or dislike is added or removed once however often the button
     calls[0].yes({});
     await first;
     await settle();
-    assert.deepEqual(calls.map(c => c.body.patch), [{tastes: expected}], name);
-    assert.deepEqual(app.S.settings.tastes, expected);
+    assert.deepEqual(calls.map(c => [c.route, c.body.patch]), [['character-save', {tastes: expected}]], name);
   }
 });
 
@@ -996,6 +996,26 @@ await check('a list changed on another device never loses the wrong entry', asyn
     assert.equal(sent, undefined, name);
     contains(sheet, '此项已更改，请重新打开。');
   }
+});
+
+await check('of two likes that differ only in their other names the right one goes', async () => {
+  const twins = [{topic: '茶', stance: '爱', also: ['绿茶']}, {topic: '茶', stance: '爱', also: ['红茶']}], {calls, act} = character(twins);
+  act('taste', el('1'));
+  act('taste-drop');
+  await settle();
+  assert.deepEqual(calls[0].body.patch.tastes, [twins[0]]);
+});
+
+await check('a text stays with the one it was opened for when somebody else is put on meanwhile', async () => {
+  const {app, calls, act} = character(), [a, b] = ['dragon', 'lady'].map(id => ({id, name: id, persona: '旧性格', tastes: []}));
+  app.cast = {characters: [a, b]};
+  app.S.character = a;
+  act('edit', el('persona'));
+  app.ui.draft.text = '新的要求';
+  app.S.character = b; // what the next poll brings
+  act('text-save');
+  await settle();
+  assert.deepEqual([calls[0].route, calls[0].body], ['character-save', {id: 'dragon', patch: {persona: '新的要求'}}]);
 });
 
 await check('a save that ends late leaves the sheet opened since', async () => {

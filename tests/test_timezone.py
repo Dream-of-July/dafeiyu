@@ -36,6 +36,10 @@ LOOKBACK = [
 ]
 HISTORY = ('scope 为单个群序号。day 写 2026-11-03 看那天的日记和原话，本机没有就去 QQ 里翻，多久以前都行；去年的今天这种先自己算出日期。day 只写到月，或者只给 q，就从日记里找是哪天。可选 at 从几点看起(0–23)、q 2–36字关键词、by 同 find。')
 MANNER = [
+    # Examples show how she talks. They no longer carry a fixed answer.
+    ('有人认真问显卡现在该不该买 → 别买 / 现在就是最贵的时候 / 等过完年\n', '有人认真问两个里该买哪个 → 轻的那个 / 你说要天天背\n'),
+    ('有人让你评评谁说得对 → 都有理 / 你俩先吵完\n', '有人让你评评谁说得对 → 他说得对 / 公告上写的就是八点\n'),
+    ('有人说起以前很难熬的事 → 不说，或者问一句现在还写吗\n', '有人说起以前很难熬的事 → 不说，或者顺着问一句后来呢\n'),
     # Repeating with the others is her choice, not a habit.
     ('大家在刷同一句 → 跟着刷一句\n', '大家在刷同一句 → 好玩就跟一句 / 不说\n'),
     # Group prompt only: a sticker is often just somebody's own reaction.
@@ -213,7 +217,8 @@ class Turns(unittest.TestCase):
         self.assertEqual(frozen.count(topics), 1)
         frozen = frozen.replace(topics, f'      "history": {json.dumps(HISTORY, ensure_ascii=False)},\n'.encode() + topics)
         self.assertEqual(frozen.count(before), 3)
-        private = '禁言、解禁和撤回要到群里说才办得了。私聊里让你发群公告、改群名或给头衔，得先在工作台授权一次。\\n'.encode()
+        private = ('禁言、解禁和撤回要到群里说才办得了。私聊里让你发群公告、改群名或给头衔，得先在工作台授权一次。\\n'
+                   '他让你引用哪条来回，就在这条开头写（回#编号），发出去是引用，括号他看不到。\\n').encode()
         group, personal = frozen.rsplit(before, 1)
         now = json.loads(self.shanghai_inputs())
         # The note-taker now gets its lines grouped by day. Put the day back on every line to compare.

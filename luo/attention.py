@@ -8,6 +8,7 @@ import random
 import re
 import unicodedata
 
+from . import character
 from . import localtime
 from .turns import norm
 
@@ -24,12 +25,6 @@ _PEOPLE_LIMIT = 512
 _CHAIN_LIMIT = 512
 _HISTORY_LIMIT = 8192
 _CAPS = {'addressed': 12, 'talk': 15, 'mention': 15, 'chain': 8, 'glance': 40}
-_ALIASES = (
-    ('ds', 'deepseek'), ('a/', 'anthropic', 'claude'), ('gpt', 'openai', 'oai'),
-    ('绝区零', '绝绝', 'zzz'), ('轻音', '轻音少女', 'k-on'),
-    ('番', '动画'), ('显卡', '老黄'), ('求职', 'offer', '面试'),
-)
-_NAME = re.compile('大肥鱼|肥鱼|笨鱼|死鱼|这鱼')
 _COMPLAINT = re.compile('唉|哎|累|烦|😭|呜呜|难受|不行了|完蛋|要死|困|倒霉|哭|噩梦|焦虑')
 _GAME = re.compile('来不来|来玩|能来|开黑|联机|组队|邀请|语音|加速器|上线|来一把|来两把')
 _CRUDE = re.compile('拉屎|痔|黄片|色情|屁股|变态')
@@ -72,15 +67,10 @@ class Look:
 
 
 def taste_words(tastes):
-    words = {
-        word for item in tastes
-        for word in re.split(r'[、/，\s]+', item.get('topic', '').casefold())
-        if len(word) >= 2
-    }
-    topics = ' '.join(item.get('topic', '').casefold() for item in tastes)
-    for aliases in _ALIASES:
-        if words.intersection(aliases) or aliases[0] == 'a/' and re.search(r'(?<![a-z0-9_])a/', topics):
-            words.update(aliases)
+    words = set()
+    for item in tastes:
+        words.update(character.topic_words(item.get('topic', '')))
+        words.update(word.lower() if word.isascii() else word for word in item.get('also', ()))
     return frozenset(words)
 
 
@@ -102,8 +92,9 @@ def _area(stamp, zone=localtime.DEFAULT):
 
 
 def mentioned(text):
-    return any(match.start() == 0 or text[match.start() - 1] not in '摸钓飞炸烤'
-               for match in _NAME.finditer(text))
+    profile = character.snapshot()
+    return any(not profile.original_calls or match.start() == 0 or text[match.start() - 1] not in '摸钓飞炸烤'
+               for match in profile.calls.finditer(text))
 
 
 def _face_only(text):

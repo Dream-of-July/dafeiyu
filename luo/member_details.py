@@ -3,23 +3,24 @@ import re
 import json
 import time
 
+from . import character
 from . import curiosity, group_memory, learning, localtime, rhythm
 from .memory import first, rows
 
 
 _ROUTES = {
-    'direct': '群友直接点名、提及或引用了大肥鱼',
+    'direct': '群友直接点名、提及或引用了{character}',
     'follow': '同一位群友接着聊',
     'group_follow': '另一位群友接上了之前的话题',
-    'join': '大肥鱼主动参与群里正在聊的话题',
-    'share': '大肥鱼主动分享公开内容',
-    'addressed': '群友直接点名、提及或引用了大肥鱼',
-    'talk': '刚跟她聊过的群友又说话了',
-    'mention': '群友提到了大肥鱼',
-    'missed': '睡醒后补看之前叫她的消息',
-    'glance': '没人叫她，翻群时自己想说',
-    'lull': '群里安静了一阵，她起了个头',
-    'chain': '大家在刷同一句，她跟着刷',
+    'join': '{character}主动参与群里正在聊的话题',
+    'share': '{character}主动分享公开内容',
+    'addressed': '群友直接点名、提及或引用了{character}',
+    'talk': '刚跟{pronoun}聊过的群友又说话了',
+    'mention': '群友提到了{character}',
+    'missed': '睡醒后补看之前叫{pronoun}的消息',
+    'glance': '没人叫{pronoun}，翻群时自己想说',
+    'lull': '群里安静了一阵，{pronoun}起了个头',
+    'chain': '大家在刷同一句，{pronoun}跟着刷',
 }
 _MOVES = {'answer': '回答', 'counter': '提出不同看法', 'concede': '认同对方',
           'extend': '补充', 'correct': '纠正', 'bridge': '转到相关话题',
@@ -67,11 +68,11 @@ def _summary(note):
     if note.get('topic'):
         parts.append('话题「' + _text(note['topic'], 36) + '」')
     if note.get('point'):
-        parts.append('大肥鱼' + (move or '回应') + '了「' + _text(note['point']) + '」')
+        parts.append(character.name + (move or '回应') + '了「' + _text(note['point']) + '」')
     elif move:
-        parts.append('大肥鱼的回应方式为' + move)
+        parts.append(character.name+'的回应方式为' + move)
     seen = {note.get('point')}
-    for key, label in (('stance', '大肥鱼的观点'), ('revision', '观点调整'),
+    for key, label in (('stance', character.name+'的观点'), ('revision', '观点调整'),
                        ('bridge', '话题关联'), ('pending', '当时待续')):
         if note.get(key) and note[key] not in seen:
             parts.append(label + '「' + _text(note[key]) + '」')
@@ -145,6 +146,7 @@ def _basis(line, turn, note):
         return ['本群导入的历史消息。', '未保留原回复依据和发送回执。' if own else '导入时未触发新版回复。']
     reason = turn.get('reason') or ''
     route = _ROUTES.get(line['kind']) or _ROUTES.get(reason)
+    if route: route = character.render(route)
     basis = [route] if route else []
     if own and line['kind'] != 'share':
         quote = _text(note.get('source'))

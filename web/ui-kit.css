@@ -7,7 +7,7 @@
 .btn.go { color: #fff; background: linear-gradient(var(--accent-hi), var(--accent) 48%); box-shadow: inset 0 1px 0 rgb(255 255 255/.5), inset 0 0 0 .5px rgb(255 255 255/.2), 0 5px 16px color-mix(in srgb, var(--accent) 36%, transparent); }
 .btn.go:hover { filter: brightness(1.07); }
 .clear .btn { background: rgb(8 28 92/.34); } .clear .btn:hover { background: rgb(8 28 92/.5); }
-.clear .btn.go { color: #1746a8; background: linear-gradient(#fff, rgb(255 255 255/.84)); box-shadow: 0 5px 18px rgb(6 18 52/.24); }
+.clear .btn.go { color: var(--go, #1746a8); background: linear-gradient(#fff, rgb(255 255 255/.84)); box-shadow: 0 5px 18px rgb(6 18 52/.24); }
 .btn.bad { color: var(--red-text); }
 .btn.big { height: 44px; padding: 0 23px; border-radius: 22px; font-size: 15px; }
 .btn:disabled { color: var(--label3); background: var(--fill); box-shadow: none; filter: none; }
@@ -102,7 +102,7 @@
 
 .pic { position: relative; flex: none; display: inline-grid; place-items: center; width: var(--size, 30px); height: var(--size, 30px); border-radius: 50%; overflow: hidden; background: linear-gradient(#6a7dab, #46578a); color: #fff; font-weight: 700; font-size: calc(var(--size, 30px) * .42); line-height: 1; user-select: none; }
 .pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.pic.herself { background: linear-gradient(#cfe6fb, #86b9ec); box-shadow: 0 0 0 1px rgb(255 255 255/.6); }
+.pic.herself { background: linear-gradient(var(--halo1, #cfe6fb), var(--halo2, #86b9ec)); box-shadow: 0 0 0 1px rgb(255 255 255/.6); }
 
 .fold > summary { display: flex; align-items: center; gap: 14px; min-height: 50px; padding: 11px 0; list-style: none; font-weight: 500; }
 .fold > summary::-webkit-details-marker { display: none; }
@@ -156,7 +156,7 @@ dialog::backdrop { background: rgb(8 18 48/.3); }
   .pick, .input, .step > span { height: 44px; min-height: 44px; border-radius: 22px; } .step button { width: 48px; }
   .find .ic { top: 14px; } .seg span { padding: 11px 16px; border-radius: 20px; } .seg { border-radius: 23px; }
   .glass { height: 46px; min-width: 46px; border-radius: 23px; }
-  :is(#sheet, #ask) { margin: auto auto 8px; width: calc(100% - 16px); max-width: none; border-radius: 36px; } :is(#sheet, #ask) .foot .btn { flex: 1; height: 48px; border-radius: 24px; }
+  :is(#sheet, #ask) { margin: auto auto calc(8px + var(--keys, 0px)); max-height: min(86dvh, 780px, var(--seen, 100dvh) - 16px); width: calc(100% - 16px); max-width: none; border-radius: 36px; } :is(#sheet, #ask) .foot .btn { flex: 1; height: 48px; border-radius: 24px; }
 }
 @media (prefers-reduced-transparency: reduce) { .glass, :is(#sheet, #ask) { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--pane-solid); } }
 @media (prefers-contrast: more) { .btn, .card, .glass, .seg { box-shadow: inset 0 0 0 1px var(--label2); } }

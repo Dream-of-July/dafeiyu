@@ -92,6 +92,10 @@ class Platforms(unittest.TestCase):
             with patch.object(capabilities, '_windows', return_value=profile), \
                     patch.object(native, 'IMAGE_TOOLS', True), \
                     patch.object(capabilities, 'decoder', return_value=decode):
+                capabilities.limits(app)
+                for thread in threading.enumerate():
+                    if thread.name == 'image-codecs':
+                        thread.join(5)
                 return capabilities.limits(app)[1]
 
         def supported(*args):
@@ -120,6 +124,35 @@ class Platforms(unittest.TestCase):
         with patch.object(capabilities, '_windows', return_value=profile), \
                 patch.object(native, 'IMAGE_TOOLS', False):
             self.assertEqual(capabilities.limits(app)[1], ['手机访问', '特殊图片格式', '视频画面'])
+
+    def test_image_check_never_holds_up_the_page_and_looks_again(self):
+        from platforms import image_codecs
+        going, calls = threading.Event(), []
+
+        def slow(operation, blob, seconds):
+            calls.append(preview_image.kind(blob))
+            going.wait(5)
+            return b'\xff\xd8\xff' if installed and calls[-1] != 'jp2' else b''
+
+        def settle():
+            going.set()
+            for thread in threading.enumerate():
+                if thread.name == 'image-codecs':
+                    thread.join(5)
+
+        installed = False
+        for _ in range(20):  # the supervisor asks again and again while she starts
+            self.assertEqual(image_codecs.missing(slow), ())
+        self.assertLessEqual(len(calls), 1)
+        settle()
+        self.assertEqual(image_codecs.missing(slow), tuple(image_codecs.ALL_LABELS))
+        self.assertEqual(len(calls), 3)
+        installed = True
+        with patch.object(image_codecs.time, 'monotonic', return_value=image_codecs.time.monotonic() + image_codecs.AGAIN + 1):
+            image_codecs.missing(slow)
+            settle()
+            self.assertEqual(image_codecs.missing(slow), ('JP2',))
+        self.assertEqual(len(calls), 6)
 
     def test_shared_gates_use_the_declarations(self):
         root = Path(__file__).resolve().parents[1] / 'luo'

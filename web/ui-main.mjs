@@ -7,7 +7,8 @@ import {createApp} from './ui-store.mjs';
 import {transport} from './ui-api.mjs';
 import {resolve, settle, title} from './ui-router.mjs';
 import {status} from './ui-status.mjs';
-import {light, look, portrait, sea} from './ui-sea.mjs';
+import {light, sea} from './ui-sea.mjs';
+import {poser} from './ui-pose.mjs';
 import {glass} from './ui-glass.mjs';
 import {broken} from './ui-bubbles.mjs';
 import {sticker} from './ui-stick.mjs';
@@ -30,23 +31,14 @@ export async function start() {
   const phone = preview ? window.localView.viewer === 'phone' : $('meta[name=viewer]').content === 'phone';
   const api = preview ? (await import('./ui-home.mjs')).previewApi((await import('/ui-preview.mjs')).createApi(window.localView)) : transport($('meta[name=token]').content, {held, phone});
   const app = createApp({api, phone}), pages = new Map(), sheet = sheets(app, $('#sheet'), $('#ask'));
-  let page = null, posing, queued = false, fresh = true, missing = '';
+  const pose = poser(app);
+  let page = null, queued = false, fresh = true, missing = '';
   const lenses = glass();
   window.addEventListener('blur', () => document.documentElement.classList.add('inactive'));
   window.addEventListener('focus', () => document.documentElement.classList.remove('inactive'));
 
   const stick = sticker(() => wide() ? $('#main') : document.scrollingElement, $('#body'));
   const back = () => app.route.page === 'private' ? '#private' : '#' + app.route.page;
-
-  // A new picture of her is fetched first, so she never blinks out while it loads.
-  function pose(S) {
-    const next = look(S);
-    if (next === posing) return;
-    if (posing === undefined) app.look = next;
-    posing = next;
-    Promise.all(['her', 'face'].map(kind => Object.assign(new Image(), {src: portrait(kind, next)}).decode()))
-      .then(() => { if (posing === next) { app.look = next; app.draw(); } }, () => {});
-  }
 
   function paint() {
     queued = false;
@@ -55,7 +47,7 @@ export async function start() {
       if (app.error) patch($('#body'), html`<div class="boot"><b>无法连接大肥鱼</b><span>${app.error}</span><button type="button" class="btn" data-do="again">重试</button></div>`);
       return;
     }
-    pose(S);
+    pose(S, page?.her?.(app));
     const view = page ? page.view(app) : {body: html`<div class="boot">${missing ? html`<b>无法打开此页面</b><button type="button" class="btn" data-do="reopen">重新载入</button>` : html`<i class="spin"></i>`}</div>`};
     stick.measure();
     box.className = [view.list && 'has-list', view.side && 'has-side', view.flush && 'flush', view.deep && 'deep'].filter(Boolean).join(' ');

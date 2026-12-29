@@ -37,7 +37,7 @@ def routes():
                 if isinstance(node.ops[0], ast.In):
                     found.update(value)
                     continue
-            if isinstance(node, ast.Call) and ast.unparse(node.func) == 'self._workshop_action':
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in ('self._workshop_action', 'self.characters.action'):
                 continue
             if isinstance(node, ast.Attribute) and ast.unparse(parents[node]) in (
                     "route.startswith('ws-')", "route.startswith('forge-')", "route.startswith('browse')"):
@@ -183,7 +183,7 @@ class Code(unittest.TestCase):
 
 LAN = ('127.0.0.1', 8, 'a'*32)
 OTHER = ('127.0.0.1', 8, 'b'*32)
-MAC_ONLY = {'ws-hear', 'authorize', 'chat-owner', 'api-profile', 'profile-models', 'profile-test',
+MAC_ONLY = {'character-delete', 'character-restore', 'ws-hear', 'authorize', 'chat-owner', 'api-profile', 'profile-models', 'profile-test',
             'ws-update-request', 'ws-update-deploy',
             'setup-state', 'setup-connect', 'setup-probe', 'setup-save', 'setup-finish', 'setup-reset'}
 NEW = {'phone-state', 'phone-pair', 'phone-remove', 'phone-switch', 'phone-leave'}
@@ -471,6 +471,19 @@ class Workbench(unittest.TestCase):
         self.assertEqual(self.request('/pair', 429, {'code': pair['code']})[1],
                          {'error': '输入错误次数过多，请在 Mac 上更新配对码'})
         self.redeem({'secret': pair['url'].split('#')[1]})
+
+    def test_character_qq_requires_paired_origin_and_csrf(self):
+        auth = self.login()
+        self.app.mutex = threading.RLock()
+        for route, body in [('character-to-qq', {'avatar': 'A'*40000}), ('character-qq-state', {})]:
+            path = '/api/'+route
+            self.request(path, 401, body)
+            self.request(path, 403, body, origin='https://foreign.invalid', **auth)
+            self.request(path, 403, body, **dict(auth, csrf='bad'))
+            self.app.action.assert_not_called()
+            self.request(path, 200, body, **auth)
+            self.app.action.assert_called_once_with(route, body)
+            self.app.action.reset_mock()
 
     def test_each_route_decided_and_permissions_checked_before_dispatch(self):
         self.assertEqual(routes(), (phones.ALLOWED-NEW) | MAC_ONLY)

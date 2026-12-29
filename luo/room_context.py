@@ -7,6 +7,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 from platforms import native
+from . import character
 from . import group_memory, localtime
 from .autowire import _private_file, _unique
 from .memory import rows
@@ -70,7 +71,7 @@ def context(db,room,peer,now,timezone):
     today,pending,style,zone=_snapshot(db,room,now,timezone,peer)
     result={}
     if today[3]:
-        result['本群今日已有记录']={'群友消息':today[0],'发言人数':today[2],'大肥鱼消息':today[1]}
+        result['本群今日已有记录']={'群友消息':today[0],'发言人数':today[2],character.name+'消息':today[1]}
     if style and style[0]>=10 and now-style[2]<=60*86400:
         result['本群旧版回复样本']={'总条数':style[0],'常见形式计数':style[1]}
     old=group_memory._read(db,room,peer,now)
@@ -89,7 +90,7 @@ def digest(db,room,now,timezone):
     result=[]
     if today[3]:
         result.append(dict(title='今日群聊记录',
-            text=f'群友 {today[0]} 条，共 {today[2]} 人发言。大肥鱼 {today[1]} 条。',ts=today[3]))
+            text=f'群友 {today[0]} 条，共 {today[2]} 人发言。{character.name} {today[1]} 条。',ts=today[3]))
     if pending:
         from .member_details import _text
         for item in pending:

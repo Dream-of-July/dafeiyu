@@ -567,7 +567,7 @@ class Visits(unittest.TestCase):
         self.assertTrue(self.calls[-1][1].startswith(self.calls[0][1]))
         self.assertIn(OPEN,self.calls[-1][1])
         self.assertNotIn(WHY,self.calls[-1][1])
-        self.assertEqual(mate_private._diary(self.box,NS(uid=A,mid='2'),self.now),('',False))
+        self.assertEqual(mate_private._diary(self.box,NS(uid=A,mid='2'),self.now), '')
         self.now += 15*86400
         self.restart()
         for table in ('inbox','inbox_receipts','inbox_receipt_times','inbox_tools'):

@@ -1,0 +1,44 @@
+/* 形象: the characters to choose from, each on a card with the light of her own place */
+.cast { display: flex; gap: 10px; margin: 26px -6px 0; padding: 6px 6px 12px; overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; }
+.cast::-webkit-scrollbar { display: none; }
+.cast-one { position: relative; flex: 1 0 96px; max-width: 128px; height: 150px; padding: 0; border: 0; border-radius: 24px; overflow: hidden; scroll-snap-align: center; color: #fff; background: linear-gradient(var(--from), var(--to)); box-shadow: 0 6px 18px rgb(6 18 52/.2), inset 0 0 0 1px rgb(255 255 255/.34); transition: scale .3s var(--spring), box-shadow .2s; }
+.cast-one:hover { scale: 1.03; } .cast-one:active { scale: .96; }
+.cast-one, .cast-one[data-scene=sea] { --from: #3b83d0; --to: #a5d5f3; } .cast-one[data-scene=nest] { --from: #1f99a6; --to: #c2efea; } .cast-one[data-scene=glasshouse] { --from: #d9813c; --to: #ffe3b4; } .cast-one[data-scene=rooftop] { --from: #6b4dc0; --to: #eec4ea; }
+.cast-one img { position: absolute; left: 50%; top: 10px; height: 118px; translate: -50% 0; }
+.cast-one b { position: absolute; inset: auto 0 0; padding: 20px 8px 8px; font-size: 13.5px; text-align: center; background: linear-gradient(transparent, rgb(8 18 52/.72) 62%); }
+.cast-one i { position: absolute; top: 8px; right: 8px; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #fff; color: var(--go, #1746a8); } .cast-one i .ic { width: 14px; height: 14px; stroke-width: 2.4; }
+.cast-one[aria-pressed=true] { box-shadow: 0 0 0 3px #fff, 0 10px 26px rgb(6 18 52/.34); }
+.cast-one.new { background: rgb(var(--ink, 10 30 96)/.5); box-shadow: inset 0 0 0 1.5px rgb(255 255 255/.5); } .cast-one.new b { background: none; } .cast-one.new .ic { position: absolute; left: 50%; top: 52px; width: 28px; height: 28px; translate: -50% 0; }
+.cast-say { display: grid; justify-items: start; gap: 5px; margin-top: 18px; animation: appear .4s; } .cast-say small { font-size: 13px; color: rgb(255 255 255/.9); text-shadow: 0 1px 10px rgb(8 22 64/.5); }
+.cast-say span { padding: 8px 16px; border-radius: 20px; background: linear-gradient(var(--accent-hi), var(--accent) 80%); box-shadow: inset 0 1px 0 rgb(255 255 255/.4); font-weight: 500; }
+.cast-note { margin-top: 12px; font-size: 13px; color: rgb(255 255 255/.92); text-shadow: 0 1px 10px rgb(8 22 64/.5); } .hero .cast-note { font-size: 13px; } .cast-note .text { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
+
+.qq-pic { flex: none; width: 56px; height: 56px; border-radius: 50%; overflow: hidden; background: linear-gradient(var(--from), var(--to)); --from: #3b83d0; --to: #a5d5f3; } .qq-pic[data-scene=nest] { --from: #1f99a6; --to: #c2efea; } .qq-pic[data-scene=glasshouse] { --from: #d9813c; --to: #ffe3b4; } .qq-pic[data-scene=rooftop] { --from: #6b4dc0; --to: #eec4ea; } .qq-pic img { display: block; width: 100%; height: 100%; object-fit: cover; }
+
+.scenes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 16px 0; }
+.scenes label { position: relative; text-align: center; font-size: 12.5px; } .scenes input { position: absolute; inset: 0; margin: 0; opacity: 0; }
+.scenes i { display: block; height: 54px; margin-bottom: 6px; border-radius: 16px; background: linear-gradient(var(--from), var(--to)); box-shadow: inset 0 0 0 1px rgb(255 255 255/.3); }
+.scenes label { --from: #2566b4; --to: #9fd0f2; } .scenes [data-scene=nest] { --from: #1593a6; --to: #d8f7f4; } .scenes [data-scene=glasshouse] { --from: #d9722c; --to: #fff0d2; } .scenes [data-scene=rooftop] { --from: #6348bc; --to: #f6cdec; }
+.scenes input:checked + i { box-shadow: 0 0 0 3px #fff; } .scenes input:checked ~ span { font-weight: 700; } .scenes input:focus-visible + i { outline: 3px solid var(--ring); outline-offset: 4px; }
+.scenes + .row { border-top: 1px solid var(--line); }
+.tone { appearance: none; -webkit-appearance: none; width: 54px; height: 32px; padding: 3px; border: 0; border-radius: 16px; background: rgb(255 255 255/.24); } .tone::-webkit-color-swatch-wrapper { padding: 0; } .tone::-webkit-color-swatch { border: 0; border-radius: 13px; }
+
+.shots { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px 8px; padding: 6px 0 16px; }
+.shots > div { position: relative; } .shots button { width: 100%; padding: 0; border: 0; background: none; color: inherit; font-size: 12px; }
+.shots img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; border-radius: 18px; background: rgb(255 255 255/.12); } .shots.face img { border-radius: 50%; object-fit: cover; }
+.shots .own img { box-shadow: 0 0 0 2px rgb(255 255 255/.9); } .shots button:hover img { background: rgb(255 255 255/.24); } .shots span { display: block; margin-top: 5px; }
+.shots button.off { position: absolute; top: -5px; right: -3px; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: #fff; color: #33415f; box-shadow: 0 2px 8px rgb(6 18 52/.3); } .shots .off .ic { width: 13px; height: 13px; stroke-width: 2.2; }
+.clear .seg::before { background: rgb(255 255 255/.26); } @supports not (anchor-name: --seg) { .clear .seg input:checked + span { background: rgb(255 255 255/.26); } }
+.open > .end-act .btn.bad { height: 38px; padding: 0 20px; border-radius: 19px; color: #ffc9c4; background: rgb(var(--ink, 10 30 96)/.6); box-shadow: inset 0 0 0 .5px rgb(255 255 255/.3); }
+.open .group > footer { color: rgb(255 255 255/.92); text-shadow: 0 1px 10px rgb(8 22 64/.5); }
+
+@media (max-width: 799px) {
+  /* She stands higher here, so the button that switches is in sight without scrolling. */
+  .open:has(> .cast) { padding-top: 40.5vh; } :root:has(.open > .cast) :is(.sea-her, .sea-ripple) { bottom: 59.5%; } :root:has(.open > .cast) .sea-her { height: 32.5vh; }
+  :root:has(.open > .cast) .sea::after { background: linear-gradient(transparent 24%, rgb(var(--shade, 10 26 74)/max(.66, var(--deep3, 0))) 44%); }
+  .cast { margin: 14px -14px 0; padding-inline: 14px; } .cast-one { flex: 0 0 92px; height: 128px; } .cast-one img { height: 98px; }
+  .tone { width: 64px; height: 44px; border-radius: 22px; } .tone::-webkit-color-swatch { border-radius: 19px; } .open > .end-act .btn.bad { height: 44px; border-radius: 22px; }
+  .cast ~ [data-key=try] .hero-act { margin-top: 8px; } .cast-one.new .ic { top: 42px; }
+  .scenes { gap: 8px; } .shots { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .shots button.off { top: -10px; right: -8px; width: 44px; height: 44px; background: none; box-shadow: none; } .shots .off .ic { padding: 6px; width: 26px; height: 26px; border-radius: 50%; background: #fff; }
+}

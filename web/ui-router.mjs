@@ -1,5 +1,5 @@
 // Addresses. Every page is one click away in the sidebar; old addresses keep working.
-export const HER = [['persona', '性格'], ['voice', '发言'], ['rhythm', '作息'], ['memory', '记忆'], ['emoji', '表情'], ['interests', '兴趣']];
+export const HER = [['persona', '形象'], ['voice', '发言'], ['rhythm', '作息'], ['memory', '记忆'], ['emoji', '表情'], ['interests', '兴趣']];
 export const SETTINGS = [['usage', '用量'], ['model', '模型'], ['chats', '聊天对象'], ['groups', '群管理'], ['phone', '手机'], ['system', '维护']];
 export const ICONS = {chats: 'people', persona: 'face', voice: 'voice', rhythm: 'clock', memory: 'book', emoji: 'picture', interests: 'star', usage: 'gauge', model: 'chip', groups: 'shield', phone: 'phone', system: 'gear'};
 const SKILLS = ['chat', 'known', 'more'];

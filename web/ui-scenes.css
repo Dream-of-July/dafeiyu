@@ -1,0 +1,53 @@
+/* Three more places. What a place may change: its light, the tint of clear glass, and the accent.
+   Reading panes, text and state colours stay, so contrast is the same everywhere. */
+:root[data-scene=nest] { --ink: 3 44 58; --accent: light-dark(#0b7a73, #12857d); --accent-hi: light-dark(#10807a, #148780); --link: light-dark(#0a6e68, #7fe0d6); --ring: light-dark(rgb(15 143 134/.5), rgb(127 224 214/.65)); --tint: rgb(6 66 80/0.64); --tint-block: rgb(4 54 66/0.7); --go: #0a6a68; --halo1: #d9f4f0; --halo2: #8fd2cc; }
+:root[data-scene=nest][data-light=night] { --tint: rgb(120 224 226/0.06); --tint-block: rgb(12 74 88/0.44); }
+:root[data-scene=nest][data-light=dusk] { --tint: rgb(38 58 92/0.42); --tint-block: rgb(20 44 74/0.6); }
+:root[data-scene=nest][data-light=dawn] { --tint: rgb(28 72 98/0.52); --tint-block: rgb(18 58 82/0.66); }
+:root[data-scene=glasshouse] { --ink: 74 30 12; --accent: light-dark(#a9480f, #b4531a); --accent-hi: light-dark(#bb561b, #c56227); --link: light-dark(#98400c, #ffc08f); --ring: light-dark(rgb(180 80 28/.5), rgb(255 192 143/.65)); --tint: rgb(92 40 10/0.68); --tint-block: rgb(78 34 10/0.74); --go: #8f3d0c; --halo1: #fff0d9; --halo2: #f5c48e; }
+:root[data-scene=glasshouse][data-light=night] { --tint: rgb(255 196 140/0.05); --tint-block: rgb(92 46 28/0.48); }
+:root[data-scene=glasshouse][data-light=dusk] { --tint: rgb(92 36 22/0.52); --tint-block: rgb(70 26 18/0.66); }
+:root[data-scene=glasshouse][data-light=dawn] { --tint: rgb(104 50 34/0.62); --tint-block: rgb(84 40 28/0.7); }
+:root[data-scene=rooftop] { --ink: 34 14 84; --accent: light-dark(#6a3fc0, #7449ca); --accent-hi: light-dark(#7a50d0, #845bd8); --link: light-dark(#5f37b0, #cdb2ff); --ring: light-dark(rgb(122 75 196/.5), rgb(205 178 255/.65)); --tint: rgb(56 26 120/0.58); --tint-block: rgb(46 22 104/0.68); --go: #5a33a8; --halo1: #efe2ff; --halo2: #c3a4ee; }
+:root[data-scene=rooftop][data-light=night] { --tint: rgb(188 160 255/0.1); --tint-block: rgb(62 38 138/0.42); }
+:root[data-scene=rooftop][data-light=dusk] { --tint: rgb(78 36 112/0.42); --tint-block: rgb(54 24 92/0.6); }
+:root[data-scene=rooftop][data-light=dawn] { --tint: rgb(74 48 128/0.5); --tint-block: rgb(58 38 108/0.66); }
+
+/* What Safari paints behind its bars: the top of the sky. */
+:root[data-scene=nest] { --sky: #1593a6; } :root[data-scene=nest][data-light=dawn] { --sky: #3a7490; } :root[data-scene=nest][data-light=dusk] { --sky: #23486c; } :root[data-scene=nest][data-light=night] { --sky: #06202e; }
+:root[data-scene=glasshouse] { --sky: #d9722c; } :root[data-scene=glasshouse][data-light=dawn] { --sky: #9c5846; } :root[data-scene=glasshouse][data-light=dusk] { --sky: #6e2c22; } :root[data-scene=glasshouse][data-light=night] { --sky: #22131d; }
+:root[data-scene=rooftop] { --sky: #6348bc; } :root[data-scene=rooftop][data-light=dawn] { --sky: #6151b0; } :root[data-scene=rooftop][data-light=dusk] { --sky: #3b2a78; } :root[data-scene=rooftop][data-light=night] { --sky: #110b34; }
+
+.sea[data-scene=nest] { --shade: 3 44 58; --sky1: #1593a6; --sky2: #d8f7f4; --orb: #fffbe6; --far: #e4f8f7; --mid: #b9e8ea; --near: #7fd0d6; --isle-far: #9fd8d8; --isle: #4b9b9f; --thing: #e9c65f; --thing2: #fff3c4; --lamp: #fff6cf; --air1: rgb(255 255 255/.6); --air2: rgb(150 244 236/.42); --air3: rgb(120 190 255/.36); --crest: rgb(255 255 255/.7); }
+.sea[data-scene=nest][data-light=dawn] { --sky1: #3a7490; --sky2: #ffd9c4; --orb: #fff3d6; --far: #ffe9de; --mid: #d6d6e6; --near: #93bccd; --isle-far: #b3b9cc; --isle: #7596a8; --air1: rgb(255 232 204/.7); --air2: rgb(255 184 176/.45); --air3: rgb(140 214 230/.45); }
+.sea[data-scene=nest][data-light=dusk] { --sky1: #23486c; --sky2: #f9ab8f; --orb: #ffe3b0; --far: #f0b8ac; --mid: #b48fae; --near: #5f7ba0; --isle-far: #8d7f98; --isle: #49667f; --air1: rgb(255 204 140/.5); --air2: rgb(236 120 140/.42); --air3: rgb(74 160 190/.5); --crest: rgb(255 220 200/.5); }
+.sea[data-scene=nest][data-light=night] { --sky1: #06202e; --sky2: #256873; --orb: #f3f7e4; --far: #3d8089; --mid: #255c68; --near: #143f4c; --isle-far: #29606a; --isle: #164049; --thing: #b2924a; --thing2: #ffe9a0; --air1: rgb(66 226 214/.26); --air2: rgb(60 150 220/.36); --air3: rgb(60 220 190/.3); --crest: rgb(170 240 236/.4); }
+.sea[data-scene=glasshouse] { --shade: 104 44 8; --sky1: #d9722c; --sky2: #fff0d2; --orb: #fffbe8; --far: #c3cf83; --mid: #93b357; --near: #67913f; --isle-far: #fff6e2; --isle: #f0d2a0; --thing: #fff; --thing2: #d97a35; --lamp: #fff2c0; --air1: rgb(255 250 226/.6); --air2: rgb(255 206 130/.5); --air3: rgb(255 158 98/.4); --crest: rgb(255 250 220/.45); }
+.sea[data-scene=glasshouse][data-light=dawn] { --sky1: #9c5846; --sky2: #ffdcc4; --orb: #fff3d6; --far: #cdb088; --mid: #9a9660; --near: #69733f; --isle-far: #ffeada; --isle: #e6bd98; --air1: rgb(255 232 200/.7); --air2: rgb(255 176 156/.5); --air3: rgb(214 140 190/.4); }
+.sea[data-scene=glasshouse][data-light=dusk] { --sky1: #6e2c22; --sky2: #ffb271; --orb: #ffe3b0; --far: #ac7a4e; --mid: #73643a; --near: #49492b; --isle-far: #ffcf98; --isle: #b9764a; --thing2: #8c3f22; --air1: rgb(255 204 120/.55); --air2: rgb(240 110 90/.45); --air3: rgb(170 70 110/.45); --crest: rgb(255 220 170/.4); }
+.sea[data-scene=glasshouse][data-light=night] { --sky1: #22131d; --sky2: #84473a; --orb: #fbf0d8; --far: #59463a; --mid: #3c3b2c; --near: #25291e; --isle-far: #ffce85; --isle: #7d4c34; --thing: #ffe8b8; --thing2: #5a2c22; --air1: rgb(255 170 96/.3); --air2: rgb(190 74 90/.34); --air3: rgb(255 190 110/.24); --crest: rgb(255 214 160/.28); }
+.sea[data-scene=rooftop] { --shade: 34 14 84; --sky1: #6348bc; --sky2: #f6cdec; --orb: #fffdf0; --far: #c2a6e6; --mid: #9172d0; --near: #6446aa; --isle-far: #b391de; --isle: #7a58be; --thing: #ffd86b; --thing2: #f39cc6; --lamp: #fff2b8; --air1: rgb(255 240 255/.55); --air2: rgb(255 176 226/.45); --air3: rgb(140 160 255/.45); --crest: rgb(255 240 255/.35); }
+.sea[data-scene=rooftop][data-light=dawn] { --sky1: #6151b0; --sky2: #ffc9d6; --orb: #fff3d6; --far: #cbaadb; --mid: #947ac6; --near: #604d9e; --isle-far: #b697d0; --isle: #7862b2; --air1: rgb(255 224 206/.65); --air2: rgb(255 164 190/.5); --air3: rgb(150 150 255/.5); }
+.sea[data-scene=rooftop][data-light=dusk] { --sky1: #3b2a78; --sky2: #ff9fb6; --orb: #ffe3b0; --far: #ab7bba; --mid: #69509e; --near: #3e2e70; --isle-far: #8e66aa; --isle: #54408a; --air1: rgb(255 188 150/.5); --air2: rgb(246 96 160/.5); --air3: rgb(120 84 236/.55); --crest: rgb(255 210 230/.3); }
+.sea[data-scene=rooftop][data-light=night] { --sky1: #110b34; --sky2: #5b409f; --orb: #fbf5dc; --far: #46357f; --mid: #2c2162; --near: #1a1344; --isle-far: #3b2c74; --isle: #241a55; --thing: #ffe27a; --thing2: #b5659c; --air1: rgb(196 120 255/.32); --air2: rgb(92 92 255/.46); --air3: rgb(255 120 200/.24); --crest: rgb(214 190 255/.28); }
+
+/* These places are lighter than the sea, so it gets darker behind the words. */
+.sea:not([data-scene=sea]) { --deep: .8; --deep2: .64; --deep3: .8; --deep-at: 52%; }
+.sea:not([data-scene=sea])[data-light=dawn] { --deep: .76; --deep2: .6; --deep3: .74; }
+.sea:not([data-scene=sea])[data-light=dusk] { --deep: .68; --deep2: .52; --deep3: .66; }
+.sea:not([data-scene=sea])[data-light=night] { --deep: .6; --deep2: .4; --deep3: .5; --deep-at: 66%; }
+
+/* Only the sea mirrors the sun and makes rings around her. */
+.sea:not([data-scene=sea]) :is(.sea-glint, .sea-ripple) { display: none; }
+.sea[data-scene=nest] .sea-wave path, .sea[data-scene=glasshouse] .sea-wave path { stroke-width: 1.2; }
+.sea[data-scene=nest] .sea-isles { right: 31%; bottom: 34%; width: 400px; height: 204px; }
+.sea[data-scene=glasshouse] .sea-isles { right: 26%; bottom: 13%; width: min(46vw, 620px); height: auto; aspect-ratio: 220/112; }
+.sea[data-scene=rooftop] .sea-isles { right: 33%; bottom: 17%; width: 300px; height: 300px; }
+/* Towns and hedges stand lower than waves, so more of the sky is left. */
+.sea[data-scene=glasshouse] .sea-wave.far { height: 26%; } .sea[data-scene=rooftop] .sea-wave.far { height: 40%; }
+.sea[data-scene=rooftop] .sea-wave.far path { stroke: none; }
+.sea[data-scene=rooftop] .sea-orb { width: 118px; height: 118px; }
+@media (max-width: 999px) {
+  .sea:not([data-scene=sea]) .sea-isles { right: -4%; bottom: 57%; width: 200px; height: 104px; }
+  .sea[data-scene=rooftop] .sea-orb { width: 76px; height: 76px; }
+}

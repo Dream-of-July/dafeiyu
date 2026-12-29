@@ -6,6 +6,8 @@ import re
 import unicodedata
 from difflib import SequenceMatcher
 
+from . import character
+
 ACTIONS = {'answer','counter','concede','extend','correct','bridge','react','close','pass','share'}
 SIGNALS = {'neutral','warmth','tease','disagreement','insult','apology','boundary'}
 THREAD_GUIDE = ('群里可能同时聊几件事。先判断当前消息在接哪条线、哪件事。threads.current 是主机推测，'
@@ -80,21 +82,29 @@ def burst_peer(db,room,peer,now,route,text,*,grouped=False):
 
 
 def called(text, name):
-    return bool(re.match(r'^\s*[＠@]?'+re.escape(name)+r'(?:$|[，,：:、。!！?？\s~～啊呀哥你在来觉得帮说看])', text))
+    profile = character.snapshot()
+    direct = (profile.calls.pattern if not profile.original_calls and name == profile.data['name']
+              else re.escape(name))
+    return bool(re.match(r'^\s*[＠@]?(?:'+direct+r')(?:$|[，,：:、。!！?？\s~～啊呀哥你在来觉得帮说看])', text))
+
+
+def unnamed(plain, name):
+    """Normalized words without the name they open with, be it her full name or one of the shorter ones."""
+    data = character.current()
+    names = {norm(x) for x in ([name, *data['calls']] if name == data['name'] else [name]) if len(x) > 1}
+    return next((plain[len(x):] for x in sorted(names, key=len, reverse=True) if x and plain.startswith(x)), plain)
 
 
 def stop_request(text, name):
     return stopping(text,name) or bool(re.fullmatch(
         r'(?:今天|现在|你|请|先|暂时)*(?:别|不要|不必|不用|不需要)(?:你|再|继续|再来){0,3}'
-        r'(?:回复?我?|插话|插嘴|接话|打扰我|跟我聊)(?:了|吧|谢谢)*',norm(text).removeprefix(norm(name))))
+        r'(?:回复?我?|插话|插嘴|接话|打扰我|跟我聊)(?:了|吧|谢谢)*',unnamed(norm(text), name)))
 
 
 def stopping(text, name):
     plain = norm(text)
     plain = re.sub(r'(?:晚安|我睡了|拜拜|回聊)$','',plain)
-    nickname = norm(name)
-    if nickname and plain.startswith(nickname):
-        plain = plain[len(nickname):]
+    plain = unnamed(plain, name)
     if re.fullmatch(r'(?:好|行|嗯|那|今天|请|你|先|咱们|暂时)*(?:别继续了|别再说了|先停一下|到这吧|不聊了)(?:你|请|先)*(?:别回(?:我|复)?|不用回(?:我|复)?|不要回(?:我|复)?)(?:了|吧|谢谢)*',plain):
         return True
     return bool(re.fullmatch(r'(?:行了|行|好了|算了|今天|今晚|就|先|请|你|咱们|咱|我|这题|这个|那|暂时)*(?:别回(?:我)?了|别再回了|先别回|不要回了|别接了|闭嘴|打住|别说了|聊到这[儿里]?|到这[里儿]?|不聊(?:这[个事题]?)?了|停一下|先停|别跟我说话)(?:吧|了|哈|谢谢|睡了|我去睡了)*', plain))

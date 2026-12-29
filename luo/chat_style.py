@@ -1,6 +1,7 @@
 """口语收尾和表情语义。候选仅来自当前群、本轮的 Album.offer。"""
 import re
 
+from . import character
 from .stickers import _INTENTS
 from .turns import chance
 
@@ -50,8 +51,8 @@ _CUES = (
     ('围观', r'吃瓜|围观|看戏|前排|搬个?小板凳|路过围观|坐看|瓜子|🍿'),
     ('期待', r'好想看|坐等|期待|蹲[个一]|等不及|快让我看看|搓手|迫不及待|等你更新'),
     ('得意', r'得意|嘚瑟|得瑟|拿捏|包在我身上|还得[是靠]我|我[可真]?太强|我厉害吧|我就知道|夸我|那可不|骄傲|哼哼|😎'),
-    ('害羞', r'害羞|脸红|夸夸|夸得我|大肥鱼[真好太].{0,2}(?:棒|厉害|可爱)|怪不好意思|🙈'),
-    ('委屈', r'(?:大肥鱼|你|我)又输了|小丑竟是我|又是我背锅|我太冤|我冤枉|无辜躺枪|🥺'),
+    ('害羞', r'害羞|脸红|夸夸|夸得我|{character}[真好太].{0,2}(?:棒|厉害|可爱)|怪不好意思|🙈'),
+    ('委屈', r'(?:{character}|你|我)又输了|小丑竟是我|又是我背锅|我太冤|我冤枉|无辜躺枪|🥺'),
     ('可爱', r'可爱|萌萌|萌死|萌化|小猫咪|小狗狗|软乎乎|毛茸茸|贴贴|🥰'),
     ('无语', r'无语|无言以对|语塞|给我整沉默|沉默了|看沉默了|一时竟|离了个大谱|我竟无法反驳|扶额|😑|🙃'),
     ('惊讶', r'居然|竟然|震惊|天[哪呐]|卧槽|我去[!！]|真的假的|不会吧|这么巧|没想到|好家伙|还有这种操作|😮|😲'),
@@ -77,7 +78,7 @@ def _allowed(state, text):
 
 
 def _cue(text):
-    return next((label for label, pattern in _CUES if re.search(pattern, text, re.I)), '')
+    return next((label for label, pattern in _CUES if re.search(pattern.replace('{character}', character.snapshot().pattern), text, re.I)), '')
 
 
 def intent(state, direct_text):

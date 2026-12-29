@@ -6,6 +6,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from itertools import count, pairwise
 
+from . import character
 from . import localtime, memory, names
 from .timeline import channel, key
 
@@ -416,9 +417,10 @@ def fit(view, budget, zone, trigger='', whole=()):
     return render()
 
 
-def build(db, room, now, *, bot, name='大肥鱼', seen_seq=0, timeline=None,
+def build(db, room, now, *, bot, name=None, seen_seq=0, timeline=None,
           limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='', zone=localtime.DEFAULT, trigger='', whole=(),
           windows=None, unlisted=()) -> Scene:
+    if name is None: name = character.name
     def withdrawn(mid):
         return timeline is not None and timeline.withdrawn(room, None, mid)
 
