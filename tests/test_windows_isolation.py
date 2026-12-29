@@ -138,6 +138,9 @@ class Boundaries(unittest.TestCase):
     def test_refuse_symlink_and_linked_root(self):
         import os
         if os.name == 'nt':
+            if native.fenced():
+                # The disk watcher outside looks every 0.1 s and stops any program that makes a link.
+                self.skipTest('links are refused inside the sandbox; the shared Windows checks run this outside it')
             # No developer-mode privilege is needed for junctions.
             import subprocess
         with tempfile.TemporaryDirectory() as tmp:
