@@ -55,6 +55,24 @@ def _encode(event):
                       separators=(',', ':')).encode('utf-8')
 
 
+def bot_mark(raw, sender):
+    return raw.get('_bot') is True or any(
+        any(source.get(k) not in (None, False, 0, '0') for k in ('is_bot', 'is_robot'))
+        or any(str(source.get(k,'')).casefold() in ('bot', 'robot') for k in ('role', 'type', 'user_type', 'sender_type'))
+        for source in (raw, sender))
+
+
+def invalid_sender(packet, sender, *, history=False):
+    flags = ('is_self', 'is_system')
+    if not history:
+        flags += ('is_history', 'is_offline', 'is_replay', 'is_sync')
+    return any(
+        any(source.get(k) not in (None, False, 0, '0') for k in flags)
+        or any(str(source.get(k,'')).casefold() in ('system','service','anonymous')
+               for k in ('sender_type','role','type','user_type'))
+        for source in (packet, sender))
+
+
 def normalize(raw, bot, rooms):
     """Return an event-scoped envelope or None. Retain ordered segment arrays."""
     if (not isinstance(raw, dict) or raw.get('post_type') != 'message'
@@ -66,7 +84,7 @@ def normalize(raw, bot, rooms):
         own, allowed = _scope(bot, rooms)
         room = _account(raw.get('group_id'))
         sender = raw.get('sender', {})
-        if not isinstance(sender, dict):
+        if not isinstance(sender, dict) or invalid_sender(raw,sender):
             return None
         uid = _account(raw.get('user_id', sender.get('user_id')))
         if (room not in allowed or own != _account(raw.get('self_id')) or own == uid
@@ -80,10 +98,7 @@ def normalize(raw, bot, rooms):
             return None
         out = dict(post_type=raw['post_type'], message_type='group', self_id=own,
                    group_id=room, user_id=uid, message_id=str(mid), message=body)
-        out['_bot'] = raw.get('_bot') is True or any(
-            any(source.get(k) not in (None, False, 0, '0') for k in ('is_bot', 'is_robot'))
-            or any(source.get(k) in ('bot', 'robot') for k in ('role', 'type', 'user_type', 'sender_type'))
-            for source in (raw, sender))
+        out['_bot'] = bot_mark(raw,sender)
         display = sender.get('card') or sender.get('nickname')
         if isinstance(display, str) and display.strip():
             out['_display'] = display[:80]

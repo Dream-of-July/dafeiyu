@@ -288,6 +288,8 @@ def replay(path,archive,bot,rooms,halt):
                             for uid,mid,stamp,found in pending:
                                 if uid in cutoffs and stamp<=cutoffs[uid]:
                                     continue
+                                if db.execute('SELECT 1 FROM lines_ai WHERE room=? AND mid=?',(room,mid)).fetchone():
+                                    continue
                                 result['changes']+=_store(db,room,uid,mid,stamp,found,True)
                     time.sleep(.005)
                 if _stopped(halt):

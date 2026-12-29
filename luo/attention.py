@@ -49,6 +49,7 @@ class Heard:
     ignorable: bool = False
     crisis: bool = False
     quoting: bool = False  # somebody else's message is quoted, not merely named
+    ai: bool = False
 
 
 @dataclass(frozen=True)
@@ -338,6 +339,10 @@ class Attention:
     def heard(self, ev: Heard):
         room = self._rooms.get(ev.room)
         if room is None or ev.ignorable or ev.notice == 'recall' or ev.peer == 'self':
+            return
+        if ev.ai:
+            if self._awake and ev.addressed:
+                room.arm('addressed', ev, 2 if ev.notice == 'poke' else 3)
             return
         self._observe(ev.at)
         text = (_IMAGE.sub('', ev.text) if ev.image else ev.text).strip()

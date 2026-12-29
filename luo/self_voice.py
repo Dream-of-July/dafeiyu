@@ -248,6 +248,7 @@ def turns(db, rooms, since, now, withdrawn=None):
                                   LEFT JOIN handles h ON h.room=l.room AND l.speaker='p'||h.id
                                   {join}
                                   WHERE l.room=? AND l.ts>? AND l.ts<=?
+                                  AND NOT EXISTS (SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
                                   AND (l.side!='self' OR COALESCE({source},?)=?)
                                   ORDER BY l.seq""", room, since-600, now, character.DEFAULT, character.id)
         rows = [row for row in rows if row['ts'] > cut.get(row['uid'], -1)

@@ -151,7 +151,7 @@ class Backlog:
         for row in incoming:
             if not valid():return False
             mid,ts = row['message_id'],row['time']
-            if not base._human(row,uid,history=True):continue
+            if not box._sender(row,uid,history=True):continue
             try:
                 j = box._job(row,uid,mid,ts,epoch,transport.generation,transport)
             except (ValueError,KeyError,TypeError,AttributeError):
@@ -171,6 +171,7 @@ class Backlog:
                     box.db.execute('INSERT INTO inbox(uid,mid,ts,text,status) VALUES(?,?,?,?,?)',
                                    (uid,mid,ts,saved,status))
                     box._keep_person(j)
+                    ai = box._observe(j)
                     box.visits.received(j)
                     if j.boundary=='stop':
                         box.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
@@ -179,7 +180,7 @@ class Backlog:
                     if j.boundary=='resume':
                         box.db.execute('DELETE FROM inbox_refusals WHERE peer=?',(peer,))
                         box._refusals.discard(peer)
-                    if (row is last and not j.stop and not j.display_only and base._now()<=ts+_REPLY
+                    if (not ai and row is last and not j.stop and not j.display_only and base._now()<=ts+_REPLY
                             and not re.fullmatch(r'(?:算了|不用(?:再?查)?了|别查了|不必查了)',turns.norm(j.text))):
                         self.promise(j,'')
             if j.images and valid():
@@ -219,7 +220,8 @@ class Backlog:
         controls = getattr(box.studio,'controls',{})
         later = box.db.execute('''SELECT 1 FROM inbox WHERE uid=? AND mid<>? AND
                   (ts>? OR sent_at>=?)''',(uid,mid,ts,ts)).fetchone()
-        if (not text or later or ts<=box._cutoff(uid) or base._now()>deadline
+        if (box.db.execute('SELECT 1 FROM inbox_ai WHERE uid=? AND mid=?',(uid,mid)).fetchone()
+                or not text or later or ts<=box._cutoff(uid) or base._now()>deadline
                 or box._key(uid) in box._refusals or box._recalled(uid,mid) or box._recalled(uid,quoted)
                 or (need and (not controls.get('mate') or controls.get('lookup','off')=='off'))
                 or (last and last['message_id']!=mid and last['time']>=ts

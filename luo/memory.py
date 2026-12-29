@@ -2,7 +2,7 @@
 import json
 import re
 import sqlite3
-from . import names
+from . import names, other_ai
 from .turns import norm, overlap, overlap_count
 
 
@@ -121,6 +121,7 @@ def withdraw(db, room, mid, ts):
     """Keep ids and receipts, but remove retrievable content in one transaction."""
     from . import cards, voice_text
     db.execute('INSERT OR IGNORE INTO withdrawn VALUES(?,?,?)', (room, mid, ts))
+    other_ai.recalled(db,room,mid)
     body = first(db, 'SELECT body FROM lines WHERE room=? AND mid=?', room, mid).get('body') or ''
     db.execute("UPDATE lines SET body='' WHERE room=? AND mid=?", (room, mid))
     head = first(db, 'SELECT head FROM turn_inputs WHERE room=? AND mid=?', room, mid).get('head', mid)
@@ -289,9 +290,12 @@ def note(db, draft, mid, now):
             DELETE FROM line_character WHERE seq=OLD.seq;
         END''')
         db.execute('INSERT INTO line_character VALUES(?,?)', (seq,out['_character']))
-    db.execute('INSERT INTO notes VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-               (draft['room'],draft['strand'],draft['peer'],now,mid,draft['trigger'],out['topic'],
-                out['point'],out['stance'],out['revision'],out['open'],out['bridge'],out['move']))
+    if db.execute('SELECT 1 FROM lines_ai WHERE room=? AND mid=?',(draft['room'],draft['strand'])).fetchone():
+        db.execute('INSERT INTO lines_ai VALUES(?,?)',(draft['room'],mid))
+    else:
+        db.execute('INSERT INTO notes VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (draft['room'],draft['strand'],draft['peer'],now,mid,draft['trigger'],out['topic'],
+                    out['point'],out['stance'],out['revision'],out['open'],out['bridge'],out['move']))
     # A recall can arrive while an already claimed send awaits its receipt.
     folded = db.execute('SELECT mid FROM turn_inputs WHERE room=? AND head=?',
                         (draft['room'], draft['trigger'])).fetchall()

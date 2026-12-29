@@ -13,7 +13,7 @@ import unicodedata
 
 from . import character
 from . import owner as owner_info
-from . import localtime, memory, names
+from . import localtime, memory, names, other_ai
 from .turns import norm
 
 
@@ -74,7 +74,7 @@ _SYSTEM = """你是{character}的记性。下面是一个 QQ 群最近的聊天�
 把 people 里的人挨个想一遍，这批话里能看出点什么的就写，看不出就跳过。每个人记这几样：
 into：他真喜欢、常玩、常聊的东西，写具体名字，像「怪猎」「推理小说」「京吹」，别写「技术」「游戏」这种大类。只写他自己提过的词。
 jokes：他身上的梗，群友老拿来逗他的那种，不在场的人也能看懂，像「总被问工作做完没」「自称乡下人」。
-with_her：他平时怎么跟{character}闹，像「老说要把{pronoun}下锅」「管{pronoun}叫笨鱼」。只来一次的请求不算。
+with_her：他平时怎么跟{character}闹，像「老说要跟{pronoun}绝交」「天天催{pronoun}起床」。只来一次的请求不算。
 now：他这几天在忙或者惦记的事，过几天就不作数的，像「在赶期末」「等 offer」。now_days 写几天后作废。
 names：群里人平时喊他的别的名字，像「松宝」。得是真有人这么喊，而且你确定喊的是他。起哄现编的、「哥」「老师」这种谁都能叫的、他自己的群名片都不算。people 里的 names 已经有的不用再写。
 旧卡片里还对的就留着，跟新的合成一份再写出来，别丢。
@@ -87,7 +87,7 @@ me 是{character}自己：did 今天跟谁闹了什么、做了什么；views �
 people 的键一定用 p 加数字的编号，别用名字。写在内容里的字反过来，不许有编号，要提到谁就用 people 里的 name。
 
 只输出一个 JSON，长这样，没有的项直接省掉：
-{"people":{"p3":{"into":["怪猎","击剑"],"jokes":["总被问工作做完没"],"with_her":"管{pronoun}叫笨鱼","now":"在等 offer","now_days":7,"names":[{"text":"松宝","ev":[18]}],"ev":[12,18]}},
+{"people":{"p3":{"into":["怪猎","击剑"],"jokes":["总被问工作做完没"],"with_her":"天天催{pronoun}起床","now":"在等 offer","now_days":7,"names":[{"text":"松宝","ev":[18]}],"ev":[12,18]}},
 "room":{"vibe":"嘴很损，聊着聊着就跑题","vibe_ev":[5,40],"memes":[{"name":"今日猪猪","gloss":"每天抽一个人当猪","ev":[5]}],"ongoing":[{"topic":"圣诞去哪玩","ev":[40]}],"ev":[5,40]},
 "me":{"did":[{"text":"跟人争烤鸭好不好吃","ev":[7]}],"views":[{"text":"烤鸭比鸡好吃","ev":[7]}],"promises":[{"text":"查那个展的时间","ev":[7]}],"mood":"挺乐","mood_ev":[7],"ev":[7]}}
 ev 填这批 lines 里的 n。人的 ev 至少有一条是他自己说的，me 的 ev 必须全是 self 说的。
@@ -99,6 +99,10 @@ __getattr__ = character.on_configure(lambda: dict(SYSTEM=character.render(_SYSTE
 
 
 def init(db):
+    other_ai.init(db)
+    # Standalone card imports do not yet have the chat log.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lines'").fetchone():
+        other_ai.exclude_table(db, "lines", "room")
     statements = (
         """CREATE TABLE IF NOT EXISTS people_cards(
             room TEXT NOT NULL, uid TEXT NOT NULL,
@@ -300,7 +304,9 @@ def people(db, room, uids, now, *, noted=(), shared=None):
             continue
         into = layer["into"] if layer else card["into"]
         notes = layer["notes"] if layer else (card["note"],) if card["note"] else ()
-        jokes = "、".join(filter(None, [*card.get("jokes", ()), card.get("with_her")]))
+        # "Calls her silly fish" stays on the card, and waits until she is that character again.
+        jokes = "、".join(text for text in [*card.get("jokes", ()), card.get("with_her")]
+                         if text and not character.about_another(text))
         recent = card.get("now", "") if card.get("now_until", 0) > now else ""
         summary = impression(into, notes if uid in noted else (), jokes, recent)
         if summary:
@@ -320,9 +326,10 @@ def _room_card(db, room, now):
 
 def room(db, room, now):
     card = _room_card(db, room, now)
-    memes = "、".join(f"{item['name']}（{item['gloss']}）" for item in card["memes"])
-    topics = "、".join(item["topic"] for item in card["ongoing"])
-    return _pack((card["vibe"], f"群梗：{memes}" if memes else "", f"在聊：{topics}" if topics else ""), 150)
+    fits = lambda text: not character.about_another(text)
+    memes = "、".join(filter(fits, (f"{item['name']}（{item['gloss']}）" for item in card["memes"])))
+    topics = "、".join(filter(fits, (item["topic"] for item in card["ongoing"])))
+    return _pack((card["vibe"] if fits(card["vibe"]) else "", f"群梗：{memes}" if memes else "", f"在聊：{topics}" if topics else ""), 150)
 
 
 def _date(now, zone=localtime.DEFAULT):
@@ -996,6 +1003,9 @@ def compose(db, room, now, ask, *, owner="", withdrawn=None, enabled=None, zone=
 
     before = cutoffs(db)
     excluded = recalled(lines)
+    excluded.update(mid for mid, in db.execute(
+        'SELECT mid FROM lines_ai WHERE room=? AND mid IN ('+','.join('?' for _ in lines)+')',
+        (room, *(line['mid'] for line in lines))))
     lines = [line for line in lines
              if (line["uid"] not in before or line["ts"] > before[line["uid"]])
              and line["mid"] not in excluded

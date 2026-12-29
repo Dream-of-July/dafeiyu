@@ -19,6 +19,9 @@ from luo import cards, devagent, mate, mate_text, owner, self_voice, visits, voi
 from test_timezone import MANNER
 
 CHANGED = MANNER[:3] + [
+    # The examples have to fit every character.
+    ('像「老说要把她下锅」「管她叫笨鱼」', '像「老说要跟她绝交」「天天催她起床」'),
+    ('"with_her":"管她叫笨鱼"', '"with_her":"天天催她起床"'),
     # A note about a saved picture has to stay true when she becomes somebody else.
     ('什么时候发"}。', '什么时候发"}。画得像你的也照样子写，别写成「我」。'),
     ('得先在工作台授权一次。\n', '得先在工作台授权一次。\n他让你引用哪条来回，就在这条开头写（回#编号），发出去是引用，括号他看不到。\n')]
@@ -215,6 +218,34 @@ class Characters(unittest.TestCase):
     def told(self):
         return [mate.system(character.name, self.app.settings['persona'], self.app.settings['tastes'], private=private)
                 for private in (False, True)]
+
+    def test_nothing_of_the_first_character_follows_another(self):
+        """Every text of the program that can reach a model, and what people used to call her."""
+        import ast
+        words = character.re.compile('下锅|笨鱼|死鱼|这鱼|肥鱼')
+        for path in Path(character.__file__).parent.glob('*.py'):
+            if path.name in ('character_data.py', 'harness.py', 'studio.py'):  # Its own data, and names of the program.
+                continue
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+            notes = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, (ast.Module, ast.FunctionDef, ast.ClassDef))
+                     and n.body and isinstance(n.body[0], ast.Expr)}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in notes:
+                    self.assertNotRegex(node.value, words, f'{path.name}:{node.lineno}')
+        card = dict(jokes=['总迟到'], with_her='管她叫笨鱼', into=[], note='', now='', now_until=0)
+        with patch.object(cards, '_person', return_value=card), patch.object(cards, 'hidden', return_value=False):
+            shown = lambda: cards.people(None, '10', ['102'], 0)
+            self.assertEqual(shown(), ['和你的梗：总迟到、管她叫笨鱼'])
+            character.configure(character.shipped('dragon'))
+            self.assertEqual(shown(), ['和你的梗：总迟到'])
+            card['with_her'] = '老管她叫囤囤龙'
+            self.assertEqual(shown(), ['和你的梗：总迟到、老管她叫囤囤龙'])
+        room = dict(vibe='总拿笨鱼开玩笑', memes=[dict(name='早起', gloss='没人起得来')],
+                    ongoing=[dict(topic='大肥鱼的新头像'), dict(topic='去哪玩')])
+        with patch.object(cards, '_room_card', return_value=room):
+            self.assertEqual(cards.room(None, '10', 0), '群梗：早起（没人起得来）；在聊：去哪玩')
+            character.configure()
+            self.assertIn('笨鱼', cards.room(None, '10', 0))
 
     def test_origin_belongs_to_one_character(self):
         self.assertEqual(self.get(BUILTIN)['origin'], '')

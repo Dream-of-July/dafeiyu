@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {memberActions as act} from '../web/ui-member-edit.mjs';
+import {memberSide} from '../web/ui-member.mjs';
 import memory from '../web/ui-memory.mjs';
 
 const person = (into, over = {}) => ({id: 'x', name: '青柠', groups: [{room: '1'}],
@@ -97,4 +98,19 @@ test('nicknames are added and removed one at a time', async () => {
   assert.equal(app.ui.member.naming, false);
   await act['name-drop'](app, {dataset: {value: '阿桃'}});
   assert.deepEqual(sent.map(x => x[1]), [{id: 'x', op: 'name-add', value: '松果'}, {id: 'x', op: 'name-drop', value: '阿桃'}]);
+});
+
+test('the mark for another AI is offered for everyone but the owner, and says what it does', async () => {
+  const base = person({}, {can: ['ai'], in_chats: true, private: null, groups: []});
+  base.shared.note.sources = [];
+  const side = (ai, over = {}) => { const {app} = open({...base, ai, ...over}); app.route = {page: 'her'}; return String(memberSide(app)); };
+  assert.match(side({choice: 'auto', is: false, by: '', since: 0}), /value="auto" selected/);
+  assert.ok(!side({choice: 'auto', is: false, by: '', since: 0}).includes('每次只回一轮'));
+  assert.match(side({choice: 'auto', is: true, by: 'her', since: 1}), /她认为是 AI。每次只回一轮/);
+  assert.match(side({choice: 'yes', is: true, by: 'you', since: 1}), /<small>每次只回一轮/);
+  assert.match(side({choice: 'auto', is: true, by: 'qq', since: 1}), /标为机器人，她不会回复/);
+  assert.ok(!side(undefined, {can: []}).includes('AI 判定'), 'the owner');
+  const {app, sent} = open(base);
+  await act['person-ai'](app, {value: 'no'});
+  assert.deepEqual(sent[0], ['person-card', {id: 'x', op: 'ai', value: 'no'}]);
 });

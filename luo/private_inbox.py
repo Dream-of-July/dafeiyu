@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from platforms import native
-from . import character
+from . import character, other_ai
 from . import storage, owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, link_card, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
@@ -46,20 +46,13 @@ def _boundary(text):
     return 'quiet' if turns.stopping(text,character.name) else ''
 
 
-def _human(packet,uid,*,history=False):
+def _human(packet,uid,*,history=False,allow_bot=False):
     sender=packet.get('sender')
     if type(sender) is not dict or bridge._account(sender.get('user_id'))!=uid:
         return False
-    flags = ('is_self','is_bot','is_robot','is_system')
-    if not history:
-        flags += ('is_history','is_offline','is_replay','is_sync')
-    for source in (packet,sender):
-        if any(source.get(k) not in (None,False,0,'0') for k in flags):
-            return False
-        if any(str(source.get(k,'')).casefold() in ('bot','robot','system','service','anonymous') for k in
-               ('sender_type','role','type','user_type')):
-            return False
-    return True
+    if not allow_bot and bridge.bot_mark(packet,sender):
+        return False
+    return not bridge.invalid_sender(packet,sender,history=history)
 
 
 def _now():
@@ -181,6 +174,10 @@ class Inbox:
                 uid TEXT, mid TEXT, ts INTEGER, text TEXT, status TEXT,
                 answer TEXT DEFAULT '', sent_at INTEGER DEFAULT 0, receipt TEXT,
                 PRIMARY KEY(uid,mid), UNIQUE(uid,receipt))""")
+            other_ai.exclude_table(self.db,'inbox','uid')
+            self.ai_path = getattr(studio,'path',None)
+            if self.ai_path is None:
+                other_ai.init(self.db)
             self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_allowance(
                 id INTEGER PRIMARY KEY CHECK(id=1), start INTEGER, floor INTEGER, zone TEXT)""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS inbox_tools(
@@ -351,6 +348,8 @@ class Inbox:
             if thread is not None:self._private_threads[uid]=replace(thread)
             last=self._visual.get(uid)
             if last and (len(last)<5 or last[4]==mid):self._visual.pop(uid,None)
+        with other_ai.private(self) as db, db:
+            other_ai.recalled(db,'private:'+uid,mid)
         with self._sql,self.db:
             self.visits.drop(uid,mid)
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
@@ -434,6 +433,25 @@ class Inbox:
             generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
             queued=time.monotonic(),stop=bool(boundary))
 
+    def _sender(self,packet,uid,*,history=False):
+        if not _human(packet,uid,history=history,allow_bot=True):
+            return False
+        if not bridge.bot_mark(packet,packet['sender']):
+            return True
+        with other_ai.private(self) as db, db:
+            other_ai.mark(db,uid,self.studio.july,_now())
+            return other_ai.detail(db,uid,self.studio.july)['choice'] != 'auto'
+
+    def _observe(self,j):
+        with other_ai.private(self) as db:
+            info = other_ai.incoming(db,'private:'+j.uid,j.uid,self.studio.july,j.mid,j.ts,
+                                     direct=not j.notice,history=getattr(j,'recovery',False))
+            if db is not self.db:
+                db.commit()
+        if info['is']:
+            self.db.execute('INSERT OR IGNORE INTO inbox_ai VALUES(?,?)',(j.uid,j.mid))
+        return info['is']
+
     def submit(self, packet, generation):
         """Called after OneBot handshake and the connection's own freshness gate."""
         try:
@@ -455,9 +473,9 @@ class Inbox:
                     or bridge._account(packet.get('target_id',self.bot))!=self.bot):
                 return False
             uid, mid, ts = bridge._account(packet['user_id']), onebot._mid(packet['message_id']), packet['time']
-            if (uid==self.bot or not mid or type(ts) is not int or not _human(packet,uid)
+            if (uid==self.bot or not mid or type(ts) is not int
                     or ts<self._since or not -15<=_now()-ts<=self._age()
-                    or bridge._account(packet.get('peer_id',uid))!=uid):
+                    or bridge._account(packet.get('peer_id',uid))!=uid or not self._sender(packet,uid)):
                 return False
             if live:
                 connection.direct_event=None
@@ -504,6 +522,7 @@ class Inbox:
                         self.db.execute("INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status) VALUES(?,?,?,?,'stopped')",
                                         (uid,mid,ts,job.text+'[图片]'*len(job.images)))
                         self._keep_person(job)
+                        self._observe(job)
                         self.visits.received(job)
                         self.visits.drop(uid)
                         self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
@@ -641,6 +660,7 @@ class Inbox:
         if now is None:now=_now()
         with self._sql:
             rows=self.db.execute("""SELECT text,ts,mid FROM inbox WHERE uid=? AND ts>=?
+                AND NOT EXISTS (SELECT 1 FROM inbox_ai a WHERE a.uid=inbox.uid AND a.mid=inbox.mid)
                 AND (text LIKE '%叫我%' OR text LIKE '%以后%' OR text LIKE '%今后%' OR text LIKE '%忘掉%' OR text LIKE '%恢复%')
                 ORDER BY ts DESC,rowid DESC LIMIT 160""",
                 (uid,now-14*86400)).fetchall()
@@ -757,6 +777,8 @@ class Inbox:
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
             self._keep_person(j)
+            if not persisted_stop and not getattr(j,'recovery',False):
+                self._observe(j)
             self.visits.received(j)
             if j.boundary=='stop' and not persisted_stop:
                 self.visits.drop(j.uid)
@@ -1186,6 +1208,10 @@ class Inbox:
         if uid not in stats and self._key(uid) not in self._legacy:raise ValueError('联系人不可用')
         closeness = None if uid==str(self.studio.july) else self._closeness(uid,now)
         contact = self._contact(id,stats.get(uid,(0,0,0,0)),closeness)
+        person_id = getattr(getattr(self.studio,'directory',None),'person_id',None)
+        if person_id and not contact['is_july']:  # The same choice as on the person's own page.
+            with other_ai.private(self) as db:
+                contact.update(person=person_id(uid),ai=other_ai.detail(db,uid,self.studio.july))
         with self._sql:
             rows = self.db.execute("""SELECT i.ts,i.text,i.status,i.answer,i.sent_at,t.summary,i.mid,i.receipt FROM inbox i
                     LEFT JOIN inbox_tools t ON t.uid=i.uid AND t.mid=i.mid AND i.ts=t.ts

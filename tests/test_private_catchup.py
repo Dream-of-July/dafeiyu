@@ -54,6 +54,16 @@ class Missed(History,unittest.TestCase):
     for name in ('setUp','start','end','send','packet','generate','feed','view'):
         locals()[name] = getattr(dm.TestInbox,name)
 
+    def test_ai_history_never_creates_a_promise(self):
+        from luo import other_ai
+        with self.inbox.db:
+            other_ai.choose(self.inbox.db, A, 'yes', self.now)
+        self.connect([self.line(1, 5)])
+        self.assertEqual(self.saved(), [('1', self.now-5, '离线问题')])
+        self.assertEqual(self.inbox.db.execute('SELECT mid FROM inbox_ai').fetchall(), [('1',)])
+        self.assertFalse(self.inbox.db.execute('SELECT 1 FROM inbox_owed').fetchall())
+        self.assertFalse(self.calls or self.out)
+
     def test_page_failure_two_restarts_no_duplicate_and_original_time(self):
         rows = [self.line(i,3200-i) for i in range(1,205)]
         rows.append(self.line(205,1800,'最后一个问题'))

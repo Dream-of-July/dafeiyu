@@ -43,7 +43,11 @@ export function createApi(data) {
     'forge-qq-revoke': p => { w.qq.grants = w.qq.grants.filter(x => x.action !== p.action || x.scope !== p.scope); data.forge.qq = w.qq; return state(p.room); },
     'private-visit': p => { visits[p.id] = p.on; return inbox(); },
     'private-switch': p => { reply.inbox.accepting = p.enabled; return inbox(); },
-    inbox: () => inbox(), private: p => record(p.id),
+    inbox: () => inbox(), private: p => {
+      const out = record(p.id), person = {'demo-dm-1': 'person-1', 'demo-dm-2': 'person-7'}[out.contact.id];
+      if (person) Object.assign(out.contact, {person, ai: own.person({id: person}).ai});
+      return out;
+    },
     'diary-clear': p => { data.current.notes.diary = []; return state(p.room); },
     'browse-refresh': () => reply.browse,
     'browse-toggle': p => { const c = reply.browse.channels.find(x => x.id === p.id); Object.assign(c, {enabled: p.enabled, count: 0, status: 'idle'}); reply.browse.items = reply.browse.items.filter(x => x.source !== c.name); return reply.browse; },
@@ -82,13 +86,13 @@ function personRoutes(data, reply) {
     {name: '小满', owner: true, avatar: 1, score: 86, dm: ['demo-dm-0', [['address', '小七']]], groups: [own(here, 'demo-0', '小满', {into: ['拼图', '独立游戏'], jokes: ['欠我一座纸桥'], with_her: '爱逗她，经常互损', now: '在挑手柄', note: '别拿加班开玩笑'}, {role: '群主', biography: note})]},
     {name: '木棉', avatar: 2, score: 54, names: ['棉棉', '木木'], dm: ['demo-dm-1', [['style', '说话直接一点']]], groups: [own(here, 'demo-1', '木棉', {into: ['跑步', '摄影'], jokes: ['三天找一块'], with_her: '会给她撑腰', note: '怕狗'}, {role: '管理员', topics: [{label: '胶片相机', ts: data.now - 9000}]}),
       own(there || here, 'demo-11', '周末也要早起的木棉花', {into: ['摄影', '减肥餐'], jokes: ['路线永远绕远'], now: '在准备搬家', note: '喜欢安静的地方'})]},
-    {name: '星河', avatar: 3, score: 40, groups: [own(here, 'demo-2', '星河', {into: ['天文', '睡觉'], jokes: ['汪'], with_her: '老被她抓包', now: '早睡计划第三天'})]},
+    {name: '星河', avatar: 3, score: 40, bot: true, groups: [own(here, 'demo-2', '星河', {into: ['天文', '睡觉'], jokes: ['汪'], with_her: '老被她抓包', now: '早睡计划第三天'})]},
     {name: '青柠', avatar: 4, score: 31, held: true, groups: [own(here, 'demo-3', '青柠', {into: ['烘焙']}), own(there || here, 'demo-13', '青柠', {into: ['桌游']})]},
     {name: '小葵', avatar: 5, score: 22, groups: [own(here, 'demo-4', '小葵', {into: ['养花'], with_her: '管她叫笨鱼'})]},
     {name: '小葵', avatar: 0, score: 12, groups: [own(there || here, 'demo-14', '小葵', {jokes: ['另一位小葵']})]},
     {name: '南风', avatar: 6, score: 18, off: true, groups: [own(here, 'demo-5', '南风', {into: ['露营'], hidden: true})]},
     {name: '一个名字特别特别长的朋友', avatar: 5, score: null, dm: ['demo-dm-2', [['pacing', '慢慢回就行']]], groups: []},
-  ].map((x, i) => ({id: 'person-' + i, label: '', call: '', ...x, name: '', nick: x.name, names: x.owner ? ['小七'] : x.names || []}));
+  ].map((x, i) => ({id: 'person-' + i, label: '', call: '', ...x, name: '', nick: x.name, names: x.owner ? ['小七'] : x.names || [], ai: 'auto'}));
   const LOCAL = /减肥/, pack = (texts, max = Infinity) => [...new Set(texts)].slice(0, max);
   const spread = x => pack(x.held ? [] : x.groups.flatMap(g => g.card.into).filter(t => !LOCAL.test(t)), 3);
   const holds = (x, field, text) => x.groups.filter(g => g.card[field].includes(text)).map(g => g.alias);
@@ -100,7 +104,8 @@ function personRoutes(data, reply) {
     names: [...x.groups.map(g => ({name: g.name, where: g.alias, kind: 'group'})), ...(x.name ? [{name: x.nick, where: '', kind: 'nick'}] : [])],
     shared: {affinity: affinity(x), into: {items: spread(x).map(text => ({text, from: holds(x, 'into', text)})), owned: false, held: !!x.held, draft: pack(x.groups.flatMap(g => g.card.into).filter(t => !LOCAL.test(t)), 3)},
       note: {value: pack(x.groups.map(g => g.card.note).filter(Boolean)).join('；'), sources: pack(x.groups.map(g => g.card.note).filter(Boolean)).map(text => ({text, from: holds(x, 'note', text)}))}, call: x.call, name: x.name, nicknames: x.groups.length ? x.names : null, called: x.names[0] || x.groups[0]?.name || ''},
-    groups: x.groups.map(g => ({...g, affinity: affinity(x)})), private: contact(x) || null, can: ['drop', 'hide', 'edit', 'forget'], ...(x.owner ? {no_call: true} : {})});
+    groups: x.groups.map(g => ({...g, affinity: affinity(x)})), private: contact(x) || null, can: ['drop', 'hide', 'edit', 'forget', ...(x.owner ? [] : ['ai'])], ...(x.owner ? {no_call: true} : {ai: aiOf(x)})});
+  const aiOf = x => { const by = x.ai === 'yes' ? 'you' : x.ai === 'auto' && x.bot ? 'her' : ''; return {choice: x.ai, is: !!by, by, since: by ? data.now - 4000 : 0}; };
   const line = x => { const d = full(x), each = field => x.groups.flatMap(g => [g.card[field]].flat().filter(Boolean).map(text => ({text, alias: g.alias})));
     return {id: x.id, name: d.name, is_owner: d.is_owner, avatar: d.avatar, affection: x.score, label: x.score == null ? '' : label(x.score), updated: data.now - 4000, use: d.use, into: spread(x), note: d.shared.note.value,
       into_local: each('into').filter(i => !spread(x).includes(i.text)), jokes: each('jokes'), with_her: each('with_her'), now: each('now')[0] || null, rooms: x.groups.map(({room, alias, speaker, name}) => ({room, alias, speaker, name})), private: !!x.dm}; };
@@ -120,6 +125,7 @@ function personRoutes(data, reply) {
         for (const k of ['name', 'call']) if (k in p.card) x[k] = p.card[k];
         if (p.card.into) x.held = false;
         x.groups.forEach(g => { if (p.card.into) g.card.into = [...p.card.into, ...g.card.into.filter(t => LOCAL.test(t))].slice(0, 3); if ('note' in p.card) g.card.note = p.card.note; }); }
+      if (p.op === 'ai') { x.ai = p.value; if (p.value === 'auto') x.bot = false; }
       if (p.op === 'forget') { Object.assign(x, {score: null, call: '', held: false}); if (x.dm) x.dm[1] = []; x.groups.forEach(g => { Object.assign(g.card, {into: [], jokes: [], with_her: '', now: '', note: ''}); g.biography = {background: [], recent: []}; g.topics = []; }); }
       return full(x); },
     card: p => { const x = find(p), g = x.groups.find(g => g.room === p.room); if (p.op === 'edit') Object.assign(g.card, p.card); if (p.op === 'drop') (wide(p.field) ? x.groups : [g]).forEach(g => drop(g, p.field, p.value)); return g; },

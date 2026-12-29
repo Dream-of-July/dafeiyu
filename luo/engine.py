@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from . import character
+from . import character, other_ai
 from . import voice_lines, threads, limits, workshop_tools, research, controls, recall, chat_style, biography, evolution, public_feed, cards, emoji_library, directory, room_context, group_memory, events, memory, qq, rhythm, turns, tone, voice, learning, curiosity
 from .memory import first
 from . import agent_loop, bili_card, mate, preview_image, writer
@@ -291,6 +291,9 @@ class Engine:
                 return quiet('interrupted')
             history=[x for x in history if not timeline.withdrawn(room,None,x['mid'])]
             if quote and timeline.withdrawn(room,None,m['reply_to']):quote={}
+        if raw.get('_bot') or member and member.get('bot'):
+            other_ai.mark(db,uid,cfg.july,now)
+        ai = other_ai.detail(db,uid,cfg.july)
         notice = ''
         writing = self.controls.get('writer',True)
         stamp = now
@@ -299,6 +302,7 @@ class Engine:
             self._expire(room,now)
             notice = raw.get('_notice','')
             stamp = min(raw['time'],now) if type(raw.get('time')) is int else now
+            member['bot'] = ai['by']=='qq' or (uid==cfg.july and (raw.get('_bot') or member.get('bot',False)))
             heard, route = classify(self, m, peer, quote, notice, stamp, now, **member)
             strand = mid if route in ('direct','follow','poke') else ''
             if cfg.curiosity and route=='stop' and not member.get('passive'):
@@ -327,13 +331,31 @@ class Engine:
             if member is not None or row['reply_to'] or row['mentions']:
                 db.execute('INSERT OR REPLACE INTO line_links(room,mid,reply_to,at) VALUES(?,?,?,?)',
                            (room,row['id'],row['reply_to'],json.dumps(row['mentions'])))
+        if member is not None or backfill:
+            targets = list(m['mentions'])
+            if quote.get('side')=='human':
+                target = first(db,'SELECT user FROM handles WHERE room=? AND id=?',room,quote['speaker'][1:])
+                if target:
+                    targets.append(target['user'])
+            joins = quote.get('side')=='self' or cfg.bot in targets or any(
+                other_ai.detail(db,u,cfg.july)['is'] for u in targets)
+            direct = (cfg.bot in m['mentions'] or quote.get('side')=='self'
+                      or not self._target(m,quote) and (turns.called(m['direct_text'],cfg.name)
+                          or member and member.get('talking')))
+            other_ai.incoming(db,room,uid,cfg.july,mid,stamp,direct=direct and not notice,
+                              joins=joins and not notice,history=backfill,info=ai)
+            if ai['is']:
+                db.execute('INSERT OR IGNORE INTO lines_ai VALUES(?,?)',(room,mid))
+                if member is not None:
+                    used = db.execute('SELECT used FROM ai_rounds WHERE chat=?',(room,)).fetchone()[0]
+                    heard = replace(heard,ai=True,ignorable=heard.ignorable or bool(used))
         if backfill:
             if getattr(self,'local_media',False):
                 directory.remember(db,room,mid,stamp,(),uid,raw.get('_display',''))
             return quiet(route)
         if getattr(self,'local_media',False):
             directory.remember(db,room,mid,stamp,m['images'],uid,raw.get('_display',''))
-        if self.controls['background'] and not cards.cleared(db,uid,stamp):
+        if not ai['is'] and self.controls['background'] and not cards.cleared(db,uid,stamp):
             for row in flow or (m,):
                 biography.observe(db,room,uid,row['id'],row['direct_text'],now)
         manage=False
@@ -354,7 +376,7 @@ class Engine:
         # change while holding the writer lock, starting from our known schema.
         worker = getattr(self, '_initialized_for', None)
         initialized = worker is not None and worker.engine_schema == db.execute('PRAGMA schema_version').fetchone()[0]
-        mentions = events.observe(db,room,m['text'],now)
+        mentions = [] if ai['is'] else events.observe(db,room,m['text'],now)
         if initialized:
             worker.engine_schema = db.execute('PRAGMA schema_version').fetchone()[0]
         if member is not None:

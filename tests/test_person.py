@@ -511,8 +511,8 @@ class Routes(unittest.TestCase):
         self.post('persons', dict(q='长'*21), 400)
         detail = self.post('person', dict(id=row['id']))
         self.assertEqual(detail, self.post('person', dict(speaker=self.who)))
-        self.assertEqual(set(detail), set('id name is_owner avatar use in_chats names shared groups private can'.split()))
-        self.assertEqual(detail['can'], ['drop', 'hide', 'edit', 'forget'])
+        self.assertEqual(set(detail), set('id name is_owner avatar use in_chats names shared groups private can ai'.split()))
+        self.assertEqual(detail['can'], ['drop', 'hide', 'edit', 'forget', 'ai'])
         self.assertTrue(detail['in_chats'])
         self.assertEqual(detail['shared']['into'], dict(items=[{'text': '拼图', 'from': ['森林会', '青松群']}],
                                                          owned=False, held=False, draft=['拼图']))
@@ -529,6 +529,31 @@ class Routes(unittest.TestCase):
         encoded = json.dumps([detail, row], ensure_ascii=False)
         for private in (UID, OTHER, OWNER, '私聊原文标记', '群外备注', '"uid"'):
             self.assertNotIn(private, encoded)
+
+    def test_ai_by_account_and_private_only(self):
+        self.message(OWNER, 'c', '随便聊聊')
+        owner_id = self.app.directory.person_id(OWNER)
+        own = self.post('person', dict(id=owner_id))
+        self.assertNotIn('ai', own)
+        self.assertNotIn('ai', own['can'])
+        self.post('person-card', dict(id=owner_id, op='ai', value='yes'), 400)
+        selected = self.post('person-card', dict(room=A, speaker=self.who, op='ai', value='no'))
+        self.assertEqual(selected['ai'], {'choice':'no', 'is':False, 'by':'you', 'since':NOW})
+        self.assertEqual(self.post('person-card', dict(id=selected['id'], op='forget'))['ai'], selected['ai'])
+        self.app.inbox._add('10401', '豆花')
+        self.message('10401', 'k', '今晚晴天')
+        key = self.app.directory.person_id('10401')
+        self.post('person-card', dict(id=key, op='hide'))
+        self.post('person-card', dict(id=key, op='ai', value=True), 400)
+        for value in ('yes', 'auto'):
+            row = self.post('person-card', dict(id=key, op='ai', value=value))
+            self.assertEqual(row['groups'], [])
+            self.assertEqual(row['ai']['choice'], value)
+            self.assertEqual(row['ai']['is'], value == 'yes')
+            seen = self.app.inbox.detail(row['private']['id'])['contact']  # The chat's own side panel.
+            self.assertEqual((seen['person'], seen['ai']), (key, row['ai']))
+        mine = next(t for t, u in self.app.inbox.ids.items() if u == OWNER)
+        self.assertNotIn('ai', self.app.inbox.detail(mine)['contact'])
 
     def test_private_only_retention_owner_and_counts(self):
         box = self.app.inbox

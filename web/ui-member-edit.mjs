@@ -82,6 +82,7 @@ export const memberActions = {
     if (await app.confirm({title: `要删除昵称“${value}”吗？`, text: '她不会再用这个名字称呼或辨认 TA，也不会自己加回来。可以随时重新添加。', yes: '删除', bad: true})) change(app, 'person-name', {op: 'name-drop', value}, '已删除');
   },
   'person-use': (app, el) => change(app, 'person-use', {op: el.checked ? 'show' : 'hide'}, '已保存'),
+  'person-ai': (app, el) => change(app, 'person-ai', {op: 'ai', value: el.value}, '已保存'),
   'person-forget': async app => {
     const {name} = app.ui.member.data;
     if (await app.confirm({title: `要清除对“${name}”的全部印象吗？`, text: '好感度、印象和私聊内容将从所有群聊和私聊中清除，群聊记录会保留。此操作无法撤销。', yes: '清除', bad: true})) change(app, 'person-forget', {op: 'forget'}, '已清除');

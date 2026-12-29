@@ -81,6 +81,17 @@ class Missed(test_mate_live.Worker):
     def stored(self):
         return [mid for mid, in self.db.execute("SELECT mid FROM lines WHERE kind='history' ORDER BY ts,seq")]
 
+    def test_ai_history_stays_in_chat_only(self):
+        from luo import other_ai
+        self.known()
+        with self.db:
+            other_ai.choose(self.db, '102', 'yes', self.now)
+        self.open([self.row(100, 1, '大肥鱼在吗', uid=102)])
+        self.drain()
+        self.assertEqual(self.stored(), ['100'])
+        self.assertEqual(self.db.execute('SELECT mid FROM lines_ai').fetchall(), [('100',)])
+        self.assertFalse(self.calls or self.sent)
+
     def test_missed_talk_is_stored_and_nobody_gets_an_answer(self):
         self.known()
         self.open([self.row(100+i, 1800-i, '大肥鱼你在吗') for i in range(5)])

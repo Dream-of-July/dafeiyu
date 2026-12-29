@@ -10,7 +10,7 @@ import re
 import threading
 from types import SimpleNamespace
 
-from . import character
+from . import character, other_ai
 from . import storage, emoji_library, mate_live, owner as owner_info
 from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, preview_image, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
@@ -364,7 +364,7 @@ class _Thread:
         return '\n\n'+mate._sections(('', head), ('', end))
 
     def prepare(self, view, system, now, *, zone, epoch, contact, people, notes=(), relation=False,
-                address='', opened=(), images=(), recalled=lambda mid: False, cutoff=-1, **tail):
+                address='', opened=(), images=(), recalled=lambda mid: False, cutoff=-1, reserve=0, **tail):
         gone = {**self.gone, **{mid: s for mid, s in self.stamps.items()
                                 if mid not in view.stamps and recalled(mid)}}
         fresh = [s for mid, s in gone.items() if mid not in self.gone]
@@ -390,7 +390,7 @@ class _Thread:
         if not restart:
             part = self._delta(view, people, opened, fresh, added=added, refs=refs, **tail)
             text = ''.join(self.parts)+part
-            restart = len(text) > 11000 or len(system.encode())+len(model._with_note(text.encode(), sent)) > 65536
+            restart = len(text) > 11000 or len(system.encode())+len(model._with_note(text.encode(), sent))+reserve > 65536
         if restart:
             part, added = mate.user(view, private=True, people=people, **tail), current
         parts = () if restart else self.parts
@@ -440,6 +440,7 @@ def _diary(box, first, now):
         cutoff = box._cutoff(first.uid)
         rows = box.db.execute("""SELECT i.mid,i.status,i.answer,i.ts,t.summary FROM inbox i
             LEFT JOIN inbox_tools t USING(uid,mid,ts) WHERE i.uid=? AND i.ts>? AND
+            NOT EXISTS (SELECT 1 FROM inbox_ai a WHERE a.uid=i.uid AND a.mid=i.mid) AND
             (? OR i.rowid<(SELECT rowid FROM inbox WHERE uid=? AND mid=?)) ORDER BY i.ts DESC,i.rowid DESC""",
             (first.uid, cutoff, first.mid.startswith(base.VISIT_PREFIX), first.uid, first.mid)).fetchall()
     result, tool = [], ''
@@ -506,6 +507,7 @@ _FACE = {'赞':'76','爱心':'66','笑哭':'182','吃瓜':'271','捂脸':'264','
 class Turn:
     def __init__(self, box, jobs, waiting, *, opening=None):
         self.opening = opening
+        self.encounter = None
         self.final_visit = self.visit_epoch = None
         self.box, self.app = box, box.studio
         self.zone = self.app.settings.get('timezone', localtime.DEFAULT)
@@ -580,6 +582,10 @@ class Turn:
         return not self.sent
 
     def guard(self):
+        if self.encounter and not self.sent:
+            with other_ai.private(self.box) as db:
+                if not self.encounter.allowed(db):
+                    return False
         if not self._allowed():
             return False
         if self.lookup is not None:
@@ -602,8 +608,9 @@ class Turn:
                     with box._sql, box._lock, box.db:
                         if not box._can_store(j) or j.ts <= box._cutoff(j.uid):
                             continue
-                        box.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
-                            VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,j.text+'[图片]'*len(j.images)))
+                        if box.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
+                                VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,j.text+'[图片]'*len(j.images))).rowcount:
+                            box._observe(j)
                         box._keep_person(j)
                 continue
             if self.burst:
@@ -860,7 +867,9 @@ class Turn:
                                      stickers_on=stickers_on, collect=collect, visit=visit_on,
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
+                tail = mate.ai_tail(self.encounter,self.name)
                 candidate = self.prior.prepare(view, system, now, zone=self.zone, epoch=self.last.epoch,
+                    reserve=len(tail.encode()),
                     contact=self.contact, notes=shared['notes'], relation=relation, address=address,
                     opened=self.opened, images=images, cutoff=self.box._cutoff(self.uid),
                     recalled=lambda mid: self.box._recalled(self.uid, mid), **inputs)
@@ -871,7 +880,10 @@ class Turn:
                 if self.opening:
                     raw = yield from _wait_for_model(self, system, candidate.payload, candidate.images, now)
                 else:
-                    raw = self.pool.generate(system, candidate.payload, candidate.images, now)
+                    if not self.guard():
+                        return
+                    raw = self.pool.generate(system, mate.request(candidate,tail), candidate.images, now)
+                    self.encounter.extract(raw)
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -902,6 +914,9 @@ class Turn:
                     self.trace.append('想存表情包，但没说清是哪张')
                 saves = []
                 if reply and reply.keep:
+                    with self.box._sql:
+                        reply = replace(reply,keep=tuple(item for item in reply.keep if not self.box.db.execute(
+                            'SELECT 1 FROM inbox_ai WHERE uid=? AND mid=?',(self.uid,attached[item[0]][0])).fetchone()))
                     kept,wrong = mate_live.check_keep(reply,attached,album,self.place,self.trace,failures)
                     if wrong:
                         reply,reason = None,wrong
@@ -1261,6 +1276,12 @@ class Turn:
             return
         if not self.box._under_limit(self.uid):
             return self.box._update(self.last, 'limit')
+        if not self.opening:
+            with other_ai.private(self.box) as db, db:
+                self.encounter = other_ai.begin(db,self.place,self.uid,self.app.july,self.last.ts,
+                                                missed=getattr(self.last,'recovery',False),mid=self.last.mid)
+            if not self.encounter:
+                return self.box._update(self.last,'silent')
         settings = character.settings(self.app)
         self.persona = voice.visible_persona(settings.get('persona') or voice.CHARACTER)
         self.tastes = settings.get('tastes', ())
@@ -1347,7 +1368,10 @@ class Turn:
         self.box._update(self.last, status)
         trace = self.trace if len(self.trace)<=13 else self.trace[:6]+self.trace[-7:]
         self.box._trace(self.last, [f'已发 {len(self.sent)} 条']+trace)
-        if self.final_visit and (status != 'skipped' or self.final_visit.get('stop') is True):
+        if self.encounter:
+            with other_ai.private(self.box) as db, db:
+                self.encounter.finish(db,base._now(),bool(self.sent))
+        if self.final_visit and self.encounter and not self.encounter.ai and (status != 'skipped' or self.final_visit.get('stop') is True):
             self.box.visits.private(self.burst, self.final_visit, self.zone, self.visit_epoch)
 
 

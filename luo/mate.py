@@ -367,3 +367,19 @@ def pause_seconds(text, rng) -> float:
     visible = sum(not char.isspace() and not _invisible(char)
                   and unicodedata.category(char) not in ('Mn', 'Me') for char in text)
     return max(1.5, min(9.0, 1.2 + 0.28 * visible + 1.5 * rng.random()))
+
+
+def ai_tail(turn, who):
+    if not turn or not (turn.ai or turn.check or turn.long):
+        return ''
+    return ''.join('\n\n'+sentence.format(who=who) for enabled, sentence in
+                   ((turn.ai, mate_text.AI_ROUND), (turn.long, mate_text.AI_LONG), (turn.check, mate_text.AI_CHECK)) if enabled)
+
+
+def request(thread, tail):
+    """Attach the temporary instruction only to the outgoing last block."""
+    payload = thread.payload
+    if tail:
+        payload.text += tail
+        payload.parts = (*payload.parts[:-1], payload.parts[-1]+tail)
+    return payload

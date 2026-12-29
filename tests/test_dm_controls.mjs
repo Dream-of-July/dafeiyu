@@ -28,6 +28,7 @@ async function openInbox(limitEnabled = true, contacts = [contact]) {
     if (route === 'private') return {contact, items: [], memories: []};
     if (route === 'private-switch') return {...app.dm.box, accepting: body.enabled};
     if (route === 'private-visit') return {...app.dm.box, contacts: [{...contact, visit: body.on}]};
+    if (route === 'person-card') return {ai: {choice: body.value, is: body.value === 'yes', by: body.value === 'yes' ? 'you' : '', since: 0}};
     if (route === 'settings') return {};
     throw Error('意外的请求 ' + route);
   }});
@@ -55,6 +56,21 @@ await check('only the inbox is read until a contact is opened', async () => {
   const {app, calls} = await openInbox(true, []);
   has(privately.view(app).body, '暂无私聊');
   assert.deepEqual(calls, [['inbox', {}]]);
+});
+
+await check('whether they are another AI can be chosen from the chat', async () => {
+  const {app, calls} = await openInbox();
+  app.route.part = contact.id;
+  privately.enter(app, app.route);
+  await flush();
+  app.ui.side = 'who';
+  lacks(privately.view(app).side, 'AI 判定');
+  app.ui.contact = {...contact, person: 'person-demo', ai: {choice: 'auto', is: false, by: '', since: 0}};
+  has(privately.view(app).side, 'AI 判定', '自动', '不是 AI');
+  calls.length = 0;
+  await privately.actions['person-ai'](app, {value: 'yes'});
+  assert.deepEqual(calls, [['person-card', {id: 'person-demo', op: 'ai', value: 'yes'}]]);
+  has(privately.view(app).side, '每次只回一轮');
 });
 
 await check('slow private reads are visible and do not cross conversations', async () => {

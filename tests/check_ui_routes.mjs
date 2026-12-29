@@ -360,6 +360,9 @@ async function actions() {
     assert.equal(route, 'card'); assert.equal(body.op, 'edit'); assert.deepEqual(body.card, {with_her: '一起散步'}); assert.equal(body.id, undefined);
     await section('周末散步社').getByText('一起散步').waitFor();
     assert.equal(await section('海边放映室').getByText('一起散步').count(), 0, 'one group only');
+    await side.getByLabel('AI 判定').selectOption('yes');
+    assert.deepEqual(await one(), ['person-card', {id, op: 'ai', value: 'yes'}]);
+    await side.getByText('每次只回一轮，避免一直互相回复。', {exact: true}).waitFor();
     await side.getByRole('switch', {name: '聊天时参考'}).click();
     assert.deepEqual(await one(), ['person-card', {id, op: 'hide'}]);
     await side.getByRole('button', {name: '清除对 TA 的全部印象'}).click();

@@ -21,6 +21,7 @@ FILE = 'characters.json'
 LEGACY_NAME = BUILTINS[DEFAULT]['name']
 _builders = []
 _turn = ContextVar('character', default=None)
+_names = {word for item in BUILTINS.values() for word in (item['name'], *item['calls'])}
 
 
 def shipped(key=DEFAULT):
@@ -35,6 +36,7 @@ class Profile:
         self.views = {}
         self.pattern = re.escape(data['name'])
         calls = dict.fromkeys([data['name'], *data['calls']])
+        _names.update(calls)
         self.original_calls = (data['id'] == DEFAULT and data['name'] == LEGACY_NAME
                                and data['calls'] == BUILTINS[DEFAULT]['calls'])
         self.calls = re.compile('|'.join(map(re.escape, calls)))
@@ -54,6 +56,12 @@ def is_active():
 
 def current():
     return snapshot().data
+
+
+def about_another(text):
+    """Whether the words call her by a name that only another character has."""
+    mine = snapshot().calls
+    return any(len(word) > 1 and word in text and not mine.fullmatch(word) for word in tuple(_names))
 
 
 def __getattr__(key):
@@ -293,6 +301,7 @@ class Store:
                 atomic_write(native, self.path, self.saved)
             except OSError:
                 self.note = 'unavailable'
+        _names.update(word for item in self.items.values() for word in (item['name'], *item['calls']))
         configure(self.items[self.active])
 
     def _load(self, doc):

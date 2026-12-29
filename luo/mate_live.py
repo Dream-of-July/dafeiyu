@@ -15,7 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from . import character
+from . import character, other_ai
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
                mate, mate_thread, memory, model, names, onebot, person, preview_image, public_feed, qq, qq_faces, qq_policy,
@@ -163,9 +163,9 @@ def quiet(usage):
     return model.share(usage) > .92
 
 
-def _prompt(system, view, images, zone, *, trigger='', whole=(), **inputs):
+def _prompt(system, view, images, zone, *, trigger='', whole=(), reserve=0, **inputs):
     # Model._request measures UTF-8 text including the note added to image turns.
-    available = 65536 - len(system.encode()) - len(model._with_note(b'',images))
+    available = 65536 - reserve - len(system.encode()) - len(model._with_note(b'',images))
     payload = mate.user(view,as_payload=True,**inputs)
     if not view.deferred and len(payload.text.encode()) <= available:
         return view,payload
@@ -239,6 +239,7 @@ class _Turn:
     job: live._Turn | None = None
     row: live._Turn | None = None
     cancel: str = ''
+    encounter: other_ai.Turn | None = None
     relook: bool = False
     passed_gate: bool = False
     crisis: bool = False
@@ -339,7 +340,9 @@ class MateLive:
         now = live._now()
         # Start with outstanding promises, often empty, and probe each line by its key.
         for mid,peer,ts,seq in self.db.execute('''SELECT l.mid,l.speaker,l.ts,l.seq FROM owed o CROSS JOIN lines l USING(room,mid)
-                WHERE o.room=? AND o.ts>=? AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room
+                WHERE o.room=? AND o.ts>=?
+                AND NOT EXISTS(SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
+                AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room
                 AND p.peer=l.speaker AND p.until_ts>?)''' + scene._VISIBLE + ' ORDER BY l.seq',(room,now-_OWED,now)).fetchall():
             busy = any(not t.cancel and t.room==room and mid in (t.mid,t.target) for t in self._items())
             if not busy and not self._withdrawn(room)(mid):
@@ -373,6 +376,7 @@ class MateLive:
             for peer,mid,ts,seq in self.db.execute("""SELECT l.speaker,l.mid,l.ts,l.seq FROM lines l
                     JOIN live_turns t USING(room,mid) WHERE l.room=? AND l.ts>? AND l.side='human'
                     AND l.kind IN ('direct','poke') AND t.status='silent' AND t.reason='seen'
+                    AND NOT EXISTS(SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
                     AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.room=l.room AND n.peer=l.speaker AND n.ts>=l.ts)
                     AND NOT EXISTS(SELECT 1 FROM lookup_log g JOIN lines x USING(room,mid)
                                    WHERE g.room=l.room AND x.speaker=l.speaker AND g.ts>=l.ts)
@@ -745,7 +749,8 @@ class MateLive:
 
     def _guard(self,t):
         allowed = getattr(getattr(t.found,'session',None),'allowed',None)
-        return self._valid(t) and (not allowed or allowed())
+        return (self._valid(t) and (not allowed or allowed())
+                and (t.sent or not t.encounter or t.encounter.allowed(self.reader)))
 
     def _valid(self,t):
         if t.cancel or not self.live._member() or self.live._blocked(t.job):
@@ -783,6 +788,11 @@ class MateLive:
                 return self._finish(t,t.cancel or 'blocked')
             engine = self.app.engine(t.room,self.db)
             if first:
+                with self.db:
+                    t.encounter = other_ai.begin(self.db,t.room,self._uid(t.room,t.peer),engine.cfg.july,
+                                                 self._line(t.room,t.mid).get('ts',live._now()),missed=t.look.reason!='addressed',mid=t.mid)
+                if not t.encounter:
+                    return self._finish(t,'blocked')
                 t.rules = mate.overlay(self.app)
                 t.controls = engine.controls.copy()
                 t.cfg = engine.cfg
@@ -836,6 +846,9 @@ class MateLive:
     def _finish(self,t,why='',*,failed=False):
         if not why and not failed and not t.cancel and t.saves:
             self._save_images(t)
+        if t.encounter:
+            with self.db:
+                t.encounter.finish(self.db,live._now(),bool(t.sent),recipient=self._uid(t.room,t.speaker))
         b = t.batch
         failed |= t.again and not t.sent and not t.gesture
         with self.live._cv:
@@ -1071,6 +1084,10 @@ class MateLive:
                     facts.append(' '.join(goal.split())[:32]+'：'+label)
         return '\n'.join(facts[:4])
 
+    def _who(self,t,cfg,view):
+        return view.names.get(t.peer) or names.table(self.db,t.room,[t.peer],owner=cfg.july,
+                                                      bot_name=cfg.name).get(t.peer,'群友')
+
     def _why(self,t,cfg,view,now):
         reason = t.look.reason
         line = next((x for x in view.lines if x.mid==t.mid),None)
@@ -1080,8 +1097,7 @@ class MateLive:
                 return ''
         else:
             row = self._line(t.room,t.mid)
-        who = view.names.get(t.peer) or names.table(self.db,t.room,[t.peer],owner=cfg.july,
-                                                     bot_name=cfg.name).get(t.peer,'群友')
+        who = self._who(t,cfg,view)
         n = line.n if line else ''
         if row.get('kind')=='poke':
             why = f"{who}{row['body'].strip('[]') if row['body'].startswith('[') else '戳了戳你'}。"
@@ -1371,7 +1387,9 @@ class MateLive:
             if retry == 'need':
                 allow = False
         inputs['extra'] = '\n'.join(extra)
-        view,full = _prompt(system,source,note_images,cfg.timezone,trigger=t.mid,whole=t.opened,
+        tail = mate.ai_tail(t.encounter,self._who(t,cfg,source))
+        reserve = len(tail.encode())
+        view,full = _prompt(system,source,note_images,cfg.timezone,trigger=t.mid,whole=t.opened,reserve=reserve,
                             live=True,people=people,**inputs)
         inputs['people'] = dict(zip(self.people_codes[room],people))
         name = getattr(e.model, 'model', '')
@@ -1382,7 +1400,7 @@ class MateLive:
                          if p['id'] == e.controls.get('apiProfile')),
                         e.controls.get('claudeModel' if e.controls.get('apiProvider') == 'anthropic' else 'apiModel', name))
         options = dict(zone=cfg.timezone, trigger=t.mid, whole=t.opened, images=note_images,
-                       provider=name or '',
+                       provider=name or '',reserve=reserve,
                        speaker_code=t.peer, notes=t.shared_notes + t.retained_notes,
                        withdrawn=self._withdrawn(room), **inputs)
         candidate = base.prepare(self.db,view,system,now,start=self.windows.get(room),first=full.text,**options)
@@ -1393,7 +1411,7 @@ class MateLive:
                 # A new window should have room to grow before the next paid rebuild.
                 fresh = mate_thread.Thread().prepare(self.db,view,system,now,start=view.lines[0].seq,**options)
                 candidate = replace(fresh, reason=candidate.reason)
-        payload = candidate.payload
+        payload = mate.request(candidate,tail)
         start = time.monotonic()
         sent_request = False
         try:
@@ -1401,7 +1419,11 @@ class MateLive:
             outgoing = candidate.images
             if outgoing == note_images:
                 outgoing = sent
+            if not self._guard(t):
+                return self._finish(t,'blocked')
             raw = e.model.generate(system,payload,outgoing,live._now())
+            if t.encounter:
+                t.encounter.extract(raw)
             sent_request = True
         except model.ModelError as error:
             sent_request = not error.unsent
@@ -1443,6 +1465,8 @@ class MateLive:
         if isinstance(raw,dict) and raw.get('keep') and collect and not (reply and reply.keep):
             t.trace.append('想存表情包，但没说清是哪张')
         if reply and reply.keep:
+            reply = replace(reply,keep=tuple(item for item in reply.keep if not self.db.execute(
+                'SELECT 1 FROM lines_ai WHERE room=? AND mid=?',(room,attached[item[0]][0])).fetchone()))
             kept,wrong = check_keep(reply,attached,e.album,'group:'+room,t.trace,retry)
             if wrong:
                 return wrong
@@ -1453,6 +1477,9 @@ class MateLive:
             else:
                 return self._finish(t,err)
         target = view.by_n(reply.to)
+        if target and not (t.encounter and t.encounter.ai) and target.who!='self' and other_ai.detail(
+                self.reader,self._uid(room,target.who),cfg.july)['is']:
+            target, reply = None, replace(reply,quote=False,react='',poke=False,to=None)
         if target and target.away:  # Long over. What she says goes to whoever is talking now.
             target, reply = None, replace(reply,quote=False,react='',poke=False)
         chosen = target
@@ -1512,7 +1539,7 @@ class MateLive:
                               category=raw.get('category'))
         with self.db:
             uid = self._uid(room,t.peer)
-            if (not t.look.optional and not t.relook and not t.found
+            if (not (t.encounter and t.encounter.ai) and not t.look.optional and not t.relook and not t.found
                     and not cards.cleared(self.db,uid,self._line(room,t.mid).get('ts',now))):
                 rhythm.interact(self.db,room,uid,now,reply.signal or 'neutral')
             if packet:

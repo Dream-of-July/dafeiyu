@@ -260,7 +260,7 @@ class Thread:
 
     def prepare(self, db, view, system, now, *, start, people, notes=(), speaker_code='',
                 zone=localtime.DEFAULT, trigger='', whole=(), images=(), card='', diary='', first=None,
-                withdrawn=lambda mid: False, provider='', **tail):
+                withdrawn=lambda mid: False, provider='', reserve=0, **tail):
         stamps, clipped = _snapshot(db, view, trigger, self.stamps)
         codes = set(people) | set(view.names)
         if speaker_code and tail.get('speaker'):
@@ -328,7 +328,7 @@ class Thread:
             batches = self.media + (tuple(added),)
             size = sum(len(model._with_note(p.encode(), [uri for _, _, uri in batch]))
                        for p, batch in zip(parts, batches))
-            if len(system.encode()) + size > 65536:
+            if len(system.encode()) + size + reserve > 65536:
                 reason = 'bytes'
             elif _worth_reset(parts, full, len(self.images), provider, now):
                 reason = 'cost'

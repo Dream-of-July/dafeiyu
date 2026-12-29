@@ -4,7 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {button, choose, empty, glass, group, link, picture, row, said, search, sideBar, tech, toggle, waiting} from './ui-kit.mjs';
 import {content, ending, local, marking, thread, typing} from './ui-bubbles.mjs';
 import {basis, prepare} from './ui-private-why.mjs';
-import {visit, visiting, visits} from './ui-private-visit.mjs';
+import {about, judge, visit, visits} from './ui-private-visit.mjs';
 import {timeName} from './ui-zones.mjs';
 
 const LIMITS = [20, 40, 60, 100, 200, 500];
@@ -80,7 +80,7 @@ function personSide(app, contact) {
       ${row('今日收到', html`<span class="value num">${contact.received} 条</span>`)}
       ${row('今日回复', html`<span class="value num">${contact.sent} 次${capped && cap && !apart ? `，最多 ${cap} 次` : ''}</span>`)}
       ${apart ? row('本次额度', html`<span class="value num">已用 ${contact.used} 次，最多 ${cap} 次</span>`) : ''}`)}
-    ${app.S.controls.visit && typeof contact.visit === 'boolean' ? visiting(app, contact) : ''}
+    ${about(app, contact)}
     ${group('对方的偏好', notes.length ? notes.map(m => row(NOTED[m.title] || m.title, html`<span class="value">${m.text}</span>`, {sub: when(m.ts, app.now, app.zone)})) : html`<div class="pad sub">暂无</div>`)}`;
 }
 
@@ -135,6 +135,6 @@ export default {
     'again-record': app => { app.ui.error = ''; app.draw(); readRecord(app); },
     'again-inbox': app => { app.dm.error = ''; app.draw(); readInbox(app); },
     switch: (app, el) => app.run('dm-switch', async () => { const dm = app.dm, on = el.checked; dm.turn = (dm.turn || 0) + 1; try { dm.box = await app.api('private-switch', {enabled: on}); } finally { dm.turn++; } }, el.checked ? '已打开' : '已关闭'),
-    visit,
+    visit, 'person-ai': judge,
   },
 };

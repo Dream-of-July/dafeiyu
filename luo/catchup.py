@@ -199,10 +199,12 @@ class Catchup:
             if not mid.lstrip('-').isdigit() or type(stamp) is not int or stamp <= 0:
                 return None
             name = sender.get('card') or sender.get('nickname')
+            uid = bridge._account(raw.get('user_id', sender.get('user_id')))
+            if 'user_id' in sender and bridge._account(sender['user_id']) != uid:
+                return None
             return dict(post_type='message', message_type='group', sub_type=raw.get('sub_type'),
                         anonymous=raw.get('anonymous'), self_id=self.app.transport.bot,
-                        group_id=bridge._account(raw.get('group_id')),
-                        user_id=bridge._account(raw.get('user_id', sender.get('user_id'))),
+                        group_id=bridge._account(raw.get('group_id')), user_id=uid, _bot=bridge.bot_mark(raw,sender),
                         message_id=mid, time=stamp, message=raw.get('message'), order=order if type(order) is int else 0,
                         _display=name[:80] if isinstance(name, str) else '')
         except (AttributeError, KeyError, TypeError, ValueError):

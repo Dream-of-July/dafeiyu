@@ -1960,7 +1960,7 @@ class Studio:
             if route=='persons':
                 term=string(p.get('q',''),20,empty=True)
                 return _poll_reply(p, person.listing(self.directory,self.inbox,self.live.reader,self.rooms,term,now))
-            if route=='person' and 'id' not in p:
+            if 'id' not in p and (route=='person' or p.get('op')=='ai'):
                 check(room in self.rooms,'该群不可用',403)
                 uid=self.directory.uid(self.live.reader,room,string(p['speaker'],48))
             else:
@@ -1974,10 +1974,15 @@ class Studio:
                     raise Problem('清理未完成，请重试',409) from None
             elif write:
                 op=p.get('op')
-                check(op in ('drop','hide','show','edit','name-add','name-drop','name-use'))
+                check(op in ('drop','hide','show','edit','name-add','name-drop','name-use','ai'))
                 with closing(_conn(self.path)) as db,db:
                     db.execute("BEGIN IMMEDIATE")
-                    if op=='drop':
+                    if op=='ai':
+                        from . import other_ai
+                        check(uid!=str(self.directory.owner) and p.get('value') in ('auto','yes','no'))
+                        other_ai.choose(db,uid,p['value'],now)
+                        touched=()
+                    elif op=='drop':
                         field,value=p.get('field'),p.get('value')
                         check(field in ('into','note') and type(value) is str and value)
                         check(any(value in person._items(cards._person(db,r,uid),field) for r in self.rooms),

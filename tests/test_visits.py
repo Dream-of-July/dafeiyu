@@ -117,6 +117,18 @@ class Visits(unittest.TestCase):
     def detail(self, uid=A):
         return self.box.detail(next(t for t,u in self.box.ids.items() if u==uid))
 
+    def test_ai_choice_shared_with_private_turns_and_visit_planner(self):
+        from luo import other_ai
+        with self.db:
+            other_ai.choose(self.db, A, 'yes', self.now)
+        self.note()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn('也是个 AI', self.calls[0][1])
+        self.assertEqual(self.pending(), [])
+        self.assertFalse(self.store._eligible(A))
+        self.receive(mid='2')
+        self.assertEqual(len(self.calls), 1)
+
     def test_self_reply_to_other_person_is_not_visit_evidence(self):
         self.line('1', '我周三面试')
         self.line('2', '天气不错', B)

@@ -6,7 +6,7 @@ import re
 import time
 import unicodedata
 
-from . import cards, curiosity, emoji_library, localtime, memory, names, owner as owner_info, rhythm, turns
+from . import other_ai, cards, curiosity, emoji_library, localtime, memory, names, owner as owner_info, rhythm, turns
 from .directory import _closeness_score, clean
 
 
@@ -676,5 +676,9 @@ def detail(directory, inbox, db, rooms, uid, now, zone=localtime.DEFAULT):
                 room, group['speaker'], cutoff)
     if identity['is_owner']:
         identity['no_call'] = True
-    return dict(identity, in_chats=True, names=other_names, shared=common, groups=groups,
-                private=page.private.get(uid), can=['drop', 'hide', 'edit', 'forget'])
+    result = dict(identity, in_chats=True, names=other_names, shared=common, groups=groups,
+                  private=page.private.get(uid), can=['drop', 'hide', 'edit', 'forget'])
+    if not identity['is_owner']:
+        result['ai'] = other_ai.detail(db,uid,directory.owner)
+        result['can'].append('ai')
+    return result

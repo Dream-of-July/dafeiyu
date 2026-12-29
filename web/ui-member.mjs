@@ -64,6 +64,15 @@ function inPrivate(app, d) {
     ${link('private/' + p.id, '查看私聊', '', {sub: p.last ? `最近联系：${when(p.last, app.now, app.zone)}` : ''})}`, {key: 'private'}) : '';
 }
 
+/** Another AI on an ordinary account. She decides herself; what is chosen here always wins. */
+const ONCE = '每次只回一轮，避免一直互相回复。', BY = {you: ONCE, her: '她认为是 AI。' + ONCE, qq: 'QQ 已将此账号标为机器人，她不会回复。'};
+export function otherAI(app, d) {
+  const {choice, is, by} = d.ai;
+  return group('', row('AI 判定', html`${said(app, 'person-ai')}<select class="pick" data-change="person-ai" aria-label="AI 判定"${attr('disabled', app.note('person-ai').busy)}>
+    ${[['auto', '自动'], ['yes', '是 AI'], ['no', '不是 AI']].map(([v, name]) => html`<option value="${v}"${attr('selected', v === choice)}>${name}</option>`)}</select>`,
+    {sub: is ? BY[by] : ''}), {key: 'ai'});
+}
+
 /** Everything about the person in app.ui.member. */
 export function memberSide(app) {
   const m = app.ui.member, d = m?.data;
@@ -73,6 +82,7 @@ export function memberSide(app) {
   const groups = app.route.page === 'chat' ? [...d.groups].sort((a, b) => (b.room === app.room) - (a.room === app.room)) : d.groups;
   return html`<div class="id">${picture(pic(d.avatar), d.name, 72)}<b>${d.name || '群友'}</b><small>${[d.is_owner ? '主人' : '', d.shared.affinity?.label].filter(Boolean).join('，')}</small></div>
     ${everywhere(app, d)}
+    ${d.ai && can(d, 'ai') ? otherAI(app, d) : ''}
     ${groups.map(g => inGroup(app, d, g))}
     ${inPrivate(app, d)}
     ${can(d, 'forget') ? html`<p class="end-act">${said(app, 'person-forget')}${text('清除对 TA 的全部印象', 'person-forget', '', {cls: 'bad'})}</p>` : ''}`;
