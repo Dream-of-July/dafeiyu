@@ -2100,6 +2100,7 @@ class Worker(TestCase):
         self.add('大肥鱼，明天几点集合')
         self.step()
         self.now += 3595
+        self.live.mate.close()
         self.live.mate = mate_live.MateLive(self.live, self.db)
         self.now += 10
         self.script.append(dict(say=['八点']))
