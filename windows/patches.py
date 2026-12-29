@@ -39,6 +39,7 @@ EXCLUDED = {
     'test_model_providers.mjs': 'provider routing reads owner-only POSIX credentials in plan.mjs serve',
     'test_plan_controls.mjs': 'plan.mjs serve checks POSIX ownership of control files',
     'test_plan_socket_gateway.mjs': 'subscription socket fixture starts POSIX plan.mjs serve',
+    'test_usage_gateway.mjs': 'usage fixture starts POSIX plan.mjs serve',
     'test_profile_gateway.mjs': 'real TCP upstream and POSIX private profile credentials',
 }
 CATALOG = 'runtime/acceptance/'
