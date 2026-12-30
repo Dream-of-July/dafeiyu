@@ -50,7 +50,7 @@ _ENCODED = {
 }
 _SAMPLES = {name: base64.b64decode(value) for name, value in _ENCODED.items()}
 
-# Order matches the banners on Windows. JP2 needs a codec Windows does not ship.
+# Order matches the banners on Windows.
 LABELS = (
     ('jp2', 'JP2'),
     ('heic', 'HEIC（缺系统解码器）'),

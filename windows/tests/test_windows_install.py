@@ -533,7 +533,8 @@ raise SystemExit(0 if window and user.PostMessageW(window, 0x10, 0, 0) else 3)
         self.assertEqual(code, 0, result)
         self.assertRegex(result, r'Ran \d+ tests?')
 
-    def test_installed_decoder_reads_a_synthetic_tiff_inside_appcontainer(self):
+    def test_installed_decoder_reads_tiff_and_jp2_inside_appcontainer(self):
+        from platforms.image_codecs import _SAMPLES
         from luo.preview_image import _windows_jpegs
         from windows.sandbox import AppContainer
 
@@ -548,6 +549,10 @@ raise SystemExit(0 if window and user.PostMessageW(window, 0x10, 0, 0) else 3)
         decoder = release / 'runtime' / 'media' / 'decode.exe'
         with AppContainer() as container:
             supervisor.grant_read(release, container.sid_string())
+            jp2 = _SAMPLES['jp2']
+            self.assertEqual(len(_windows_jpegs(media.convert(container, decoder, 'still', jp2))), 1)
+            self.assertEqual(media.convert(container, decoder, 'still', jp2[:40]), b'')
+            self.assertTrue((decoder.parent / 'OpenJPEG-LICENSE.txt').is_file())
             pictures = _windows_jpegs(media.convert(container, decoder, 'still', tiff))
             self.assertEqual(len(pictures), 1)
             self.assertEqual(media.convert(container, decoder, 'still', bytes(128)), b'')

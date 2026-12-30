@@ -253,14 +253,26 @@ static void animation(IWICImagingFactory* factory, IWICBitmapDecoder* decoder, b
     if (!look) jpeg(factory,sheet.image);
 }
 
+#include "jp2.h"
+
 static void still(IWICImagingFactory* factory, IStream* stream, const wchar_t* operation) {
     ComPtr<IWICBitmapDecoder> decoder;
-    check(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder));
+    const auto status = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    const bool narrow = !wcscmp(operation,L"short");
+    if (status == WINCODEC_ERR_COMPONENTNOTFOUND && (narrow || !wcscmp(operation,L"still"))) {
+        static constexpr BYTE signature[] = {0,0,0,12,'j','P',' ',' ',13,10,135,10};
+        BYTE header[sizeof signature];
+        if (jp2Seek(0, stream) && jp2Read(header, sizeof header, stream) == sizeof header &&
+                std::equal(header, header + sizeof header, signature)) {
+            auto bitmap = jp2Bitmap(factory, stream);
+            return jpeg(factory, raster(factory,bitmap.Get(),1,narrow ? 768 : 1280,narrow));
+        }
+    }
+    check(status);
     ComPtr<IWICBitmapFrameDecode> frame;
     if (!wcscmp(operation,L"grid") || !wcscmp(operation,L"look"))
         return animation(factory,decoder.Get(),!wcscmp(operation,L"look"));
     check(decoder->GetFrame(0, &frame));
-    const bool narrow = !wcscmp(operation,L"short");
     jpeg(factory, raster(factory,frame.Get(),photo_orientation(decoder.Get(),frame.Get()),narrow ? 768 : 1280,narrow));
 }
 
