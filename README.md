@@ -207,14 +207,14 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 | | |
 | --- | --- |
-| **电脑** | Apple 芯片的 Mac。Windows 版还是预览，没在真实电脑上验收过，[装法和限制看这里](docs/WINDOWS-PORT.md)。Linux 和 NAS 用 Docker 装，也是预览，还没接真实的 QQ 验收过，[看这里](docs/DOCKER.md)。Mac 上用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
+| **电脑** | Apple 芯片的 Mac。Windows 版还是预览，没在真实电脑上验收过。打开后收在任务栏右下角，不用留着命令窗口，[装法和限制看这里](docs/WINDOWS-PORT.md)。Linux 和 NAS 用 Docker 装，也是预览，还没接真实的 QQ 验收过，[看这里](docs/DOCKER.md)。Mac 上用 [python.org](https://www.python.org/downloads/) 或 Homebrew 安装 Python 3.11+，沙盒里用不了 pyenv、uv 或 conda 的 Python |
 | **QQ** | 一个小号，登录在 OneBot 11 程序上，打开**正向 WebSocket** 并设好口令，[照这里做](docs/CONFIG.md#接-qq) |
 | **模型** | ChatGPT 订阅、API 密钥，或兼容 OpenAI 接口的本机地址，任选一种 |
 | **Node.js 22+** | 用 ChatGPT 订阅，或想让她改自己的代码时才需要 |
 
 **三步入群**
 
-1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.1.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
+1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.2.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
 2. 双击 `Install.command`，等工作台自动打开。
 3. 照着网页走完三步：填 OneBot 的地址和口令，点选主人和群聊，连上模型。中间她会重启一两次，页面自己接着往下走。
 
