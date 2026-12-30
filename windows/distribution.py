@@ -48,7 +48,7 @@ def build_decoder(source, destination, temporary):
     script = source / 'windows' / 'build-media.cmd'
     subprocess.run(f'cmd.exe /d /s /c ""{script}""', executable=system, cwd=temporary,
                    check=True, timeout=240)
-    shutil.copyfile(Path(temporary) / 'openjpeg-2.5.4' / 'LICENSE', destination / 'OpenJPEG-LICENSE.txt')
+    shutil.copyfile(Path(temporary) / 'openjpeg' / 'LICENSE', destination / 'OpenJPEG-LICENSE.txt')
     for executable in ('decode.exe', 'pdf.exe'):
         (Path(temporary) / executable).replace(destination / executable)
 

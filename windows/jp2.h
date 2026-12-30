@@ -51,6 +51,8 @@ static ComPtr<IWICBitmap> jp2Bitmap(IWICImagingFactory* factory, IStream* source
     require(!image->x0 && !image->y0 && w && h && w <= 30000 && h <= 30000 &&
             uint64_t(w) * h <= 24'000'000 && image->numcomps >= 1 && image->numcomps <= 4);
     require(opj_decode(codec.get(), stream.get(), image.get()) && opj_end_decompress(codec.get(), stream.get()));
+    codec.reset();
+    stream.reset();
     // Palette expansion and channel ordering can change the layout during decode.
     const auto n = image->numcomps;
     const bool gray = image->color_space == OPJ_CLRSPC_GRAY;
@@ -73,6 +75,7 @@ static ComPtr<IWICBitmap> jp2Bitmap(IWICImagingFactory* factory, IStream* source
         pixels[4*p+2] = channel(0);
         pixels[4*p+3] = n > colors ? channel(colors) : 255;
     }
+    image.reset();
     ComPtr<IWICBitmap> bitmap;
     check(factory->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGRA,
         w * 4, UINT(pixels.size()), pixels.data(), &bitmap));

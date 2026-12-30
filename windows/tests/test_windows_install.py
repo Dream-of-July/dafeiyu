@@ -44,6 +44,25 @@ def fixture_package(source, output, version, *, broken_entry=False):
     return package.digest_file(output)
 
 
+def _jp2_tlm_sot_mismatch(sample):
+    """Build a JP2 whose main-header TLM announces 1 tile-part while SOT delivers tile-part indices 0..12."""
+    box = sample.index(b'jp2c') - 4
+    stream = sample[box + 8:]
+    sot = stream.index(b'\xff\x90')
+    sod = stream.index(b'\xff\x93', sot)
+    eoc = stream.rindex(b'\xff\xd9')
+    data = stream[sod + 2:eoc]
+    if data[13:] != b'\x80' * 12:
+        raise ValueError('unexpected JP2 sample packet layout')
+    parts = [data[:13]] + [data[i:i + 1] for i in range(13, len(data))]
+    tiles = [struct.pack('>HHHIBB', 0xFF90, 10, 0, 14 + len(part), index, 0) + b'\xff\x93' + part
+             for index, part in enumerate(parts)]
+    # TLM: Ztlm=0, Stlm=0x10 (1-byte Ttlm, 2-byte Ptlm), announcing only 1 tile-part for tile 0.
+    tlm = struct.pack('>HHBBBH', 0xFF55, 7, 0, 0x10, 0, len(tiles[0]))
+    rebuilt = stream[:sot] + tlm + b''.join(tiles) + b'\xff\xd9'
+    return sample[:box] + struct.pack('>I4s', 8 + len(rebuilt), b'jp2c') + rebuilt
+
+
 class Package(unittest.TestCase):
     def test_build_extract_and_recheck(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -552,6 +571,10 @@ raise SystemExit(0 if window and user.PostMessageW(window, 0x10, 0, 0) else 3)
             jp2 = _SAMPLES['jp2']
             self.assertEqual(len(_windows_jpegs(media.convert(container, decoder, 'still', jp2))), 1)
             self.assertEqual(media.convert(container, decoder, 'still', jp2[:40]), b'')
+            mismatched = media.convert(container, decoder, 'still', _jp2_tlm_sot_mismatch(jp2))
+            if mismatched:
+                self.assertEqual(len(_windows_jpegs(mismatched)), 1)
+            self.assertEqual(len(_windows_jpegs(media.convert(container, decoder, 'still', jp2))), 1)
             self.assertTrue((decoder.parent / 'OpenJPEG-LICENSE.txt').is_file())
             pictures = _windows_jpegs(media.convert(container, decoder, 'still', tiff))
             self.assertEqual(len(pictures), 1)
