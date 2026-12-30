@@ -50,7 +50,17 @@ def schedule():
     return sorted(events)
 
 
-def group_calls(name=SONNET):
+def picture_schedule():
+    """Three overlapping walks. Several photos, stickers and old quotes per minute."""
+    for i in range(48):
+        for offset, room in enumerate(('10', '20', '30')):
+            at = 1798588800 + 15*i + 4*offset
+            batch = [(at-j, str(102+(i+j)%7), f'第{i+1}站，看看这边的海鸟。')
+                     for j in range(4, -1, -1)]
+            yield at, room, i, batch
+
+
+def group_calls(name=SONNET, *, pictures=False):
     from test_mate_live import Worker
     w = Worker()
     w.setUp()
@@ -82,7 +92,8 @@ def group_calls(name=SONNET):
 
         def prepare(base, db, view, system, now, **kw):
             candidate = original(base, db, view, system, now, **kw)
-            nonlocal reason
+            nonlocal reason, requested
+            requested = tuple(kw.get('images', ()))
             reason = getattr(candidate, 'reason', '')
             if not reason and len(candidate.parts) == 1:
                 if not base.parts:
@@ -101,6 +112,8 @@ def group_calls(name=SONNET):
 
         def generate(system, payload, images, now):
             nonlocal fault
+            if any(uri not in images for uri in requested):
+                raise AssertionError('missing or changed model-ready picture on this turn')
             action, fault = fault, ''
             calls.append((system, payload, images, now, getattr(payload, 'restart', reason), action))
             if action == 'cancel':
@@ -110,15 +123,28 @@ def group_calls(name=SONNET):
             return {'say': 42} if action == 'retry' else {'say': []}
 
         w.model.generate = generate
-        reason = ''
+        reason, requested = '', ()
         with patch.object(mate_thread.Thread, 'prepare', prepare):
-            for k, (at, room, i, batch) in enumerate(schedule()):
+            events = picture_schedule() if pictures else schedule()
+            for k, (at, room, i, batch) in enumerate(events):
                 w.now = at
                 for j, (ts, uid, text) in enumerate(batch):
                     mid = f'{room}-{i}-{j}'
                     peer = 'self' if uid == 'self' else memory.handle(db, room, uid)
                     if j == len(batch)-1:
-                        if i % 3 == 1:
+                        if pictures:
+                            if i % 4 in (1, 2):
+                                text += '[原图1]'
+                                photos = [photo(k*3)]
+                                if i % 4 == 2:
+                                    text += '[原图2 · 商城表情 海风]（表情包）'
+                                    # Different people resend the same sticker between photos.
+                                    photos.append(photo(9000+int(room), True))
+                                worker.pictures[room,mid] = at, tuple(photos)
+                            if i % 4 == 3:
+                                old = f'{room}-{max(1, i-6)}-{j}'
+                                db.execute('INSERT INTO line_links VALUES(?,?,?,?)', (room, mid, old, '[]'))
+                        elif i % 3 == 1:
                             text += '[原图1][原图2 · 商城表情 海风][原图3]'
                             worker.pictures[room,mid] = at, tuple(photo(k*3+n, n == 2) for n in range(3))
                         if i % 23 == 6:
@@ -147,6 +173,27 @@ def group_calls(name=SONNET):
         return calls
     finally:
         w.doCleanups()
+
+
+def quoted_calls(provider):
+    """A series of questions about the same three sheets, fifteen seconds apart."""
+    from test_mate_thread import ThreadTests
+    fx = ThreadTests()
+    fx.setUp()
+    try:
+        calls = []
+        first = fx.add('看看海里的三艘船[原图1][原图2 · 商城表情 海风][原图3]')
+        a = None
+        for i in range(12):
+            mid = fx.add('第%d次看看船帆。'%i)
+            fx.db.execute("INSERT INTO line_links VALUES('10',?,?,'[]')", (mid, first))
+            fx.now += 15
+            a = fx.send(a, system='港口的画家。'*280, trigger=mid, provider=provider, card='看海。'*100,
+                pictures=[first], images=[photo(n, n == 1) for n in range(3)], extra=('第%d次。'%i)+'水面闪着阳光。'*42)
+            calls.append((a.system, a.payload, a.images, fx.now, a.reason, ''))
+        return calls
+    finally:
+        fx.doCleanups()
 
 
 def private_calls():
@@ -243,7 +290,7 @@ class Prefix:
         return total, read//self.unit*self.unit if read >= self.minimum else 0, 0
 
 
-def report(calls, routes=None):
+def report(calls, routes=None, *, rounds=None):
     print('calls', len(calls), 'system', cache_sim.tokens(dict(type='text', text=calls[0][0])),
           'images', sum(len(c[2]) for c in calls), 'resets', dict(Counter(c[4] for c in calls if c[4])))
     for route, bodies in wires(calls, routes):
@@ -261,9 +308,9 @@ def report(calls, routes=None):
             misses[reason or 'append'] += n-hit
             read += hit
             usd += model_facts.cost(body['model'], n, hit, write, 0, start=at, ttl='1h')
-        rounds = len(schedule()) if routes else len(calls)
+        rounds = rounds or (len(schedule()) if routes else len(calls))
         print(f'{route:9} {read/total:.2%} {total/len(calls):.1f} ${usd/len(calls):.7f}/call '
-              f'${usd/rounds:.7f}/round', dict(misses), flush=True)
+              f'${usd/rounds:.7f}/round ${usd:.6f} total', dict(misses), flush=True)
 
 
 
@@ -582,4 +629,10 @@ if __name__ == '__main__':
     report(group_calls(), ('Claude',))
     report(group_calls(FLASH), ('DeepSeek',))
     report(group_calls(GPT), ('OpenAI', 'WS'))
+    print('Picture-heavy groups')
+    for name, routes in ((SONNET, ('Claude',)), (FLASH, ('DeepSeek',)), (GPT, ('OpenAI', 'WS'))):
+        report(group_calls(name, pictures=True), routes, rounds=sum(1 for _ in picture_schedule()))
+    print('Repeated picture quotes')
+    for name, routes in ((SONNET, ('Claude',)), (FLASH, ('DeepSeek',)), (GPT, ('OpenAI', 'WS'))):
+        report(quoted_calls(name), routes, rounds=12)
     report(private_calls())

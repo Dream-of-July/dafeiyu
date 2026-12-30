@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from math import isqrt
+import json
 import re
 
 from . import cards, localtime, mate, memory, model, model_facts, names, scene
@@ -19,9 +20,15 @@ def _plain(text):
 class _Stamp:
     line: scene.Line
     body: bytes
-    at: str | None
-    reply: str | None
-    kind: str
+    # The scene compares resolved mention and quote identities. Keep native IDs for
+    # checking rows that have since left the scene.
+    at: tuple | None = field(compare=False)
+    reply: str = field(compare=False)
+    history: bool
+
+
+def _mentions(at):
+    return tuple(dict.fromkeys(json.loads(at))) if at is not None else None
 
 
 def _snapshot(db, view, trigger, previous):
@@ -48,8 +55,13 @@ def _snapshot(db, view, trigger, previous):
                     continue
             raise model.ModelError('interrupted', unsent=True)
         body, at, reply, kind = rows[line.mid]
-        identity = replace(line, text='', new=False, reply_hint=_plain(line.reply_hint))
-        stamps[line.mid] = _Stamp(identity, sha256(_plain(body).encode()).digest(), at, reply, kind)
+        # A quote can change from #n to a short hint, or lose its rendering
+        # entirely in fit(). Compare the resolved source in all three cases.
+        target = line.quote_source[0] if line.quote_source else line.quote_mid
+        identity = replace(line, text='', new=False, reply=None, quote_mid=target,
+                           reply_hint='' if line.quote_source else _plain(line.reply_hint))
+        stamps[line.mid] = _Stamp(identity, scene.body_digest(body), _mentions(at),
+                                  reply or '', kind == 'history')
         if line.text.endswith('…'):
             full = scene._IMAGE.sub('[图]', scene._clean(body))
             prefix = _plain(line.text[:-1])
@@ -62,7 +74,7 @@ def _unlinked(stamp, gone):
     """A line that answered a withdrawn message no longer shows what it answered."""
     if stamp.line.quote_mid not in gone:
         return stamp
-    return replace(stamp, line=replace(stamp.line, reply=None, reply_hint='', quote_mid=''))
+    return replace(stamp, line=replace(stamp.line, reply=None, reply_hint='', quote_mid='', quote_source=()))
 
 
 def withdrawn_note(stamps):
@@ -87,6 +99,27 @@ def _identities(db, view, codes, previous):
     return result
 
 
+def _same_links(db, room, stamp, at, reply):
+    mentions = _mentions(at)
+    if stamp.at is None and mentions is not None:
+        # Legacy timeline links can be materialized after a window cut.
+        # Match the resolved codes without allocating any new handles.
+        if (reply or '') != stamp.line.quote_mid or len(mentions) != len(stamp.line.at_codes):
+            return False
+        for uid, code in zip(mentions, stamp.line.at_codes):
+            if code == 'self':
+                target = db.execute('SELECT bot FROM owner').fetchone()
+            elif code == 'all':
+                target = ('all',)
+            else:
+                target = db.execute('SELECT user FROM handles WHERE room=? AND id=?',
+                                    (room, code[1:])).fetchone()
+            if not target or target[0] != uid:
+                return False
+        return True
+    return (mentions or (), reply or '') == (stamp.at or (), stamp.reply)
+
+
 def _retained(db, room, old, stamps, withdrawn):
     """A window cut can drop presentation rows, never their visibility checks."""
     missing = [mid for mid in old if mid not in stamps]
@@ -101,8 +134,8 @@ def _retained(db, room, old, stamps, withdrawn):
             stamp = old[mid]
             line = stamp.line
             if ((seq, who, ts) == (line.seq, line.who, line.ts)
-                    and (at, reply, kind) == (stamp.at, stamp.reply, stamp.kind)
-                    and sha256(_plain(body).encode()).digest() == stamp.body):
+                    and (kind == 'history') == stamp.history and _same_links(db, room, stamp, at, reply)
+                    and scene.body_digest(body) == stamp.body):
                 kept[mid] = stamp
         for mid in batch:
             if withdrawn(mid) or mid not in kept and memory.withdrawn(db, room, mid):
@@ -181,13 +214,15 @@ def compact(view, trigger, whole, zone):
                    last_self=next((x for x in reversed(lines) if x.who=='self'), None))
 
 
-def _worth_reset(parts, full, images, provider, now):
+def _worth_reset(parts, full, images, provider, now, reused=0):
     # Over N turns, a rebuild costs R once and the growing cached suffix
     # costs read * delta * N²/2. Minimize cost/turn at delta*N=sqrt(2R*delta/read).
     # Automatic caches write at input price. Claude charges for one hour.
     # UTF-8 bytes / 3 approximate text tokens, as in Model._estimate.
     sizes = [len(part.encode()) for part in parts]
-    rebuild = len(full.encode())
+    # A rebuild pays for pictures referenced from the prefix again.
+    # Sheets uploaded either way cancel out of the comparison.
+    rebuild = len(full.encode()) + 2400*reused
     growth = sum(sizes[1:])
     delta = growth // (len(parts)-1)
     excess = sum(sizes) - rebuild + 2400*images
@@ -220,6 +255,7 @@ class Thread:
     reason: str = ''
     reusable: bool = True
     media: tuple = ()  # per part, (source mid, letter in that part, model-ready URI)
+    quoted: frozenset = frozenset()  # reply lines whose link or hint was actually shown
     opened: frozenset = frozenset()
     facts: frozenset = frozenset()
 
@@ -237,6 +273,11 @@ class Thread:
     def _delta(self, view, trigger, whole, clipped, people, card, diary, tail, fresh, added, refs):
         # Asked for again in a later turn, it is shown again. A retry of this one is not.
         repeat = {mid for mid in whole if (trigger, mid) not in self.opened} | {mid for mid, _, _ in added}
+        # If only a hint was sent, show the numbered link alongside the
+        # newly loaded original. Once both are known a window slide is silent.
+        repeat.update(x.mid for x in view.lines if x.mid in self.stamps and (
+            (x.reply is not None or x.reply_hint) and x.mid not in self.quoted
+            or x.reply is not None and x.quote_mid not in self.stamps))
         if trigger in self.clipped:
             repeat.add(trigger)
         repeat.update(x.mid for x in view.lines if x.quote_mid in repeat and _MEDIA.search(x.reply_hint))
@@ -262,10 +303,10 @@ class Thread:
                 zone=localtime.DEFAULT, trigger='', whole=(), images=(), card='', diary='', first=None,
                 withdrawn=lambda mid: False, provider='', reserve=0, **tail):
         stamps, clipped = _snapshot(db, view, trigger, self.stamps)
-        codes = set(people) | set(view.names)
+        codes = dict.fromkeys((*view.names, *people))
         if speaker_code and tail.get('speaker'):
-            codes.add(speaker_code)
-        identities = _identities(db, view, codes | self.identities.keys(), self.identities)
+            codes[speaker_code] = None
+        identities = _identities(db, view, self.identities | codes, self.identities)
         last = max(((s.line.ts,s.line.seq) for s in self.stamps.values()), default=None)
         kept, removed = _retained(db, view.room, self.stamps, stamps, withdrawn)
         gone = {**self.gone, **removed}
@@ -301,7 +342,7 @@ class Thread:
         elif any(s.line.n in occupied or mid in gone for mid, s in stamps.items()):
             reason = 'number'
         elif last is not None and any(x.mid not in self.stamps and (x.ts,x.seq) < last
-                                      and stamps[x.mid].kind == 'history' for x in view.lines):
+                                      and stamps[x.mid].history for x in view.lines):
             reason = 'history'
         elif len(self.parts) >= model.MAX_TEXT_PARTS:
             reason = 'parts'
@@ -330,7 +371,7 @@ class Thread:
                        for p, batch in zip(parts, batches))
             if len(system.encode()) + size + reserve > 65536:
                 reason = 'bytes'
-            elif _worth_reset(parts, full, len(self.images), provider, now):
+            elif _worth_reset(parts, full, len(self.images), provider, now, len(refs)):
                 reason = 'cost'
         if reason:
             selected, part, expanded, added = view.lines, full, set(), current
@@ -340,6 +381,7 @@ class Thread:
         shown = tuple((x.mid,x.n) for x in selected)
         return Thread(room=view.room, system=system, zone=zone, used=now, start=start, parts=base.parts+(part,),
                       reason=reason, reusable=reusable, media=base.media+(tuple(added),),
+                      quoted=base.quoted.union(x.mid for x in selected if x.reply is not None or x.reply_hint),
                       opened=base.opened.union((trigger, mid) for mid in whole if trigger), facts=base.facts.union([key] if key else []),
                       rows=base.rows+(shown,), stamps=stamps, gone={} if reason else gone,
                       clipped=(base.clipped - {x.mid for x in selected}) | frozenset(

@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from itertools import count, pairwise
 
 from . import character
@@ -26,6 +27,9 @@ class Line:
     new: bool
     quote_mid: str = ''
     away: bool = False
+    # Preserve resolved identities even when fitting drops a numbered reference.
+    at_codes: tuple = ()
+    quote_source: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,16 @@ _BLOCK = 8
 
 
 _UNREAD = re.compile(r'\[图片未读取\](?:（[^）]{0,40}）)?')
+_VIDEO = re.compile(r'\[视频：(?:图[A-D]){1,3}\]')
+
+
+def body_digest(body):
+    # Only attachment placeholders vary. Keep the complete original prose,
+    # including text beyond either display limit and explicit sticker labels.
+    body = _IMAGE.sub('[图]', _UNREAD.sub('[图]', body))
+    return sha256(_VIDEO.sub('[视频]', body).encode()).digest()
+
+
 _PLACEHOLDERS = (
     (_UNREAD, '[图]'),
     (re.compile(r'\[QQ表情 · ([^\]\s]{1,12})\]'), r'[\1]'),
@@ -80,7 +94,7 @@ def _clean(text):
     text = ''.join(c for c in _BREAK.sub(' ', text) if unicodedata.category(c)[0] != 'C' or '\U0001f000' <= c <= '\U0001faff').strip()
     for pattern, short in _PLACEHOLDERS:
         text = pattern.sub(short, text)
-    text = re.sub(r'\[视频：(?:图[A-D]){1,3}\]', '[视频]', text)
+    text = _VIDEO.sub('[视频]', text)
     text = _HEADER.sub('＃ ', text)
     return _MARKER.sub(lambda m: '〔' + m[0].strip('—（） ') + '〕', text)
 
@@ -263,15 +277,25 @@ def _links(db, room, rows, bot, timeline, now, withdrawn):
     return by_mid
 
 
-def _numbers(rows):
+def _numbers(rows, prior=None):
     # A room's sequence numbers can skip by 1000 across intervening rooms.
-    reserved = {row['seq'] % 1000 for row in rows}
+    fixed = {}
+    if prior:
+        fixed = {mid: stamp.line.n for mid, stamp in (*prior.stamps.items(), *prior.gone.items())}
+        # If the three-digit namespace is exhausted, let prepare rebuild.
+        if len(fixed.keys() | {r['mid'] for r in rows}) > 1000:
+            fixed = {}
+    reserved = {row['seq'] % 1000 for row in rows if row['mid'] not in fixed} | set(fixed.values())
     unused = iter(n for n in range(1000) if n not in reserved)
-    numbers, used = {}, set()
+    numbers, used = {}, set(fixed.values())
     for row in reversed(rows):
         n = row['seq'] % 1000
-        numbers[row['mid']] = next(unused) if n in used else n
-        used.add(n)
+        mid = row['mid']
+        if mid in fixed:
+            numbers[mid] = fixed[mid]
+        else:
+            numbers[mid] = next(unused) if n in used else n
+            used.add(n)
     return numbers
 
 
@@ -419,7 +443,7 @@ def fit(view, budget, zone, trigger='', whole=()):
 
 def build(db, room, now, *, bot, name=None, seen_seq=0, timeline=None,
           limit=45, floor=15, window=2400, chars=4200, image_mids=(), owner='', zone=localtime.DEFAULT, trigger='', whole=(),
-          windows=None, unlisted=()) -> Scene:
+          windows=None, unlisted=(), prior=None) -> Scene:
     if name is None: name = character.name
     def withdrawn(mid):
         return timeline is not None and timeline.withdrawn(room, None, mid)
@@ -468,7 +492,9 @@ def build(db, room, now, *, bot, name=None, seen_seq=0, timeline=None,
     mentioned = names.mentioned(db, room, '\n'.join(row['clean'] for row in rows))
     called = {row['mid']: [code for alias, code in mentioned.items()
                           if names._alias_key(alias) in names._alias_key(row['clean'])] for row in rows}
-    numbers = _numbers(rows)
+    numbers = _numbers(rows, prior)
+    quotes = {mid: (mid, target['speaker'], body_digest(target['body']))
+              for mid in {r['reply_to'] for r in rows} if (target := targets.get(mid))}
     while True:
         codes = []
         for row in rows:
@@ -476,7 +502,11 @@ def build(db, room, now, *, bot, name=None, seen_seq=0, timeline=None,
             target = targets.get(row['reply_to'])
             if target:
                 codes.append(target['speaker'])
-        labels = names.table(db, room, codes, owner=owner, bot_name=name)
+        # Resolve collisions in first-seen order, including speakers that have
+        # slid out. Still read current names, and expose only this scene's codes.
+        previous = prior.identities if prior else ()
+        table = names.table(db, room, [*previous, *codes], owner=owner, bot_name=name)
+        labels = {code: table[code] for code in codes if code in table}
         labels_with_roles = dict(labels, self='你', all='全体成员')
         texts, images = _texts(rows, image_mids, trigger, whole)
         visible = texts.keys()
@@ -492,7 +522,8 @@ def build(db, room, now, *, bot, name=None, seen_seq=0, timeline=None,
             lines.append(Line(numbers[mid], row['seq'], mid, who, labels_with_roles[who], row['ts'],
                               texts[mid], tuple(labels_with_roles[code] for code in row['at_codes']),
                               reply, hint, (row['seq'] > seen_seq or row['seq'] in unlisted) and row['kind'] != 'history',
-                              reply_to if target else '', row['kind'] == 'history' and who != 'self'))
+                              reply_to if target else '', row['kind'] == 'history' and who != 'self',
+                              row['at_codes'], quotes.get(reply_to, ())))
         if live:
             start = _recent_start(lines, trigger, protected)
             rendered = list(_render_rows(lines, zone))

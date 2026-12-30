@@ -238,6 +238,7 @@ def _synthetic_calls(gaps, *, interleaved=False, seed=15, threaded=True):
                 pending = threads.get(room, mate_thread.Thread()).prepare(db, view, system, now,
                     start=windows[room], people=present, trigger=mid, images=images, **inputs)
                 payload = pending.payload
+                images = pending.images
             else:
                 payload = mate.user(view, people=present.values(), as_payload=True, **inputs)
             raw, _ = client._request(system, payload, images)

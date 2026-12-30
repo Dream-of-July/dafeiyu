@@ -988,7 +988,7 @@ class MateLive:
         room = t.room
         self._trim(now)
         args = dict(bot=cfg.bot,name=cfg.name,owner=cfg.july,seen_seq=self.seen.get(room,0),zone=cfg.timezone,
-                    windows=self.windows,trigger=t.mid,unlisted=self.unlisted.get(room,()),
+                    windows=self.windows,trigger=t.mid,unlisted=self.unlisted.get(room,()), prior=self.threads.get(room),
                     timeline=getattr(self.app,'timeline',None))
         if unread is not None:
             args['seen_seq'],args['unlisted'] = unread
