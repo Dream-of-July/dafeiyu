@@ -91,7 +91,7 @@ def clipboard():
         close()
 
 
-def shortcut(path, target, arguments, folder):
+def shortcut(path, target, arguments, folder, *, icon=None):
     """Write a link with IShellLinkW. WScript.Shell cannot hold names outside the system code page."""
     ole = C.WinDLL('ole32', use_last_error=True)
     initialize = _api(ole, 'CoInitializeEx', C.c_long, C.c_void_p, W.DWORD)
@@ -121,6 +121,8 @@ def shortcut(path, target, arguments, folder):
         succeed(call(link, 20, (W.LPCWSTR,), str(target)))  # SetPath
         succeed(call(link, 11, (W.LPCWSTR,), arguments))  # SetArguments
         succeed(call(link, 9, (W.LPCWSTR,), str(folder)))  # SetWorkingDirectory
+        if icon is not None:
+            succeed(call(link, 17, (W.LPCWSTR, C.c_int), str(icon), 0))  # SetIconLocation
         succeed(call(link, 0, (C.c_void_p, C.POINTER(C.c_void_p)),
                      identifier('0000010B-0000-0000-C000-000000000046'), C.byref(file)))
         stack.callback(call, file, 2, ())

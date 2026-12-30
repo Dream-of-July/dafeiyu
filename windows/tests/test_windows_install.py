@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ctypes as C
+from ctypes import wintypes as W
 import json
 import os
 from pathlib import Path
@@ -21,7 +23,8 @@ from unittest.mock import patch
 import zipfile
 import zlib
 
-from windows import desktop, distribution, lifecycle, media, package, supervisor
+from windows import desktop, distribution, lifecycle, media, package, supervisor, tray
+from windows.sandbox import _api
 from run_installed_windows import verify_installation
 from test_local_connection import FIXTURE_PNG, websocket_read, websocket_send, websocket_upgrade
 
@@ -73,6 +76,8 @@ class Package(unittest.TestCase):
             extracted.mkdir()
             result = package.extract(archive, expected.upper(), extracted)
             package.verify(extracted, result)
+            self.assertEqual((extracted / 'windows/tray.py').read_bytes(), (ROOT / 'windows/tray.py').read_bytes())
+            self.assertEqual((extracted / package.ICON).read_bytes(), (ROOT / 'windows/dafeiyu.ico').read_bytes())
             (extracted / 'luo' / 'json.py').write_bytes(b'')
             with self.assertRaisesRegex(ValueError, 'Unexpected files'):
                 package.verify(extracted, result)
@@ -328,10 +333,9 @@ class NativeInstallation(unittest.TestCase):
         )
         return [int(number) for number in found.stdout.split()]
 
-    def test_the_start_menu_link_starts_her_and_a_crash_does_not_end_her(self):
+    def test_manual_start_stays_in_the_console_across_a_crash(self):
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
-        with self.started(self.shortcut(self.menu / 'Dafeiyu.lnk') | dict(
-                env={**os.environ, 'BROWSER': 'cmd.exe /d /c rem %s'})) as said:
+        with self.started(self.batch_command(lifecycle.MANAGER, 'start', '--no-browser')) as said:
             self.assertTrue(self.health()['fenced'])
             first, = self.worker()
             os.kill(first, 9)
@@ -342,6 +346,115 @@ class NativeInstallation(unittest.TestCase):
         self.assertEqual(len(now), 1)
         self.assertIn('请保持此窗口打开', said[0])
         self.assertIn('大肥鱼意外退出', said[1])
+
+    def open_link(self, folder):
+        command = self.shortcut(folder / 'Dafeiyu.lnk')
+        self.assertTrue(command['args'].endswith(' start --tray"'), command)
+        command['args'] = command['args'][:-1] + ' --no-browser"'
+        # A pipe inherited by the detached manager would keep communicate() waiting.
+        result = subprocess.run(**command, input='', capture_output=True, timeout=35)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + self.logs())
+
+    def managers(self):
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        found = subprocess.run(
+            [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+             "Where-Object { $_.CommandLine -like '*--tray-child*' -and "
+             "$_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:TEST_BOOTSTRAP, "
+             "[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.ProcessId }"],
+            env={**os.environ, 'TEST_BOOTSTRAP': str(self.root / 'bootstrap') + os.sep},
+            input='', capture_output=True, encoding='utf-8', errors='replace', check=True, timeout=35,
+        )
+        return [int(number) for number in found.stdout.split()]
+
+    def test_a_closed_local_port_is_recognised(self):
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            address = free.getsockname()
+        self.assertIs(tray.listening(address), False)
+        with socket.create_server(('127.0.0.1', 0)) as server:
+            self.assertIs(tray.listening(server.getsockname()), True)
+
+    def test_installed_shortcuts_and_the_notification_area(self):
+        self.root = self.root.with_name('大肥鱼 & tray test')
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        generation = json.loads((self.root / 'active.json').read_bytes())['active']['manifest']
+        icon = self.root / 'bootstrap' / generation / 'windows/dafeiyu.ico'
+        self.assertEqual(icon.read_bytes(), (ROOT / 'windows/dafeiyu.ico').read_bytes())
+        user, shell = (C.WinDLL(name, use_last_error=True) for name in ('user32', 'shell32'))
+        find = _api(user, 'FindWindowW', W.HWND, W.LPCWSTR, W.LPCWSTR)
+        owner = _api(user, 'GetWindowThreadProcessId', W.DWORD, W.HWND, C.POINTER(W.DWORD))
+        post = _api(user, 'PostMessageW', W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+
+        class Identifier(C.Structure):
+            _fields_ = [('size', W.DWORD), ('window', W.HWND), ('id', W.UINT), ('guid', W.BYTE * 16)]
+
+        rect = _api(shell, 'Shell_NotifyIconGetRect', C.c_long, C.POINTER(Identifier), C.POINTER(W.RECT))
+
+        def eventually(condition):
+            until = time.monotonic() + 60
+            while not condition():
+                self.assertLess(time.monotonic(), until, self.logs())
+                time.sleep(.25)
+
+        def another_worker(old):
+            pids = self.worker()
+            return len(pids) == 1 and old not in pids
+
+        console = """
+import ctypes, sys
+from ctypes import wintypes as W
+kernel, user = ctypes.WinDLL('kernel32'), ctypes.WinDLL('user32')
+kernel.GetConsoleWindow.restype = W.HWND
+user.IsWindowVisible.argtypes = [W.HWND]
+kernel.FreeConsole()
+if kernel.AttachConsole(int(sys.argv[1])):
+    raise SystemExit(int(bool(user.IsWindowVisible(kernel.GetConsoleWindow()))))
+"""
+        for folder in (self.menu, self.root):
+            with self.subTest(folder=folder):
+                self.open_link(folder)
+                try:
+                    self.assertTrue(self.health()['fenced'])
+                    pid, = self.managers()
+                    hwnd = find(tray.CLASS, '大肥鱼')
+                    actual = W.DWORD()
+                    self.assertTrue(hwnd and owner(hwnd, C.byref(actual)))
+                    self.assertEqual(actual.value, pid)
+                    subprocess.run([sys.executable, '-c', console, str(pid)], check=True, timeout=25)
+                    key = Identifier(C.sizeof(Identifier), hwnd, 1)
+
+                    def registered():
+                        return rect(C.byref(key), C.byref(W.RECT())) >= 0
+
+                    # A service session may have no Explorer. Still exercise the window and all lifecycle paths.
+                    if find('Shell_TrayWnd', None):
+                        eventually(registered)
+                    first, = self.worker()
+                    run = (self.root / 'running.id').read_bytes()
+                    if folder == self.menu:
+                        self.open_link(self.root)
+                        eventually(lambda: self.managers() == [pid])
+                        self.assertEqual(self.worker(), [first])
+                        os.kill(first, 9)
+                        eventually(lambda: another_worker(first))
+                        self.assertTrue(self.health()['fenced'])
+                        self.batch(lifecycle.MANAGER, 'stop')
+                    else:
+                        self.assertTrue(post(hwnd, 0x111, tray.RESTART, 0))
+                        eventually(lambda: another_worker(first))
+                        self.assertTrue(self.health()['fenced'])
+                        self.assertEqual((self.root / 'running.id').read_bytes(), run)
+                        self.assertEqual(find(tray.CLASS, '大肥鱼'), hwnd)
+                        self.assertTrue(post(hwnd, 0x111, tray.EXIT, 0))
+                    eventually(lambda: not self.managers())
+                    self.assertFalse((self.root / 'running.id').exists())
+                    self.assertFalse(_api(user, 'IsWindow', W.BOOL, W.HWND)(hwnd))
+                    eventually(lambda: not registered())
+                    self.assertEqual(self.worker(), [])
+                finally:
+                    self.batch(lifecycle.MANAGER, 'stop')
 
     def test_closing_the_window_stops_her_cleanly(self):
         self.cli('install', self.initial, '--sha256', self.checksum)

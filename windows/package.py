@@ -16,6 +16,7 @@ from .credentials import plain
 MANIFEST = 'release.json'
 MAX_MANIFEST = 1024 * 1024
 NODE = 'runtime/node/node.exe'
+ICON = 'runtime/media/dafeiyu.ico'  # Older updaters only accept Python files under windows/.
 MAX_NODE = 120 * 1024 * 1024
 MAX_FILE = 64 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
@@ -95,6 +96,9 @@ def build(source, version, output, *, runtime=None):
     files = {}
     with zipfile.ZipFile(output, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
         sources = {name: source_file(source, name) for name in set(filter(included, entries))}
+        # Both halves of the shortcut must be present even in a local installer build.
+        sources['windows/tray.py'] = source_file(source, 'windows/tray.py')
+        sources[ICON] = _source(source, ['windows', 'dafeiyu.ico'])
         for name in filter(acceptance_file, entries):
             sources['runtime/acceptance/' + name] = _source(source, name.split('/'))
         if runtime is not None:

@@ -20,8 +20,9 @@ import zipfile
 
 def complete(manager):
     """Bring the files of this manager that are missing. Versions before 1.1 only copy those that they know."""
-    last = manager / 'windows/patch_state.py'
-    if manager.parent.name != 'bootstrap' or last.exists():
+    last = manager / 'windows/tray.py'
+    icon = manager / 'windows/dafeiyu.ico'
+    if manager.parent.name != 'bootstrap' or (last.exists() and icon.exists()):
         return
     for manifest in (manager.parent.parent / 'releases').glob('*/release.json'):
         # The folder of a manager has the name of the release that it belongs to.
@@ -29,6 +30,11 @@ def complete(manager):
                 or sha256(manifest.read_bytes()).hexdigest() != manager.name.partition('-')[0]):
             continue
         release = manifest.parent
+        from .package import ICON
+        if not icon.exists() and (release / ICON).is_file():
+            shutil.copyfile(release / ICON, icon)
+        if last.exists():
+            return
         files = {file.relative_to(release) for folder in ('windows', 'platforms', 'luo')
                  for file in (release / folder).glob('*.py')}
         for name in sorted(files, key=lambda name: manager / name == last):
@@ -37,7 +43,7 @@ def complete(manager):
 
 
 complete(Path(__file__).resolve().parent.parent)
-from . import desktop, package, patch_state, supervisor
+from . import desktop, package, patch_state, supervisor, tray
 from .credentials import CredentialVault, MAX_SECRET, NAMES, atomic_write, plain
 from platforms import native
 from platforms.base import patiently
@@ -45,6 +51,7 @@ from platforms.base import patiently
 
 OWNER = b'Dafeiyu Windows installation v1\n'
 MANAGER = 'Manage-Dafeiyu.cmd'
+STARTUP = 45  # Seconds, more than supervisor._ready allows.
 SHORTCUTS = ('Dafeiyu.lnk', 'Uninstall-Dafeiyu.lnk')
 CHOICES = {'rooms', 'aliases', 'owner', 'owner_name', 'owner_pronoun'}
 PATIENCE = 10  # seconds for a virus scanner to finish with new files
@@ -57,8 +64,9 @@ def bootstrap_files(source):
     """Only the official installer supplies the manager's private Python packages."""
     if source.name.startswith('patch-'):
         raise PermissionError('worker snapshot cannot supply a manager')
-    return tuple(file.relative_to(source).as_posix()
-                 for folder in ('windows', 'platforms', 'luo') for file in sorted((source / folder).glob('*.py')))
+    files = tuple(file.relative_to(source).as_posix()
+                  for folder in ('windows', 'platforms', 'luo') for file in sorted((source / folder).glob('*.py')))
+    return files + (('windows/dafeiyu.ico',) if (source / 'windows/dafeiyu.ico').is_file() else ())
 
 
 class TrialFailed(OSError):
@@ -229,8 +237,10 @@ class Installation:
         # Firewall rules name the full path of python.exe, so it only changes together with Python itself.
         python = 'python-' + sha256(json.dumps(runtime).encode('ascii')).hexdigest()[:16]
         python = self._place(bootstrap, python, {name.removeprefix('runtime/'): folder / name for name in runtime})
-        generation = self._place(bootstrap, reference['manifest'],
-                                 {'run.py': ENTRY, **{name: folder / name for name in bootstrap_files(folder)}})
+        files = {name: folder / name for name in bootstrap_files(folder)}
+        if package.ICON in manifest:
+            files['windows/dafeiyu.ico'] = folder / package.ICON
+        generation = self._place(bootstrap, reference['manifest'], {'run.py': ENTRY, **files})
         entry = (f'"%~dp0bootstrap/{python}/python.exe" -I -S -B -X utf8 '
                  f'"%~dp0bootstrap/{generation}/run.py" --root "%~dp0."')
         # cmd.exe reads a script line by line, and a rollback replaces this one while it runs. So the
@@ -259,7 +269,7 @@ class Installation:
         )
         atomic_write(self.root / MANAGER, script.encode('utf-8'))
         try:
-            self._shortcuts()
+            self._shortcuts(bootstrap / generation / 'windows')
         except (OSError, ValueError) as error:
             print(f'没有创建快捷方式：{error}\n要打开大肥鱼，请运行 "{self.given / MANAGER}" start', file=sys.stderr)
         return {python, generation}
@@ -316,7 +326,7 @@ class Installation:
         folder = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs'
         return folder if folder.is_absolute() and folder.is_dir() else None
 
-    def _shortcuts(self):
+    def _shortcuts(self, manager):
         system = Path(os.environ['SystemRoot']) / 'System32'
         # Windows cuts the arguments of a link after 259 characters.
         cleanup = (f'& ./{MANAGER} uninstall; $c = $LASTEXITCODE; if ($c -eq 0) {{ del ./{MANAGER} }}; '
@@ -324,12 +334,25 @@ class Installation:
         for name in SHORTCUTS:
             with suppress(FileNotFoundError):
                 plain(self.root / name, directory=False)
-        start = system / 'cmd.exe', f'/d /s /c ""{self.given / MANAGER}" start"', self.given
-        desktop.shortcut(self.root / SHORTCUTS[0], *start)
+        # A rollback to an old manager must still use its original command.
+        options = {'icon': manager / 'dafeiyu.ico'} if (manager / 'tray.py').is_file() else {}
+        action = 'start --tray' if options else 'start'
+        start = system / 'cmd.exe', f'/d /s /c ""{self.given / MANAGER}" {action}"', self.given
+        desktop.shortcut(self.root / SHORTCUTS[0], *start, **options)
         desktop.shortcut(self.root / SHORTCUTS[1], system / 'WindowsPowerShell/v1.0/powershell.exe',
                          f'-NoLogo -NoProfile -Command "{cleanup}"', self.given)
         if (menu := self._start_menu()) is not None:
-            desktop.shortcut(menu / SHORTCUTS[0], *start)
+            desktop.shortcut(menu / SHORTCUTS[0], *start, **options)
+
+    def _renew_shortcuts(self):
+        """The updaters before 2.2 write links that keep a console window open. Links that are gone stay gone."""
+        manager = Path(__file__).resolve().parent
+        try:
+            if (manager.parents[1] == self.root / 'bootstrap' and (manager / 'dafeiyu.ico').is_file()
+                    and '--tray'.encode('utf-16-le') not in (self.root / SHORTCUTS[0]).read_bytes()):
+                self._shortcuts(manager)
+        except (OSError, ValueError):
+            pass  # The old link still starts her.
 
     def _trial(self, folder):
         with supervisor.workbench(folder, self, probe=True) as (process, _):
@@ -693,9 +716,13 @@ class Installation:
                 pass
         return None
 
-    def start(self, *, browser):
+    def start(self, *, browser, icon=None):
         """Keep her running until somebody stops her, like the supervisor on macOS."""
-        with desktop.awake(), desktop.closing() as closed, self._session() as stop_requested:
+        # Acquire the lock before showing an icon. Release it before answering Windows at shutdown.
+        with desktop.awake(), ExitStack() as events, self._session() as stop_requested:
+            closed = events.enter_context(icon.run() if icon else desktop.closing())
+            self._renew_shortcuts()
+
             def stopping():
                 return closed.is_set() or stop_requested()
 
@@ -706,12 +733,17 @@ class Installation:
                 try:
                     with self._serve(stopping) as (process, url):
                         began = time.monotonic()
+                        if icon:
+                            icon.ready(process, supervisor.binding_routes(self.binding()).get('qq'))
                         if not served:
-                            print(f'大肥鱼已启动：{url}\n请保持此窗口打开。关闭窗口会停止大肥鱼。', flush=True)
+                            if not icon:
+                                print(f'大肥鱼已启动：{url}\n请保持此窗口打开。关闭窗口会停止大肥鱼。', flush=True)
                             if browser:
                                 webbrowser.open(url)
                         served = True
                         reason = f'代码 {self._follow(process, stopping)}'
+                        if icon:
+                            icon.leaving(tray.STARTING if process.restarting() or stopping() else tray.CRASH)
                     if process.restarting() and not stopping():
                         crashed = False
                         continue
@@ -721,6 +753,8 @@ class Installation:
                 except TrialFailed as error:
                     if stopping():
                         return 0
+                    if icon:
+                        icon.leaving(tray.STARTING)
                     print(f'{error}，正在恢复上一版本', file=sys.stderr, flush=True)
                     self._go_back(self._state())
                     crashed = False
@@ -731,6 +765,8 @@ class Installation:
                     reason, failed = error, False  # For example another program on the port
                 if stopping():
                     return 0
+                if icon:
+                    icon.leaving(tray.CRASH)
                 print(f'大肥鱼意外退出（{reason}），正在重新启动。详情见启动日志', file=sys.stderr, flush=True)
                 state = self._state()
                 if failed and self._on_trial(state):
@@ -739,8 +775,11 @@ class Installation:
                         self._go_back(state)
                     crashed = not crashed
                 tries = 1 if time.monotonic() - began > 600 else tries + 1
-                if not rest(min(60, 2 ** tries), stopping):
+                interrupted = (lambda: stopping() or icon.retry.is_set()) if icon else stopping
+                if not rest(min(60, 2 ** tries), interrupted) and (not icon or stopping()):
                     return 0
+                if icon:
+                    icon.retry.clear()
 
     def setup(self, *, from_stdin=False):
         if from_stdin:
@@ -893,18 +932,24 @@ def workbench_open():
         return False
 
 
-def launch(installation, *, browser):
+def launch(installation, *, browser, icon=None):
     try:
-        return installation.start(browser=browser)
+        return installation.start(browser=browser, icon=icon)
     except Busy:
-        if not browser or not workbench_open():
-            raise
-        webbrowser.open(supervisor.ADDRESS)
+        if (not browser and not icon) or not workbench_open():
+            # Nothing is on the screen while she starts, so people open the link again.
+            if not icon or rest(STARTUP, workbench_open):
+                raise
+        if browser:
+            webbrowser.open(supervisor.ADDRESS)
         return 0
 
 
 def run(args):
     root = args.root or Path(os.environ['LOCALAPPDATA']) / 'Dafeiyu'
+    if args.command == 'start' and args.tray:
+        tray.detach(root, not args.no_browser)
+        return 0
     installation = Installation(root, create=args.command == 'install')
     if args.command in ('install', 'upgrade'):
         version = installation.install(args.package, args.sha256, upgrade=args.command == 'upgrade')
@@ -920,7 +965,8 @@ def run(args):
     elif args.command in ('start', 'restart'):
         if args.command == 'restart':
             installation.stop()
-        return launch(installation, browser=not args.no_browser)
+        return launch(installation, browser=not args.no_browser,
+                      icon=tray.Tray() if args.command == 'start' and args.tray_child else None)
     elif args.command == 'stop':
         installation.stop()
     elif args.command == 'setup':
@@ -966,7 +1012,12 @@ def command_line(argv=None):
         sub.add_argument('package', type=Path)
         sub.add_argument('--sha256', required=True)
     for action in ('start', 'restart'):
-        commands.add_parser(action).add_argument('--no-browser', action='store_true')
+        sub = commands.add_parser(action)
+        sub.add_argument('--no-browser', action='store_true')
+        if action == 'start':
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument('--tray', action='store_true', help=argparse.SUPPRESS)
+            mode.add_argument('--tray-child', action='store_true', help=argparse.SUPPRESS)
     commands.add_parser('setup').add_argument('--stdin', action='store_true')
     commands.add_parser('uninstall').add_argument('--launcher-cleanup', action='store_true', help=argparse.SUPPRESS)
     for action in ('rollback', 'status', 'smoke', 'stop'):
@@ -983,7 +1034,11 @@ def command_line(argv=None):
         code = run(args)
     except (OSError, ValueError, EOFError, subprocess.TimeoutExpired, zipfile.BadZipFile) as error:
         action = NAMED.get(args.command)
-        print(f'{action}没有完成：{error}' if action else error, file=sys.stderr, flush=True)
+        message = f'{action}没有完成：{error}' if action else str(error)
+        if args.command == 'start' and (args.tray or args.tray_child):
+            tray.error(message)
+            return 1
+        print(message, file=sys.stderr, flush=True)
         code = 1
     except KeyboardInterrupt:
         return int(args.command == 'uninstall')  # After 0 the script removes the manager.
