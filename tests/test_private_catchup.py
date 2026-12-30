@@ -137,6 +137,11 @@ class Missed(History,unittest.TestCase):
         self.assertFalse(self.saved())
         self.assertFalse(self.out)
 
+    def test_sticker_backlog(self):
+        body = [dict(type='image', data=dict(file=dm.PNG, emoji_id='1'))]
+        self.connect([self.line(1, 15, body)])
+        self.assertEqual(self.saved(), [('1', self.now-15, '[图片]（表情包）')])
+
     def test_recent_image_from_history_keeps_original_time_and_expires(self):
         body = [dict(type='image',data=dict(file=dm.PNG))]
         self.connect([self.line(1,15,body,is_history=True,is_offline=True)])

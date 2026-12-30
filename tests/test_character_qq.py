@@ -362,6 +362,69 @@ class QQ(unittest.TestCase):
         self.assertRaises(studio.Problem, self.app.action, 'character-to-qq', dict(avatar=encode(png()), id='dafeiyu'))
         self.assertEqual(self.calls, [])
 
+    def test_rename_after_avatar_write(self):
+        self.connect()
+        for expected, error in [('done', None), ('unknown', OSError()), ('failed', ValueError())]:
+            with self.subTest(result=expected):
+                self.calls.clear()
+                entered, release = threading.Event(), threading.Event()
+                def write():
+                    entered.set()
+                    release.wait(3)
+                    if error:
+                        raise error
+                self.reply['set_qq_avatar'] = write
+                try:
+                    self.start()
+                    self.assertTrue(entered.wait(1))
+                    key = self.app.characters.active
+                    self.app.action('character-save', dict(id=key, patch=dict(name='小鱼'+expected)))
+                    self.app.action('character-to-qq', dict(id=key))
+                finally:
+                    release.set()
+                self.assertEqual(self.finish()['avatar'], expected)
+                self.assertEqual([a for a, _ in self.writes()].count('set_qq_avatar'), 1)
+                self.assertIn(('set_qq_profile', dict(nickname='小鱼'+expected)), self.writes())
+
+    def test_rename_while_avatar_waits_for_wire(self):
+        self.connect()
+        entered, release = threading.Event(), threading.Event()
+        def wait(action, *args, **kwargs):
+            if action == 'set_qq_avatar':
+                entered.set()
+                release.wait(3)
+            return self.call(action, *args, **kwargs)
+        self.app.transport._admin_call = wait
+        try:
+            self.start()
+            self.assertTrue(entered.wait(1))
+            key = self.app.characters.active
+            self.app.action('character-save', dict(id=key, patch=dict(name='晚风鱼')))
+            self.app.action('character-to-qq', dict(id=key))
+        finally:
+            release.set()
+        self.assertEqual(self.finish()['avatar'], 'done')
+        self.assertEqual([a for a, _ in self.writes()].count('set_qq_avatar'), 1)
+
+    def test_rename_after_avatar_receipt(self):
+        self.connect()
+        entered, release = threading.Event(), threading.Event()
+        def read():
+            entered.set()
+            release.wait(3)
+        self.reply['get_login_info'] = read
+        self.reply['set_qq_avatar'] = OSError()
+        try:
+            self.start()
+            self.assertTrue(entered.wait(1))
+            key = self.app.characters.active
+            self.app.action('character-save', dict(id=key, patch=dict(name='新名字')))
+            self.assertEqual(self.app.action('character-to-qq', dict(id=key))['avatar'], 'unknown')
+        finally:
+            release.set()
+        self.assertEqual(self.finish()['avatar'], 'unknown')
+        self.assertEqual([a for a, _ in self.writes()].count('set_qq_avatar'), 1)
+
     def test_a_new_name_meanwhile_does_not_drop_the_picture(self):
         self.connect()
         entered, release = threading.Event(), threading.Event()

@@ -163,7 +163,7 @@ class Backlog:
                 if ts<=box._cutoff(uid) or not box._can_store(j) or (uid,mid) in box._pending:continue
                 peer = box._key(uid)
                 if peer in box._refusals and j.boundary!='resume':continue
-                saved = j.text+'[图片]'*len(j.images)
+                saved = base._saved_text(j)
                 existing = box.db.execute('SELECT ts,text FROM inbox WHERE uid=? AND mid=?',(uid,mid)).fetchone()
                 if existing:
                     if not j.images or existing!=(ts,saved):continue
@@ -191,7 +191,7 @@ class Backlog:
                 if isinstance(transport,onebot.OneBot) and type(row.get('message')) is list:
                     transport._friend_files(wire,j.generation,uid,mid,row['message'])
                 until = time.monotonic()+onebot.IMAGE_BUDGET
-                for i,(data,_) in enumerate(j.images):
+                for i,(data,_,_) in enumerate(j.images):
                     if i in stored:continue
                     if not box._allowed(j,ignore_age=True):break
                     try:box._fetch(j,i,data,until)

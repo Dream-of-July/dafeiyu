@@ -91,10 +91,11 @@ def _read(body, *, mate=False):
         elif k in ('image','mface','sticker','market_face'):
             label=qq.market_face_label(d) if k in ('mface','market_face') else ''
             fallback=f'[商城表情 · {label}]' if label else ''
+            mark=qq.STICKER if qq.is_sticker(k,d) else ''
             if len(images)<(3 if mate else 2):
-                images.append((d,fallback))
+                images.append((d,fallback,mark))
             else:
-                text.append(fallback or '[图片]')
+                text.append(fallback or '[图片]'+mark)
         elif k in ('json','share'):
             source=qq.card_source(d)
             text.append(" [分享] "+source['url']+" " if source else '[分享卡片]')
@@ -118,6 +119,14 @@ def _read(body, *, mate=False):
     if len(msg)>3000 or not (msg or images or mate and any(x['type']=='text' for x in body)) or re.search(r'\[CQ:|\x00', msg, re.I):
         raise ValueError()
     return msg, images
+
+
+def _image_text(images):
+    return ['[图片]'+mark for _,_,mark in images]
+
+
+def _saved_text(job):
+    return job.text+''.join(_image_text(job.images))
 
 
 def _image(data, until=None):
@@ -533,7 +542,7 @@ class Inbox:
                     peer = self._key(uid)
                     with self.db:
                         self.db.execute("INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status) VALUES(?,?,?,?,'stopped')",
-                                        (uid,mid,ts,job.text+'[图片]'*len(job.images)))
+                                        (uid,mid,ts,_saved_text(job)))
                         self._keep_person(job)
                         self._observe(job)
                         self.visits.received(job)
@@ -829,7 +838,7 @@ class Inbox:
                                 VALUES(?,?,?,'','skipped')""",(j.uid,j.mid,j.ts))
                 self._keep_person(j)
                 return
-            saved = j.text + '[图片]'*len(j.images)
+            saved = _saved_text(j)
             rested = getattr(j,'rested',False)
             if rested:
                 if not self.db.execute('SELECT 1 FROM inbox_rest WHERE uid=? AND mid=?',(j.uid,j.mid)).fetchone():return
@@ -930,7 +939,7 @@ class Inbox:
         """Pictures she had no room to look at, once she has answered."""
         until=time.monotonic()+8  # Somebody else may be waiting.
         for j in jobs:
-            for index,(data,_) in enumerate(j.images[:getattr(j,'own_images',0)]):
+            for index,(data,_,_) in enumerate(j.images[:getattr(j,'own_images',0)]):
                 if j.stop or index in getattr(j,'tried',()) or not self._allowed(j,ignore_age=True):continue
                 if time.monotonic()>=until or not self._q.empty():return
                 try:self._fetch(j,index,data,until)
@@ -953,7 +962,7 @@ class Inbox:
             if j.images and remember:self._visual.pop(j.uid,None)
             elif (mode!='off' and last and last[0]>time.monotonic() and last[1:3]==(j.generation,j.epoch)
                     and (re.search('这张|那张|第[一二12]张|截图|图里|图中|看图|上图|哪个群|哪一个群|刚发的|刚才的图|前面那张',j.text)
-                       or rows and rows[0][0].endswith('[图片]') and re.search('这是什么|哪个|这就是|这是哪|上面|看出|看见|看懂',j.text))):
+                       or rows and rows[0][0].endswith(('[图片]','[图片]'+qq.STICKER)) and re.search('这是什么|哪个|这就是|这是哪|上面|看出|看见|看懂',j.text))):
                 if len(last)>4:
                     if self._recalled(j.uid,last[4]):
                         self._visual.pop(j.uid,None)
@@ -966,9 +975,9 @@ class Inbox:
         missing=0
         why=[]
         fallbacks=[]
-        image_text=['[图片]']*len(j.images)
+        image_text=_image_text(j.images)
         until=time.monotonic()+onebot.IMAGE_BUDGET  # Shared by the pictures of one message.
-        for index,(data,fallback) in enumerate(j.images):
+        for index,(data,fallback,mark) in enumerate(j.images):
             if not self._allowed(j):
                 return self._update(j,'skipped')
             if loaded is not None:
@@ -986,6 +995,8 @@ class Inbox:
                     image_text[index]=fallback
             if loaded is not None and len(imgs)>before:loaded.append(index)
         text=j.text+''.join(fallbacks)
+        if loaded is None and imgs and any(mark for _,_,mark in j.images):
+            text=j.text+''.join(image_text)
         if fallbacks:
             with self._sql,self.db:
                 if j.ts>self._cutoff(j.uid) and not self._recalled(j.uid,j.mid):

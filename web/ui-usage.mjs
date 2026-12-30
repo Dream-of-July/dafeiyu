@@ -2,7 +2,7 @@
 import {html, attr, clock, num, when} from './ui-dom.mjs';
 import {button, empty, group, link, row, tech, waiting} from './ui-kit.mjs';
 import {lead, pick, tokens, wan} from './ui-settings-kit.mjs';
-import {amount, halted, hits, priced, share as used, unpriced, usd} from './ui-spend.mjs';
+import {amount, dollarUse, halted, hits, priced, share as used, tokenUse, unpriced, usd} from './ui-spend.mjs';
 
 const QUIET = 92; // per cent; past this she speaks only when spoken to
 const PARTS = [['chat', '聊天'], ['notes', '日记和印象'], ['other', '其他']];
@@ -74,7 +74,7 @@ function study(app) {
 
 function details(app) {
   const u = app.S.usage, ops = app.S.operations || [];
-  return group('', tech([['模型调用', `${num(u.calls)} / ${num(u.daily_calls)}`], ['计入额度的 Token', u.mode === 'usd' ? num(u.charged_tokens) : `${num(u.charged_tokens)} / ${num(u.daily_tokens)}`], ['其中估算的金额', u.estimated_usd ? usd(u.estimated_usd) : ''], ['模型报告的 Token', num(u.actual_tokens)],
+  return group('', tech([['模型调用', `${num(u.calls)} / ${num(u.daily_calls)}`], ['计入额度的 Token', u.mode === 'usd' ? num(u.charged_tokens) : `${num(tokenUse(u))} / ${num(u.daily_tokens)}`], ['其中估算的金额', u.estimated_usd ? usd(u.estimated_usd) : ''], ['模型报告的 Token', num(u.actual_tokens)],
     ['输入', num(u.prompt_tokens)], ['输出', num(u.completion_tokens)], ['其中读缓存', u.cached_tokens === undefined ? '' : num(u.cached_tokens)], ['正在占用', u.reserved_tokens ? num(u.reserved_tokens) : ''],
     ['没有报告用量的调用', num(u.calls - (u.metered_calls ?? u.calls))], ['失败', u.failures === undefined ? '' : num(u.failures)], ['图片', u.images === undefined ? '' : num(u.images)], ['联网搜索', u.search_calls === undefined ? '' : num(u.search_calls)]],
     ops.length ? html`<table class="ops"><caption>最近的调用</caption><tbody>${ops.map(o => html`<tr><td>${when(o.ts, app.now, app.zone)}</td><td>${o.task}</td><td>${o.outcome === 'ok' ? '成功' : o.outcome}</td><td class="num">${o.usd != null ? usd(o.usd) : o.charged === undefined ? '' : num(o.charged)}</td></tr>`)}</tbody></table>` : ''));
@@ -87,8 +87,10 @@ async function load(app) {
 }
 /** Going to zero, or below what is already used, silences her at once: say so first. */
 async function limit(app, name, el) {
-  const value = Number(el.value), u = app.S.usage, calls = name === 'daily', used = calls ? u.calls : name === 'usd' ? u.usd : priced(u) ? u.unpriced_tokens : u.charged_tokens, show = n => calls ? `${num(n)} 次` : name === 'usd' ? usd(n) : tokens(n);
-  if (value <= used && !await app.confirm(value ? {title: '要更改上限吗？', text: `今日已用 ${show(used)}，超过新的上限 ${show(value)}。更改后将立即停止回复，直到${back(app)}。`, yes: '更改', bad: true}
+  const value = Number(el.value), u = app.S.usage, calls = name === 'daily', used = calls ? u.calls : name === 'usd' ? dollarUse(u) : tokenUse(u);
+  const active = calls || (name === 'usd') === priced(u);
+  const show = n => calls ? `${num(n)} 次` : name === 'usd' ? usd(n) : tokens(n);
+  if (active && value <= used && !await app.confirm(value ? {title: '要更改上限吗？', text: `今日已用 ${show(used)}，超过新的上限 ${show(value)}。更改后将立即停止回复，直到${back(app)}。`, yes: '更改', bad: true}
     : {title: '要停止所有回复吗？', text: '上限设为 0 后，群聊和私聊均不回复，直到提高上限。', yes: '设为 0', bad: true})) return app.draw();
   if (await app.save('settings.' + name, value)) app.refresh();
 }

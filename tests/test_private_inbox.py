@@ -232,6 +232,14 @@ class TestInbox(unittest.TestCase):
             self.feed(mid=str(i+1))
         self.assertFalse(self.out)
 
+    def test_sticker_followup(self):
+        self.studio.controls = dict(lookup='local')
+        self.feed(body=[dict(type='sticker', data=dict(file=PNG))])
+        self.assertIn('[图片]（表情包）', self.calls[0][1]['text'])
+        self.feed(A, '2', '这是什么')
+        self.assertEqual(len(self.calls[1][2]), 1)
+        self.assertIn('[图片]（表情包）', self.calls[1][1]['recent'][-1]['human'])
+
     def test_images_not_persisted_or_forwarded(self):
         with patch.object(mod.qq_media,'load',side_effect=AssertionError('remote')) as read:
             self.feed(body=[dict(type='image',data=dict(file=PNG))])

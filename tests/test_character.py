@@ -425,6 +425,20 @@ class Characters(unittest.TestCase):
         self.app.action('character-delete', dict(id=key))
         self.assertNotIn(key, json.loads(path.read_bytes())['records'])
 
+    def test_saved_names(self):
+        key = self.create(name='薄荷青柠', calls=['青柠糖'])
+        for name in ('薄荷青柠', '青柠糖'):
+            self.assertTrue(character.about_another(name))
+        self.open()
+        self.save(key, name='晚风橙', calls=[])
+        self.assertFalse(character.about_another('薄荷青柠和青柠糖'))
+        self.assertTrue(character.about_another('晚风橙'))
+        self.open()
+        self.app.action('character-delete', dict(id=key))
+        self.assertFalse(character.about_another('晚风橙'))
+        self.open()
+        self.assertFalse(character.about_another('晚风橙'))
+
     def test_copy_edit_limit_delete_restore(self):
         original = self.get(BUILTIN)
         patch_data = dict(name='小红', calls=[], pronoun='TA', manner='随和', persona='喜欢散步',

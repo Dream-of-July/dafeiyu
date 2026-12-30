@@ -115,8 +115,54 @@ class Ledger(unittest.TestCase):
     def client(self,base=BASE,name='gpt-4o',db=None,**env):
         return model.Model(db or self.db,env=dict(LUO_BASE_URL=base,LUO_MODEL=name,LUO_ALLOW_REMOTE='1',**env))
 
+    def test_zero_upgrade(self):
+        home = self.app.home
+        self.assertEqual(billing.load_limit(home, 0), 0)
+        self.assertEqual(billing.load_limit(home, 1), .5)
+        with patch.object(model, '_post', return_value=CHAT) as post:
+            with self.assertRaisesRegex(model.ModelError, 'budget'):
+                self.client(LUO_DAILY_TOKENS=0).generate('s', {}, [], NOW)
+            post.assert_not_called()
+        app = studio.Studio(home)
+        self.addCleanup(app.shutdown)
+        app._save_settings(dict(tokens=0))
+        self.assertEqual(billing.load_limit(home, 0), .5)
+
+    def test_active_budget(self):
+        usage = dict(calls=2, daily_calls=10, mode='usd', usd=.1, usd_reserved=.2, daily_usd=1,
+                     typical_usd=.01, unpriced_tokens=100000, daily_tokens=100000)
+        for u, ratio in ((usage, .3), (dict(usage, mode='tokens', usd=1, unpriced_tokens=1000), .2)):
+            with self.subTest(mode=u['mode']):
+                self.assertAlmostEqual(billing.share(u), ratio)
+                self.assertFalse(mate_live.quiet(u))
+                self.assertFalse(billing.low(u, 2))
+                self.assertTrue(billing.low(dict(u, calls=10), 2))
+                self.assertTrue(mate_live.quiet(dict(u, calls=10)))
+
+    def test_damaged_limit(self):
+        home = self.app.home
+        path = home/'daily-usd.json'
+        for content in (b'[]', b'{}', b'null', b'{"usd":true}', b'{"usd":-1}', b'{"usd":0.001}', b'\xff', b'{'):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                self.assertEqual(billing.load_limit(home, 250000), 0)
+                self.assertEqual(path.read_bytes(), content)
+        with patch.object(Path, 'read_bytes', side_effect=PermissionError):
+            self.assertEqual(billing.load_limit(home, 250000), 0)
+        app = studio.Studio(home)
+        self.addCleanup(app.shutdown)
+        self.assertEqual(app.state('')['usage']['daily_usd'], 0)
+        app._save_settings(dict(daily=100))
+        self.assertEqual(path.read_bytes(), b'{')
+        app._save_settings(dict(usd=1.25))
+        self.assertEqual(billing.load_limit(home, 0), 1.25)
+        path.unlink()
+        path.symlink_to(home/'missing')
+        with self.assertRaises(ValueError):
+            billing.load_limit(home, 0)
+
     def test_zero_and_mixed_caps(self):
-        a = self.client(LUO_DAILY_TOKENS=0)
+        a = self.client(LUO_DAILY_TOKENS=0, LUO_DAILY_USD=.5)
         b = self.client('https://relay.test/v1',LUO_DAILY_USD=0)
         with patch.object(model,'_post',return_value=CHAT):
             for client in (a,b):

@@ -22,6 +22,10 @@ assert(drained({...old, charged_tokens: 1000})); assert(halted({...old, daily_to
 // A token limit of zero does not stop a priced model, and a dollar limit of zero does not stop an unpriced one.
 assert(!halted({...paid, daily_tokens: 0})); assert(halted({...paid, daily_usd: 0})); assert(!halted({...old, mode: 'tokens', daily_usd: 0}));
 assert(drained({...paid, share: 1}));
+assert.equal(share({...paid, share: undefined, usd_reserved: .5, charged_tokens: 2000, unpriced_tokens: 1000}), .3);
+const tokenDay = {...old, mode: 'tokens', charged_tokens: 2000, unpriced_tokens: 200, usd: 10, daily_usd: 10};
+assert.equal(share(tokenDay), .2);
+assert.equal(amount(tokenDay), amount({...old, charged_tokens: 200}));
 has(amount(paid), '已花 $2.50', '上限 $10.00'); has(amount(old), 'Token');
 
 const mixed = [day(7, {usd: null}), day(8, {usd: 1.5, usd_chat: 1.5, usd_notes: 0, usd_other: 0, unpriced: 42000}), day(9, {usd: 2.5, usd_chat: 2.5, usd_notes: 0, usd_other: 0, unpriced: 0})];
@@ -49,4 +53,13 @@ assert(!page(make({...paid, rate: null}, mixed)).includes('当前价格'));
 app = make(paid, mixed);
 await usage.actions.usd(app, {value: '2'}); has(app.asked[0].text, '已用 $2.50', '新的上限 $2.00'); assert.equal(app.saved.length, 0);
 await usage.actions.usd(app, {value: '20'}); assert.deepEqual(app.saved, [['settings.usd', 20]]);
+app = make(tokenDay, mixed);
+await usage.actions.tokens(app, {value: '500'});
+assert.deepEqual(app.saved, [['settings.tokens', 500]]);
+app = make({...paid, unpriced_tokens: 1000}, mixed);
+await usage.actions.tokens(app, {value: '0'});
+assert.deepEqual(app.saved, [['settings.tokens', 0]]);
+app = make({...paid, usd_reserved: 1}, mixed);
+await usage.actions.usd(app, {value: '3'});
+assert.equal(app.asked.length, 1);
 console.log('Spending checks passed.');

@@ -169,21 +169,21 @@ def _scene(box, burst, name, pictures, now, zone=localtime.DEFAULT, opened=(), s
             continue
         if not mid.startswith(base.VISIT_PREFIX) and not box._recalled(uid, mid) and (job or status not in ('thinking','stopped','resumed')):
             body = _clean(voice_text.fill(job.text, job.heard, bool(getattr(job,'chat',''))) if getattr(job,'heard','') else job.text if job else text)
-            if not job and pictures.get(mid):
-                for i in pictures[mid]:
-                    photos.append((chr(65+len(photos)), mid, i+1))
-                    tag = f'[图{photos[-1][0]}]'
-                    body = body.replace('[图]', tag, 1) if '[图]' in body and mid not in opened else body+tag
+            labels = {}
+            for i in pictures.get(mid, {}):
+                label = chr(65+len(photos))
+                photos.append((label, mid, i+1))
+                labels[i] = f'[图{label}]'
+            if job and job.images:
+                body += ''.join(labels.get(i, '[图]')+mark for i, (_, _, mark) in enumerate(job.images))
+            elif labels:
+                # Recovered turns already have placeholders. Keep each label on
+                # its own slot even when an earlier picture is missing.
+                slots = body.split('[图]') if mid not in opened else [body]
+                body = slots[0]+''.join(labels.pop(i, '[图]')+part for i, part in enumerate(slots[1:]))
+                body += ''.join(labels.values())
             elif not job and voice_text.FORWARD.search(body):
                 body = re.sub('（图[1-3]）', '（图片）', body)  # Its pictures were shown in that turn only.
-            if job:
-                for i in range(max(len(job.images), len(pictures.get(mid, {})))):
-                    if i in pictures.get(mid, {}):
-                        label = chr(65+len(photos))
-                        photos.append((label, mid, i+1))
-                        body += f'[图{label}]'
-                    else:
-                        body += '[图]'
             sources[seq*8] = text
             lines.append(scene.Line(0, seq*8, mid, 'p1', name, ts, body, (), None, '', bool(job)))
         for i, rid, bubble in _placed(box, uid, mid, receipt, answer):
@@ -611,7 +611,7 @@ class Turn:
                         if not box._can_store(j) or j.ts <= box._cutoff(j.uid):
                             continue
                         if box.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
-                                VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,j.text+'[图片]'*len(j.images))).rowcount:
+                                VALUES(?,?,?,?,'skipped')""", (j.uid,j.mid,j.ts,base._saved_text(j))).rowcount:
                             box._observe(j)
                         box._keep_person(j)
                 continue
@@ -678,7 +678,7 @@ class Turn:
             item = self.voices.get(self.scope,j.mid) if self.voices and (getattr(j,'voice',False) or getattr(j,'chat','')) else None
             if item and item.text and not getattr(j,'heard',''):
                 j.heard, news = item.text, True
-                j.images.extend((dict(url=uri),'') for uri in item.pictures)
+                j.images.extend((dict(url=uri),'','') for uri in item.pictures)
                 self.pictures.pop(j.mid, None)  # Its own pictures are read again together with these.
         for mid in self.opened - self.earlier.keys() - {j.mid for j in self.burst}:
             item = self.voices.get(self.scope,mid)

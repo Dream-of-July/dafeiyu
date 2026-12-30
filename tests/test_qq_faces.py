@@ -200,6 +200,6 @@ class QQFacesTest(unittest.TestCase):
         inbox.feed(mid='2', body=[{'type': 'market_face', 'data': {
             'summary': '[狗头]', 'file': inbox_fixture.PNG,
         }}])
-        self.assertEqual(inbox.calls[-1][1]['text'], '')
+        self.assertEqual(inbox.calls[-1][1]['text'], '[图片]'+qq.STICKER)
         self.assertEqual(inbox.calls[-1][1]['images'], 1)
         self.assertEqual(inbox.calls[-1][1]['recent'][0]['human'], '[商城表情 · 狗头]')

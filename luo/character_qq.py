@@ -55,9 +55,13 @@ class Sync:
         data = pictures.decode(text, for_qq=True) if 'avatar' in payload else b''
         job = _Job(self, source, text, hashlib.sha256(data).digest(), 'anyway' in payload)
         previous = self.current
-        if previous and text is None and previous.key == job.key and not previous.state['avatar']:
-            # Only her name changed meanwhile. The picture still has to go out.
-            job.source, job.text, job.digest, job.anyway = previous.source, previous.text, previous.digest, previous.anyway
+        if previous and text is None and previous.key == job.key:
+            if previous.avatar_write is not None:
+                # The single worker finishes this receipt before it runs the new job.
+                job.avatar_write = previous.avatar_write
+                job.state['avatar'] = job.avatar_write['avatar']
+            elif not previous.state['avatar']:
+                job.source, job.text, job.digest, job.anyway = previous.source, previous.text, previous.digest, previous.anyway
         if previous:
             previous.cancel.set()
         self.current, self.state = job, job.state
@@ -81,6 +85,8 @@ class Sync:
                     self.current = None
                     return
                 job = self.current
+                if job.avatar_write is not None:
+                    job.state['avatar'] = job.avatar_write['avatar']
 
 
 class _Job:
@@ -95,6 +101,7 @@ class _Job:
         self.rooms = tuple(self.app.rooms)
         self.cancel = threading.Event()
         self.worn = None
+        self.avatar_write = None
         self.state = _state('running', len(self.rooms))
 
     def allowed(self):
@@ -109,6 +116,12 @@ class _Job:
         # Only the member actions carry group_id on the wire.
         scope = room or self.rooms[0]
         def guard():
+            current = self.sync.current
+            # OneBot checks again after waiting for a free slot. A rename can
+            # keep this write alive, but never across accounts or connections.
+            if action == 'set_qq_avatar' and current and current.avatar_write is self.state:
+                return (current.wire is self.wire and current.generation == self.generation
+                        and current.bot == self.bot and current.allowed() and scope in self.app.rooms)
             return self.allowed() and scope in self.app.rooms
         if not guard():
             raise ValueError('cancelled')
@@ -151,6 +164,8 @@ class _Job:
 
     def avatar(self):
         store = self.app.characters
+        if self.avatar_write is not None:
+            return self.avatar_write['avatar']
         if self.text is None:
             return ''
         if store.qq != self.bot and self.bot not in store.before:
@@ -162,6 +177,10 @@ class _Job:
                 return 'kept'
             if self.worn == self.digest:
                 return 'same'
+        with self.app.mutex:
+            if not self.allowed():
+                return 'failed'
+            self.avatar_write = self.state
         result = self.write('set_qq_avatar', _avatar_params(self.text))
         if result == 'done':
             if worker := getattr(self.app, 'avatar_worker', None):

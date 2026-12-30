@@ -607,6 +607,24 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual(self.rows(), [('1','unknown','已确认','8001')])
         self.assertIn('已确认', str(self.view()))
 
+    def test_sticker_history(self):
+        image = dict(type='image', data=dict(file=fixture.PNG))
+        sticker = dict(type='image', data=dict(file=fixture.PNG, sub_type=1))
+        self.script = [dict(say=['看到了'])]*3
+        self.feed(1, [image, sticker, dict(type='mface', data=dict(file=fixture.PNG))])
+        labels = '[图A][图B]（表情包）[图C]（表情包）'
+        self.assertIn(labels, self.prompt())
+        self.assertEqual(self.inbox.db.execute('SELECT text FROM inbox').fetchone(),
+                         ('[图片][图片]（表情包）[图片]（表情包）',))
+        self.end()
+        self.start()
+        self.feed(2, [dict(type='reply', data=dict(id='1')), dict(type='text', data=dict(text='这个呢'))])
+        self.assertIn(labels, self.prompt())
+        self.inbox._private_threads.clear()
+        self.inbox.db.execute("DELETE FROM inbox_media WHERE idx=0")
+        self.feed(3, '还记得吗')
+        self.assertIn('[图][图A]（表情包）[图B]（表情包）', self.prompt())
+
     def test_image_labels_and_previous(self):
         self.studio.controls['lookup'] = 'local'
         image = dict(type='image',data=dict(file=fixture.PNG))

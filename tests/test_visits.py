@@ -217,6 +217,17 @@ class Visits(unittest.TestCase):
         self.assertFalse(self.store.ready)
         self.assertFalse(self.out)
 
+    def test_removed_group(self):
+        self.line('a', '周三面试')
+        self.compose([dict(self.item(), who=self.people[A], ev=[1])])
+        self.assertEqual(self.pending(), [(A, WHY, 0)])
+        self.app.rooms = ['40404']
+        self.restart()
+        self.now = WED
+        self.assertIsNone(self.store.next())
+        self.assertEqual(self.pending(), [])
+        self.assertTrue(self.store._valid(self.db, A, [('', 'private', MONDAY)]))
+
     def test_group_to_opening_and_filtered_recent(self):
         self.line('a','周三面试')
         self.assertEqual(self.compose([dict(self.item(),who=self.people[A],ev=[1])])['status'],'ok')

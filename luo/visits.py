@@ -230,6 +230,8 @@ class Store:
     def _valid(self, db, uid, evidence):
         cutoff = max(self.box._cutoff(uid), cards.cutoffs(db).get(uid, -1))
         for room, mid, ts in evidence:
+            if room and room not in self.app.rooms:
+                return False
             if not mid or ts <= cutoff or (
                     _withdrawn(self.app, db, room, mid) if room else self.box._recalled(uid, mid)):
                 return False

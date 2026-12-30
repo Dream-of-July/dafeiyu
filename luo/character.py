@@ -21,7 +21,13 @@ FILE = 'characters.json'
 LEGACY_NAME = BUILTINS[DEFAULT]['name']
 _builders = []
 _turn = ContextVar('character', default=None)
-_names = {word for item in BUILTINS.values() for word in (item['name'], *item['calls'])}
+_builtin_names = {word for item in BUILTINS.values() for word in (item['name'], *item['calls'])}
+_names = _builtin_names
+
+
+def _saved_names(items):
+    global _names
+    _names = _builtin_names | {word for item in items.values() for word in (item['name'], *item['calls'])}
 
 
 def shipped(key=DEFAULT):
@@ -36,7 +42,6 @@ class Profile:
         self.views = {}
         self.pattern = re.escape(data['name'])
         calls = dict.fromkeys([data['name'], *data['calls']])
-        _names.update(calls)
         self.original_calls = (data['id'] == DEFAULT and data['name'] == LEGACY_NAME
                                and data['calls'] == BUILTINS[DEFAULT]['calls'])
         self.calls = re.compile('|'.join(map(re.escape, calls)))
@@ -301,7 +306,7 @@ class Store:
                 atomic_write(native, self.path, self.saved)
             except OSError:
                 self.note = 'unavailable'
-        _names.update(word for item in self.items.values() for word in (item['name'], *item['calls']))
+        _saved_names(self.items)
         configure(self.items[self.active])
 
     def _load(self, doc):
@@ -364,6 +369,7 @@ class Store:
             atomic_write(native, self.path, self.saved)
             raise
         self.active, self.items, self.pictures, self.saved = active, items, pictures, data
+        _saved_names(items)
         if profile:
             _active = profile
 

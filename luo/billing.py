@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_UP
 import json
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -20,6 +21,8 @@ _pending = {}  # unsent reservations owned by live connections in this process
 
 
 def default_usd(tokens):
+    if tokens == 0:
+        return 0
     return max(1, (tokens + 150000) // 300000) / 2
 
 
@@ -30,28 +33,33 @@ def valid_usd(value):
 
 def load_limit(home, tokens):
     path = home / 'daily-usd.json'
-    if path.is_symlink():
-        raise ValueError('daily-usd')
-    if not path.exists():
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return default_usd(tokens)
-    value = json.loads(path.read_bytes())['usd']
-    if not valid_usd(value):
+    except OSError:
+        return 0
+    if stat.S_ISLNK(mode):
         raise ValueError('daily-usd')
-    return value
+    if not stat.S_ISREG(mode):
+        return 0
+    try:
+        doc = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return 0
+    value = doc.get('usd') if isinstance(doc, dict) else None
+    return value if valid_usd(value) else 0
 
 
 def share(usage):
-    mode = usage.get('mode', 'tokens')
-    ratios = [usage['calls'] / usage['daily_calls'] if usage['daily_calls'] else 1]
-    for key, amount, cap in (
-        ('tokens', usage.get('unpriced_tokens', usage.get('charged_tokens', 0)), usage['daily_tokens']),
-        ('usd', usage.get('usd', 0) + usage.get('usd_reserved', 0), usage.get('daily_usd', 0)),
-    ):
-        if cap:
-            ratios.append(amount / cap)
-        elif key == mode:
-            ratios.append(1)
-    return max(ratios)
+    calls = usage['calls'] / usage['daily_calls'] if usage['daily_calls'] else 1
+    if usage.get('mode') == 'usd':
+        amount = usage.get('usd', 0) + usage.get('usd_reserved', 0)
+        cap = usage.get('daily_usd', 0)
+    else:
+        amount = usage.get('unpriced_tokens', usage.get('charged_tokens', 0))
+        cap = usage['daily_tokens']
+    return max(calls, amount / cap if cap else 1)
 
 
 def low(usage, calls):

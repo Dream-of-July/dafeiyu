@@ -1681,9 +1681,12 @@ class Studio:
                 moderation.save_counts(self.home,data,s['moderation'])
                 counts_saved=True
                 if path.is_symlink():raise OSError()
-                previous=path.read_bytes() if path.exists() else None
-                atomic(path,raw(dict(usd=s['usd'])))
-                limit_saved=True
+                # Preserve the initial rate across token edits. Only an explicit
+                # dollar edit may replace an existing (possibly damaged) file.
+                if 'usd' in patch or not path.exists():
+                    previous=path.read_bytes() if save_seed and path.exists() else None
+                    atomic(path,raw(dict(usd=s['usd'])))
+                    limit_saved=True
             if save_seed:
                 emoji_library._write(seed_path,raw(dict(v=1,lines=s['voiceLines'])))
         except (OSError,ValueError):
