@@ -214,7 +214,7 @@ python3 scripts/ui_preview.py --port 8000 --scenario live
 
 **三步入群**
 
-1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.2.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
+1. 到 [Releases](https://github.com/Dream-of-July/dafeiyu/releases/latest) 下载 `dafeiyu-2.2.1.zip` 并解压。试玩时用 Git 拿过的，直接用那个文件夹。
 2. 双击 `Install.command`，等工作台自动打开。
 3. 照着网页走完三步：填 OneBot 的地址和口令，点选主人和群聊，连上模型。中间她会重启一两次，页面自己接着往下走。
 
