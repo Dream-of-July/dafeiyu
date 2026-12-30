@@ -109,7 +109,7 @@ function limits(app) {
         ${paid ? pick(app, 'settings.usd', '金额', MONEY, u.daily_usd, 'usd', {unusual: usd}) : ''}
         ${paid && !unpriced(u) ? '' : pick(app, 'settings.tokens', paid ? '无法计价的 Token' : 'Token 用量', AMOUNTS, S.settings.tokens, 'tokens', {unusual: tokens})}
         ${period(app)}`,
-        {note: `由群聊、私聊和表情识别共用。任意一项达到上限后即停止。${why}`});
+        {note: `由群聊、私聊和表情识别共用。${paid && unpriced(u) ? '调用次数或金额达到上限后即停止，“无法计价的 Token”只限制没有价格的模型。' : '任意一项达到上限后即停止。'}${why}`});
 }
 
 const wired = new WeakSet();

@@ -2049,8 +2049,9 @@ class Studio:
                         name=presentation.clean(roster.get('name')) or presentation.clean(self.aliases.get(uid))
                         place['name']=name if name and uid in self.rooms else '已移除的群聊'
                     else:
-                        contact=self.inbox.contacts.get(uid,{}) if self.inbox else {}
-                        place['name']=contact.get('name') or '已移除的好友'
+                        contact=self.inbox.contacts.get(uid) if self.inbox else None
+                        place['name']=(owner_info.name if uid==str(self.july) else '已移除的好友' if contact is None
+                                       else contact.get('name') or '好友')
                 page['reviews']=emoji_library.limits.get(self.home,'sticker_reviews_per_day')
                 return page
             note=string(p['note'],40,empty=True) if 'note' in p else None

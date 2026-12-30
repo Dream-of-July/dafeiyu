@@ -102,6 +102,18 @@ class Rates(unittest.TestCase):
         self.assertEqual(line.quote(100,10,NOW,written=2),260)
 
 
+class Days(unittest.TestCase):
+    def test_a_day_without_any_price_is_unknown_and_not_zero(self):
+        db = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(db.close)
+        model.init_ops(db)
+        day = NOW // 86400 * 86400
+        free = billing.Line('subscription', 'gpt-6.1-terra')
+        model.record_op(db, day+9, 'gateway', '群聊', 'ok', 1000, 200, 1200, bill=billing.Bill(free))
+        row, = billing.history(db, day, day+86400, set())['days']
+        self.assertEqual((row['calls'], row['tokens'], row['usd'], row['unpriced']), (1, 1200, None, 1200))
+
+
 class Ledger(unittest.TestCase):
     def setUp(self):
         self.db = self.enterContext(closing(sqlite3.connect(':memory:',isolation_level=None,check_same_thread=False)))

@@ -61,6 +61,7 @@ def _now():
 
 # A colon cannot occur in an incoming OneBot mid.
 VISIT_PREFIX = 'visit:'
+REST_INTERVAL = 5  # seconds between two looks at what waited for the end of a rest
 
 
 def _day(now, zone=localtime.DEFAULT):
@@ -232,6 +233,7 @@ class Inbox:
                 (SELECT 1 FROM inbox i WHERE i.uid=inbox_rest.uid AND i.mid=inbox_rest.mid
                  AND i.receipt IS NULL AND i.status IN ('silent','skipped'))''')
             self.rest_waiting = bool(self.db.execute('SELECT 1 FROM inbox_rest LIMIT 1').fetchone())
+            self._rest_next = 0
 
         from .private_catchup import Backlog
         self.backlog = Backlog(self)
@@ -617,7 +619,10 @@ class Inbox:
                     if self._since is not None and self._since>_now()+15:self._since=_now()
                     for key,entry in list(self._visual.items()):
                         if entry[0]<time.monotonic():self._visual.pop(key,None)
-                if self.rest_waiting:
+                if self.rest_waiting and time.monotonic() >= self._rest_next:
+                    # A line that must not be answered now, such as one from a friend who was
+                    # switched off, stays for ten hours. Do not ask for it five times a second.
+                    self._rest_next = time.monotonic()+REST_INTERVAL
                     try:
                         self.resume_rests()
                     except (ValueError,OSError,sqlite3.Error):
@@ -830,6 +835,10 @@ class Inbox:
         peer=self._key(j.uid)
         persisted_stop = getattr(j, 'persisted_stop', False)
         if peer in self._refusals and j.boundary!='resume' and not persisted_stop:return
+        log=getattr(self.studio,'timeline',None)
+        films = (getattr(j,'video',False) and self.studio.controls.get('mate') and getattr(log,'films',None))
+        voices = getattr(j,'voice',False) and self.studio.controls.get('mate') and getattr(log,'voices',None)
+        unsupported = j.display_only and not films and not voices
         with self._sql,self._lock,self.db:
             if not self._can_store(j):return
             cutoff=self._cutoff(j.uid)
@@ -856,11 +865,11 @@ class Inbox:
                 self._observe(j)
             if not rested:
                 self.visits.received(j)
-            if getattr(j,'defer',False):
+            if getattr(j,'defer',False) and not unsupported:
                 self.db.execute("UPDATE inbox SET status='silent' WHERE uid=? AND mid=?",(j.uid,j.mid))
                 self.db.execute('INSERT OR IGNORE INTO inbox_rest VALUES(?,?,?,?)',(j.uid,j.mid,j.quoted,j.notice))
                 self.db.execute('DELETE FROM inbox_owed WHERE uid=?',(j.uid,))
-                self.rest_waiting = True
+                self.rest_waiting, self._rest_next = True, 0
             if j.boundary=='stop' and not persisted_stop:
                 self.visits.drop(j.uid)
                 self.db.execute('INSERT OR IGNORE INTO inbox_refusals VALUES(?)',(peer,))
@@ -871,9 +880,6 @@ class Inbox:
             rows = self.db.execute("""SELECT text,answer,mid,receipt,ts FROM inbox WHERE uid=? AND mid<>?
                        AND status IN ('sent','silent') AND ts>=? ORDER BY ts DESC,rowid DESC LIMIT 6""",
                        (j.uid,j.mid,max(j.ts-86400,cutoff+1))).fetchall()
-        log=getattr(self.studio,'timeline',None)
-        films = (getattr(j,'video',False) and self.studio.controls.get('mate') and getattr(log,'films',None))
-        voices = getattr(j,'voice',False) and self.studio.controls.get('mate') and getattr(log,'voices',None)
         if log is not None and j.packet is not None:
             try:
                 # Serialize capture with the cutoff write. A late attachment
@@ -894,7 +900,7 @@ class Inbox:
             finally:j.packet=None
         if j.stop:
             return self._update(j,'resumed' if j.boundary=='resume' else 'stopped')
-        if j.display_only and not films and not voices:
+        if unsupported:
             return self._update(j,'unsupported')
         if self._receipts_ready:
             from . import mate_private

@@ -378,7 +378,7 @@ def history(db, start, end, notes):
             for ts in range(start, end, 86400)]
     # Input from before cache reads were recorded is left out, or that day would look like a run of misses.
     for day, task, calls, tokens, known, micros, unpriced, cached, cacheable in db.execute("""
-            SELECT (ts-?)/86400 AS idx,task,count(*),sum(charged),count(c.op),sum(c.micros),
+            SELECT (ts-?)/86400 AS idx,task,count(*),sum(charged),count(c.micros),sum(c.micros),
                    sum(CASE WHEN c.micros IS NULL THEN charged ELSE 0 END),sum(r.cached),
                    sum(CASE WHEN o.rowid>=(SELECT min(op) FROM ops_cached) THEN prompt END)
             FROM ops o LEFT JOIN ops_cost c ON c.op=o.rowid LEFT JOIN ops_cached r ON r.op=o.rowid

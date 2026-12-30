@@ -7,7 +7,7 @@ import time
 
 from platforms import capabilities, native
 from platforms.base import atomic_write
-from . import bridge, emoji_library, liveconfig, onebot, outside, voice
+from . import bridge, character, emoji_library, liveconfig, onebot, outside
 from . import owner as owner_info
 from .studio import Problem, check, raw
 
@@ -313,7 +313,7 @@ class Chats:
             if hasattr(a, 'characters'):
                 profiles.extend(a.characters.items.values())
             # Settings with the owner's name in the persona are refused at startup.
-            check(all(item['persona'] == voice.CHARACTER or name not in item['persona'] for item in profiles),
+            check(all(item['persona'] in character.SHIPPED_PERSONAS or name not in item['persona'] for item in profiles),
                   f'“性格”中包含“{name}”，请先修改“性格”再使用此称呼')
             uid = a.july
             if 'id' in p:

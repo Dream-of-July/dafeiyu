@@ -162,6 +162,15 @@ class Bindings(Home):
         self.assertFalse(app.moderator._base(OLD))
         self.assertIn(PEER, app.moderator._protected)
 
+    def test_sticker_sources_name_the_owner_and_a_friend_without_a_name(self):
+        from test_emoji_library import png
+        self.app.album.keep('private:'+OWNER, png(), '猫咪', 10)
+        self.app.album.keep('private:'+PEER, png(1), '小狗', 11)
+        self.app.inbox.contacts[PEER]['name'] = ''
+        names = {p['id']: p['name'] for p in self.post('album')['places']}
+        self.assertEqual(names['private:'+OWNER], studio.owner_info.name)
+        self.assertEqual(names['private:'+PEER], '好友')
+
     def test_album_without_room_and_orphan_sources(self):
         from test_emoji_library import png
         a=self.app.album
@@ -499,6 +508,10 @@ class Owner(Home):
     def test_only_the_name(self):
         self.assertEqual(self.post('chat-owner', name='小满', pronoun='她'), dict(restarting=True))
         self.assertEqual(self.owners(), [OWNER]*3)
+
+    def test_words_of_a_built_in_character_may_be_the_name(self):
+        self.assertTrue(any('小猫' in text for text in studio.character.SHIPPED_PERSONAS))
+        self.assertEqual(self.post('chat-owner', name='小猫', pronoun='她'), dict(restarting=True))
 
     def test_refusals_change_nothing(self):
         before = self.live.read_bytes(), self.roster.read_bytes(), self.policy.read_bytes()

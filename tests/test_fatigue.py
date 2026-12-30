@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -370,6 +371,27 @@ class Workers(unittest.TestCase):
         self.assertEqual(len(f.calls),4)
         self.assertTrue(any('第一句' in p.text and '第二句' in p.text for _,p,_ in f.calls[2:]))
         self.assertNotIn('这条撤回',f.prompt())
+
+    def test_a_file_sent_during_a_rest_costs_nothing_afterwards(self):
+        f = self.worker(True)
+        f.feed(1,[dict(type='file',data=dict(name='report.pdf'))])
+        self.assertFalse(f.inbox.db.execute('SELECT 1 FROM inbox_rest').fetchone())
+        f.advance(1201)
+        f.inbox.resume_rests()
+        f.inbox._q.join()
+        self.assertFalse(f.calls)
+        self.assertEqual(f.inbox.db.execute("SELECT status FROM inbox WHERE mid='1'").fetchone(),('unsupported',))
+
+    def test_a_line_that_cannot_be_answered_is_not_asked_for_all_the_time(self):
+        f = self.worker(True)
+        f.feed(1,'在吗',dm.B)
+        f.advance(1201)
+        with patch.object(f.inbox.choices,'allowed',return_value=False), \
+                patch.object(f.inbox,'resume_rests',wraps=f.inbox.resume_rests) as asked:
+            f.inbox._rest_next = 0
+            time.sleep(1.2)
+        self.assertTrue(f.inbox.rest_waiting)
+        self.assertEqual(asked.call_count,1)
 
     def test_switch_and_stop(self):
         f = self.worker(True)
