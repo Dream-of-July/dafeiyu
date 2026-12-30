@@ -26,7 +26,8 @@ _MAX_REQUEST = 4096
 _MAX_MODEL = 4
 _MAX_MEDIA = 8
 _MAX_DECODES = 8
-_DECODE_WAIT = 10  # One clip may keep the decoder for 8 seconds.
+_DECODE_WAIT = 10  # One still may keep the picture decoder for 8 seconds.
+_VIDEO_DECODE_WAIT = .5  # Allow the previous response to close before admitting the fallback.
 
 
 def open_workbench(port):
@@ -406,6 +407,8 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
     active = set()
     closed = False
     decoders = threading.BoundedSemaphore(1)
+    movies = threading.BoundedSemaphore(1)
+    movie_requests = threading.BoundedSemaphore(2)
     phone_commands = threading.BoundedSemaphore(4)  # Two slow looks must not stop an 'open'.
 
     def send(number, payload):
@@ -503,27 +506,40 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
         finally:
             jobs.release()
 
-    def decode_job(number, operation):
-        route = _ROUTES['decode'] + number
-        peer = None
-        if decoders.acquire(timeout=_DECODE_WAIT):
-            try:
-                local, peer = relays.pair()
-            except OSError:
-                decoders.release()
-        if peer is None:
-            with state:
-                active.discard(route)
-            send(number, b'')
-            return
+    def decode_job(number, operation, movie, seconds):
+        route = (b'V' if movie else _ROUTES['decode']) + number
+        slot = movies if movie else decoders
+        deadline = time.monotonic() + seconds if seconds is not None else None
         try:
-            with local:
-                connect(route, number, lambda: (peer, None))
-                decode(operation, local)
-        except (OSError, ValueError):
-            pass
+            wait = _VIDEO_DECODE_WAIT if movie else _DECODE_WAIT
+            if not slot.acquire(timeout=wait if deadline is None else min(wait, seconds)):
+                with state:
+                    active.discard(route)
+                send(number, b'')
+                return
+            try:
+                try:
+                    local, peer = relays.pair()
+                except OSError:
+                    with state:
+                        active.discard(route)
+                    send(number, b'')
+                    return
+                with local:
+                    connect(route, number, lambda: (peer, None))
+                    if deadline is None:
+                        decode(operation, local)
+                    else:
+                        left = deadline - time.monotonic()
+                        if left > 0:
+                            decode(operation, local, left)
+            except (OSError, ValueError):
+                pass
+            finally:
+                slot.release()
         finally:
-            decoders.release()
+            if movie:
+                movie_requests.release()
 
     def phone_command(number, argument):
         try:
@@ -639,14 +655,33 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
                     send(number, b'')
                 continue
             if code == _ROUTES['decode']:
-                from .media import OPERATIONS
+                from .media import MOVIES, OPERATIONS, VIDEO_SECONDS
+                operation, separator, budget = host.partition(':')
+                movie = operation in MOVIES
+                seconds = None
+                valid = operation in OPERATIONS
+                if separator:
+                    valid = movie and budget.isascii() and budget.isdecimal() and len(budget) <= 5
+                    if valid:
+                        seconds = int(budget)/1000
+                        valid = 0 < seconds <= VIDEO_SECONDS
+                route = (b'V' if movie else code) + number
                 with state:
-                    allowed = (decode is not None and host in OPERATIONS and number not in pending
-                               and sum(entry[:1] == code for entry in active) < _MAX_DECODES)
+                    allowed = (decode is not None and valid and number not in pending
+                               and route not in active
+                               and (movie_requests.acquire(False) if movie else
+                                    sum(entry[:1] == code for entry in active) < _MAX_DECODES))
                     if allowed:
-                        active.add(code + number)
+                        active.add(route)
                 if allowed:
-                    threading.Thread(target=decode_job, args=(number, host), daemon=True).start()
+                    try:
+                        threading.Thread(target=decode_job, args=(number, operation, movie, seconds), daemon=True).start()
+                    except RuntimeError:
+                        if movie:
+                            movie_requests.release()
+                        with state:
+                            active.discard(route)
+                        send(number, b'')
                 else:
                     send(number, b'')
                 continue

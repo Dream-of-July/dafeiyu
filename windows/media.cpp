@@ -24,7 +24,8 @@
 using Microsoft::WRL::ComPtr;
 constexpr DWORD MaxInput = 48 * 1024 * 1024;
 constexpr DWORD MaxJpeg = 1024 * 1024;
-constexpr ULONGLONG ReadTime = 6000;  // Of the 8 seconds that media.py waits.
+constexpr ULONGLONG ReadTime = 14000;  // media.py sets the scan and render budgets below its hard timeout.
+constexpr ULONGLONG RenderTime = 17000;
 constexpr DWORD FirstVideo = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
 constexpr DWORD AllStreams = static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS);
 constexpr DWORD MediaSource = static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE);
@@ -101,7 +102,7 @@ static Picture raster(IWICImagingFactory* factory, IWICBitmapSource* source, UIN
     return {width,height,std::move(pixels)};
 }
 
-static void jpeg(IWICImagingFactory* factory, const Picture& image) {
+static std::vector<BYTE> encode_jpeg(IWICImagingFactory* factory, const Picture& image) {
     const auto& [width,height,pixels] = image;
     ComPtr<IStream> output;
     check(CreateStreamOnHGlobal(nullptr, TRUE, &output));
@@ -128,8 +129,13 @@ static void jpeg(IWICImagingFactory* factory, const Picture& image) {
     ULONG count;
     check(output->Read(bytes.data(), ULONG(bytes.size()), &count));
     require(count == bytes.size());
-    number(count);
-    write(bytes.data(), count);
+    return bytes;
+}
+
+static void jpeg(IWICImagingFactory* factory, const Picture& image) {
+    const auto bytes = encode_jpeg(factory,image);
+    number(DWORD(bytes.size()));
+    write(bytes.data(), DWORD(bytes.size()));
 }
 
 static UINT photo_orientation(IWICBitmapDecoder* decoder, IWICBitmapFrameDecode* frame) {
@@ -276,8 +282,9 @@ static void still(IWICImagingFactory* factory, IStream* stream, const wchar_t* o
     jpeg(factory, raster(factory,frame.Get(),photo_orientation(decoder.Get(),frame.Get()),narrow ? 768 : 1280,narrow));
 }
 
-static ComPtr<IMFSample> sample_at(IMFSourceReader* reader, LONGLONG tick, ULONGLONG until) {
+static ComPtr<IMFSample> sample_at(IMFSourceReader* reader, LONGLONG tick, ULONGLONG until, bool needPicture) {
     stage = "seek";
+    require(needPicture || GetTickCount64() < until);
     PROPVARIANT time{};
     time.vt = VT_I8;
     time.hVal.QuadPart = tick;
@@ -289,7 +296,7 @@ static ComPtr<IMFSample> sample_at(IMFSourceReader* reader, LONGLONG tick, ULONG
         check(reader->ReadSample(FirstVideo, 0, nullptr, &flags, &timestamp, &sample));
         if (flags & MF_SOURCE_READERF_ERROR) throw E_FAIL;
         return (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
-    }, [&] { return GetTickCount64() >= until; });
+    }, [&] { return GetTickCount64() >= until; }, needPicture);
     if (!nearest) std::fprintf(stderr, "source reader flags=0x%08lX\n", flags);
     require(nearest.Get() != nullptr);
     return nearest;
@@ -364,7 +371,7 @@ static UINT video_orientation(IMFSourceReader* reader, UINT32 width, UINT32 heig
     return turn == MFVideoRotationFormat_90 ? 6 : 8;
 }
 
-static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG started, bool film) {
+static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG started, ULONGLONG budget, ULONGLONG render, bool film) {
     stage = "create media reader";
     ComPtr<IMFByteStream> inputBytes;
     check(MFCreateMFByteStreamOnStream(stream, &inputBytes));
@@ -419,23 +426,37 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG
     };
     if (!film) {
         number(DWORD((ticks + 9'999'999) / 10'000'000));
-        unsigned taken = 0;
+        unsigned taken = 0, written = 0;
         for (const unsigned position : {10, 50, 85}) {
-            auto sample = sample_at(reader.Get(), LONGLONG(ticks * position / 100), started + ReadTime * ++taken / 3);
-            jpeg(factory, extract(sample.Get(),1280));
+            if (taken && GetTickCount64() >= started + budget) break;
+            const auto until = started + budget * ++taken / 3;
+            std::vector<BYTE> bytes;
+            try {
+                auto sample = sample_at(reader.Get(), LONGLONG(ticks * position / 100), until, !written);
+                bytes = encode_jpeg(factory, extract(sample.Get(),1280));
+            } catch (HRESULT) {
+                // A failed seek does not invalidate the pictures already written.
+                continue;
+            }
+            number(DWORD(bytes.size()));
+            write(bytes.data(), DWORD(bytes.size()));
+            ++written;
         }
+        require(written != 0);
         return;
     }
     const double seconds = double(ticks)/10'000'000;
     const unsigned limit = ceiling(seconds);
     const unsigned scans = std::min(144u,std::max(limit*3,unsigned(std::ceil(seconds*3))));
     std::vector<Moment> samples;
-    const auto until = started + ReadTime - 1000;
+    const auto until = started + budget;
+    bool attempted = false;
     for (unsigned i : scanOrder(scans)) {
-        if (GetTickCount64() >= until) break;
+        if (attempted && GetTickCount64() >= until) break;
+        attempted = true;
         const LONGLONG wanted = i ? LONGLONG(ticks*(2*i+1)/(2*scans)) : 0;
         try {
-            auto sample = sample_at(reader.Get(),wanted,until);
+            auto sample = sample_at(reader.Get(),wanted,until,samples.empty());
             LONGLONG actual;
             check(sample->GetSampleTime(&actual));
             if (actual < 0 || ULONGLONG(actual) >= ticks) continue;
@@ -448,22 +469,39 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG
     }
     require(!samples.empty());
     auto picked = selectMoments(samples,limit);
+    // Finish the one-page selection first. If drawing the larger plans would
+    // consume the output reserve, return the smaller complete selection.
     const unsigned pages = (unsigned(picked.size())+11)/12;
-    number(std::max(1u,unsigned(std::round(seconds))));
-    number(pages);
-    for (unsigned size = pages; size; --size) {
+    using Page = std::pair<unsigned,std::vector<BYTE>>;
+    std::vector<std::vector<Page>> plans;
+    for (unsigned size = 1; size <= pages; ++size) {
         const auto list = choose(picked,size*12);
+        std::vector<Page> plan;
         for (unsigned page = 0; page < size; ++page) {
+            if (size > 1 && GetTickCount64() >= started + render) break;
             const unsigned start = page*unsigned(list.size())/size;
             const unsigned count = (page+1)*unsigned(list.size())/size-start;
             require(count && count <= 12);
             Sheet sheet(count,list[start]->image.w,list[start]->image.h,true);
-            for (unsigned i = 0; i < count; ++i) {
+            unsigned i = 0;
+            for (; i < count; ++i) {
+                if (size > 1 && GetTickCount64() >= started + render) break;
                 auto f = list[start+i];
                 sheet.put(i,resize(factory,f->image,sheet.cw,sheet.ch),int(f->at/10'000'000));
             }
+            if (i != count || (size > 1 && GetTickCount64() >= started + render)) break;
+            plan.emplace_back(count,encode_jpeg(factory,sheet.image));
+        }
+        if (plan.size() != size) break;
+        plans.push_back(std::move(plan));
+    }
+    number(std::max(1u,unsigned(std::round(seconds))));
+    number(DWORD(plans.size()));
+    for (auto plan = plans.rbegin(); plan != plans.rend(); ++plan) {
+        for (const auto& [count, bytes] : *plan) {
             number(count);
-            jpeg(factory,sheet.image);
+            number(DWORD(bytes.size()));
+            write(bytes.data(), DWORD(bytes.size()));
         }
     }
 
@@ -471,7 +509,15 @@ static void video_frames(IWICImagingFactory* factory, IStream* stream, ULONGLONG
 
 int wmain(int argc, wchar_t** argv) {
     const ULONGLONG started = GetTickCount64();
-    if (argc != 2) return 1;
+    if (argc < 2 || argc > 4) return 1;
+    const bool movie = !wcscmp(argv[1], L"video") || !wcscmp(argv[1], L"film");
+    ULONGLONG budget = ReadTime, render = RenderTime;
+    for (int i = 2; i < argc; ++i) {
+        if (!movie || !*argv[i] || wcsspn(argv[i], L"0123456789") != wcslen(argv[i])
+                || wcslen(argv[i]) > 5) return 1;
+        (i == 2 ? budget : render) = wcstoul(argv[i], nullptr, 10);
+    }
+    if (budget > ReadTime || render > RenderTime || render < budget) return 1;
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
     int result = 1;
     try {
@@ -482,10 +528,10 @@ int wmain(int argc, wchar_t** argv) {
         if (!wcscmp(argv[1], L"still") || !wcscmp(argv[1],L"short")
                 || !wcscmp(argv[1],L"grid") || !wcscmp(argv[1],L"look")) {
             still(factory.Get(), stream.Get(),argv[1]);
-        } else if (!wcscmp(argv[1], L"video") || !wcscmp(argv[1],L"film")) {
+        } else if (movie) {
             check(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
             try {
-                video_frames(factory.Get(), stream.Get(), started, !wcscmp(argv[1],L"film"));
+                video_frames(factory.Get(), stream.Get(), started, budget, render, !wcscmp(argv[1],L"film"));
             } catch (...) {
                 MFShutdown();
                 throw;

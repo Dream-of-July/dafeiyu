@@ -286,7 +286,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                 if SELF_UPDATE:
                     features.append('patches')
         if decode is not None:
-            features.append('sheets')
+            features.extend(('sheets', 'video-budget'))
         if not probe and not routes and not os.path.lexists(installation.root / 'binding.json'):
             features.append('first')
         if not probe and routes:

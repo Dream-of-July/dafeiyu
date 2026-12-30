@@ -1010,7 +1010,7 @@ class MateLive:
                     view = scene.build(self.db,room,now,**args)
             if watching or hearing:
                 if not t.batch.video_until:
-                    t.batch.video_until = time.monotonic()+max(video._WAIT if watching else 0,
+                    t.batch.video_until = time.monotonic()+max(video.wait_seconds() if watching else 0,
                                                                voice_text.WAIT if hearing else 0)
                 if time.monotonic() < t.batch.video_until:
                     # Yield this turn. Other rooms and incoming stop requests keep moving.

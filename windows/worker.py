@@ -49,6 +49,7 @@ def main():
             from windows.workshop_client import PatchClient
             client.patch_service = PatchClient(client)
     client.sheets = 'sheets' in features
+    client.video_budget = 'video-budget' in features
     native.set_network_broker(client)
     native.enable_image_tools((root / 'runtime' / 'media' / 'decode.exe').is_file() and binding['enabled'])
     gateway_link = (Link(client.connector('model', tuple(routes['model'])), credentials['gateway'])

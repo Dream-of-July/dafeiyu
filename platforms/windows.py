@@ -397,12 +397,14 @@ def enable_image_tools(enabled):
 
 
 def decode_media(operation, data, seconds):
-    from windows.media import INPUT_LIMIT, OUTPUT_LIMIT
+    from windows.media import INPUT_LIMIT, OUTPUT_LIMIT, MOVIES, video_request
     from windows.socket_broker import _read
 
     broker = network_broker()
     if not IMAGE_TOOLS or broker is None or not 24 <= len(data) <= INPUT_LIMIT or seconds < 1:
         return b''
+    if operation in MOVIES and getattr(broker, 'video_budget', False):
+        return video_request(broker, operation, data, seconds)
     try:
         with broker.connect('decode', operation) as peer:
             peer.settimeout(min(seconds, 13))

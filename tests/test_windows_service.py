@@ -663,18 +663,18 @@ class Channel(unittest.TestCase):
             done.append(operation)
 
         client, threads = self.decoding(decode)
-        loads = [threads.submit(client.connect, 'decode', operation) for operation in ('video', 'still', 'still')]
+        loads = [threads.submit(client.connect, 'decode', operation) for operation in ('grid', 'still', 'still')]
         self.assertTrue(all(load.result(timeout=5) for load in loads))
         until = time.monotonic() + 5
         while len(done) < 3 and time.monotonic() < until:
             time.sleep(.01)
-        self.assertEqual((sorted(done), max(most)), (['still', 'still', 'video'], 1))
+        self.assertEqual((sorted(done), max(most)), (['grid', 'still', 'still'], 1))
 
     def test_a_decoder_that_stays_busy_is_refused_and_then_free_again(self):
         go = threading.Event()
         self.addCleanup(go.set)
         client, _ = self.decoding(lambda *_: go.wait(5), _DECODE_WAIT=.5)
-        self.assertTrue(client.connect('decode', 'video'))
+        self.assertTrue(client.connect('decode', 'grid'))
         with self.assertRaises(ConnectionError):
             client.connect('decode', 'still')
         go.set()
@@ -684,7 +684,7 @@ class Channel(unittest.TestCase):
         go = threading.Event()
         self.addCleanup(go.set)
         client, threads = self.decoding(lambda *_: go.wait(5), _DECODE_WAIT=5, _MAX_DECODES=2)
-        self.assertTrue(client.connect('decode', 'video'))
+        self.assertTrue(client.connect('decode', 'grid'))
         waiting = [threads.submit(client.connect, 'decode', 'still') for _ in range(2)]
         until = time.monotonic() + 5
         while client.number < 3 and time.monotonic() < until:
@@ -695,6 +695,34 @@ class Channel(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2)
         go.set()
         self.assertTrue(all(load.result(timeout=5) for load in waiting))
+
+    def test_slow_video_does_not_hold_the_picture_lane_or_queue_more_videos(self):
+        go, started, picture = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def decode(operation, peer, seconds=None):
+            if operation in ('film', 'video'):
+                self.assertGreater(seconds, 23)
+                self.assertLessEqual(seconds, 24)
+                started.set()
+                go.wait(5)
+            else:
+                picture.set()
+
+        client, threads = self.decoding(decode)
+        try:
+            self.assertTrue(client.connect('decode', 'film:24000'))
+            self.assertTrue(started.wait(1))
+            with self.assertRaises(ConnectionError):
+                client.connect('decode', 'video:24000')
+            call = threads.submit(client.connect, 'decode', 'still')
+            self.assertTrue(call.result(timeout=1))
+            self.assertTrue(picture.wait(1))
+            for invalid in ('still:20000', 'film:24001', 'film:0', 'film:-1'):
+                with self.assertRaises(ConnectionError):
+                    client.connect('decode', invalid)
+        finally:
+            go.set()
 
     def test_a_broken_page_answers_at_once(self):
         def http(*request):

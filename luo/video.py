@@ -8,6 +8,7 @@ import re
 import threading
 import time
 
+from platforms import capabilities
 from . import preview_image, scene
 from .timeline import VIDEO_MARKER, key
 
@@ -16,6 +17,15 @@ _WAIT = 15
 _MISSING = '有段视频没加载出来，别猜视频里是什么。'
 _MISSING_PHOTO = '有张图没加载出来，别猜图里是什么。'
 _PHOTO = re.compile(r'\[图([A-D])\]')
+
+
+def wait_seconds():
+    if capabilities.media().supervisor_binding:
+        from windows.media import VIDEO_REPLY_WAIT, video_budget_available
+
+        if video_budget_available():
+            return VIDEO_REPLY_WAIT
+    return _WAIT
 
 
 @dataclass(eq=False, repr=False)

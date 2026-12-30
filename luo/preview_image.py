@@ -447,15 +447,23 @@ def _film_sheets(data):
     return {size: pages for size, pages in sheets.items() if len(pages) == size or size == max(sheets)}
 
 
-def film(data, seconds=_FILM_SECONDS, *, alternatives=None):
+def film(data, seconds=None, *, alternatives=None):
     """Ordered sheets. Optionally draw shorter, full-span selections in the same decode pass."""
     from .qq_clips import _mime
     log = logging.getLogger(__name__)
-    frame_limit = capabilities.media().video_frames
+    profile = capabilities.media()
+    frame_limit = profile.video_frames
     if not frame_limit:
         log.warning('视频画面未读取：此系统暂不支持')
         return []
-    until = time.monotonic() + min(seconds, _FILM_SECONDS)
+    limit = _FILM_SECONDS
+    if profile.supervisor_binding:
+        from windows.media import VIDEO_SECONDS, video_budget_available
+
+        if video_budget_available():
+            limit = VIDEO_SECONDS
+    seconds = limit if seconds is None else min(seconds, limit)
+    until = time.monotonic() + seconds
     mime = _mime('video', data) if isinstance(data,bytes) else ''
     suffix = {'video/mp4':'.mp4', 'video/quicktime':'.mov', 'video/3gpp':'.3gp', 'video/3gpp2':'.3g2'}.get(mime)
     if not suffix:
@@ -464,31 +472,36 @@ def film(data, seconds=_FILM_SECONDS, *, alternatives=None):
     decode = capabilities.decoder()
     if decode is not None:
         if frame_limit > 3:
-            if capabilities.media().supervisor_binding:
+            if profile.supervisor_binding:
                 from windows.media import sheets
-                pictures = sheets(decode('film', data, min(seconds, _FILM_SECONDS)), alternatives)
+                pictures = sheets(decode('film', data, seconds), alternatives)
                 if pictures:
                     return pictures
                 seconds = max(0, until - time.monotonic())
                 frame_limit = 3
+                if seconds < 1:
+                    log.warning('视频画面未读取：系统解码失败')
+                    return []
             else:
-                sheets = _film_sheets(decode('film', data, min(seconds, _FILM_SECONDS)))
+                sheets = _film_sheets(decode('film', data, seconds))
                 if not sheets:
                     log.warning('视频画面未读取：系统解码失败')
                     return []
                 if alternatives is not None:
                     alternatives.update(sheets)
                 return sheets[max(sheets)]
-        result = decode('video', data, min(seconds, _FILM_SECONDS))
+        result = decode('video', data, seconds)
         length = int.from_bytes(result[:4], 'big')
         frames = _windows_jpegs(result[4:]) if 0 < length <= 3600 else []
-        if len(frames) != frame_limit:
+        if not frames or (not profile.supervisor_binding and len(frames) != frame_limit):
             log.warning('视频画面未读取：系统解码失败')
             return []
-        pictures = [_marked(frame, _VIDEO_MARK + f'{length}:{page}:3'.encode())
+        count = len(frames)
+        pictures = [_marked(frame, _VIDEO_MARK + f'{length}:{page}:{count}'.encode())
                     for page, frame in enumerate(frames, 1)]
         if alternatives is not None:
-            alternatives.update({1: [_marked(frames[1], _VIDEO_MARK + f'{length}:1:1'.encode())], 3: pictures})
+            alternatives.update({1: [_marked(frames[count//2], _VIDEO_MARK + f'{length}:1:1'.encode())],
+                                 count: pictures})
         return pictures
     sheets = {}
     reason = '无法解码'

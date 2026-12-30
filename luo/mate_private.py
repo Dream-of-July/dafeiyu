@@ -796,7 +796,7 @@ class Turn:
             if watched or hearing:
                 if not self.video_until or hearing.keys()-self.listened:
                     self.video_until = max(self.video_until,base.time.monotonic()+max(
-                        video._WAIT if watched else 0,voice_text.WAIT if hearing else 0))
+                        video.wait_seconds() if watched else 0,voice_text.WAIT if hearing else 0))
                 self.listened.update(hearing)
                 burst = self.burst
                 while (video.waiting(self.films,self.scope,watched) or

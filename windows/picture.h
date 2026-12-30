@@ -32,10 +32,11 @@ inline std::vector<uint8_t> upright(const std::vector<uint8_t>& pixels, uint32_t
 }
 
 // A seek lands on the key frame before the wanted moment, so read on to it. Out of time, the last picture counts.
+// Only the first moment needs to wait for a picture when the budget has already expired.
 template <class Sample, class Read, class Expired>
-Sample read_on(int64_t wanted, Read read, Expired expired) {
+Sample read_on(int64_t wanted, Read read, Expired expired, bool needPicture = true) {
     Sample nearest{};
-    for (bool ended = false; !ended && !(nearest && expired());) {
+    for (bool ended = false; !ended && !((nearest || !needPicture) && expired());) {
         Sample sample{};
         int64_t time = 0;
         ended = read(sample, time);

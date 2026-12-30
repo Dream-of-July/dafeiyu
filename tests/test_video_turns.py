@@ -11,6 +11,8 @@ from test_owner_name import use_legacy_owner as setUpModule
 from test_private_inbox import PNG
 from test_qq_clips import VIDEO
 from luo import mate, mate_live, preview_image, timeline, video
+from platforms import capabilities
+from windows import media
 
 
 def segment(kind='video'):
@@ -98,6 +100,19 @@ class Groups(Gated):
         self.assertEqual(selected(g.calls[-1][2]),[(3,0),(3,1),(3,2)])
         self.assertFalse(g.db.execute('SELECT 1 FROM display_media').fetchone())
         self.assertNotIn('base64',self.log.path.read_text())
+
+    def test_windows_wait_can_cover_slow_decode_but_resumes_as_soon_as_it_finishes(self):
+        self.enterContext(patch.object(video.capabilities, 'media', return_value=capabilities.WINDOWS))
+        self.enterContext(patch.object(media, 'video_budget_available', return_value=True))
+        g = self.g
+        self.begin()
+        self.assertEqual(g.live.mate.waiting[0].batch.video_until - g.now, media.VIDEO_REPLY_WAIT)
+        g.now += 18
+        self.assertIsNone(g.live.mate.pick()[0])
+        self.finish()
+        g.script.append(dict(say=[]))
+        g.step()
+        self.assertEqual(selected(g.calls[0][2]), [(3,0),(3,1),(3,2)])
 
     def test_total_wait_timeout_and_next_look(self):
         g = self.g
@@ -506,6 +521,29 @@ class Private(Gated):
         self.assertFalse(p.calls)
         self.assertEqual(p.rows()[-1][1],'stopped')
         self.assertFalse(self.log.films.get(self.scope,'1'))
+
+    def test_windows_private_fast_video_does_not_wait_for_the_extended_deadline(self):
+        self.enterContext(patch.object(video.capabilities, 'media', return_value=capabilities.WINDOWS))
+        self.enterContext(patch.object(media, 'video_budget_available', return_value=True))
+        p = self.p
+        p.script = [dict(say=[])]
+        p.events = [(5, self.finish)]
+        p.feed(1,[segment()])
+        self.assertEqual(selected(p.calls[0][2]), [(3,0),(3,1),(3,2)])
+        self.assertGreaterEqual(p.at[0], 5)
+        self.assertLess(p.at[0], 6)
+
+    def test_windows_private_reply_stops_waiting_at_completion(self):
+        self.enterContext(patch.object(video.capabilities, 'media', return_value=capabilities.WINDOWS))
+        self.enterContext(patch.object(media, 'video_budget_available', return_value=True))
+        p = self.p
+        p.script = [dict(say=[])]
+        # Private turns start waiting after their three-second collection window.
+        p.events = [(20, self.finish)]
+        p.feed(1,[segment()])
+        self.assertEqual(selected(p.calls[0][2]), [(3,0),(3,1),(3,2)])
+        self.assertGreaterEqual(p.at[0], 20)
+        self.assertLess(p.at[0], 21)
 
     def test_mixed_timeout_warns_and_only_video_failure_stays_unsupported(self):
         p = self.p

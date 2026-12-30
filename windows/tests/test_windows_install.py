@@ -790,6 +790,17 @@ $p.Dispose()
             self.assertGreaterEqual(sum(map(preview_image.moments, pages)), 3)
             self.assertTrue(all(b'aluo-film:' in page[:30] for page in pages))
 
+            # Zero scan budget still allows the first moment and then forces the
+            # normal partial-output path, independent of the runner's speed.
+            partial = media.sheets(media.convert(container, decoder, 'film', movie, read_ms=0))
+            self.assertEqual(list(map(preview_image.moments, partial)), [1])
+            self.assertTrue(self.seen(partial[0])[0][0] > 0)
+            packet = media.convert(container, decoder, 'video', movie, read_ms=0)
+            self.assertTrue(0 < int.from_bytes(packet[:4], 'big') <= 3600)
+            frames = _windows_jpegs(packet[4:])
+            self.assertEqual(len(frames), 1)
+            self.assertIn(self.seen(frames[0])[1][0], ('red', 'green', 'blue'))
+
             plain = still(png(320, 160, 2, red * 160 + blue * 160))
             shown = self.seen(plain)
             self.assertEqual((shown[0], shown[1][:2]), ((320, 160), ['red', 'blue']))
