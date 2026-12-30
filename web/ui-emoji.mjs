@@ -72,7 +72,7 @@ function details(app) {
     ${line || x.still ? html`<p class="about">${line}${x.still ? '原图为动态图片，发送时使用其中一帧。' : ''}</p>` : ''}
     ${x.usable ? html`<label class="field remark"><span>备注</span><input class="input" data-key="note-${x.id}" data-change="note" value="${x.note || ''}" maxlength="40" placeholder="${x.intent}" autocomplete="off"${attr('disabled', busy)}></label>` : ''}
     <p class="said-line">${said(app, 'sticker')}</p>
-    <div class="side-acts">${x.restorable ? button('重新启用', 'back-in-use', '', {cls: 'go', disabled: busy}) : ''}${x.state !== 'disabled' ? button('停用', 'retire', '', {disabled: busy}) : ''}${button('删除', 'remove', '', {cls: 'bad', disabled: busy})}</div>
+    <div class="side-acts">${x.state === 'disabled' && !x.locked && (x.intent || x.note) ? button('重新启用', 'back-in-use', '', {cls: 'go', disabled: busy}) : ''}${x.state !== 'disabled' ? button('停用', 'retire', '', {disabled: busy}) : ''}${button('删除', 'remove', '', {cls: 'bad', disabled: busy})}</div>
     <p class="about sub">${got(when(x.created, app.now, app.zone))}${names.length ? `，来自${names.join('、')}` : ''}</p>`;
 }
 

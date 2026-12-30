@@ -31,7 +31,8 @@ export async function ready(file, kind) {
   let picture;
   try { picture = await createImageBitmap(file); } catch { throw new Error('无法打开此图片。请换一张。'); }
   const side = Math.max(picture.width, picture.height);
-  for (let scale = Math.min(1, ({face: 384, qq: 640}[kind] || 1280) / side); scale * side >= 64; scale *= .8) {
+  if (kind === 'qq' && Math.min(picture.width, picture.height) < 256) throw new Error('图片过小。请换一张。');
+  for (let scale = Math.min(1, ({face: 384, qq: 640}[kind] || 1280) / side); scale * side >= Math.min(64, side); scale *= .8) {
     const canvas = Object.assign(document.createElement('canvas'), {width: Math.max(1, Math.round(picture.width * scale)), height: Math.max(1, Math.round(picture.height * scale))});
     canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
     const out = await new Promise(done => canvas.toBlob(done, 'image/webp', .9));

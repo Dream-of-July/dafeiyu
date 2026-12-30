@@ -1556,6 +1556,29 @@ await check('she has a picture for every state', () => {
   assert(!missing.size, 'missing: ' + [...missing].join(' '));
 });
 
+await check('a sticker put aside can come back, unless the shop or QQ took it away', async () => {
+  const page = await load('emoji'), S = {controls: {collect: true, review: true}, settings: {auto: true}};
+  const acts = more => {
+    const x = {id: 's1', state: 'disabled', locked: false, usable: false, note: '', intent: '开心', created: 1, from: [], url: '', ...more};
+    return String(page.view({S, get: k => k.split('.').reduce((a, b) => a?.[b], S), ui: {side: 's1', items: [x], places: [], stats: {total: 1}, total: 1}, now: 2, zone: 'Asia/Shanghai', note: () => ({})}).side);
+  };
+  assert(acts({}).includes('重新启用'));
+  assert(acts({intent: '', note: '小猫挥手'}).includes('重新启用'));
+  for (const more of [{locked: true}, {intent: ''}, {state: 'approved', usable: true}]) assert(!acts(more).includes('重新启用'));
+});
+await check('a small picture is not called too big', async () => {
+  const {ready} = await import(new URL('ui-cast-file.mjs', WEB));
+  const kept = [globalThis.createImageBitmap, globalThis.document, globalThis.FileReader], sizes = [];
+  globalThis.createImageBitmap = async () => ({width: 48, height: 40});
+  globalThis.document = {createElement: () => ({getContext: () => ({drawImage() {}}), toBlob(done) { sizes.push([this.width, this.height]); done({size: 9}); }})};
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:,AA'; this.onload(); } };
+  try {
+    assert.equal(await ready({}, 'face'), 'AA');
+    assert.deepEqual(sizes, [[48, 40]]);
+    await assert.rejects(ready({}, 'qq'), /图片过小/);
+  } finally { [globalThis.createImageBitmap, globalThis.document, globalThis.FileReader] = kept; }
+});
+
 if (failures.length) {
   console.error(`${failures.length} workbench checks failed:\n- ${failures.join('\n- ')}`);
   process.exit(1);
