@@ -27,6 +27,7 @@ _PICK = '你在翻自己存的表情包，想挑一张发到群里。附图按�
 _CRISIS = re.compile(r'想去?死(?![你您他她它我])|不想再?活|活不下去|自杀|轻生|割腕|跳楼|吞药|吃药')
 _QUESTION = re.compile(r'[？?吗呢]$|什么|啥|多少|怎么|咋|谁|哪|几点|为什么|为啥|有没有|是不是|能不能')
 _FACES = dict(赞=76, 爱心=66, 笑哭=182, 吃瓜=271, 捂脸=264, 问号=32, 流泪=5, 惊讶=0)
+_MOOD = '新发的图里标着（表情包）的，扫一眼就过，别去说里面画了什么、写了什么。要开口就接他们嘴上说的话，没什么可接就不说。真是冲你发的除外。'
 _UNPROMPTED = ('glance','lull','chain')
 # A segment in either of the two forms of a message. Cards and plain words mention images too.
 _PICTURE = re.compile(r'(?:"type": "|\[CQ:)(?:image|sticker|mface|market_face)\b')
@@ -1214,6 +1215,9 @@ class MateLive:
         member = self.attention._rooms[t.room].people.get(t.peer)
         if member and len(member.turns)>=4 and now-member.turns[-4]<=240 and not self._marked(t.room,t.peer):
             why += '你俩已经来回好几轮了。'
+        if reason in ('glance','talk','mention') and any(
+                x.new and qq.STICKER in x.text for x in view.lines):
+            why += _MOOD
         if t.relook and t.reply and t.reply.say:
             why += '你刚才正要说：「'+' / '.join(t.reply.say)+'」。还合适就原样发，不合适就换。'
         return why

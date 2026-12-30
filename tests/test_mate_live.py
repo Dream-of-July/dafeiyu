@@ -454,6 +454,22 @@ class Worker(TestCase):
         self.assertIn('是他当时的心情',said)
         self.assertNotIn('多半还在跟你说',said)
 
+    def test_new_stickers_are_glanced_at_unless_somebody_calls_her(self):
+        self.album()
+        sticker = [dict(type='image',data=dict(file=self.uri,sub_type=1))]
+        photo = [dict(type='image',data=dict(file=self.uri))]
+        for parts,first,wanted in ((sticker,'周末去哪玩',True),(photo,'周末去哪玩',False),(sticker,'大肥鱼，看这个',False)):
+            self.script.append(dict(say=[]))
+            count = len(self.calls)
+            for uid,x in (('103',first),('104',parts),('102','去哪都行'),('103','那就爬山')):
+                self.add(x,uid)
+                self.now += 9
+            self.pump(240)
+            self.assertGreater(len(self.calls),count)
+            said = self.calls[count][1].text.split('【这次】')[-1]
+            self.assertEqual(mate_live._MOOD in said,wanted,said)
+            self.now += 900
+
     def test_a_lone_picture_is_not_taken_for_an_answer(self):
         self.plan(dict(say=['好']))
         self.drain()
