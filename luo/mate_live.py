@@ -794,7 +794,13 @@ class MateLive:
             t = self.outbox.get(room)
             if (t and t.row and t.speaker == peer and not self._marked(room,peer)
                     and any(p.mid == mid and p.reason in ('addressed','talk') for p in state.pending.values())):
-                t.cancel = 'newer'
+                if t.sent and t.bubbles and t.bubbles[-1].get('_sticker_only'):
+                    # She may have said 喏 already. The picture still goes out, only her other words are dropped.
+                    if len(t.bubbles) > 1:
+                        t.trace.append(f"{_STOPS['newer']}，{len(t.bubbles)-1}条没发")
+                        t.bubbles = type(t.bubbles)((t.bubbles[-1],))
+                else:
+                    t.cancel = 'newer'
 
     def _trim(self,now):
         if self.films:
@@ -1576,12 +1582,12 @@ class MateLive:
         t.crisis = t.crisis or self._marked(room,t.peer) or any(
             x.new and x.who!='self' and _CRISIS.search(turns.norm(voice_text.own(x.text))) for x in view.lines)
         unprompted = t.look.reason in ('glance','lull') or t.look.reason=='talk' and not t.look.dialogue
-        if (unprompted and not t.found and not t.passed_gate and reply.say and not reply.need
+        if (unprompted and not t.found and not t.passed_gate and (reply.say or reply.sticker) and not reply.need
                 and not t.crisis and not self._called_in_view(t,view,target,cfg)):
             kept = mate.unprompted(reply,t.join,rng=self.rng)
-            t.passed_gate = bool(kept.say)
+            t.passed_gate = bool(kept.say or kept.sticker)
             t.batch.held |= not t.passed_gate
-            t.trace.append(f"{'觉得值得说' if kept.say else '忍住没说'} · 自评{reply.worth}分")
+            t.trace.append(f"{'觉得值得说' if t.passed_gate else '忍住没说'} · 自评{reply.worth}分")
             reply = kept
         if target and target.who!='self' and self.db.execute(
                 'SELECT 1 FROM pause WHERE room=? AND peer=? AND until_ts>?',

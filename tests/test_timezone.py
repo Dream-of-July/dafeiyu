@@ -48,6 +48,8 @@ MANNER = [
     # She weighs how sure she is, and looks it up when she is not.
     ('查到了会再给你说话的机会。有人让你查',
      '查到了会再给你说话的机会。话到嘴边先掂量一下自己确不确定，心里没底就先去搜，搜完再说；有把握的和随口闲聊就直接说。有人让你查'),
+    # Group prompt only: a picture on its own counts as speaking up.
+    ('没说话填 0。', '只发图也照样打，没说话也没发图填 0。'),
     # Group prompt only: passing a message on is not sending a sticker.
     ('别给自己打高分。\n下面几个多数时候不用写，真想用才加：\n',
      '别给自己打高分。\n下面几个多数时候不用写，真想用才加：\n"forward"：有人让你转发什么、把什么再发一遍，就写那条的编号，比如「#12」。文字、图片、文件、语音、视频、卡片、聊天记录都行，会原样发出去。那条里有好几张图、只要其中一张，就写「图B」。这种别用 sticker，那个发出来是表情包，也不用存。转出去就算你发的，不想替人说的可以不转。嘴上说转了，就得真写上这个。\n'),

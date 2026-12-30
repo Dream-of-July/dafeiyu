@@ -496,6 +496,31 @@ class Worker(TestCase):
         self.assertEqual(self.db.execute('SELECT body FROM lines ORDER BY seq DESC LIMIT 1').fetchone(),
                          ('[表情：赞同]',))
 
+    def test_a_promised_sticker_survives_a_newer_line(self):
+        for words, said in ((['喏 给你翻一张'], ['喏 给你翻一张']), (['喏 给你翻一张','看'], ['喏 给你翻一张'])):
+            with self.subTest(words):
+                self.setUp()
+                self.album()
+                self.plan(dict(say=words,sticker='赞同'))
+                self.now += 10
+                self.step()
+                self.assertEqual(self.texts(),said)
+                self.add('快点')
+                self.script.append(dict(say=['另一个回答']))
+                self.drain()
+                self.assertEqual([parts[0]['type'] for _,parts in self.sent].count('image'),1)
+                self.assertEqual(self.texts(),said+['另一个回答'])
+
+    def test_a_promised_sticker_still_stops_on_request(self):
+        self.album()
+        self.plan(dict(say=['喏 给你翻一张'],sticker='赞同'))
+        self.now += 10
+        self.step()
+        self.add('别说了')
+        self.drain()
+        self.assertEqual(self.texts(),['喏 给你翻一张'])
+        self.assertFalse([1 for _,parts in self.sent if parts[0]['type']=='image'])
+
     def test_sticker_removed(self):
         self.album()
         self.plan(dict(sticker='赞同'))
@@ -1290,14 +1315,14 @@ class Worker(TestCase):
         self.assertNotIn('测试一下',log)
         self.assertNotIn('示例查到的内容',log)
 
-    def glance(self, answer, uid='101', before=None):
+    def glance(self, answer, *after, uid='101', before=None):
         self.app.settings.update(join=4, tastes=[dict(topic='星空',stance='喜欢')])
         self.add('今天能看到星空了吗', uid=uid)
         self.step()
         self.now += 20
         if before:
             before()
-        self.script.append(answer)
+        self.script.extend((answer,*after))
         self.assertEqual(self.step(), 'mate')
 
     def test_crisis_after_interjection_and_jokes(self):
@@ -1350,6 +1375,14 @@ class Worker(TestCase):
             self.now += 3600
         self.assertEqual(self.texts(), ['合成回应0','合成回应1'])
         self.assertEqual((len(self.sent), actions), (2, []))
+
+    def test_a_lone_sticker_is_rated_like_words(self):
+        self.album()
+        for worth, sent in ((0, 0), (3, 1)):
+            self.glance(dict(say=[], worth=worth, sticker='赞同'), *[dict(pick=1)][:sent])
+            self.drain()
+            self.assertEqual(len(self.sent), sent)
+            self.now += 3600
 
     def test_missed_and_tool_replies_extend_called_window(self):
         self.app.settings['schedule'] = [('00:00','sleep')]

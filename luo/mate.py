@@ -56,6 +56,8 @@ def system(name, persona, tastes, *, private=False, rules='', poke=True, sticker
                              if (poke or not line.startswith('"poke"')) and
                                 (stickers_on or not line.startswith('"sticker"')) and
                                 (collect or not line.startswith('"keep"')))
+    if not stickers_on:
+        template = re.sub(r'"sticker":"[^"]*",', '', template)
     if grown:
         note, examples = grown
         head, tail = template.split(mate_text.EXAMPLES, 1)
