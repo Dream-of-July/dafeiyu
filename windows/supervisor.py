@@ -219,6 +219,20 @@ class Process:
         return self._restart is not None and time.monotonic() >= self._restart
 
 
+def patch_manager(installation, folder, process, updates):
+    from .patches import Manager
+
+    class WithOfficialTrial(Manager):
+        def command(self, request, cancelled):
+            result = super().command(request, cancelled)
+            if request == {'op': 'state'} and result['marker'] is None:
+                # The existing restart/probation controls also describe official releases.
+                result['marker'] = updates.probation()
+            return result
+
+    return WithOfficialTrial(installation, folder, process)
+
+
 @contextmanager
 def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=lambda: False):
     binding = {'enabled': False} if probe else installation.binding()
@@ -333,8 +347,7 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                         from .workshop_service import Service
                         patches = None
                         if 'patches' in features:
-                            from .patches import Manager
-                            patches = services.enter_context(closing(Manager(installation, folder, process)))
+                            patches = services.enter_context(closing(patch_manager(installation, folder, process, updates)))
                         denied = dict(routes)
                         if 'gateway' in credentials:
                             denied.update({host: (host, 443) for host, _ in gateway.ENDPOINTS})

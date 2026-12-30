@@ -14,6 +14,7 @@ import {rimMap} from '../web/ui-glass.mjs';
 import {found, lost, picture} from '../web/ui-kit.mjs';
 import {transport, words, ApiError} from '../web/ui-api.mjs';
 import {light, look, portrait} from '../web/ui-sea.mjs';
+import {followUpdate, updateGroup} from '../web/ui-update.mjs';
 
 const failures = [];
 async function check(name, work) {
@@ -1577,6 +1578,62 @@ await check('a small picture is not called too big', async () => {
     assert.deepEqual(sizes, [[48, 40]]);
     await assert.rejects(ready({}, 'qq'), /图片过小/);
   } finally { [globalThis.createImageBitmap, globalThis.document, globalThis.FileReader] = kept; }
+});
+await check('an official installation is followed beyond six minutes', async () => {
+  const date = Date.now, timer = globalThis.setTimeout;
+  let elapsed = 0, calls = 0;
+  const waits = [], version = '2.0.0';
+  const app = {fetching: {phase: 'installing', version}, draw() {}, api: async route => {
+    if (route === 'update-check') return {available: false, current: version};
+    calls++;
+    return {phase: elapsed < 390000 ? 'installing' : 'done', version};
+  }};
+  Date.now = () => elapsed;
+  globalThis.setTimeout = (done, ms) => { elapsed += ms; waits.push(ms); done(); };
+  try { await followUpdate(app); } finally { Date.now = date; globalThis.setTimeout = timer; }
+  assert.equal(app.fetching.phase, 'done');
+  assert(waits.some(ms => ms > 1000), 'after six minutes, poll more slowly');
+  assert(calls < 390, 'the slower interval reduces requests');
+});
+
+await check('an official update that was done can still be rolled back', async () => {
+  const date = Date.now, timer = globalThis.setTimeout;
+  const version = '2.0.0', reason = '新版未能启动，已恢复原版本。';
+  let elapsed = 0;
+  const shown = [];
+  const app = {S: {version: '1.5.0'}, fetching: {phase: 'installing', version},
+    news: {available: true, current: '1.5.0', version}, note: () => ({}),
+    draw() { shown.push(String(updateGroup(app))); },
+    api: async route => {
+      if (route === 'update-check') return elapsed < 300000
+        ? {available: false, current: version} : {available: true, current: '1.5.0', version};
+      if (elapsed >= 300000 && elapsed < 370000) throw new ApiError('正在重新启动', 503);
+      return elapsed < 300000 ? {phase: 'done', version, probation: true}
+        : {phase: 'failed', version, reason};
+    }};
+  Date.now = () => elapsed;
+  globalThis.setTimeout = (done, ms) => { elapsed += ms; done(); };
+  try { await followUpdate(app); } finally { Date.now = date; globalThis.setTimeout = timer; }
+  assert(shown.some(markup => markup.includes('更新已完成。')));
+  assert(shown.some(markup => markup.includes('正在重新启动，完成后自动重新连接')));
+  assert.equal(app.fetching.phase, 'failed');
+  const final = String(updateGroup(app));
+  assert.equal(final.split(reason).length - 1, 1);
+  lacks(final, '更新已完成。');
+  app.news = {available: false, error: '无法检查更新', current: '1.5.0'};
+  app.fetching = undefined; // A new page after the old worker has restarted.
+  await followUpdate(app);
+  assert.equal(String(updateGroup(app)).split(reason).length - 1, 1);
+});
+
+await check('a failed update is told beside its own version only', async () => {
+  const {updateGroup} = await import(new URL('ui-update.mjs', WEB));
+  const shown = news => String(updateGroup({S: {version: '2.3.0'}, fetching: {phase: 'failed', version: '2.4.0', reason: '新版未能启动'}, news, note: () => ({}), ui: {}}));
+  const next = version => ({available: true, current: '2.3.0', version, size: 9e6});
+  assert(shown(next('2.4.0')).includes('新版未能启动'));
+  assert(!shown(next('2.5.0')).includes('新版未能启动'));
+  assert(shown({available: false, current: '2.5.0'}).includes('已是最新版本'));
+  assert(shown({available: false, current: '2.3.0', error: '无法连接 GitHub'}).includes('新版未能启动'));
 });
 
 if (failures.length) {

@@ -77,6 +77,45 @@ class Official(unittest.TestCase):
             self.app._go_back(self.app._state())
             self.assertEqual(page.state()['phase'], 'failed')
 
+    def test_next_update_is_refused_with_reason_while_done_is_on_trial(self):
+        with channel({}, updates=self.manager) as (client, _):
+            page = updater.Updates(client)
+            page.install('1.6.0')
+            self.manager.job.join(5)
+            self.manager.confirm('1.6.0')
+            selected = self.app._state()
+            self.assertTrue(page.state()['probation'])
+            with self.assertRaisesRegex(ValueError, '正在更新，请稍后再试。'):
+                page.install('1.7.0')
+            self.assertEqual(page.state()['phase'], 'done')
+            self.assertEqual(self.app._state(), selected)
+            self.assertTrue(self.app._on_trial(selected))
+            self.assertTrue(self.app._release(selected['previous']).is_dir())
+
+    def test_retry_of_a_rolled_back_version_does_not_reuse_the_old_failure(self):
+        self.manager.install('1.6.0')
+        self.manager.job.join(5)
+        self.manager.confirm('1.6.0')
+        self.app._go_back(self.app._state())
+        self.assertEqual(self.manager.state()['phase'], 'failed')
+        entered, resume = threading.Event(), threading.Event()
+
+        def pause_trial(_):
+            entered.set()
+            resume.wait(5)
+
+        self.trial.side_effect = pause_trial
+        self.manager.install('1.6.0')
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(self.manager.state()['phase'], 'installing')
+        finally:
+            resume.set()
+            self.manager.job.join(5)
+        self.manager.confirm('1.6.0')
+        self.assertEqual(self.manager.state()['phase'], 'done')
+        self.assertTrue(self.manager.state()['probation'])
+
     def fail(self, version='1.6.0'):
         self.manager.install(version)
         self.manager.job.join(5)

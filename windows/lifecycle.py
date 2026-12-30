@@ -180,12 +180,20 @@ class Installation:
                 atomic_write(self.root/'official.json', json.dumps(ref).encode())
                 return
 
+    def _trial_record(self):
+        path = self.root / 'probation.json'
+        plain(path, directory=False)
+        with path.open('rb') as stream:
+            trial = json.loads(stream.read(4097))
+        if not isinstance(trial, dict) or type(trial.get('connected')) is not bool:
+            raise ValueError('invalid baseline')
+        return trial
+
     def _baseline(self, state):
         # Keep active.json compatible with managers from earlier releases.
-        path = self.root / 'probation.json'
         try:
             try:
-                plain(path, directory=False)
+                trial = self._trial_record()
             except FileNotFoundError:
                 try:
                     plain(self.confirmed, directory=False)
@@ -195,10 +203,6 @@ class Installation:
                     if stream.read(80) == b'pending:' + state['active']['manifest'].encode('ascii'):
                         raise ValueError('missing baseline')
                 return None
-            with path.open('rb') as stream:
-                trial = json.loads(stream.read(4097))
-            if not isinstance(trial, dict) or type(trial.get('connected')) is not bool:
-                raise ValueError('invalid baseline')
             if trial.get('state') == state:
                 return trial['connected']
             if self.confirmed.read_bytes() == b'pending:' + state['active']['manifest'].encode('ascii'):
@@ -639,7 +643,9 @@ class Installation:
                     folder = self._release(reference)
                 except (OSError, ValueError) as error:
                     raise supervisor.FailedStart('当前安装不完整，请重新运行安装包') from error
-                return service.enter_context(supervisor.workbench(folder, self, probe=probe, stop_requested=stopping))
+                ready = service.enter_context(supervisor.workbench(folder, self, probe=probe, stop_requested=stopping))
+                ready[0].reference = reference
+                return ready
 
             try:
                 try:
@@ -681,12 +687,16 @@ class Installation:
     def _follow(self, process, stopping):
         """Wait for the worker to end, or for a reason to end it. Report its exit code in the first case."""
         state = self._state()
-        running = state['active']
-        required = self._baseline(state) if self._on_trial(state) else None
+        running = getattr(process, 'reference', state['active'])
+        selected = running == state['active']
+        required = self._baseline(state) if selected and self._on_trial(state) else None
         began = time.monotonic()
-        until = began + (600 if required is not None else PROBATION)
+        until = began + (600 if required is not None else PROBATION) if selected else None
+        if required is not None and 'patch' not in running and hasattr(self, 'updates'):
+            self.updates.watch()
         silent = None
         connected = False
+        reported = False
         while not stopping() and not process.restarting():
             now = time.monotonic()
             if until and required is not None:
@@ -700,15 +710,21 @@ class Installation:
                 else:
                     silent = None
                     connected |= current
+                    if not reported and 'patch' not in running and hasattr(self, 'updates'):
+                        with suppress(OSError, ValueError):
+                            if self._state() == state:
+                                self.updates.confirm(running['version'])
+                                reported = True
                 if required and not connected and now - began >= 120:
                     raise TrialFailed('新版本未恢复 QQ 连接')
             if until and now >= until and silent is None:
-                with suppress(OSError):
-                    if 'patch' in running and required is not None:
-                        patch_state.report(self, state, 'kept')
-                    atomic_write(self.confirmed, running['manifest'].encode('ascii'))
-                    if hasattr(self, 'updates'):
-                        self.updates.confirm(running['version'])
+                with suppress(OSError), locked(self.operation):
+                    if self._state() == state:
+                        if 'patch' in running and required is not None:
+                            patch_state.report(self, state, 'kept')
+                        atomic_write(self.confirmed, running['manifest'].encode('ascii'))
+                        if not reported and hasattr(self, 'updates'):
+                            self.updates.confirm(running['version'])
                     until = None
             try:
                 return process.wait(1)
@@ -755,8 +771,10 @@ class Installation:
                         return 0
                     if icon:
                         icon.leaving(tray.STARTING)
-                    print(f'{error}，正在恢复上一版本', file=sys.stderr, flush=True)
-                    self._go_back(self._state())
+                    state = self._state()
+                    if self._on_trial(state) and state['active'] == getattr(process, 'reference', state['active']):
+                        print(f'{error}，正在恢复上一版本', file=sys.stderr, flush=True)
+                        self._go_back(state)
                     crashed = False
                     continue
                 except (OSError, ValueError) as error:

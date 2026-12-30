@@ -1,11 +1,11 @@
 """Live releases use ordinary health, never the intentionally disconnected readiness probe."""
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_windows_service as service
 import test_windows_updates as updates
-from windows import lifecycle, supervisor
+from windows import lifecycle, supervisor, updater
 
 
 def health(online):
@@ -51,6 +51,102 @@ class Observation(unittest.TestCase):
     start = service.Versions.start
     stop = service.Versions.stop
     versions = service.Versions.versions
+
+    def official_trial(self):
+        new, old = self.release('2.0.0'), self.release('1.0.0')
+        self.app._activate(new, old, before=False)
+        self.app.updates = updater.Manager(self.app)
+        # The installation job has just selected its target.
+        self.app.updates._save(phase='installing', version=new['version'])
+        return new, old
+
+    def test_done_on_first_valid_health_but_not_confirmed_until_ten_minutes(self):
+        new, old = self.official_trial()
+        observed = []
+
+        def probe():
+            if self.now in (1, 599):
+                observed.append((self.app.updates.state()['phase'],
+                                 self.app._on_trial(self.app._state())))
+            return health(False)
+
+        self.lives = [(605, 'stop')]
+        with patch.object(service.Life, 'health', create=True, side_effect=probe):
+            self.assertEqual(self.start()[0], 0)
+        self.assertEqual(observed, [('done', True), ('done', True)])
+        self.assertEqual(self.app._state(), dict(active=new, previous=old))
+        self.assertFalse(self.app._on_trial(self.app._state()))
+
+    def test_done_then_unhealthy_at_minute_five_reports_rollback_after_restart(self):
+        new, old = self.official_trial()
+        observed = []
+
+        def probe():
+            if self.now == 299:
+                observed.append(self.app.updates.state()['phase'])
+            return health(False) if self.now < 300 else None
+
+        self.lives = [(605, 'stop')]
+        with patch.object(service.Life, 'health', create=True, side_effect=probe):
+            self.assertEqual(self.start()[0], 0)
+        self.assertEqual(observed, ['done'])
+        self.assertEqual(self.app._state(), dict(active=old, previous=new))
+        result = self.app.updates.state()
+        self.assertEqual(result['phase'], 'failed')
+        self.assertEqual(result['reason'], '新版未能启动，已恢复原版本。')
+        self.app.updates.rollback(new['version'])
+        self.assertEqual(self.app.updates.state(), result)
+        reopened = updater.Manager(type(self.app)(self.app.root))
+        self.assertEqual(reopened.state()['reason'], result['reason'])
+        self.assertEqual(reopened.state()['phase'], 'failed')
+
+    def test_stop_and_restart_during_trial_cannot_keep_a_bad_release(self):
+        new, old = self.official_trial()
+        self.lives = [(300, 'stop')]
+        with patch.object(service.Life, 'health', create=True, return_value=health(False)):
+            self.assertEqual(self.start()[0], 0)
+        self.assertEqual(self.app.updates.state()['phase'], 'done')
+        self.assertTrue(self.app._on_trial(self.app._state()))
+        self.app = type(self.app)(self.app.root)
+        self.app.updates = updater.Manager(self.app)
+        self.lives = [(605, 'stop')]
+        with patch.object(service.Life, 'health', create=True, return_value=None):
+            self.assertEqual(self.start()[0], 0)
+        self.assertEqual(self.app._state(), dict(active=old, previous=new))
+        self.assertEqual(self.app.updates.state()['phase'], 'failed')
+
+    def test_worker_restart_keeps_trial_and_existing_rollback_control(self):
+        new, old = self.official_trial()
+        process = Mock()
+        self.lives = [(300, 'restart'), (301, 'stop')]
+        with patch.object(service.Life, 'health', create=True, return_value=health(False)):
+            self.assertEqual(self.start()[0], 0)
+        self.assertEqual(self.versions(), ['2.0.0', '2.0.0'])
+        self.assertTrue(self.app._on_trial(self.app._state()))
+        self.assertEqual(self.app.updates.state()['phase'], 'done')
+        patches = supervisor.patch_manager(self.app, self.app.releases/'2.0.0', process, self.app.updates)
+        self.addCleanup(patches.close)
+        info = patches.command({'op': 'state'}, lambda: False)
+        self.assertEqual(info['previous'], '1.0.0')
+        self.assertEqual(info['marker']['to_release'], '2.0.0')
+        self.assertEqual(info['marker']['probation_seconds'], 600)
+        (self.app.root/'official.json').write_text(json.dumps(new))
+        self.assertEqual(patches.command({'op': 'rollback'}, lambda: False),
+                         dict(mode='probation', to='1.0.0'))
+        process.ask_restart.assert_called_once()
+        self.assertEqual(self.app._state(), dict(active=old, previous=new))
+        self.assertEqual(self.app.updates.state()['phase'], 'failed')
+        self.assertIsNone(patches.command({'op': 'state'}, lambda: False)['marker'])
+
+    def test_old_worker_health_cannot_report_new_version_done(self):
+        _, old = self.official_trial()
+        process = service.Life(self, 2, 'restart')
+        process.reference = old
+        with patch.object(service.Life, 'health', create=True, return_value=health(False)) as probe:
+            self.app._follow(process, lambda: False)
+        probe.assert_not_called()
+        self.assertEqual(self.app.updates.state()['phase'], 'installing')
+        self.assertTrue(self.app._on_trial(self.app._state()))
 
     def watch(self, before, after, seconds):
         new, old = self.release('2.0.0'), self.release('1.0.0')

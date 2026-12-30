@@ -5,10 +5,14 @@ from pathlib import Path
 import stat
 import tempfile
 import threading
+import time
 import zipfile
 
 from platforms import official_release as feed
 from . import package
+
+
+ROLLED_BACK = '新版未能启动，已恢复原版本。'
 
 
 class Updates:
@@ -19,7 +23,10 @@ class Updates:
         return self.client.manage('update', 'check')
 
     def install(self, version):
-        return self.client.manage('update', 'install', version)
+        result = self.client.manage('update', 'install', version)
+        if result['phase'] == 'failed':
+            raise feed.Invalid(result['reason'])
+        return result
 
     def state(self):
         return self.client.manage('update', 'state')
@@ -76,11 +83,46 @@ class Manager:
         self.status = dict(phase='idle', version='', received=0, total=0, reason='')
         self.job = None
         self.cancel = threading.Event()
+        self.watch()
+        # The selected pair and its baseline survive a stop or a new manager.
+        trial = self._trial()
+        if trial:
+            selected, phase = trial
+            self.status.update(phase=phase, version=selected['active']['version'],
+                               reason=ROLLED_BACK if phase == 'failed' else '')
+
+    def _trial(self):
+        """Recover the official update from the durable selection, including a completed return."""
+        try:
+            state = self.app._state()
+            selected = self.app._trial_record()['state']
+            returned = dict(active=state['previous'], previous=state['active'])
+            if (selected not in (state, returned) or not selected['active']
+                    or 'patch' in selected['active']):
+                return None
+            if selected == returned:
+                return selected, 'failed'
+            return selected, 'installing' if self.app._on_trial(state) else 'done'
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return None
+
+    def watch(self):
+        self.started_at = time.time()
+
+    def probation(self):
+        from .patch_state import name
+        trial = self._trial()
+        if trial and trial[1] == 'installing':
+            selected = trial[0]
+            return dict(from_release=name(selected['previous']), to_release=name(selected['active']),
+                        probation_seconds=600, health_seconds=60, ready_seconds=120, at=self.started_at)
+        return None
 
     def attach(self, restart, *, health=None):
         self.health = health
         self.restart = restart
         self.cancel = threading.Event()
+        self.watch()
 
     def baseline(self):
         from .supervisor import connection
@@ -102,6 +144,13 @@ class Manager:
 
     def state(self):
         with self.lock:
+            trial = self._trial()
+            if (trial and self.status['phase'] in ('installing', 'done')
+                    and trial[0]['active']['version'] == self.status['version']):
+                if trial[1] == 'failed' and self.status['phase'] == 'done':
+                    self.status.update(phase='failed', reason=ROLLED_BACK)
+                if trial[1] == 'installing':
+                    return dict(self.status, probation=True)
             return self.status.copy()
 
     def _save(self, **values):
@@ -128,6 +177,10 @@ class Manager:
             if (self.cancel.is_set() or self.status['phase'] in ('checking', 'downloading', 'installing')
                     or self.job and self.job.is_alive() or version.startswith('1.0.')):
                 raise ValueError()
+            if self.app._on_trial(self.app._state()):
+                # The broker can return a refusal without replacing the update being watched.
+                return dict(phase='failed', version=version, received=0, total=0,
+                            reason='正在更新，请稍后再试。')
             self.status.update(phase='checking', version=version, received=0, total=0, reason='')
             self.job = threading.Thread(target=self._run, args=(version,), daemon=True)
             self.job.start()
@@ -161,11 +214,14 @@ class Manager:
             self._save(phase='failed', reason='安装包校验或试运行失败。')
 
     def confirm(self, version):
+        """Report the running release to the page. The lifecycle owns confirmed.id."""
         with self.lock:
             if self.status['phase'] == 'installing' and self.status['version'] == version:
-                self.status.update(phase='done')
+                active = self.app._state()['active']
+                if active and 'patch' not in active and active['version'] == version:
+                    self.status.update(phase='done')
 
     def rollback(self, version):
         with self.lock:
-            if self.status['version'] == version:
-                self.status.update(phase='failed', reason='新版未能启动，已恢复原版本。')
+            if self.status['version'] == version and self.status['phase'] in ('installing', 'done'):
+                self.status.update(phase='failed', reason=ROLLED_BACK)
