@@ -1385,6 +1385,146 @@ await check('the page is put straight once the keyboard is gone', async () => {
   const zoomed = fake({visualViewport: {scale: 2}}); straighten(zoomed); assert.deepEqual(zoomed.moves, [], 'never while zoomed in');
 });
 
+function phoneWindow(touch = true) {
+  let now = 0;
+  const timers = new Map(), frames = [], moves = [];
+  function events(props) {
+    const handlers = {};
+    return Object.assign(props, {
+      addEventListener(name, fn) { (handlers[name] ||= []).push(fn); },
+      emit(name, event = {}) { for (const fn of handlers[name] || []) fn(event); }
+    });
+  }
+  const root = {clientHeight: 760, scrollHeight: 1760, style: {setProperty() {}}};
+  const document = events({documentElement: root, scrollingElement: root, getElementById: () => ({classList: {contains: () => false}}),
+    querySelector: () => document.modal || null});
+  const seen = events({scale: 1, height: 760, offsetTop: 0, pageTop: 300});
+  const win = events({document, visualViewport: seen, scrollX: 0, scrollY: 300, moves,
+    matchMedia: () => ({matches: touch}), MutationObserver: class { observe() {} },
+    setTimeout(fn, delay) { const timer = {fn}; timers.set(timer, now + delay); return timer; },
+    clearTimeout(timer) { timers.delete(timer); },
+    requestAnimationFrame(fn) { frames.push(fn); },
+    scrollTo(x, y) { moves.push(y); win.scrollY = y; seen.pageTop = y + seen.offsetTop; win.emit('scroll'); seen.emit('scroll'); },
+    advance(ms = 500) {
+      now += ms;
+      for (const [timer, due] of [...timers]) if (due <= now && timers.delete(timer)) timer.fn();
+    },
+    paint() { for (const frame of frames.splice(0)) frame(); },
+    tick(ms) { win.advance(ms); win.paint(); }
+  });
+  return win;
+}
+
+await check('a shift during a scroll waits for fingers and momentum, then repairs once', async () => {
+  const {watchKeyboard} = await import('../web/ui-keyboard.mjs');
+  const win = phoneWindow(), seen = win.visualViewport;
+  watchKeyboard(win);
+  win.tick(); win.moves.length = 0; // initial status bar refresh
+  win.document.emit('touchstart', {touches: [{}, {}]});
+  Object.assign(seen, {offsetTop: 250, pageTop: 550, height: 510});
+  win.emit('scroll'); win.tick();
+  win.document.emit('touchend', {touches: [{}]}); win.tick();
+  win.document.emit('touchend', {touches: []});
+  for (let i = 0; i < 5; i++) {
+    win.tick(200); win.scrollY += 10; seen.pageTop += 10; win.emit('scroll');
+  }
+  win.tick(250); seen.emit('scroll'); win.tick(250);
+  assert.deepEqual(win.moves, [], 'still moving');
+  win.tick();
+  assert.deepEqual(win.moves, [349, 350]);
+  win.tick(); seen.emit('resize'); win.emit('scroll'); win.tick(); win.tick();
+  assert.deepEqual(win.moves, [349, 350], 'ignore our own scroll and repeated unchanged readings');
+  Object.assign(seen, {offsetTop: 0, pageTop: 350, height: 760}); seen.emit('resize'); win.tick();
+  seen.height = 440; seen.emit('resize'); win.tick();
+  assert.deepEqual(win.moves, [349, 350, 349, 350], 'a later short viewport alone also counts');
+});
+
+await check('a window scroll alone reveals a stuck offset, including on a one-pixel page', async () => {
+  const {watchKeyboard} = await import('../web/ui-keyboard.mjs');
+  const win = phoneWindow();
+  win.scrollY = win.visualViewport.pageTop = 0;
+  win.document.documentElement.scrollHeight = 761;
+  watchKeyboard(win); win.tick(); win.moves.length = 0;
+  Object.assign(win.visualViewport, {offsetTop: 180, pageTop: 180, height: 580});
+  win.emit('scroll'); win.tick(); win.tick();
+  assert.deepEqual(win.moves, [1, 0]);
+});
+
+await check('a page shifted past its own end is put back: a short page, and the end of a long one', async () => {
+  const {watchKeyboard} = await import('../web/ui-keyboard.mjs');
+  for (const [long, y] of [[761, 0], [1760, 1000]]) {
+    const win = phoneWindow();
+    win.scrollY = win.visualViewport.pageTop = y; win.document.documentElement.scrollHeight = long;
+    watchKeyboard(win); win.tick(); win.moves.length = 0;
+    Object.assign(win.visualViewport, {offsetTop: 300, pageTop: y + 300}); // the full height is back, the offset stayed
+    win.visualViewport.emit('scroll'); win.tick(); win.tick();
+    assert.deepEqual(win.moves, y ? [y - 1, y] : [1, 0], long + ' px');
+  }
+});
+
+await check('an offset alone is enough, and the return frame never undoes a new scroll', async () => {
+  const {watchKeyboard} = await import('../web/ui-keyboard.mjs');
+  const win = phoneWindow();
+  watchKeyboard(win); win.tick(); win.moves.length = 0;
+  Object.assign(win.visualViewport, {offsetTop: 180, pageTop: 480});
+  win.visualViewport.emit('scroll'); win.advance();
+  assert.deepEqual(win.moves, [299]);
+  win.scrollY = 600; win.visualViewport.pageTop = 780; win.emit('scroll'); win.paint();
+  assert.deepEqual(win.moves, [299]);
+  assert.equal(win.scrollY, 600);
+});
+
+await check('a sheet still lifts, and a pending blur refresh waits through touch and modal dismissal', async () => {
+  const {watchKeyboard} = await import('../web/ui-keyboard.mjs');
+  const win = phoneWindow(), doc = win.document, props = {};
+  let focused = 0;
+  doc.documentElement.style.setProperty = (k, v) => { props[k] = v; };
+  doc.modal = {};
+  doc.activeElement = {matches: () => true, scrollIntoView: () => focused++};
+  watchKeyboard(win);
+  win.visualViewport.height = 440; win.visualViewport.emit('resize'); win.tick();
+  assert.equal(focused, 1);
+  assert.deepEqual(props, {'--keys': '320px', '--seen': '440px'});
+  doc.emit('focusout', {target: doc.activeElement}); doc.activeElement = null;
+  win.visualViewport.height = 760; win.visualViewport.emit('resize');
+  win.tick();
+  assert.deepEqual(props, {'--keys': '0px', '--seen': '100dvh'});
+  assert.deepEqual(win.moves, [], 'still modal');
+  doc.emit('touchstart', {touches: [{}]});
+  doc.modal = null; doc.emit('close'); win.tick();
+  assert.deepEqual(win.moves, [], 'still touching');
+  doc.emit('touchcancel', {touches: []}); win.tick();
+  assert.deepEqual(win.moves, [299, 300]);
+});
+
+await check('the scroll repair leaves normal movement, keyboards, zoom, dialogs and bounce alone', async () => {
+  const {watchKeyboard} = await import('../web/ui-keyboard.mjs');
+  for (const [name, change] of Object.entries({
+    'ordinary scroll': w => { w.visualViewport.height = 760; },
+    'toolbar': w => { w.visualViewport.height = 710; },
+    'settled before timeout': w => { w.emit('scroll'); w.tick(200); w.visualViewport.height = 760; },
+    'finger down': w => w.document.emit('touchstart', {touches: [{}]}),
+    'keyboard opening': w => { w.emit('scroll'); w.tick(200); w.document.activeElement = {matches: s => !s.startsWith('dialog')}; },
+    'editable': w => { w.document.activeElement = {isContentEditable: true}; },
+    'keyboard open': w => { w.navigator = {virtualKeyboard: {boundingRect: {height: 320}}}; },
+    'zoom in': w => { w.visualViewport.scale = 2; },
+    'zoom out': w => { w.visualViewport.scale = .8; },
+    'top bounce': w => { w.scrollY = -20; },
+    'bottom bounce': w => { w.scrollY = 1020; },
+    'visual top bounce': w => { w.visualViewport.pageTop = -20; },
+    'negative offset': w => { w.visualViewport.offsetTop = -10; },
+    'modal': w => { w.document.modal = {}; },
+    'hidden': w => { w.document.hidden = true; },
+    'desktop': () => {}
+  })) {
+    const win = phoneWindow(name !== 'desktop');
+    watchKeyboard(win); win.tick(); win.moves.length = 0;
+    win.visualViewport.height = 440; change(win);
+    win.emit('scroll'); win.visualViewport.emit('resize'); win.tick(); win.tick();
+    assert.deepEqual(win.moves, [], name);
+  }
+});
+
 await check('a sheet is lifted above the keyboard and comes down with it', async () => {
   const {lift} = await import('../web/ui-keyboard.mjs'), kept = {};
   const page = visualViewport => ({visualViewport, document: {documentElement: {clientHeight: 760, style: {setProperty: (k, v) => { kept[k] = v; }}}}});
