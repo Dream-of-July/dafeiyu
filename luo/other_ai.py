@@ -87,15 +87,13 @@ def mark(db, uid, owner, now):
             ON CONFLICT(uid) DO UPDATE SET qq=excluded.qq,revision=revision+1 WHERE qq=0""", (uid,now))
 
 
-def incoming(db, chat, uid, owner, mid, ts, *, direct, joins=False, history=False, info=None):
+def incoming(db, chat, uid, owner, mid, ts, *, direct, history=False, info=None):
     """Called only for a newly stored line. A receipt can pair with just one next message."""
     info = info or detail(db,uid,owner)
     if info['is']:
         db.execute("""INSERT INTO ai_rounds(chat,latest) VALUES(?,?)
             ON CONFLICT(chat) DO UPDATE SET used=CASE WHEN excluded.latest-latest>=1800 THEN 0 ELSE used END,
             latest=max(latest,excluded.latest)""", (chat,ts))
-    elif joins and not history:
-        db.execute('UPDATE ai_rounds SET used=0 WHERE chat=?', (chat,))
     if history:
         # Only a line actually between the receipt and the next message can interrupt it.
         db.execute('DELETE FROM ai_streak WHERE chat=? AND answered>0 AND answered<=?', (chat,ts))
@@ -150,7 +148,7 @@ class Turn:
         if not db.in_transaction:
             db.execute('BEGIN IMMEDIATE')
         who = recipient or self.uid
-        if sent and not detail(db,who,self.owner)['is']:
+        if self.chat.startswith('private:') and sent and not detail(db,who,self.owner)['is']:
             db.execute('UPDATE ai_rounds SET used=0 WHERE chat=?', (self.chat,))
         choice, _, qq, _, _, revision = _account(db,self.uid,self.owner)
         if choice != 'auto' or qq or revision != self.revision or self.uid == str(self.owner):

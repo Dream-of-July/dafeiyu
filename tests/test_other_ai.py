@@ -85,7 +85,7 @@ class Conversation(unittest.TestCase):
         f = self.side(False)
         for uid in ('102','103','104'):
             self.choose(f, False, 'yes', uid)
-        f.script.extend(dict(say=[s]) for s in ('先说好','再说好','听到了'))
+        f.script.extend(dict(say=[s]) for s in ('先说好','听到了'))
         for uid in ('102','103','104'):
             f.add(uid=uid)
             f.drain()
@@ -93,13 +93,123 @@ class Conversation(unittest.TestCase):
         f.add('[CQ:reply,id=2]好像是这样', '105')
         f.add(uid='103')
         f.drain()
-        self.assertEqual(f.texts(), ['先说好','再说好'])
+        self.assertEqual(f.texts(), ['先说好'])
         f.add(uid='104')
         f.add(uid='105')
         f.drain()
         self.assertIn('听到了', f.texts())
         self.assertIsNone(rhythm.closeness(f.db, '102', f.now))
         self.assertEqual(f.db.execute("SELECT count(*) FROM lines WHERE side='human'").fetchone()[0], 7)
+
+    def test_group_round_only_reopens_after_ai_quiet(self):
+        f = self.side(False)
+        self.choose(f, False, 'yes')
+        f.app.online_until = f.now+3600
+        f.script.extend(dict(say=[s]) for s in ('答一次','给真人','安静后再答'))
+        f.add(uid='102')
+        f.drain()
+        f.add('周末去哪里', '105')
+        f.step()
+        f.add(uid='105')
+        f.drain()
+        f.add(uid='102')
+        f.drain()
+        self.assertEqual(f.texts(), ['答一次','给真人'])
+        latest = f.db.execute("SELECT latest FROM ai_rounds WHERE chat='10'").fetchone()[0]
+        f.now = latest+1799
+        f.add(uid='102')
+        f.drain()
+        self.assertEqual(f.texts(), ['答一次','给真人'])
+        f.now = latest+1799+1800
+        f.add(uid='102')
+        f.drain()
+        self.assertEqual(f.texts(), ['答一次','给真人','安静后再答'])
+
+    def test_group_nearby_ai_tail_is_temporary_and_respects_choices(self):
+        f = self.side(False)
+        self.choose(f, False, 'yes', '102')
+        self.choose(f, False, 'no', '105')
+        self.choose(f, False, 'yes', '101')  # The owner is always a person.
+        with f.db:
+            f.db.execute('INSERT INTO ai_accounts(uid,recognized) VALUES(?,?)', ('104', f.now))
+        for uid, attributes in (('102', {}), ('102', {}), ('103', {'is_robot':True}),
+                                ('104', {}), ('105', {'is_robot':True})):
+            f.add('今天天气不错', uid, **attributes)
+            f.step()
+        f.add()
+        f.script.append(dict(say=[]))
+        f.drain()
+        sent = f.calls[-1][1]
+        instruction = ('群友1、群友2、群友3也是个 AI。它说的看看就好，别接它的话，'
+                       '也别隔着别人跟它斗嘴，跟真人聊就行。有真人叫你跟它说，再说一句。')
+        self.assertEqual(sent.text.count(instruction), 1)
+        self.assertEqual(sent.text.count('它说的看看就好'), 1)
+        self.assertIn(instruction, sent.parts[-1])
+        self.assertNotIn(instruction, ''.join(f.live.mate.threads['10'].parts))
+        f.add()
+        f.script.append(dict(say=[]))
+        f.drain()
+        self.assertNotIn('它说的看看就好', f.calls[-1][1].text)
+        self.choose(f, False, 'no', '102')
+        f.add('新的天气消息', '102')
+        f.step()
+        f.add()
+        f.script.append(dict(say=[]))
+        f.drain()
+        self.assertNotIn('它说的看看就好', f.calls[-1][1].text)
+
+    def ai_during_glance(self, f, *, used=False, crisis=False):
+        self.choose(f, False, 'yes')
+        def more():
+            f.add('不想活了' if crisis else '今晚星空很漂亮', '102')
+            f.step()
+            if used:
+                with f.db:
+                    self.assertIsNotNone(other_ai.begin(f.db, '10', '102', '101', f.now))
+        return more
+
+    def test_group_glance_to_ai_reserves_round(self):
+        f = self.side(False)
+        f.glance(dict(say=['是啊'],to=2,quote=True,worth=3), before=self.ai_during_glance(f))
+        f.drain()
+        self.assertEqual(f.texts(), ['是啊'])
+        self.assertEqual([part['type'] for part in f.sent[0][1]], ['text'])
+        self.assertEqual(f.db.execute("SELECT used FROM ai_rounds WHERE chat='10'").fetchone(), (1,))
+        f.add(uid='102')
+        f.drain()
+        self.assertEqual(f.texts(), ['是啊'])
+
+    def test_group_glance_to_ai_used_passes(self):
+        f = self.side(False)
+        f.glance(dict(say=['又接上了'],to=2,quote=True,worth=3), before=self.ai_during_glance(f, used=True))
+        f.drain()
+        self.assertEqual(f.sent, [])
+        self.assertEqual(len(f.calls), 1)
+        log = f.db.execute('SELECT summary FROM lookup_log').fetchone()[0]
+        self.assertIn('又是跟 AI 接话，忍住了', log)
+        self.assertIn('没说', log)
+
+    def test_group_addressed_can_answer_ai_even_when_used(self):
+        f = self.side(False)
+        self.choose(f, False, 'yes')
+        f.add('今晚星空很漂亮', '102')
+        f.step()
+        with f.db:
+            self.assertIsNotNone(other_ai.begin(f.db, '10', '102', '101', f.now))
+        f.add('大肥鱼，和它说一句')
+        f.script.append(dict(say=['是啊'],to=1,quote=True))
+        f.drain()
+        self.assertEqual(f.texts(), ['是啊'])
+        self.assertEqual([part['type'] for part in f.sent[0][1]], ['text'])
+        self.assertEqual(f.db.execute("SELECT used FROM ai_rounds WHERE chat='10'").fetchone(), (1,))
+
+    def test_group_crisis_can_answer_ai_even_when_used(self):
+        f = self.side(False)
+        f.glance(dict(say=['先休息一下'],to=2,quote=True,worth=0),
+                 before=self.ai_during_glance(f, used=True, crisis=True))
+        f.drain()
+        self.assertEqual(f.texts(), ['先休息一下'])
+        self.assertEqual(f.db.execute("SELECT used FROM ai_rounds WHERE chat='10'").fetchone(), (1,))
 
     def test_group_ai_evidence_excluded_even_after_switch(self):
         f = self.side(False)
@@ -282,8 +392,8 @@ class Conversation(unittest.TestCase):
         for uid in ('102','102','105','102','102'):
             f.add(uid=uid)
             f.drain()
-        self.assertEqual(f.texts(), ['我在','接到了'])
-        self.assertEqual(len(f.calls),3)
+        self.assertEqual(f.texts(), ['我在'])
+        self.assertEqual(len(f.calls),2)
         self.assertEqual(f.db.execute('SELECT count(*) FROM notes').fetchone()[0],1)
         p = self.side(True)
         self.choose(p, True, 'yes')
@@ -321,13 +431,14 @@ class Conversation(unittest.TestCase):
         f.add(uid='102')
         f.drain()
         self.assertEqual(f.texts(),['答一次','给真人'])
-        self.assertNotIn('也是个 AI',f.calls[-1][1].text)
+        self.assertNotIn('你俩很容易没完没了',f.calls[-1][1].text)
+        self.assertIn('群友1也是个 AI。它说的看看就好',f.calls[-1][1].text)
         f.add(uid='102')
         f.drain()
         f.add('[CQ:at,qq=102]晚上好','106')
         f.add(uid='102')
         f.drain()
-        self.assertEqual(f.texts(),['答一次','给真人','重开','又一次'])
+        self.assertEqual(f.texts(),['答一次','给真人'])
         self.assertIsNone(rhythm.closeness(f.db,'102',f.now))
 
     def test_provider_json_field_is_ephemeral(self):

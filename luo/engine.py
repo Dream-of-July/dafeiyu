@@ -332,18 +332,11 @@ class Engine:
                 db.execute('INSERT OR REPLACE INTO line_links(room,mid,reply_to,at) VALUES(?,?,?,?)',
                            (room,row['id'],row['reply_to'],json.dumps(row['mentions'])))
         if member is not None or backfill:
-            targets = list(m['mentions'])
-            if quote.get('side')=='human':
-                target = first(db,'SELECT user FROM handles WHERE room=? AND id=?',room,quote['speaker'][1:])
-                if target:
-                    targets.append(target['user'])
-            joins = quote.get('side')=='self' or cfg.bot in targets or any(
-                other_ai.detail(db,u,cfg.july)['is'] for u in targets)
             direct = (cfg.bot in m['mentions'] or quote.get('side')=='self'
                       or not self._target(m,quote) and (turns.called(m['direct_text'],cfg.name)
                           or member and member.get('talking')))
             other_ai.incoming(db,room,uid,cfg.july,mid,stamp,direct=direct and not notice,
-                              joins=joins and not notice,history=backfill,info=ai)
+                              history=backfill,info=ai)
             if ai['is']:
                 db.execute('INSERT OR IGNORE INTO lines_ai VALUES(?,?)',(room,mid))
                 if member is not None:

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from . import character, fatigue, other_ai
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
-               mate, mate_thread, memory, model, names, onebot, person, preview_image, public_feed, qq, qq_faces, qq_policy,
+               mate, mate_text, mate_thread, memory, model, names, onebot, person, preview_image, public_feed, qq, qq_faces, qq_policy,
                recall, rhythm, scene, self_voice, selfupdate, timeline as transcript, tone, turns, video, voice, voice_text)
 from .quote import refuses_quote
 from .engine import Config, ingest_engine, initiative_level
@@ -241,6 +241,7 @@ class _Turn:
     row: live._Turn | None = None
     cancel: str = ''
     encounter: other_ai.Turn | None = None
+    ai_reserved: bool = False
     energy: fatigue.Turn | None = None
     relook: bool = False
     passed_gate: bool = False
@@ -1480,6 +1481,12 @@ class MateLive:
         inputs['extra'] = '\n'.join(extra)
         who = self._who(t,cfg,source)
         tail = mate.ai_tail(t.encounter,who) + (t.energy.tail(who) if t.energy else '')
+        if not (t.encounter and t.encounter.ai):
+            peers = dict.fromkeys(x.who for x in source.lines if x.new and x.who!='self')
+            nearby = [source.names.get(peer,'群友') for peer in peers
+                      if other_ai.detail(self.db,self._uid(room,peer),cfg.july)['is']]
+            if nearby:
+                tail += '\n\n'+mate_text.AI_NEARBY.format(who='、'.join(nearby))
         if available and not t.crisis and not self._marked(room,t.peer) and self._open_to_sticker(t,e,t.peer,now):
             tail += mate.sticker_tail(source.lines)
         reserve = len(tail.encode())
@@ -1573,16 +1580,24 @@ class MateLive:
             else:
                 return self._finish(t,err)
         target = view.by_n(reply.to)
+        t.crisis = t.crisis or self._marked(room,t.peer) or any(
+            x.new and x.who!='self' and _CRISIS.search(turns.norm(voice_text.own(x.text))) for x in view.lines)
         if target and not (t.encounter and t.encounter.ai) and target.who!='self' and other_ai.detail(
                 self.reader,self._uid(room,target.who),cfg.july)['is']:
+            if t.look.reason in (*_UNPROMPTED,'talk') and not t.crisis and not t.ai_reserved:
+                with self.db:
+                    t.ai_reserved = bool(self.db.execute("""INSERT INTO ai_rounds(chat,latest,used) VALUES(?,?,1)
+                        ON CONFLICT(chat) DO UPDATE SET used=1 WHERE used=0""", (room,target.ts)).rowcount)
+                if not t.ai_reserved:
+                    t.trace.append('又是跟 AI 接话，忍住了')
+                    t.again = False
+                    return self._finish(t)
             target, reply = None, replace(reply,quote=False,react='',poke=False,to=None)
         if target and target.away:  # Long over. What she says goes to whoever is talking now.
             target, reply = None, replace(reply,quote=False,react='',poke=False)
         chosen = target
         if reply.need and not t.found:
             target = None
-        t.crisis = t.crisis or self._marked(room,t.peer) or any(
-            x.new and x.who!='self' and _CRISIS.search(turns.norm(voice_text.own(x.text))) for x in view.lines)
         unprompted = t.look.reason in ('glance','lull') or t.look.reason=='talk' and not t.look.dialogue
         if (unprompted and not t.found and not t.passed_gate and (reply.say or reply.sticker) and not reply.need
                 and not t.crisis and not self._called_in_view(t,view,target,cfg)):
