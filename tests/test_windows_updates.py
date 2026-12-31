@@ -43,6 +43,8 @@ class Official(unittest.TestCase):
     def chunks(self, url, certs, cancelled, seconds):
         if url == feed.API:
             yield json.dumps(self.doc).encode()
+        elif url == feed.API.removesuffix('/latest') + '?per_page=30':
+            yield json.dumps([self.doc]).encode()
         else:
             self.assertEqual(url, self.doc['assets'][0]['browser_download_url'])
             yield self.body
@@ -56,6 +58,35 @@ class Official(unittest.TestCase):
                        dict(browser_download_url='https://github.com/elsewhere'), dict(digest=None)]:
             doc = self.doc | dict(assets=[self.doc['assets'][0] | change])
             self.assertRaises(feed.Invalid, feed.parse, doc, '1.5.0', windows=True)
+
+    def test_beta_channel_rechecks_through_broker(self):
+        self.doc['prerelease'] = True
+        with channel({}, updates=self.manager) as (client, _):
+            page = updater.Updates(client)
+            with self.assertRaisesRegex(ValueError, '没有找到正式发布的版本'):
+                page.check()
+            self.assertTrue(page.check(beta=True)['beta'])
+            with self.assertRaises(ValueError):
+                client.manage('update', 'check')
+            for value in (None, 'true', 1):
+                for action, fields in [('check', {}), ('install', {'version': '1.6.0'})]:
+                    with self.assertRaises(ConnectionError):
+                        client.manage('update', action, dict(fields, beta=value))
+            self.doc = dict(release(self.body, '1.6.1'), prerelease=True)
+            page.install('1.6.0', beta=True)
+            self.manager.job.join(5)
+            self.assertEqual(page.state()['phase'], 'failed')
+            self.assertIn('版本信息有变化', page.state()['reason'])
+            self.assertEqual(self.app._state()['active']['version'], '1.5.0')
+            self.restart.assert_not_called()
+            self.doc = dict(release(self.body), prerelease=True)
+            page.install('1.6.0', beta=True)
+            self.manager.job.join(5)
+            self.assertEqual(page.state()['phase'], 'installing')
+            self.assertEqual(self.app._state()['active']['version'], '1.6.0')
+            self.restart.assert_called_once()
+            self.doc = release(self.body, '1.5.0')
+            self.assertFalse(page.check()['newer'])
 
     def test_managed_update_rechecks_and_keeps_previous(self):
         with channel({}, updates=self.manager) as (client, _), lifecycle.locked(self.app.runtime):

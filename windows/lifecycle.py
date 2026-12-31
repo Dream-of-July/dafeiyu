@@ -26,7 +26,7 @@ def complete(manager):
         return
     for manifest in (manager.parent.parent / 'releases').glob('*/release.json'):
         # The folder of a manager has the name of the release that it belongs to.
-        if (not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', manifest.parent.name)
+        if (not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?', manifest.parent.name)
                 or sha256(manifest.read_bytes()).hexdigest() != manager.name.partition('-')[0]):
             continue
         release = manifest.parent

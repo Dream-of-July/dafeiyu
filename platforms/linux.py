@@ -695,6 +695,7 @@ class Setup:
 
 class Updates:
     """Compose builds the checked-out sources. No binary asset is installed here."""
+    channels = False
     command = 'git pull --ff-only && docker compose up -d --build'
     reason = '容器内不能安装更新。请在宿主机备份数据后运行 ' + command
 
@@ -707,12 +708,12 @@ class Updates:
         if not isinstance(tag, str) or not tag.startswith('v') or data['html_url'] != feed.RELEASES + 'tag/' + tag:
             raise ValueError
         version = tag[1:]
-        return dict(current=current, version=version, newer=feed.version_key(version) > feed.version_key(current),
+        return dict(current=current, version=version, beta=False, newer=feed.version_key(version) > feed.version_key(current),
                     url=data['html_url'], title=str(data.get('name') or tag)[:512],
                     notes=Updates.reason + '\n\n' + str(data.get('body') or '')[:20000],
                     published_at=str(data.get('published_at') or '')[:64])
 
-    def check(self):
+    def check(self, beta=False):
         from . import official_release as feed
         from luo import __version__
         result = dict(installable=False, command=self.command, reason=self.reason, newer=False)
@@ -727,7 +728,7 @@ class Updates:
             result['error'] = feed.NETWORK
         return result
 
-    def install(self, version):
+    def install(self, version, beta=False):
         raise ValueError(self.reason)
 
     def state(self):

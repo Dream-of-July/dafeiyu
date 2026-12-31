@@ -88,7 +88,7 @@ function tired(app) {
   const {fatigue: f, controls} = app.S;
   if (typeof controls.fatigue !== 'boolean') return '';
   return group('', html`${toggle(app, 'controls.fatigue', '疲劳值', {sub: '聊得越久越高，发言频率越高则涨得越慢。满了她会去歇约 20 分钟，期间只回复你和急事，其他消息等她回来再看。'})}
-    ${controls.fatigue && f?.on ? html`<div class="row col" data-key="tired"><span class="main tired"><span>${f.resting ? '正在恢复' : '现在'}</span><b class="num">${f.value}</b></span>
+    ${controls.fatigue && f?.on ? html`<div class="row col" data-key="tired"><span class="main tired"><span>${f.resting ? '正在恢复' : '现在'}</span><b class="num">${f.value}</b>${said(app, 'fatigue')}${f.resting || f.value >= 70 ? button('重置', 'fatigue', '', {disabled: app.note('fatigue').busy}) : ''}</span>
       <div class="bar-track ${f.resting || f.value >= 70 ? 'warn' : ''}" role="progressbar" aria-label="疲劳值" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${f.value}"><i style="width:${f.value}%"></i></div></div>` : ''}`, {key: 'fatigue'});
 }
 
@@ -147,6 +147,7 @@ export default {
       at?.scrollIntoView({block: 'center', behavior: 'smooth'});
       at?.animate({background: ['var(--fill-press)', 'transparent']}, {duration: 1400, easing: 'ease-out'});
     },
+    fatigue: app => app.run('fatigue', async () => { app.S = await app.api('fatigue-reset', {room: app.room}); app.draw(); }),
     'slot-first': async app => {
       if (!await app.confirm({title: '要恢复默认作息吗？', text: `将恢复为默认的 ${app.S.defaults.schedule.length} 个时段，当前安排会被替换。`, yes: '恢复默认'})) return;
       app.ui.mark = 'all';

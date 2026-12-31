@@ -27,14 +27,15 @@ REQUIRED = {'windows/worker.py', 'platforms/windows.py', 'luo/studio.py', 'web/i
 INSTALLED_TESTS = ('test_backup_route', 'test_image_reason', 'test_qq_clips')
 TEST_FILES = frozenset(f'tests/{name}.py' for name in INSTALLED_TESTS)
 DIGEST = re.compile(r'[0-9a-f]{64}')
-VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})')
+VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-beta\.([1-9][0-9]{0,2}))?')
 RESERVED = re.compile(r'(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[0-9¹²³])')
 
 
 def version_parts(version):
-    if not isinstance(version, str) or not VERSION.fullmatch(version):
-        raise ValueError('Expected a numeric version such as 1.0.0')
-    return tuple(map(int, version.split('.')))
+    parts = VERSION.fullmatch(version) if isinstance(version, str) else None
+    if not parts:
+        raise ValueError('Expected a version such as 1.0.0 or 1.1.0-beta.1')
+    return *map(int, parts.groups()[:3]), int(parts[4] or 1000)  # A beta comes before its release.
 
 
 def acceptance_file(name):

@@ -145,13 +145,18 @@ def public_version(tree):
         with path.open('rb') as source:
             body = source.read(65537)
         if len(body) <= 65536:
-            matches = re.findall(rb"""^__version__[ \t]*=[ \t]*(['"])([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})\1[ \t]*(?:#[^\n]*)?\r?$""",
+            matches = re.findall(rb"""^__version__[ \t]*=[ \t]*(['"])([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-beta\.[1-9][0-9]{0,2})?)\1[ \t]*(?:#[^\n]*)?\r?$""",
                                  body, re.M)
             if len(matches) == 1:
                 return matches[0][1].decode('ascii')
     except OSError:
         pass
     return ''
+
+
+def version_order(version):
+    numbers, _, beta = version.partition('-beta.')
+    return *map(int, numbers.split('.')), int(beta or 1000)  # A beta comes before its release.
 
 
 def fingerprint(base, version=VERSION):
@@ -1187,7 +1192,7 @@ def run(args):
         if args.action == 'install' and old and NAME.fullmatch(old):
             installed = public_version(release(old, verify=False))
             local = public_version(SOURCE)
-            if installed and local and tuple(map(int, installed.split('.'))) > tuple(map(int, local.split('.'))):
+            if installed and local and version_order(installed) > version_order(local):
                 print(f'这台 Mac 上已是 {installed}，比这个文件夹里的 {local} 新')
                 entry.update(old=old, new=old)
                 args.action = 'open'

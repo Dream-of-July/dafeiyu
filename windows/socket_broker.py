@@ -552,9 +552,9 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
 
     checking = threading.BoundedSemaphore(1)
 
-    def check_release(number):
+    def check_release(number, beta):
         try:
-            send(number, json.dumps(dict(value=updates.check())).encode())
+            send(number, json.dumps(dict(value=updates.check(beta=beta))).encode())
         except ValueError as error:
             send(number, json.dumps(dict(error=str(error))).encode())
         except Exception:
@@ -568,13 +568,23 @@ def serve_sockets(requests, responses, pid, routes, relays, *, listener=None, st
             if service == 'setup' and setup is not None:
                 result = setup.command(action, value)
             elif service == 'update' and updates is not None:
-                if action == 'check' and checking.acquire(False):
-                    threading.Thread(target=check_release, args=(number,), daemon=True).start()
-                    return
+                if action == 'check':
+                    if value is None:
+                        value = dict(beta=False)
+                    if type(value) is not dict or set(value) != {'beta'} or type(value['beta']) is not bool:
+                        raise ValueError()
+                    if checking.acquire(False):
+                        threading.Thread(target=check_release, args=(number, value['beta']), daemon=True).start()
+                        return
                 if action == 'state':
                     result = updates.state()
                 elif action == 'install':
-                    result = updates.install(value)
+                    if type(value) is str:
+                        value = dict(version=value, beta=False)
+                    if (type(value) is not dict or set(value) != {'version', 'beta'}
+                            or type(value['beta']) is not bool):
+                        raise ValueError()
+                    result = updates.install(value['version'], beta=value['beta'])
                 else:
                     raise ValueError()
             else:

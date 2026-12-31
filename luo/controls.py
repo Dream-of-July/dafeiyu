@@ -44,7 +44,7 @@ def openai_api(home,c):
 BASE='gpt-6.1-terra'
 DEFAULTS=dict(route='auto',retry=True,cooldown=600,stickers='lively',lookup='adaptive',casual=True,tone=True,oldvoice=True,
               threads=True,writer=True,mate=True,bili_card=True,background=True,recipes=True,collect=True,review=True,
-              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,fatigue=True,
+              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,fatigue=True,beta=False,
               channelModel=BASE,apiModel=BASE,apiProfiles=[],apiProfile='',**PROVIDERS)
 MODELS={'channelModel':'subscription','apiModel':'api'}
 
@@ -64,6 +64,7 @@ def validate(d):
     if 'mate' not in d:d=dict(d,mate=True)
     if d['mate'] is not True:raise ValueError()
     if 'fatigue' not in d:d=dict(d,fatigue=DEFAULTS['fatigue'])
+    if 'beta' not in d:d=dict(d,beta=DEFAULTS['beta'])
     if 'visit' not in d:d=dict(d,visit=DEFAULTS['visit'])
     if 'shield' not in d:d=dict(d,shield=DEFAULTS['shield'])
     if 'hearing' not in d:d=dict(d,hearing=DEFAULTS['hearing'])
@@ -114,7 +115,7 @@ def edit_profile(app,p):
     return dict(saved=True,version=version(app.controls),id=ident)
 
 # Older builds refuse unknown keys in controls.json, so a rollback must not meet these there.
-SIDE=dict(fatigue='fatigue.json',visit='visit.json',shield='shield.json',hearing='hearing.json')
+SIDE=dict(fatigue='fatigue.json',beta='beta.json',visit='visit.json',shield='shield.json',hearing='hearing.json')
 # There is one way of chatting. The key stays for the code that reads it; mate.json is left for older builds.
 APART={'mate',*SIDE}
 

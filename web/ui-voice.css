@@ -28,7 +28,8 @@
 .tide-hours { position: relative; height: 26px; font-size: 11.5px; line-height: 26px; color: var(--label2); }
 .tide-hours span { position: absolute; translate: -50% 0; } .tide-hours span:first-child { translate: 10px 0; } .tide-hours span:last-child { translate: calc(-100% - 10px) 0; }
 .today > .row { padding-inline: 20px; }
-.tired { display: flex; justify-content: space-between; gap: 12px; }
+.tired { display: flex; align-items: center; gap: 12px; }
+.tired > :first-child { flex: 1; }
 
 .slot { gap: 12px; flex-wrap: wrap; padding: 9px 0; }
 .slot .tint { flex: none; width: 6px; height: 26px; border-radius: 3px; box-shadow: inset 0 0 0 1px light-dark(transparent, rgb(255 255 255/.3)); }

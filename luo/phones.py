@@ -324,7 +324,7 @@ class Phones:
 ALLOWED = frozenset("""
     album amend bio-run bio-stop browse browse-refresh browse-toggle card controls
     chat-choices chat-groups chat-friend
-    cooldown-clear diary-clear failures-seen forget govern inbox learn lookup-check
+    cooldown-clear diary-clear failures-seen fatigue-reset forget govern inbox learn lookup-check
     media-pause member member-prefs mode model-options online-override pause people persons person person-card
     private private-switch private-visit reconnect release-mute retire review-sticker search-history
     self-voice settings state home-peek usage-history

@@ -1743,10 +1743,10 @@ class Studio:
             try:
                 if route=='update-check':
                     check(not p or set(p)=={'force'} and p['force'] is True)
-                    return self.official.check(force=bool(p))
+                    return self.official.check(force=bool(p),beta=self.controls.get('beta',False))
                 if route=='update-start':
                     check(set(p)=={'version'} and type(p['version']) is str)
-                    return self.official.start(p['version'])
+                    return self.official.start(p['version'],beta=self.controls.get('beta',False))
                 check(not p)
                 return self.official.state()
             except ValueError as error:
@@ -1897,6 +1897,8 @@ class Studio:
                 except LookupError:raise Problem('请先填写所选 API 的密钥。',409) from None
                 except ValueError:raise Problem('请检查供应商、密钥格式和模型名。',400) from None
                 else:
+                    if before['beta']!=self.controls['beta']:
+                        self.official.invalidate()
                     if before['fatigue']!=self.controls['fatigue']:
                         self._check_rest(int(time.time()))
                     # Invalidate pending work before a queued request can see the new recipient.
@@ -2148,6 +2150,11 @@ class Studio:
             check(self.live and not self.halt.is_set(),'表情功能暂不可用',409)
             self._save_manual(mediaPaused=paused)
             if paused and getattr(self,'timeline',None):self.timeline.films.drop()
+        elif route=='fatigue-reset':
+            check(set(p)<={'room'})
+            now=int(time.time())
+            fatigue.meter(self).reset(now)
+            self._check_rest(now)
         elif route=='online-override':
             hours=p.get('hours')
             check((type(hours) is int and hours in (0,1,3)) or hours=='next')

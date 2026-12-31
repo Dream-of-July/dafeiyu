@@ -114,12 +114,12 @@ class Update:
         if self.worker and self.worker.ident is not None:
             self.worker.join()
 
-    def latest(self, cancelled):
-        return feed.latest(self.m.public_version(self.broker.release), self.m.fence.CERTIFICATES, cancelled)
+    def latest(self, cancelled, beta=False):
+        return feed.latest(self.m.public_version(self.broker.release), self.m.fence.CERTIFICATES, cancelled, beta=beta)
 
-    def check(self, cancelled):
+    def check(self, cancelled, beta=False):
         try:
-            info = feed.public(self.latest(cancelled))
+            info = feed.public(self.latest(cancelled, beta=beta))
         except feed.Invalid as exc:
             raise self.m.broker.Refused(str(exc)) from None
         except (OSError, ValueError, TypeError, RecursionError):
@@ -182,7 +182,7 @@ class Update:
     def busy(self):
         return self.state()['phase'] in ACTIVE
 
-    def start(self, version):
+    def start(self, version, beta=False):
         # Broker.update serializes admission with self-patch installation and rollback.
         m = self.m
         try:
@@ -197,15 +197,15 @@ class Update:
             self.status = dict(version=version, received=0, total=0, reason='')
             self.save('checking')
             self.installer = None
-            self.worker = threading.Thread(target=self._run, args=(version,), daemon=True, name='official-update')
+            self.worker = threading.Thread(target=self._run, args=(version, beta), daemon=True, name='official-update')
             self.worker.start()
             return self.state()
 
-    def _run(self, version):
+    def _run(self, version, beta=False):
         cancelled = self.broker.done.is_set
         m = self.m
         try:
-            info = self.latest(cancelled)
+            info = self.latest(cancelled, beta=beta)
             require(info['version'] == version and info['newer'], '版本信息有变化，请重新检查更新。')
             staging = m.ROOT / 'staging'
             staging.mkdir(mode=0o700, exist_ok=True)

@@ -1636,6 +1636,31 @@ await check('a failed update is told beside its own version only', async () => {
   assert(shown({available: false, current: '2.3.0', error: '无法连接 GitHub'}).includes('新版未能启动'));
 });
 
+await check('beta releases are a switch, shown only where they can be installed', async () => {
+  const {updateGroup, updateActions} = await import(new URL('ui-update.mjs', WEB));
+  const app = {S: {version: '2.3.0', controls: {beta: false}}, news: {available: false, current: '2.3.0', channels: true}, note: () => ({}), ui: {}, draw() {}};
+  assert(/data-change="beta"(?![^>]*checked)/.test(String(updateGroup(app))));
+  app.news.channels = false;
+  lacks(String(updateGroup(app)), '接收测试版');
+  app.news = undefined;
+  lacks(String(updateGroup(app)), '接收测试版');
+  const asked = [];
+  Object.assign(app, {save: async (path, value) => { asked.push([path, value]); app.S.controls.beta = value; return true; },
+    api: async (route, body) => { asked.push([route, body]); return {available: true, current: '2.3.0', version: '2.3.1', size: 9e6, beta: true, channels: true}; }});
+  await updateActions.beta(app, {checked: true});
+  assert.deepEqual(asked, [['controls.beta', true], ['update-check', {force: true}]]);
+  const shown = String(updateGroup(app));
+  assert(shown.includes('测试版，当前版本 2.3'));
+  assert(/data-change="beta"[^>]* checked/.test(shown));
+  Object.assign(app.news, {version: '2.4.0-beta.2', current: '2.3.0-beta.1'});
+  const next = String(updateGroup(app));
+  assert(next.includes('大肥鱼 2.4 测试版 2') && next.includes('当前版本 2.3 测试版 1') && next.includes('data-arg="2.4.0-beta.2"'));
+  lacks(next, '测试版，');
+  app.save = async () => false;
+  await updateActions.beta(app, {checked: false});
+  assert.equal(asked.length, 2, 'a choice that was not saved asks nothing');
+});
+
 if (failures.length) {
   console.error(`${failures.length} workbench checks failed:\n- ${failures.join('\n- ')}`);
   process.exit(1);

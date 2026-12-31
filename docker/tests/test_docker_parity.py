@@ -122,6 +122,25 @@ class Binding(unittest.TestCase):
 
 
 class Updates(unittest.TestCase):
+    def test_beta_is_ignored(self):
+        from platforms import official_release as feed
+        from luo import official
+        self.enterContext(patch.object(capabilities, 'DOCKER', capabilities.DOCKER))
+        capabilities.activate_docker(None, True)
+        with patch('sys.platform', 'linux'):
+            app = official.Official()
+        doc = dict(tag_name='v99.0.0', html_url=feed.RELEASES + 'tag/v99.0.0',
+                   draft=False, prerelease=False, assets=[])
+        with patch.object(feed, 'chunks', return_value=[json.dumps(doc).encode()]) as chunks:
+            result = app.check(beta=True)
+            self.assertFalse(result['channels'])
+            self.assertFalse(result['beta'])
+            self.assertTrue(result['available'])
+            self.assertEqual(chunks.call_args.args[0], feed.API)
+            self.assertEqual(app.check(), result)
+            chunks.assert_called_once()
+
+
     def test_source_release_without_mac_asset_and_no_install(self):
         from platforms import official_release as feed
         from luo import official

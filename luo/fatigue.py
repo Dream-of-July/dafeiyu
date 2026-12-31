@@ -82,6 +82,20 @@ class Meter:
         if feed and feed.active:
             feed.refresh()
 
+    def _clear(self, now):
+        if self.active:  # A turn on its way out must not send her to rest again.
+            self.serial += 1
+        if self.points or self.until or self.back or self.pending:
+            self.points = self.until = 0
+            self.pending = self.back = False
+            self.at = now
+            self._save()
+
+    def reset(self, now):
+        with self.lock:
+            if self._tick(now):
+                self._clear(self.at)
+
     def _tick(self, now):
         now = int(now)
         if now < self.at-900:  # The clock was put back: keep the points and what is left of the rest.
@@ -91,13 +105,7 @@ class Meter:
         now = max(self.at, now)
         on = getattr(self.app,'controls',{}).get('fatigue',True)
         if not on:
-            if self.active:
-                self.serial += 1
-            if self.points or self.until or self.back or self.pending:
-                self.points = self.until = 0
-                self.pending = self.back = False
-                self.at = now
-                self._save()
+            self._clear(now)
             return False
         sleeping = not awake(self.app,now)
         online = now < getattr(self.app,'online_until',0)

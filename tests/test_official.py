@@ -56,6 +56,78 @@ class Feed(unittest.TestCase):
             with self.assertRaises(ValueError):
                 feed.parse(item, '1.4.0')
 
+    def test_stable_latest_unchanged(self):
+        item = release()
+        with patch.object(feed, 'chunks', return_value=[json.dumps(item).encode()]) as chunks:
+            result = feed.latest('1.4.0', beta=False)
+            self.assertEqual(result, feed.parse(item, '1.4.0'))
+            self.assertIs(result['beta'], False)
+            self.assertIs(feed.public(result)['beta'], False)
+            self.assertEqual(chunks.call_args.args[0], feed.API)
+            chunks.return_value = [json.dumps(dict(item, prerelease=True)).encode()]
+            with self.assertRaisesRegex(feed.Invalid, '没有找到正式发布的版本'):
+                feed.latest('1.4.0', beta=False)
+            for version, newer in [('2.9.0', False), ('2.11.0', True)]:
+                chunks.return_value = [json.dumps(release(version=version)).encode()]
+                self.assertIs(feed.latest('2.10.0', beta=False)['newer'], newer)
+
+    def test_beta_selects_highest_eligible_numeric_version(self):
+        def entry(version, **changes):
+            data = dict(release(version=version), draft=False, prerelease=True)
+            for asset in data['assets']:
+                asset['browser_download_url'] = feed.RELEASES + 'download/v' + version + '/' + asset['name']
+            return dict(data, **changes)
+
+        older = entry('2.9.0')
+        newest = entry('2.10.0')
+        newest['assets'] = newest['assets'][1:]
+        invalid = [entry('3.0.0', draft=True), entry('4.0.0', html_url='https://example.com'),
+                   entry('5.0.0', assets=17), entry('6.0.0', tag_name='v6.0')]
+        for version, change in [('7.0.0', dict(digest=None)), ('8.0.0', dict(size=257<<20)),
+                                ('9.0.0', dict(browser_download_url='https://github.com/other'))]:
+            data = entry(version)
+            for asset in data['assets']:
+                asset.update(change)
+            invalid.append(data)
+        with patch.object(feed, 'chunks', return_value=[json.dumps([newest, *invalid, older]).encode()]) as chunks:
+            self.assertEqual(feed.latest('2.0.0', beta=True)['version'], '2.10.0')
+            self.assertIs(feed.latest('2.0.0', beta=True)['beta'], True)
+            self.assertEqual(feed.latest('2.0.0', windows=True, beta=True)['version'], '2.9.0')
+            self.assertEqual(chunks.call_args.args[0], feed.API.removesuffix('/latest') + '?per_page=30')
+            stable = entry('2.11.0', prerelease=False)
+            chunks.return_value = [json.dumps([older, stable, newest]).encode()]
+            for windows in (False, True):
+                result = feed.latest('2.10.0', windows=windows, beta=True)
+                self.assertEqual(result['version'], '2.11.0')
+                self.assertIs(result['beta'], False)
+                self.assertFalse(feed.latest('2.12.0', windows=windows, beta=True)['newer'])
+            chunks.return_value = [json.dumps(invalid).encode()]
+            for windows in (False, True):
+                with self.assertRaisesRegex(feed.Invalid, '没有找到正式发布的版本'):
+                    feed.latest('2.0.0', windows=windows, beta=True)
+
+    def test_a_beta_comes_before_its_release(self):
+        from windows import package
+        order = ['2.2.5', '2.3.0-beta.1', '2.3.0-beta.2', '2.3.0-beta.10', '2.3.0', '2.3.1-beta.1', '2.3.1']
+        for key in (feed.version_key, package.version_parts):
+            self.assertEqual(sorted(reversed(order), key=key), order)
+            for bad in ('2.3.0-beta', '2.3.0-beta.0', '2.3.0-beta.01', '2.3.0-beta.1000', '2.3.0-rc.1', '2.3-beta.1'):
+                with self.subTest(bad), self.assertRaises(ValueError):
+                    key(bad)
+        def entry(version, early):
+            data = dict(release(version=version), draft=False, prerelease=early)
+            for asset in data['assets']:
+                asset['browser_download_url'] = feed.RELEASES + 'download/v' + version + '/' + asset['name']
+            return data
+        beta, final = entry('2.3.0-beta.1', True), entry('2.3.0', False)
+        for windows in (False, True):
+            info = feed.parse(beta, '2.2.5', windows=windows, beta=True)
+            self.assertEqual((info['version'], info['newer'], info['beta']), ('2.3.0-beta.1', True, True))
+            self.assertTrue(feed.parse(final, '2.3.0-beta.1', windows=windows)['newer'])
+            for data, early in ((beta, False), (dict(beta, prerelease=False), True), (dict(beta, prerelease=False), False)):
+                with self.assertRaises(ValueError):
+                    feed.parse(data, '2.2.5', windows=windows, beta=early)
+
     def test_destinations(self):
         for host in ('github.com', 'api.github.com', 'release-assets.githubusercontent.com'):
             feed.validate_url('https://' + host + '/x')
@@ -97,10 +169,66 @@ class Application(unittest.TestCase):
                 clock.return_value += 1
                 self.assertEqual(app.check()['error'], '')
 
+    def test_channel_cache_and_inflight_switch(self):
+        from platforms import capabilities
+        entered, resume = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+
+        def check(beta=False):
+            if beta:
+                entered.set()
+                resume.wait(5)
+            return dict(newer=beta, version='2.0.0' if beta else '1.5.0', beta=beta)
+
+        app = official.Official()
+        app.managed = True
+        with patch.object(capabilities.BROKER_UPDATE, 'check', side_effect=check) as host:
+            self.assertFalse(app.check()['available'])
+            self.assertFalse(app.check()['available'])
+            host.assert_called_once()
+            results = []
+            worker = threading.Thread(target=lambda: results.append(app.check(beta=True)))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                app.invalidate()
+            finally:
+                resume.set()
+                worker.join(5)
+            self.assertEqual(results[0]['version'], '2.0.0')
+            self.assertFalse(app.check()['available'])
+            self.assertEqual(host.call_count, 3)
+            self.assertTrue(app.check(beta=True)['available'])
+            self.assertEqual(host.call_count, 4)
+            self.assertTrue(app.check(beta=True)['channels'])
+            self.assertEqual(host.call_count, 4)
+
+    def test_route_uses_current_channel_and_stable_does_not_downgrade(self):
+        from types import SimpleNamespace
+        app = studio.Studio.__new__(studio.Studio)
+        app.stop = threading.Event()
+        app.controls = dict(beta=True)
+        app.official = official.Official()
+        app.official.managed = True
+        handler = studio.Handler.__new__(studio.Handler)
+        handler.server = SimpleNamespace(studio=app)
+        stable = feed.parse(release(version='2.9.0'), '2.10.0')
+        with patch.object(outside, 'call', return_value=stable) as call:
+            self.assertTrue(handler._action('update-check', {})['channels'])
+            call.assert_called_with('update_check', beta=True)
+            handler._action('update-start', {'version': '2.11.0'})
+            call.assert_called_with('update_start', version='2.11.0', beta=True)
+            app.controls['beta'] = False
+            self.assertFalse(handler._action('update-check', {})['available'])
+            call.assert_called_with('update_check', beta=False)
+            handler._action('update-start', {'version': '2.11.0'})
+            call.assert_called_with('update_start', version='2.11.0', beta=False)
+
     def test_routes_do_not_require_qq_or_hold_mutex_for_check(self):
         from types import SimpleNamespace
         app = studio.Studio.__new__(studio.Studio)
         app.stop = threading.Event()
+        app.controls = dict(beta=False)
         app.official = official.Official()
         app.official.managed = True
         handler = studio.Handler.__new__(studio.Handler)
@@ -111,7 +239,7 @@ class Application(unittest.TestCase):
             self.assertEqual(call.call_count, 2)
             app.mutex = threading.Lock()
             handler._action('update-start', {'version': '1.5.0'})
-            call.assert_called_with('update_start', version='1.5.0')
+            call.assert_called_with('update_start', version='1.5.0', beta=False)
             handler._action('update-state', {})
             call.assert_called_with('update_state')
             for route, args in [('check', {'force': 1}), ('check', {'url': 'x'}), ('state', {'path': ''}),
@@ -146,11 +274,13 @@ class Local(unittest.TestCase):
         self.assertEqual(certificates, self.m.fence.CERTIFICATES)
         if url == feed.API:
             return io.BytesIO(json.dumps(self.item).encode())
+        if url == feed.API.removesuffix('/latest') + '?per_page=30':
+            return io.BytesIO(json.dumps([self.item]).encode())
         self.assertEqual(url, self.item['assets'][1]['browser_download_url'])
         return io.BytesIO(self.data)
 
-    def run_update(self, version='1.5.0'):
-        result = outside.call('update_start', version=version)
+    def run_update(self, version='1.5.0', **fields):
+        result = outside.call('update_start', version=version, **fields)
         self.assertEqual(result['phase'], 'checking')
         self.update.worker.join(10)
         self.assertFalse(self.update.worker.is_alive())
@@ -172,6 +302,37 @@ class Local(unittest.TestCase):
         self.assertNotIn('download', info)
         self.m.write(self.m.ROOT / 'release-notes.json', {self.old.name: dict(note='selfupdate p')})
         self.assertTrue(outside.call('update_check')['modified'])
+
+    def test_broker_beta_and_recheck(self):
+        self.item.update(draft=False, prerelease=True)
+        with self.assertRaisesRegex(ValueError, '没有找到正式发布的版本'):
+            outside.call('update_check')
+        self.open.reset_mock()
+        for op, fields in [('update_check', {}), ('update_start', {'version': '1.5.0'})]:
+            for value in (None, 1, 'true'):
+                with self.assertRaises(ValueError):
+                    outside.call(op, beta=value, **fields)
+        self.open.assert_not_called()
+        self.assertTrue(outside.call('update_check', beta=True)['beta'])
+        self.item = dict(release(self.data, '1.5.1'), draft=False, prerelease=True)
+        with patch.object(self.m, 'install_tree') as stage:
+            outside.call('update_start', version='1.5.0', beta=True)
+            self.update.worker.join(10)
+            self.assertEqual(self.update.state()['phase'], 'failed')
+            self.assertIn('版本信息有变化', self.update.state()['reason'])
+            stage.assert_not_called()
+        # The accepted beta can be downloaded and staged through the same trusted path.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as archive:
+            for path in self.m.contents(self.source):
+                data = (self.source / path).read_bytes()
+                archive.writestr('app/' + str(path), data.replace(b"'1.4.0'", b"'1.5.0'") if str(path) == 'luo/__init__.py' else data)
+        self.data = buf.getvalue()
+        self.item = dict(release(self.data), draft=False, prerelease=True)
+        with patch.object(self.m, 'warm_release'), patch.object(subprocess, 'Popen') as launch:
+            launch.return_value.poll.return_value = None
+            self.assertEqual(self.run_update(beta=True)['phase'], 'installing')
+            launch.assert_called_once()
 
     def test_recheck_and_invalid_downloads_never_stage(self):
         with patch.object(self.m, 'install_tree') as stage:
@@ -283,6 +444,15 @@ class Local(unittest.TestCase):
                 else:
                     warm.assert_called_once()
                     warm.reset_mock()
+            for installed, here, kept in (('2.3.0-beta.2', '2.3.0-beta.1', True), ('2.3.0-beta.2', '2.3.0', False),
+                                          ('2.3.0', '2.3.0-beta.2', True)):
+                with patch.object(m, 'public_version', side_effect=[installed, here]):
+                    m.write(m.STATE, [self.old.name])
+                    m.run(SimpleNamespace(action='install', check=False, port=28123, no_open=True))
+                self.assertEqual(warm.called, not kept, (installed, here))
+                warm.reset_mock()
+            (self.source / 'luo/__init__.py').write_text("__version__ = '2.3.0-beta.1'\n")
+            self.assertEqual(m.public_version(self.source), '2.3.0-beta.1')
 
 
 @unittest.skipIf(sys.platform == 'win32', 'Mac package checks')

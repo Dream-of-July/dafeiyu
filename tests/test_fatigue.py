@@ -73,6 +73,21 @@ class Meter(unittest.TestCase):
                 last.finish(self.now,True)
                 self.assertTrue(self.m.state(self.now)['resting'])
 
+    def test_reset_starts_fresh_and_a_turn_on_its_way_out_keeps_it(self):
+        self.fill(97)
+        last = self.m.begin(self.now)
+        last.tail('云')
+        self.m.reset(self.now)
+        last.finish(self.now,True)
+        self.assertEqual(self.m.state(self.now),dict(on=True,value=0,resting=False,until=0))
+        self.assertEqual(self.m.active,0)
+        self.fill(100)
+        self.assertTrue(self.m.state(self.now)['resting'])
+        self.m.reset(self.now+60)
+        self.assertEqual(fatigue.Meter(self.app).state(self.now+60),dict(on=True,value=0,resting=False,until=0))
+        self.assertFalse(self.m.blocked(self.now+61))
+        self.assertEqual(self.m.begin(self.now+61).tail('云'),'')
+
     def test_a_new_frequency_counts_from_the_next_reply(self):
         self.fill(40)
         self.app.settings['join'] = 28
@@ -109,6 +124,33 @@ class Meter(unittest.TestCase):
         self.assertIsNone(self.m.begin(self.now))
         running.finish(self.now,True)
         self.assertTrue(self.m.state(self.now)['resting'])
+
+    def test_beta_side_file_and_old_controls(self):
+        import json
+        old = dict(controls.DEFAULTS)
+        old.pop('beta', None)
+        controls.emoji_library._write(self.app.home/'controls.json', json.dumps(old).encode())
+        self.assertIs(controls.load(self.app.home)['beta'], False)
+        data = controls.load(self.app.home)
+        for value in (1, 'true', None):
+            with self.assertRaises(ValueError):
+                controls.validate(dict(data, beta=value))
+        for enabled in (True, False):
+            self.assertTrue(controls._store(self.app.home, dict(data, beta=enabled)))
+            self.assertNotIn('beta', json.loads((self.app.home/'controls.json').read_text()))
+            self.assertEqual(json.loads((self.app.home/'beta.json').read_text()), dict(on=enabled))
+            self.assertIs(controls.load(self.app.home)['beta'], enabled)
+        original = controls.load(self.app.home)
+        write = controls.emoji_library._write
+
+        def fail_beta(path, data):
+            if path.name == 'beta.json':
+                raise OSError('synthetic failure')
+            return write(path, data)
+
+        with patch.object(controls.emoji_library, '_write', side_effect=fail_beta):
+            self.assertFalse(controls._store(self.app.home, dict(original, beta=True, fatigue=False)))
+        self.assertEqual(controls.load(self.app.home), original)
 
     def test_old_controls_disable_online_and_sleep(self):
         old = dict(controls.DEFAULTS)
@@ -414,6 +456,17 @@ class Workers(unittest.TestCase):
             time.sleep(1.2)
         self.assertTrue(f.inbox.rest_waiting)
         self.assertEqual(asked.call_count,1)
+
+    def test_reset_brings_her_back_to_who_was_waiting(self):
+        f = self.worker(True)
+        f.feed(1,'有空吗',dm.B)
+        self.assertFalse(f.out)
+        f.script.append(dict(say=['来了']))
+        f.m.reset(f.now)
+        f.inbox.resume_rests()
+        f.inbox._q.join()
+        self.assertEqual(f.out,[(dm.B,'来了')])
+        self.assertNotIn('刚歇完',f.prompt())
 
     def test_switch_and_stop(self):
         f = self.worker(True)

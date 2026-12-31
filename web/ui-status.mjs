@@ -9,6 +9,7 @@ const WIRE = {
 };
 const NET = {
   starting: '正在连接 QQ。', verifying: '正在验证 QQ 账号。', reconnecting: '正在重新连接。恢复后将继续接收消息。',
+  unreachable: '连不上 SnowLuma。请打开它并登录 QQ，之后会自动连接。',
   unauthorized: '未通过 QQ 验证。请检查 SnowLuma。', invalid_handshake: '与 SnowLuma 的协议不匹配。',
   identity_mismatch: '当前登录的 QQ 号与设置不符。', identity_unverified: '尚未验证当前登录的 QQ 号。',
   overflow: '待处理的消息较多，正在处理。', consumer_error: '处理消息时出错。', stopped: 'QQ 连接已断开。',

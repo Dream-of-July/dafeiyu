@@ -356,6 +356,27 @@ class Missed(test_mate_live.Worker):
 
 
 class Wire(TestCase):
+    def test_a_closed_port_is_told_apart_from_a_lost_connection(self):
+        class Socket:
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def settimeout(self, _): pass
+            def shutdown(self, _): pass
+            def close(self): pass
+            def dup(self): raise OSError('lost')
+        def refuse(*_, **__):
+            raise ConnectionRefusedError
+        for connect, state in ((refuse, 'unreachable'), (lambda *_, **__: Socket(), 'reconnecting')):
+            halt, seen = threading.Event(), []
+            def status(code):
+                seen.append(code)
+                if code not in ('starting', 'stopped'):
+                    halt.set()
+            qq = onebot.OneBot('ws://127.0.0.1:1/', 'token', BOT, [ROOM], lambda e: None, halt, status)
+            qq._connect = connect
+            qq.run()
+            self.assertEqual(seen, ['starting', state, 'stopped'])
+
     def test_the_request_and_its_answer(self):
         qq = onebot.OneBot('ws://127.0.0.1:1/', 'token', BOT, [ROOM], lambda e: None, threading.Event(), lambda s: None)
         asked = []

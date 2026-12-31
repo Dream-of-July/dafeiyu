@@ -11,6 +11,8 @@ class Official:
         self._update = capabilities.host().update
         self.lock = threading.Lock()
         self.cached = None
+        self.cache_key = None
+        self.generation = object()
         self.expires = 0
 
     @property
@@ -22,14 +24,25 @@ class Official:
         # Preserve the existing explicit broker override for embedded callers.
         self._update = capabilities.BROKER_UPDATE if enabled else None
 
-    def check(self, force=False):
+    @property
+    def channels(self):
+        return self.managed and self._update.channels
+
+    def invalidate(self):
+        # Settings changes must not wait for an in-flight network request.
+        self.generation = object()
+
+    def check(self, force=False, beta=False):
+        beta = beta and self.channels
+        key = (beta, self.generation)
         with self.lock:
-            if not force and self.cached and time.monotonic() < self.expires:
+            if not force and self.cached and self.cache_key == key and time.monotonic() < self.expires:
                 return self.cached.copy()
             result = dict(available=False, installable=self.managed, current=__version__, version='',
-                          title='', notes='', published_at='', url='', size=0, modified=False, error='')
+                          title='', notes='', published_at='', url='', size=0, modified=False, error='',
+                          beta=False, channels=self.channels)
             try:
-                info = (self._update.check() if self.managed
+                info = (self._update.check(beta=beta) if self.managed
                         else feed.public(feed.latest(__version__)))
                 result.update(info)
                 result['available'] = result.pop('newer')
@@ -39,14 +52,15 @@ class Official:
                 result['error'] = feed.NETWORK
             result['checked_at'] = time.time()
             self.cached = result
+            self.cache_key = key
             self.expires = time.monotonic() + (300 if result['error'] else 12 * 3600)
             return result.copy()
 
-    def start(self, version):
+    def start(self, version, beta=False):
         if not self.managed:
             raise ValueError('当前安装方式不支持一键更新。')
         feed.version_key(version)
-        return self._update.install(version)
+        return self._update.install(version, beta=beta and self.channels)
 
     def state(self):
         if self.managed:

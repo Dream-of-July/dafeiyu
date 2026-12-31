@@ -25,6 +25,7 @@ export function createApi(data) {
     pause: p => { data.paused = p.paused; return state(p.room); },
     mode: p => { data.rooms.find(r => r.room === p.room).mode = p.mode; if (data.current.room === p.room) data.current.mode = p.mode; return state(p.room); },
     settings: p => { const {moderation, ...rest} = p.patch; Object.assign(data.settings, rest); Object.assign(data.settings.moderation, moderation); data.usage.daily_calls = data.settings.daily; data.usage.daily_tokens = data.settings.tokens; if ('usd' in rest) { data.usage.daily_usd = rest.usd; data.usage.share = Math.max(data.usage.usd / rest.usd, data.usage.calls / data.usage.daily_calls); } return state(p.room); },
+    'fatigue-reset': p => { Object.assign(data.fatigue, {value: 0, resting: false, until: 0}); return state(p.room); },
     'online-override': p => { data.onlineOverride.until = p.hours ? data.now + (p.hours === 'next' ? 7200 : p.hours * 3600) : 0; return state(p.room); },
     'failures-seen': p => { data.recent = data.recent.filter(r => r.status !== 'failed' || p.room && r.room !== p.room); return state(p.room); },
     'forge-search': p => { data.forge.autonomy.search = p.enabled; return state(); },
@@ -176,7 +177,7 @@ function privateChats(data) {
   const them = (text, minutes, status, ...basis) => ({side: 'human', text, ts: at(minutes), images: [], basis, status});
   const her = (text, minutes, ...basis) => ({side: 'self', text, ts: at(minutes) + 9, images: [], basis: [...basis, '已收到平台回执。'], status: 'sent'});
   const visits = {'demo-dm-2': false};
-  if (live) { data.controls.visit ??= true; data.controls.fatigue ??= true; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
+  if (live) { data.controls.visit ??= true; data.controls.fatigue ??= true; data.controls.beta ??= false; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
   const talks = {
     'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), her('行 八点\n别赖', 30.7, '已发 2 条', '使用 9 行，模型 3120 毫秒')], notes: [['本人指定的称呼', '小七', 5000]]},
     'demo-dm-1': {mood: '很亲近', name: '小满', avatar: '/demo-icon/1.svg', items: [them('周末见！', 1500, 'sent'), her('你先把拼图带上', 1500, '已发 1 条', '使用 4 行，模型 1890 毫秒'), them('[图片]', 66, 'silent', '这次没有接话。'), them('这个手柄咋样', 65.8, 'sent'), her('摇杆会飘的那款吧', 65.8, '刚才用了搜网页', '已发 1 条', '搜网页 · 已核对', '使用 12 行，模型 5400 毫秒'), them('那买哪个', 64, 'sent'), her('等周末去店里摸一下再说', 64, '回复无效：long', '已发 1 条', '使用 14 行，模型 2600 毫秒'), them('好', 63, 'silent', '已发 0 条', '使用 15 行，模型 1500 毫秒', '这次没有接话。'), her('手柄摸到了没\n摇杆飘不飘', 12, '想起：周末要去店里试手柄', '已发 2 条')], notes: [['本人指定的称呼', '满满', 8000], ['本人指定的语气', '直接一点', 8000]]},
@@ -387,7 +388,7 @@ function firstRoutes(data) {
   const names = ['小满', '木棉', '星河', '青柠', '小葵', '南风', '阿禾', '一个名字特别特别长的朋友', '橘子', '冬至'], places = ['海边放映室', '周末散步社', '桌游局', '夜跑小分队', '猫片交流', '胶片摄影', '旧书交换', '拼图互助会', '城市散步'];
   let run = 1;
   const setup = {step: 'qq', url: '', saved_token: false, bot: null, error: null}, job = {phase: 'idle', received: 0, total: 5e6, version: '', reason: ''};
-  const news = {available: Boolean(data.news), installable: !data.unavailable?.includes('自我更新'), current: data.version, version: '9.1.0', title: '大肥鱼 9.1', url: 'https://github.com/Dream-of-July/dafeiyu/releases', size: 5e6, modified: false, error: '', checked_at: data.now,
+  const news = {available: Boolean(data.news), installable: !data.unavailable?.includes('自我更新'), current: data.version, version: '9.1.0', title: '大肥鱼 9.1', url: 'https://github.com/Dream-of-July/dafeiyu/releases', size: 5e6, modified: false, beta: Boolean(data.news && data.controls?.beta), channels: true, error: '', checked_at: data.now,
     notes: '## 新增\n- 在工作台里直接更新\n- 首次设置改为在网页里完成\n\n## 修复\n- 分享网页时发送卡片'};
   let timer;
   return {

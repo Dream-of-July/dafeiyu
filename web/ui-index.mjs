@@ -48,7 +48,7 @@ const FACTS = {
     const p = S.phones;
     return !p ? '' : !p.on ? '已关闭' : p.state !== 'open' ? '已打开，在当前 Wi-Fi 下不可用' : p.count ? `${p.count} 台手机已配对` : '已打开，等待配对';
   },
-  system: S => S.restart?.probation?.running ? '已更新，正在检查运行情况' : S.version ? '版本 ' + S.version : '',
+  system: S => S.restart?.probation?.running ? '已更新，正在检查运行情况' : S.version ? '版本 ' + short(S.version) : '',
 };
 
 function rooms(app) {
