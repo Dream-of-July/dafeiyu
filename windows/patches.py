@@ -214,7 +214,7 @@ def _group(snapshot, name, deadline, cancelled, *, omit=()):
                 exe, args, server = _command(tree, name)
                 with native.directory(tree), native.directory(work):
                     code, output = bounded(container, exe, args, work, end, cancelled=cancelled,
-                                           pair_server=server, processes=16)
+                                           pair_server=server, processes=16, links=True)
         if cancelled() or time.monotonic() >= end:
             raise TimeoutError()
         if code:
