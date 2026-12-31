@@ -496,6 +496,27 @@ class Worker(TestCase):
         self.assertEqual(self.db.execute('SELECT body FROM lines ORDER BY seq DESC LIMIT 1').fetchone(),
                          ('[表情：赞同]',))
 
+    def test_only_words_lately_reminds_her_of_stickers(self):
+        from luo import mate_text
+        self.album()
+        def turn(answer):
+            count = len(self.calls)
+            self.plan(answer)
+            self.drain()
+            self.now += 60
+            return mate_text.STICKER_DUE in self.calls[count][1].text.split('【这次】')[-1]
+        self.assertEqual([turn(dict(say=['好','好呀'])) for _ in range(3)],[False,False,True])
+        self.assertTrue(turn(dict(sticker='赞同')))
+        self.assertEqual([turn(dict(say=['嗯'])) for _ in range(3)],[False,False,True])
+        # It is told once and never stays in the thread.
+        self.assertFalse(any(mate_text.STICKER_DUE in part for x in self.live.mate.threads.values() for part in x.parts))
+        self.app.album.available = lambda *a:False
+        self.assertFalse(turn(dict(say=['嗯'])))
+        self.app.album.available = lambda *a:True
+        self.db.execute("UPDATE rhythm_person SET style='plain'")
+        self.db.commit()
+        self.assertFalse(turn(dict(say=['嗯'])))
+
     def test_a_promised_sticker_survives_a_newer_line(self):
         for words, said in ((['喏 给你翻一张'], ['喏 给你翻一张']), (['喏 给你翻一张','看'], ['喏 给你翻一张'])):
             with self.subTest(words):

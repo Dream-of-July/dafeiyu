@@ -137,6 +137,21 @@ class PrivateTurns(unittest.TestCase):
         self.assertEqual(len(self.frames),2)
         self.assertEqual(self.inbox.db.execute('SELECT count(*) FROM sticker_usage').fetchone()[0],1)
 
+    def test_only_words_lately_reminds_her_of_stickers(self):
+        from luo import mate_text
+        from test_emoji_library import png
+        self.stickers().keep('group:10',png(),'猫咪',1)
+        told=[]
+        for i in range(1,5):
+            self.script=[dict(say=['好'])]
+            if i==4:
+                self.studio.controls['stickers']='off'
+            count=len(self.calls)
+            self.feed(i,f'第{i}句')
+            told.append(mate_text.STICKER_DUE in self.prompt(count))
+            self.advance(60)
+        self.assertEqual(told,[False,False,True,False])
+
     def test_private_sends_the_picture_just_posted(self):
         from test_bili_card import Chat
         from test_emoji_library import png

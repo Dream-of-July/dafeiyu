@@ -1480,6 +1480,8 @@ class MateLive:
         inputs['extra'] = '\n'.join(extra)
         who = self._who(t,cfg,source)
         tail = mate.ai_tail(t.encounter,who) + (t.energy.tail(who) if t.energy else '')
+        if available and not t.crisis and not self._marked(room,t.peer) and self._open_to_sticker(t,e,t.peer,now):
+            tail += mate.sticker_tail(source.lines)
         reserve = len(tail.encode())
         view,full = _prompt(system,source,note_images,cfg.timezone,trigger=t.mid,whole=t.opened,reserve=reserve,
                             live=True,people=people,**inputs)
@@ -1749,13 +1751,16 @@ class MateLive:
         with self.live._cv:
             self.looking.append(t)
 
+    def _open_to_sticker(self,t,e,peer,now,signal='neutral'):
+        uid = self._uid(t.room,peer)
+        state = rhythm.state(self.db,t.room,uid,now,e.cfg.timezone,e.online_until)
+        if getattr(e,'relations',None):
+            e.relations.tone(t.room,uid,state)
+        return chat_style.open_to_sticker(signal,state)
+
     def _sticker(self,t,e,view,reply,attached):
         room,now,words = t.room,live._now(),reply.sticker
-        uid = self._uid(room,t.speaker)
-        state = rhythm.state(self.db,room,uid,now,e.cfg.timezone,e.online_until)
-        if getattr(e,'relations',None):
-            e.relations.tone(room,uid,state)
-        if not chat_style.open_to_sticker(reply.signal or 'neutral',state):
+        if not self._open_to_sticker(t,e,t.speaker,now,reply.signal or 'neutral'):
             return (),'sticker',False
         if tag := shown(words):
             if tag in attached and (self._withdrawn(room)(attached[tag][0]) or memory.withdrawn(self.reader,room,attached[tag][0])):

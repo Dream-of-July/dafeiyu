@@ -870,6 +870,8 @@ class Turn:
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
                 tail = mate.ai_tail(self.encounter,self.name) + self.energy.tail(self.name)
+                if available and self._open_to_sticker():
+                    tail += mate.sticker_tail(view.lines)
                 candidate = self.prior.prepare(view, system, now, zone=self.zone, epoch=self.last.epoch,
                     reserve=len(tail.encode()),
                     contact=self.contact, notes=shared['notes'], relation=relation, address=address,
@@ -1096,9 +1098,12 @@ class Turn:
             except (ValueError,OSError,AttributeError):
                 continue
 
-    def _pick(self,reply,album,mode,attached,collect):
+    def _open_to_sticker(self,signal='neutral'):
         state = dict(tone=self.box._preferences(self.uid).get('style',('',))[0])
-        if not chat_style.open_to_sticker(reply.signal or 'neutral',state):
+        return chat_style.open_to_sticker(signal,state)
+
+    def _pick(self,reply,album,mode,attached,collect):
+        if not self._open_to_sticker(reply.signal or 'neutral'):
             return (),'sticker',False
         if tag := mate_live.shown(reply.sticker):
             if tag in attached and self.box._recalled(self.uid,attached[tag][0]):

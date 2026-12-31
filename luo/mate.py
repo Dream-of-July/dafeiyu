@@ -378,6 +378,18 @@ def ai_tail(turn, who):
                    ((turn.ai, mate_text.AI_ROUND), (turn.long, mate_text.AI_LONG), (turn.check, mate_text.AI_CHECK)) if enabled)
 
 
+def sticker_tail(lines):
+    """Her own words fill the history, so she copies them and forgets pictures. Say so until she sends one."""
+    turns, speaking = 0, False
+    for line in reversed(lines):
+        mine = line.who == 'self'
+        if mine and line.text.startswith('[表情：'):
+            break
+        turns += mine and not speaking
+        speaking = mine
+    return '\n\n'+mate_text.STICKER_DUE if turns >= 2 else ''
+
+
 def request(thread, tail):
     """Attach the temporary instruction only to the outgoing last block."""
     payload = thread.payload
