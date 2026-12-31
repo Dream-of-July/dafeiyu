@@ -734,6 +734,8 @@ class Installation:
 
     def start(self, *, browser, icon=None):
         """Keep her running until somebody stops her, like the supervisor on macOS."""
+        if icon and not workbench_open() and not tray.precheck(self, icon.closed):
+            return 0
         # Acquire the lock before showing an icon. Release it before answering Windows at shutdown.
         with desktop.awake(), ExitStack() as events, self._session() as stop_requested:
             closed = events.enter_context(icon.run() if icon else desktop.closing())

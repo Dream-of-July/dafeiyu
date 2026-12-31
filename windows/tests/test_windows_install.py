@@ -17,13 +17,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 import zipfile
 import zlib
 
-from windows import desktop, distribution, lifecycle, media, package, supervisor, tray
+from windows import desktop, distribution, first_run, lifecycle, media, package, supervisor, tray
 from windows.sandbox import _api
 from run_installed_windows import verify_installation
 from test_local_connection import FIXTURE_PNG, websocket_read, websocket_send, websocket_upgrade
@@ -376,9 +377,90 @@ class NativeInstallation(unittest.TestCase):
         with socket.create_server(('127.0.0.1', 0)) as server:
             self.assertIs(tray.listening(server.getsockname()), True)
 
+    @contextmanager
+    def login_server(self):
+        """A loopback OneBot WebSocket answering get_login_info. state['ready'] toggles QQ login."""
+        stop = threading.Event()
+        state = {'ready': True, 'user_id': 900}
+        server = socket.create_server(('127.0.0.1', 0))
+        server.settimeout(.2)
+        url = f'ws://127.0.0.1:{server.getsockname()[1]}/'
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    peer, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                with peer, peer.makefile('rb') as stream:
+                    try:
+                        peer.settimeout(.5)
+                        websocket_upgrade(peer, stream)
+                        while not stop.is_set():
+                            request = websocket_read(stream)
+                            reply = (dict(status='ok', retcode=0, data={'user_id': state['user_id']})
+                                     if state['ready'] else dict(status='failed', retcode=1, data={}))
+                            websocket_send(peer, dict(echo=request['echo'], **reply))
+                    except Exception:
+                        pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield url, state
+        finally:
+            stop.set()
+            server.close()
+            thread.join(3)
+
+    def test_tray_precheck_gates_workbench_until_logged_in(self):
+        self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        url, state = self.enterContext(self.login_server())
+        state['ready'] = False
+        first_run.Manager(lifecycle.Installation(self.root), None).command('draft', dict(url=url, token=''))
+        user = C.WinDLL('user32', use_last_error=True)
+        find = _api(user, 'FindWindowW', W.HWND, W.LPCWSTR, W.LPCWSTR)
+        post = _api(user, 'PostMessageW', W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+        prompt_class = 'Dafeiyu.OneBotPrecheck'
+
+        def eventually(condition):
+            until = time.monotonic() + 60
+            while not condition():
+                self.assertLess(time.monotonic(), until, self.logs())
+                time.sleep(.2)
+
+        self.open_link(self.root)  # The --tray parent detaches the manager and returns at once.
+        try:
+            eventually(lambda: bool(find(prompt_class, None)))
+            self.assertFalse((self.root / 'running.id').exists())
+            self.assertEqual(self.worker(), [])
+            self.assertIsNone(find(tray.CLASS, '大肥鱼'))
+            self.assertTrue(post(find(prompt_class, None), 0x111, 101, 0))  # Retry while still logged out.
+            time.sleep(1.5)
+            self.assertFalse((self.root / 'running.id').exists())
+            self.assertEqual(self.worker(), [])
+            state['ready'] = True
+            eventually(lambda: post(find(prompt_class, None), 0x111, 101, 0))
+            self.assertTrue(self.health()['fenced'])
+        finally:
+            hwnd = find(prompt_class, None)
+            if hwnd:
+                post(hwnd, 0x111, 103, 0)
+            with suppress(Exception):
+                self.batch(lifecycle.MANAGER, 'stop')
+            for pid in self.managers():
+                with suppress(OSError):
+                    os.kill(pid, 9)
+        self.assertFalse((self.root / 'running.id').exists())
+
     def test_installed_shortcuts_and_the_notification_area(self):
         self.root = self.root.with_name('大肥鱼 & tray test')
         self.batch(self.bundle / 'Install-Dafeiyu.cmd', '--root', str(self.root))
+        onebot_url, _ = self.enterContext(self.login_server())
+        first_run.Manager(lifecycle.Installation(self.root), None).command(
+            'draft', dict(url=onebot_url, token=''))
         generation = json.loads((self.root / 'active.json').read_bytes())['active']['manifest']
         icon = self.root / 'bootstrap' / generation / 'windows/dafeiyu.ico'
         self.assertEqual(icon.read_bytes(), (ROOT / 'windows/dafeiyu.ico').read_bytes())
