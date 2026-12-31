@@ -58,6 +58,28 @@ class Meter(unittest.TestCase):
         self.assertEqual(again.state(n+1200),dict(on=True,value=30,resting=False,until=0))
         self.assertEqual(again.state(n+3600)['value'],0)
 
+    def test_the_more_she_may_talk_the_longer_she_lasts(self):
+        for join, value, replies in ((0,5,20),(4,5,20),(7,5,20),(8,4,25),(12,4,25),(19,4,25),(20,2.5,40),(28,2.5,40)):
+            with self.subTest(join=join):
+                self.app.settings['join'] = join
+                self.m.points = self.m.until = 0
+                self.m.begin(self.now).finish(self.now,True)
+                self.assertEqual(self.m.points/fatigue.POINT,value)
+                for _ in range(replies-2):
+                    self.m.begin(self.now).finish(self.now,True)
+                self.assertFalse(self.m.blocked(self.now))
+                last = self.m.begin(self.now)
+                self.assertEqual(last.tail('云').strip(),mate_text.LAST)
+                last.finish(self.now,True)
+                self.assertTrue(self.m.state(self.now)['resting'])
+
+    def test_a_new_frequency_counts_from_the_next_reply(self):
+        self.fill(40)
+        self.app.settings['join'] = 28
+        self.assertEqual(self.m.points,40*fatigue.POINT)
+        self.m.begin(self.now).finish(self.now,True)
+        self.assertEqual(self.m.points,42.5*fatigue.POINT)
+
     def test_clock_put_back_by_a_day_does_not_make_a_day_of_rest(self):
         self.now += 86400
         self.fill(100)

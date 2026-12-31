@@ -304,7 +304,7 @@ class Timeline:
                     if s['ref'] in removed:part.update(label='引用',detail='原消息已撤回')
                     elif not target:part.update(label='引用',detail='原消息不在当前记录内')
                     else:part.update(label=character.name if target['side']=='self' else target.get('name') or ('对方' if private else '群友'),
-                         detail=target.get(text,'')[:150] or ('[图片]' if target.get('images') else '[非文字消息]'))
+                         detail=(emoji_library.unnamed(target.get(text,'')) if target['side']=='self' else target.get(text,''))[:150] or ('[图片]' if target.get('images') else '[非文字消息]'))
                 elif kind in ('audio','video'):
                     url=media.get((h,i),'')
                     part.update(url=url if url and self.clips.present(url) else '',detail=s.get('detail',''))

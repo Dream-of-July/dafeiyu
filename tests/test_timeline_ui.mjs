@@ -200,6 +200,22 @@ await check('notes read as sentences, internal steps stay out', () => {
   assert.deepEqual(reasons(['在约周末的拼图局。'], ['在约周末的拼图局。', 'writer · 未运行']), ['在约周末的拼图局。']);
 });
 
+await check('a sticker is its picture, never the note she files it under', async () => {
+  const note = '[表情：合成小猫发懵，看不懂时发]', sent = {mid: 's1', seq: 9, side: 'self', ts: NOW, body: note, images: [photo]};
+  const html = group(sent);
+  has(html, `src="${photo}"`);
+  lacks(html, '合成小猫', 'class="bubble"');
+  assert.equal(words({...sent, body: '看这里\n' + note}), '看这里');
+  assert.equal(words({...sent, images: []}), '[表情]');
+  assert.equal(words({...sent, side: 'human', images: []}), note, 'what a person typed stays');
+  const home = (await import('../web/ui-home.mjs')).default, room = {room: '10', alias: '合成群'};
+  const page = lines => String(home.view({now: NOW, zone: ZONE, note: () => ({}), notes: new Map(), ui: {}, S: {rooms: [room], current: {room: '10', lines}, usage: {}, controls: {}, wiring: 'ready', connected: true, limits: {}, moods: {}, responses: {}}}).body);
+  const shown = page([{...sent, body: '看这里', images: [], mid: 's0', cause: 'q'}, {...sent, cause: 'q'}]);
+  has(shown, `<img src="${photo}"`, '<span>看这里</span>');
+  lacks(shown, '合成小猫', '发送了一张图片');
+  try { broken.add(photo); has(page([sent]), '发送了一张图片'); lacks(page([sent]), '合成小猫', '<img src="/media/'); } finally { broken.clear(); }
+});
+
 await check('a message without words still opens, and what did not load says so', () => {
   const only = {...line, body: '[图片]', parts: [], images: [photo]}, clipOnly = {...line, body: '', parts: [{kind: 'video', label: '视频', url: clip}]};
   for (const x of [only, clipOnly]) has(render(x), 'class="msg-info" data-do="line" data-arg="m1"');

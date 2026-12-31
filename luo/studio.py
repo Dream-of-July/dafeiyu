@@ -1523,6 +1523,9 @@ class Studio:
         db=self.live.reader
         current=self.live.snapshot(room)
         known=self.directory.enrich(db,room,current)
+        for line in current['lines']:  # Her own copy is cleared with the pictures others sent.
+            if line['side']=='self' and not line.get('images'):
+                line['images']=emoji_library.sent(self,line.get('body',''))
         if getattr(self,'timeline',None):
             self.timeline.group(room,current,db,known)
         return current
@@ -1566,7 +1569,8 @@ class Studio:
                 if last and getattr(self,'timeline',None) and self.timeline.withdrawn(r,None,last['mid']):
                     last['body']='消息已撤回'
                 rooms.append(dict(info,**self.directory.group(r,self.aliases.get(r,'')),
-                                  mode=self.modes.get(r,'auto'),preview=last.get('body',''),
+                                  mode=self.modes.get(r,'auto'),
+                                  preview=emoji_library.unnamed(last.get('body','')) if last.get('side')=='self' else last.get('body',''),
                                   latest=last.get('ts',0),side=last.get('side','')))
             rooms.sort(key=lambda x:x['last'] or x['latest'],reverse=True)
             selected=room if room in self.rooms else rooms[0]['room']

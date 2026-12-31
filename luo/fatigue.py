@@ -5,11 +5,13 @@ import math
 from pathlib import Path
 import threading
 
-from . import emoji_library, localtime, mate, mate_text, rhythm
+from . import emoji_library, engine, localtime, mate, mate_text, rhythm
 
 # Fixed point: 0.2 points, 1/60 and 3.5/60 are all exact.
 POINT = 600
 TOP, LOW = 100*POINT, 30*POINT
+# What one reply costs. The more she is asked to talk, the longer she lasts.
+REPLY = {'少主动': 5*POINT, '自然': 4*POINT, '更主动': 5*POINT//2}
 _creation = threading.Lock()
 
 
@@ -24,6 +26,10 @@ def awake(app, now):
     settings = getattr(app, 'settings', {})
     return rhythm.effective_phase(settings.get('schedule'), now, settings.get('timezone',localtime.DEFAULT),
                                   getattr(app,'online_until',0)) != 'sleep'
+
+
+def cost(app):
+    return REPLY[engine.initiative_level(getattr(app,'settings',{}).get('join',12)/100)]
 
 
 class Meter:
@@ -154,7 +160,7 @@ class Meter:
             if self.until and owner and not urgent:
                 hint = mate_text.CALLED
             elif regular and normal and self.at >= getattr(self.app,'online_until',0):
-                if self.points >= 96*POINT:
+                if self.points >= TOP-cost(self.app):  # this reply fills it
                     hint = mate_text.LAST
                 elif self.points >= 70*POINT:
                     hint = mate_text.TIRED
@@ -221,7 +227,7 @@ class Turn:
             if not on or self.serial != m.serial:
                 return
             if sent:
-                m.points = min(TOP,m.points+4*POINT)
+                m.points = min(TOP,m.points+cost(m.app))
             if (m.pending or self.requested or m.points == TOP or (sent or self.answered) and self.hint == mate_text.LAST
                     ) and awake(m.app,m.at) and m.at >= getattr(m.app,'online_until',0):
                 m._start()

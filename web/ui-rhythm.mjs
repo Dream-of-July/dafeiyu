@@ -87,7 +87,7 @@ function awake(app, time) {
 function tired(app) {
   const {fatigue: f, controls} = app.S;
   if (typeof controls.fatigue !== 'boolean') return '';
-  return group('', html`${toggle(app, 'controls.fatigue', '疲劳值', {sub: '聊得越久越高。满了她会去歇约 20 分钟，期间只回复你和急事，其他消息等她回来再看。'})}
+  return group('', html`${toggle(app, 'controls.fatigue', '疲劳值', {sub: '聊得越久越高，发言频率越高则涨得越慢。满了她会去歇约 20 分钟，期间只回复你和急事，其他消息等她回来再看。'})}
     ${controls.fatigue && f?.on ? html`<div class="row col" data-key="tired"><span class="main tired"><span>${f.resting ? '正在恢复' : '现在'}</span><b class="num">${f.value}</b></span>
       <div class="bar-track ${f.resting || f.value >= 70 ? 'warn' : ''}" role="progressbar" aria-label="疲劳值" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${f.value}"><i style="width:${f.value}%"></i></div></div>` : ''}`, {key: 'fatigue'});
 }

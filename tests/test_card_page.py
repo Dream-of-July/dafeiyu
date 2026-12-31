@@ -96,6 +96,14 @@ class CardRoutesTest(fixture.ManualControls):
         def row():
             return next(r for r in app.state(fixture.ROOM)["rooms"] if r["room"] == fixture.ROOM)
         self.assertEqual((row()["side"], row()["preview"]), ("self", "合成回复"))
+        with closing(sqlite3.connect(app.path)) as db, db:
+            db.execute("UPDATE lines SET body='[表情：合成小猫发懵]' WHERE mid='1'")
+        self.assertEqual(row()["preview"], "[表情]")
+        app.album = NS(_items={}, described=lambda label: "s1" * (label == "合成小猫发懵"))
+        page = lambda: next(x for x in app.state(fixture.ROOM)["current"]["lines"] if x["mid"] == "1")["images"]
+        self.assertEqual(page(), [app.directory.link("", "album", "s1")])
+        app.album = None
+        self.assertEqual(page(), [])
         scope = timeline.channel(fixture.ROOM, None)
         log.put(scope, "like", [dict(kind="other", actor=timeline.key(scope, UID), detail="回应了消息")], now-30, True)
         self.assertEqual(row()["side"], "system")

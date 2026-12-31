@@ -33,6 +33,20 @@ _SYSTEM = ('你在整理自己的表情包，这些是群友以前发过的图�
            '只输出 JSON：{"图A":"备注","图B":"不要"}，每张都要写，只写看到的图。')
 
 
+def unnamed(text):
+    """What she sent, for a page: how she files a sticker is her own note."""
+    return re.sub(r'(?m)^\[表情：.*$','[表情]',text)
+
+
+def sent(studio,text):
+    """Pictures for a page, of the stickers named in what she sent."""
+    link = getattr(getattr(studio,'directory',None),'link',None)
+    described = getattr(getattr(studio,'album',None),'described',None)
+    if not link or not described:return []
+    keys = [described(x) for x in re.findall(r'(?m)^\[表情：(.*)\]$',text)]
+    return [link('','album',k) for k in keys if k]
+
+
 def _intent(note):
     return stickers.cue(note) or '会心一笑'
 
@@ -278,6 +292,13 @@ class Library:
         if rec.get('still'):
             return 'still-'+rec['frame']+'.'+rec['ext'],rec['intent'],rec['frame']
         return rec['file'],rec['intent'],h
+
+    def described(self,label):
+        """The one sticker she files under these words, or nothing if two share them."""
+        with self._lock:
+            found=[k for k,h in self._keys.items() if (rec:=self.doc['entries'][h])['state']!='removed'
+                   and ' '.join((rec.get('note') or rec['intent']).splitlines())==label]
+        return found[0] if len(found)==1 else ''
 
     def preview(self,key):
         with self._lock:

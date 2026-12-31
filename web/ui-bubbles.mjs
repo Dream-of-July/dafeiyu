@@ -38,6 +38,8 @@ export function words(line, list = parts(line)) {
   if (line.recalled || line.side === 'system') return '';
   let text = String(line.body ?? line.text ?? '').trim();
   const pics = photos(line).length, has = new Set(list.map(p => p.kind));
+  // How she files a sticker is her own note. The picture says it.
+  if (line.side === 'self') text = text.replace(/^\[表情：.*$/gm, pics ? '' : '[表情]').trim();
   if (list.length) {
     text = text.replace(/[\[【〔]([^【〔\[\]】〕\n]{1,18})[\]】〕]/g, (all, name) => has.has(MARKS[name]) || name === '非文字消息' ? '' : all).replace(/\[CQ:[^\]]*\]/gi, '').trim();
     if (has.has('card')) text = text.replace(/https?:\/\/\S+/gi, '').trim();

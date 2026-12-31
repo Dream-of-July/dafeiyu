@@ -114,6 +114,23 @@ class PrivateTurns(unittest.TestCase):
             answer=self.rows()[0][2]
             self.assertEqual(mate_private.visible(self.inbox,A,'1','8001',answer),('8001',expected))
 
+    def test_the_page_shows_the_sticker_she_sent(self):
+        from test_bili_card import Chat
+        from test_emoji_library import png
+        album=self.stickers()
+        key=album.keep('group:10',png(),'猫咪',10)
+        wire=Chat.wire(self,fixture.BOT,[])
+        wire.inbox=self.inbox
+        self.wire.send_private=wire.send_private
+        self.studio.directory=NS(link=lambda *key: '/media/'+'-'.join(map(str,key)))
+        self.script=[dict(say=['看这里'],sticker='猫咪'),dict(pick=1)]
+        self.feed(1,'笑死我了')
+        mine=lambda: [x for x in self.view()['items'] if x['side']=='self'][0]['images']
+        self.assertEqual(mine(),['/media/-album-'+key])
+        album.review(key,'removed')
+        self.assertEqual(mine(),[])
+        self.assertEqual(album.described('没有这张'),'')
+
     def test_only_sticker_and_recheck(self):
         from test_bili_card import Chat
         from test_emoji_library import png

@@ -1323,7 +1323,7 @@ class Inbox:
                 receipt,answer=mate_private.visible(self,uid,mid,receipt,answer)
             if mid.startswith(VISIT_PREFIX) and not answer and status!='sent':continue
             if status=='sent' or (status=='unknown' and answer and self._receipts_ready):
-                items.append(dict(side='self',_mid=receipt,text=answer,ts=sent,images=[],basis=trace+[_BASIS['sent']],status='sent'))
+                items.append(dict(side='self',_mid=receipt,text=answer,ts=sent,images=emoji_library.sent(self.studio,answer),basis=trace+[_BASIS['sent']],status='sent'))
         timeline=getattr(self.studio,'timeline',None)
         if timeline is not None:timeline.private(uid,items)
         for item in items:

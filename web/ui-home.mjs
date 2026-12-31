@@ -4,7 +4,7 @@ import {fold, picture, said} from './ui-kit.mjs';
 import {icon} from './ui-icons.mjs';
 import {status} from './ui-status.mjs';
 import {SETTINGS} from './ui-router.mjs';
-import {words as spokenWords} from './ui-bubbles.mjs';
+import {broken, photos, words as spokenWords} from './ui-bubbles.mjs';
 import {todoList} from './ui-todos.mjs';
 import {picking, readSetup, setupActions, setupTick, setupView, waiting} from './ui-setup.mjs';
 import {viewed} from './ui-cast.mjs';
@@ -46,9 +46,14 @@ async function peek(app) {
 const recent = app => app.S.rooms.flatMap(r => r.room === app.S.current?.room ? spoken(r, app.S.current.lines) : (app.peeks?.get(r.room)?.turns || []).map(t => ({...t, room: r}))).sort((a, b) => b.ts - a.ts).slice(0, 6);
 
 const words = l => !l ? '' : l.recalled ? '撤回了一条消息' : spokenWords(l) || (l.images?.length ? '发送了一张图片' : l?.parts?.[0]?.label || '');
+/** One of her messages: the pictures themselves, and her words if there are any. */
+const hers = l => {
+  const pics = photos(l).filter(src => !broken.has(src)), text = pics.length ? spokenWords(l) : words(l);
+  return html`${pics.map(src => html`<span class="photo" data-key="${src}"><img src="${src}" alt="图片" loading="lazy" decoding="async"></span>`)}${text ? html`<span>${text}</span>` : ''}`;
+};
 const talk = (app, t) => html`<a class="talk" href="#chat/${t.room.room}/${t.lines[0].mid}" data-key="${t.lines[0].mid}">
   ${t.from ? html`<span class="talk-from">${picture(t.from.avatar, t.from.name, 24)}<span class="cut"><b>${t.from.name}</b> ${words(t.from)}</span></span>` : ''}
-  <span class="talk-her">${t.lines.map(l => html`<span>${words(l)}</span>`)}</span>
+  <span class="talk-her">${t.lines.map(hers)}</span>
   <small>${t.room.alias}，${when(t.ts, app.now, app.zone)}</small></a>`;
 
 export default {
