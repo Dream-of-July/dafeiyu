@@ -190,15 +190,12 @@ class _Prompt:
         self.choice = 'exit'
         self.window = None
         self.fonts = []
-        self.user = C.WinDLL('user32', use_last_error=True)
-        self.gdi = C.WinDLL('gdi32', use_last_error=True)
-        self.default = _api(self.user, 'DefWindowProcW', C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
-        self.destroy = _api(self.user, 'DestroyWindow', W.BOOL, W.HWND)
+        self.user = self.destroy = self.default = None
 
     def close(self):
-        if self.window:
+        if self.window and self.destroy:
             self.destroy(self.window)
-            self.window = None
+        self.window = None
 
     def procedure(self, hwnd, message, wparam, lparam):
         if message == 0x111:  # WM_COMMAND
@@ -227,7 +224,11 @@ class _Prompt:
         return self.default(hwnd, message, wparam, lparam)
 
     def run(self):
-        user, gdi, kernel = self.user, self.gdi, C.WinDLL('kernel32', use_last_error=True)
+        user = self.user = C.WinDLL('user32', use_last_error=True)
+        gdi = C.WinDLL('gdi32', use_last_error=True)
+        kernel = C.WinDLL('kernel32', use_last_error=True)
+        self.default = _api(user, 'DefWindowProcW', C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+        self.destroy = _api(user, 'DestroyWindow', W.BOOL, W.HWND)
         set_dpi = _api(user, 'SetThreadDpiAwarenessContext', W.HANDLE, W.HANDLE)
         previous = set_dpi(-4)  # PER_MONITOR_AWARE_V2
         module = _api(kernel, 'GetModuleHandleW', W.HMODULE, W.LPCWSTR)(None)

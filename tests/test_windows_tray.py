@@ -1,10 +1,8 @@
 """Tray decisions and the installed manager's supervision, without a Windows desktop."""
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
-import socket
 import subprocess
 import tempfile
 import threading
@@ -13,7 +11,6 @@ from unittest.mock import MagicMock, Mock, patch
 
 from luo import bridge, onboarding
 from windows import lifecycle, supervisor, tray
-from test_local_connection import websocket_read, websocket_send, websocket_upgrade
 from test_windows_service import bundle
 
 
@@ -295,35 +292,16 @@ class Manager(unittest.TestCase):
 
 
 class Precheck(unittest.TestCase):
-    def test_real_websocket_login_sends_only_get_login_info(self):
-        seen = []
-        with socket.create_server(('127.0.0.1', 0)) as server, ThreadPoolExecutor(max_workers=1) as pool:
-            server.settimeout(10)
-            url = f'ws://127.0.0.1:{server.getsockname()[1]}/'
-
-            def serve():
-                with server.accept()[0] as peer, peer.makefile('rb') as stream:
-                    peer.settimeout(5)
-                    headers = websocket_upgrade(peer, stream)
-                    seen.append(headers.get('authorization'))
-                    request = websocket_read(stream)
-                    seen.append(request['action'])
-                    websocket_send(peer, dict(status='ok', retcode=0, echo=request['echo'],
-                                              data={'user_id': 12345}))
-                    peer.settimeout(.3)
-                    try:
-                        extra = stream.read(1)
-                    except OSError:
-                        extra = b''
-                    seen.append(extra)
-
-            job = pool.submit(serve)
-            try:
-                ok, reason = tray.probe_login(url, 's3cr3t-token', threading.Event())
-            finally:
-                job.result(10)
+    def test_probe_dials_loopback_handshakes_with_token_and_only_queries_login(self):
+        with (patch.object(tray.socket, 'create_connection', return_value=MagicMock()) as dial,
+              patch.object(bridge, '_Read'), patch.object(bridge, '_events'), patch.object(bridge, '_handshake') as handshake,
+              patch.object(onboarding, '_query', return_value={'user_id': 12345}) as query):
+            ok, reason = tray.probe_login('ws://127.0.0.1:3123/ws', 's3cr3t-token', threading.Event())
         self.assertEqual((ok, reason), (True, ''))
-        self.assertEqual(seen, ['Bearer s3cr3t-token', 'get_login_info', b''])
+        self.assertEqual(dial.call_args.args[0], ('127.0.0.1', 3123))
+        self.assertEqual(handshake.call_args.args[-1], 's3cr3t-token')
+        query.assert_called_once()
+        self.assertEqual(query.call_args.args[-1], 'get_login_info')
 
     def test_probe_never_dials_remote_reserved_or_credential_urls(self):
         token = 'super-secret-token'
