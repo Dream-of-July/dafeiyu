@@ -15,7 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from . import character, fatigue, other_ai
+from . import character, fatigue, musing, other_ai
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
                mate, mate_text, mate_thread, memory, model, names, onebot, person, preview_image, public_feed, qq, qq_faces, qq_policy,
@@ -278,6 +278,7 @@ class _Turn:
     found: object = None
     query: object = None
     trace: list = field(default_factory=list)
+    mused: tuple = ()  # when she was asked, and what she thought
     watching: dict = field(default_factory=dict)
     hearing: dict = field(default_factory=dict)
     opened: set = field(default_factory=set)  # forwarded chats she chose to read
@@ -332,6 +333,7 @@ class MateLive:
             cards.init(db)
             directory.init(db)
             evolution.init(db)
+            musing.init(db, live._now())
             # What she went to look up and has not answered yet. The lookup itself ends with the process or the connection.
             db.execute('CREATE TABLE IF NOT EXISTS owed(room TEXT,mid TEXT,peer TEXT,ts INTEGER,PRIMARY KEY(room,mid))')
             db.execute('DELETE FROM owed WHERE ts<?',(live._now()-_OWED,))
@@ -978,6 +980,16 @@ class MateLive:
                 self.db.execute('DELETE FROM lookup_log WHERE ts<?',(live._now()-14*86400,))
         except sqlite3.Error:
             pass  # Only the log. Raising here would finish the same turn twice.
+        try:
+            if t.mused and t.cancel != 'revoked':
+                with self.db:
+                    # Keep the recall check and write in the same write transaction.
+                    self.db.execute('BEGIN IMMEDIATE')
+                    if not self._withdrawn(t.room)(t.target) and not self.db.execute(
+                            'SELECT 1 FROM withdrawn WHERE room=? AND ts>=?', (t.room,t.mused[0]-2)).fetchone():
+                        musing.save(self.db,t.room,t.target,live._now(),t.mused[1])
+        except sqlite3.Error:
+            pass  # Optional thoughts cannot affect the turn or its lookup log.
 
     def _stored(self,key,start=0):
         stored = []
@@ -1522,7 +1534,9 @@ class MateLive:
                 outgoing = sent
             if not self._guard(t):
                 return self._finish(t,'blocked')
-            raw = e.model.generate(system,payload,outgoing,live._now())
+            asked_at = live._now()
+            raw = e.model.generate(system,payload,outgoing,asked_at)
+            t.mused = asked_at, musing.note(raw,view.names)
             if t.energy:
                 t.energy.extract(raw)
             if t.encounter:

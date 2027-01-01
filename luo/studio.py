@@ -29,7 +29,7 @@ from platforms.base import atomic_write
 from . import __version__, billing, character, character_pictures, character_qq, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import dev_files, official
-from . import fatigue, forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
+from . import fatigue, forge, hearing, musing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
 from . import api_profiles, card_page, card_worker, cards, mate_live, person, self_voice, writer
@@ -2092,6 +2092,14 @@ class Studio:
         if route=='home-peek':
             check(room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
             return self._home_peek(room)
+        if route=='mind':
+            ident=number(p.get('id'),1,2**53)
+            if 'contact' in p:
+                check(self.inbox and self.inbox.binding_current() and self.inbox.ids.get(string(p['contact'],48)),'私聊配置已变更',403)
+                return self.inbox.mind(p['contact'],ident)
+            check(room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
+            with closing(_conn(self.path)) as db:
+                return musing.read(db,room,ident)
         if route=='state':
             check(not room or room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
             return _poll_reply(p, self.state(room))

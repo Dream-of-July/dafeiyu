@@ -282,7 +282,7 @@ function chatUsage(u={}){
   return usage
 }
 const cachedCount=n=>Number.isSafeInteger(n)&&n>=0&&n<=1e10?{prompt_tokens_details:{cached_tokens:n}}:{};
-async function parseClaude(stream,dev=false,capture){
+async function parseClaude(stream,dev=false,capture,key=''){
   const chunks=[];let size=0;
   for await(const part of stream){size+=part.length;requireOK(size<=524288);chunks.push(Buffer.from(part))}
   const obj=JSON.parse(Buffer.concat(chunks).toString());
@@ -304,7 +304,8 @@ async function parseClaude(stream,dev=false,capture){
   let content=ok?obj.content.filter(b=>b.type==='text').map(b=>b.text).join('').trim():'';
   content=content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
   if(!dev&&u.cache_creation)usage.cache_creation=chatUsage(u).cache_creation;
-  return {model:obj.model,choices:[{finish_reason:ok&&obj.stop_reason==='end_turn'?'stop':'length',message:{role:'assistant',content}}],usage}
+  const thoughts=!dev&&ok?profiles.claudeMusing(obj.content,key):'';
+  return {model:obj.model,choices:[{finish_reason:ok&&obj.stop_reason==='end_turn'?'stop':'length',message:{role:'assistant',content,...(thoughts&&{reasoning_content:thoughts})}}],usage}
 }
 function ready(p){
   return Boolean(p?.eligible&&scopeOK(p)&&p.access_token&&!(p.blockedUntil>now())&&
@@ -555,7 +556,7 @@ function cooldown(p,seconds){
     return true
   }catch{return false}
 }
-async function parseStream(stream,diag={},dev=false,capture){
+async function parseStream(stream,diag={},dev=false,capture,key=''){
   const decoder=new TextDecoder();
   const parts=[];
   let size=0,raw='',tail='';
@@ -623,7 +624,8 @@ async function parseStream(stream,diag={},dev=false,capture){
   if(!cut&&(typeof value!=='string'||!value.trim())){diag.reason='empty_text';throw Error('missing text')}
   const u=completed.usage||usage||{};
   if(dev)return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:devUsage(u)};
-  return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:chatUsage(u)}
+  const thoughts=profiles.streamMusing(output,key);
+  return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value,...(thoughts&&{reasoning_content:thoughts})}}],usage:chatUsage(u)}
 }
 function paidTurn(c){
   if(!leads(c))return false;
@@ -757,14 +759,30 @@ async function dispatch(body,signal,renewed=null){
     }
     let response;
     try{
-      if(claude)response=await parseClaude(result.body,multi,capture);
-      else if(p||responses)response=await parseStream(result.body,diag,multi,capture);
+      if(claude)response=await parseClaude(result.body,multi,capture,token);
+      else if(p||responses)response=await parseStream(result.body,diag,multi,capture,token);
       else{
         const raw=await result.json();
         capture(raw);
         if(multi&&profiles.contextError(raw?.error))return tooLarge;
         if(multi&&profiles.imagesUnsupported(raw?.error))return noImages;
-        response=custom?profiles.chatReply(raw):raw;
+        response=custom?profiles.chatReply(raw,token,!dev&&!multi):raw;
+        if(!custom){
+          if(!dev&&!multi)requireOK(!raw?.error);
+          for(const choice of raw.choices||[]){
+            const message=choice.message;
+            if(!message)continue;
+            const thoughts=!dev&&!multi?profiles.musing(message,token):'';
+            delete message.reasoning_content;
+            delete message.reasoning;
+            delete message.reasoning_details;
+            if(thoughts)message.reasoning_content=thoughts;
+            if(!dev&&!multi&&typeof message.content==='string'){
+              requireOK(!message.content.includes(token));
+              message.content=profiles.stripThoughts(message.content);
+            }
+          }
+        }
         if(custom||multi){
           response.model=raw.model;
           response.usage=multi?devUsage(raw.usage||{}):chatUsage(raw.usage)
@@ -776,6 +794,10 @@ async function dispatch(body,signal,renewed=null){
       if(p&&allowBackup(diag)&&backoff())return [424,receipt];
       if(diag.reason==='provider_error')return [503,receipt];
       throw err
+    }
+    if(dev||multi){
+      const message=response.choices?.[0]?.message;
+      if(message)delete message.reasoning_content;
     }
     if(custom){
       // Check the decoded content too, including escapes and split text blocks.

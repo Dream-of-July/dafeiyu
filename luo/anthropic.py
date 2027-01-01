@@ -5,7 +5,7 @@ import json
 import os
 import re
 
-from . import model
+from . import model, musing
 from .model import Model, ModelError, _day, _encode, _check_image
 
 
@@ -83,7 +83,7 @@ def _meter(result):
     return plain + written + read, output
 
 
-def _answer(result):
+def _answer(result, key=''):
     if result.get('type') != 'message' or result.get('role') != 'assistant':
         raise ModelError('bad_response')
     if result.get('stop_reason') != 'end_turn':
@@ -108,7 +108,7 @@ def _answer(result):
         if not isinstance(obj, dict):
             raise ModelError('invalid_output')
         _encode(obj)  # Same finite-number and Unicode checks as Model.
-        return obj
+        return musing.keep(obj, musing.claude(blocks, key))
     except (ValueError, TypeError, RecursionError):
         raise ModelError('invalid_output') from None
 
@@ -183,7 +183,7 @@ class ClaudeModel(Model):
             self._count_cached(day, result)
             if output > self.max_output:
                 raise ModelError('output_limit')
-            answer = _answer(result)
+            answer = _answer(result, self.key)
             failed = 0
             return answer
         except ModelError as error:

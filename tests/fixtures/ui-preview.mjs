@@ -44,6 +44,7 @@ export function createApi(data) {
     'forge-qq-revoke': p => { w.qq.grants = w.qq.grants.filter(x => x.action !== p.action || x.scope !== p.scope); data.forge.qq = w.qq; return state(p.room); },
     'private-visit': p => { visits[p.id] = p.on; return inbox(); },
     'private-switch': p => { reply.inbox.accepting = p.enabled; return inbox(); },
+    mind: ({id}) => THOUGHTS[id] || null,
     inbox: () => inbox(), private: p => {
       const out = record(p.id), person = {'demo-dm-1': 'person-1', 'demo-dm-2': 'person-7'}[out.contact.id];
       if (person) Object.assign(out.contact, {person, ai: own.person({id: person}).ai});
@@ -171,12 +172,21 @@ function phoneRoutes(data) {
   };
 }
 
+/** What she thought: with the chain of a model that gives one, and without. */
+const THOUGHTS = {
+  1: {see: '小满在催我定时间，其实是想让我主动说一个。', ideas: ['那就周六下午', '你先说你几点醒', '我都行 别太早'],
+    chain: '他们在商量周末拼图局的时间。小满问了两次，还没有人定下来。\n\n我可以直接给一个时间，这样大家好接。但是星河上次说周六上午要睡觉，所以放在下午比较稳。\n\n语气不用太正式，一句就够了。要不要提地点？还没人问，先不提。'},
+  2: {see: '这句是木棉说给星河听的，没有叫我。', ideas: ['我也想去', '不插话'], chain: ''},
+};
+
 /** Private chats of the connected scenario: every state a message can end in. Other scenarios keep the small sample. */
 function privateChats(data) {
   const box = data.responses.inbox, live = Boolean(data.responses.people), at = minutes => data.now - minutes * 60;
   const them = (text, minutes, status, ...basis) => ({side: 'human', text, ts: at(minutes), images: [], basis, status});
   const her = (text, minutes, ...basis) => ({side: 'self', text, ts: at(minutes) + 9, images: [], basis: [...basis, '已收到平台回执。'], status: 'sent'});
   const visits = {'demo-dm-2': false};
+  const seen = new Set((data.current?.looks || []).map(l => l.mid));
+  for (const l of data.current?.lines || []) if (l.kind !== 'history' && (l.side === 'self' || seen.has(l.mid))) l.mind = l.side === 'self' ? 1 : 2;
   if (live) { data.controls.visit ??= true; data.controls.fatigue ??= true; data.controls.beta ??= false; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
   const talks = {
     'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), her('行 八点\n别赖', 30.7, '已发 2 条', '使用 9 行，模型 3120 毫秒')], notes: [['本人指定的称呼', '小七', 5000]]},
@@ -189,7 +199,7 @@ function privateChats(data) {
   const record = id => {
     const t = live ? talks[id] : null, small = data.responses.private;
     if (live && !t) throw Error('请检查参数格式');
-    return t ? {contact: card([id, t]), items: t.items, memories: [{title: '相处方式', text: t.mood, ts: 0}, ...t.notes.map(([title, text, ago]) => ({title, text, ts: data.now - ago}))]}
+    return t ? {contact: card([id, t]), items: t.items.map(x => x.side === 'self' ? {...x, mind: 1} : x), memories: [{title: '相处方式', text: t.mood, ts: 0}, ...t.notes.map(([title, text, ago]) => ({title, text, ts: data.now - ago}))]}
       : {...small, items: small.items.map(({body, ...x}) => ({text: body, status: 'sent', basis: ['已收到平台回执。'], images: [], ...x})), memories: []};
   };
   return {inbox, record, visits};

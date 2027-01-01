@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from . import billing, model_facts, preview_image
+from . import billing, model_facts, musing, preview_image
 from .billing import share
 
 
@@ -553,7 +553,7 @@ def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *,
         billing.record(db, op, task, bill)
 
 
-def _answer(result):
+def _answer(result, key=''):
     try:
         choice = result['choices'][0]
         if choice.get('finish_reason') not in ('stop', None):
@@ -565,7 +565,7 @@ def _answer(result):
         if not isinstance(obj, dict):
             raise ModelError('invalid_output')
         _encode(obj)  # Reject non-finite numbers and invalid Unicode.
-        return obj
+        return musing.keep(obj, musing.chain(choice['message'], key))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
         raise ModelError('invalid_output') from None
 
@@ -814,7 +814,7 @@ class Model:
             result = self._send(endpoint, body, self.timeout)
             total, prompt, output = _meter(result)
             self._count_cached(day, result)
-            answer = _answer(result)
+            answer = _answer(result, self.key)
             failed = 0
             return answer
         except ModelError as error:

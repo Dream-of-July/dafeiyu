@@ -293,7 +293,7 @@ class Timeline:
             if h in removed:
                 line.update(recalled=True,images=[],parts=[dict(kind='recall',label='消息已撤回')],basis=[])
                 line[text]=''
-                for k in ('point','topic','stance','revision','pending','evidence','detail'):line.pop(k,None)
+                for k in ('point','topic','stance','revision','pending','evidence','detail','mind'):line.pop(k,None)
                 continue
             parts=[]
             for i,s in enumerate(meta.get(h,{}).get('parts',[])):

@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from platforms import native
-from . import character, fatigue, other_ai
+from . import character, fatigue, musing, other_ai
 from . import storage, owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, link_card, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
@@ -156,6 +156,7 @@ class Inbox:
         self._q = queue.Queue(64)
         self._pending = set()
         self._visual = {}
+        self._taken_back = {}  # when a private message was last withdrawn
         self._private_threads = {}
         self._reply=None
         self._thread = threading.Thread(target=self._loop, name='friend-inbox', daemon=True)
@@ -220,6 +221,7 @@ class Inbox:
                         (self._key(uid) not in self._legacy or self.choices.allowed(uid,explicit=True))):
                     self._add(uid,name)
             self.db.execute('DELETE FROM inbox_tools WHERE ts<?',(_now()-14*86400,))
+            musing.init(self.db, _now())
             self.db.execute('''CREATE TABLE IF NOT EXISTS inbox_rest(
                 uid TEXT,mid TEXT,quoted TEXT,notice TEXT,PRIMARY KEY(uid,mid))''')
             self.db.execute('CREATE INDEX IF NOT EXISTS inbox_time ON inbox(uid,ts DESC)')
@@ -351,6 +353,10 @@ class Inbox:
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute("UPDATE inbox SET text='',answer='' WHERE uid=? AND ts<=?",(uid,cutoff))
             self.db.execute('DELETE FROM inbox_tools WHERE uid=? AND ts<=?',(uid,cutoff))
+            musing.erase(self.db,uid,until=cutoff)
+            if musing.ready(self.db):
+                self.db.execute('''DELETE FROM musings WHERE scope=? AND mid IN
+                    (SELECT mid FROM inbox WHERE uid=? AND ts<=?)''', (uid,uid,cutoff))
             self.db.execute('DELETE FROM inbox_media WHERE uid=? AND ts<=?',(uid,cutoff))
             self.db.execute('DELETE FROM inbox_pacing WHERE peer=? AND ts<=?',(self._key(uid),cutoff))
         with self._lock:
@@ -371,6 +377,9 @@ class Inbox:
             other_ai.recalled(db,'private:'+uid,mid)
         with self._sql,self.db:
             self.visits.drop(uid,mid)
+            row=self.db.execute('SELECT min(ts) FROM inbox WHERE uid=? AND (mid=? OR receipt=?)',(uid,mid,mid)).fetchone()
+            musing.erase(self.db,uid,(row[0] or _now()-240)-60)
+            self._taken_back[uid]=_now()
             self.db.execute('DELETE FROM inbox_rest WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.db.execute("UPDATE inbox SET text='' WHERE uid=? AND mid=?",(uid,mid))
@@ -801,6 +810,22 @@ class Inbox:
             self.db.execute('INSERT OR REPLACE INTO inbox_tools VALUES(?,?,?,?)',
                 (j.uid,j.mid,j.ts,json.dumps(trace[:14],ensure_ascii=False)))
 
+    def _muse(self,j,mused):
+        if not mused:return
+        try:
+            with self._sql,self.db:
+                # A message taken back while she was thinking may be in there.
+                if j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,j.mid) or self._taken_back.get(j.uid,0)>=mused[0]-2:return
+                musing.save(self.db,j.uid,j.mid,_now(),mused[1])
+        except sqlite3.Error:
+            pass  # Only the optional history is missing.
+
+    def mind(self,id,ident):
+        uid=self.ids.get(id) if isinstance(id,str) else None
+        if uid is None:raise ValueError('联系人不可用')
+        with self._sql:
+            return musing.read(self.db,uid,ident,now=_now())
+
     def _quoted(self,j):
         """Use only an unambiguous retained message of these same two peers."""
         if self._recalled(j.uid,j.quoted):return None
@@ -858,6 +883,7 @@ class Inbox:
                  VALUES(?,?,?,?,'thinking')""",(j.uid,j.mid,j.ts,saved)).rowcount:
                 return
             self.db.execute('DELETE FROM inbox WHERE ts<?',(_now()-14*86400,))
+            musing.prune(self.db, _now())
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
             self._keep_person(j)
@@ -1306,6 +1332,7 @@ class Inbox:
                     LEFT JOIN inbox_tools t ON t.uid=i.uid AND t.mid=i.mid AND i.ts=t.ts
                     WHERE i.uid=? AND i.ts>=? ORDER BY i.ts DESC,i.rowid DESC LIMIT 80""",
                     (uid,max(_now()-14*86400,self._cutoff(uid)+1))).fetchall()
+            minds = musing.ids(self.db,uid,[row[6] for row in rows],now=now)
             kept = {}
             for mid,index in self.db.execute('SELECT mid,idx FROM inbox_media WHERE uid=? AND ts>? ORDER BY idx',
                                              (uid,max(_now()-14*86400,self._cutoff(uid)))):
@@ -1321,9 +1348,10 @@ class Inbox:
             if answer and self._receipts_ready:
                 from . import mate_private
                 receipt,answer=mate_private.visible(self,uid,mid,receipt,answer)
+            if mid in minds and items and items[-1].get('_mid')==mid:items[-1]['mind']=minds[mid]
             if mid.startswith(VISIT_PREFIX) and not answer and status!='sent':continue
             if status=='sent' or (status=='unknown' and answer and self._receipts_ready):
-                items.append(dict(side='self',_mid=receipt,text=answer,ts=sent,images=emoji_library.sent(self.studio,answer),basis=trace+[_BASIS['sent']],status='sent'))
+                items.append(dict(side='self',_mid=receipt,text=answer,ts=sent,images=emoji_library.sent(self.studio,answer),basis=trace+[_BASIS['sent']],status='sent',**({'mind':minds[mid]} if mid in minds else {})))
         timeline=getattr(self.studio,'timeline',None)
         if timeline is not None:timeline.private(uid,items)
         for item in items:

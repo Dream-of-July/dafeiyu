@@ -224,7 +224,21 @@ export async function catalog(c,ident,receipt,read){
   }
   return result
 }
-export function chatReply(raw){
+/** The chain of thought that came with one answer, if the model hands it out. Keep in step with luo/musing.py. */
+const words=v=>typeof v==='string'?v:Array.isArray(v)?v.map(x=>x&&typeof x==='object'?words(x.text||x.thinking||''):'').filter(Boolean).join('\n'):'';
+const LONGEST=12000;
+const safeMusing=(text,key)=>key&&(text.includes(key)||text.replaceAll('\n','').includes(key))||!text.isWellFormed()?'':[...text].slice(0,LONGEST).join('');
+export const stripThoughts=text=>object(text)?text:text.replace(/<think>[\s\S]*?<\/think>/gi,'');
+export function musing(message,key=''){
+  let found='';
+  for(const key of ['reasoning_content','reasoning','reasoning_details'])found||=words(message?.[key]).trim();
+  if(!found&&typeof message?.content==='string'&&!object(message.content))
+    found=[...message.content.matchAll(/<think>([\s\S]*?)<\/think>/gi)].map(m=>m[1].trim()).join('\n').trim();
+  return safeMusing(found,key)
+}
+export const claudeMusing=(blocks,key='')=>safeMusing(words(blocks.filter(b=>b?.type==='thinking')).trim(),key);
+export const streamMusing=(output,key='')=>safeMusing(output.filter(x=>x?.type==='reasoning').map(x=>words(x.content)||words(x.summary)).filter(Boolean).join('\n').trim(),key);
+export function chatReply(raw,key='',keepThoughts=true){
   const choice=raw?.choices?.[0],usage={};
   // Thinking can use up the whole cap before any text.
   if(choice?.finish_reason==='length'&&choice.message)choice.message.content??='';
@@ -238,7 +252,8 @@ export function chatReply(raw){
   const plain=!choice.message.tool_calls?.length&&!choice.message.refusal,done=plain&&choice.finish_reason==='stop';
   const content=done?choice.message.content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1'):
     plain&&choice.finish_reason==='length'?choice.message.content.trim():'';
-  return {choices:[{finish_reason:done?'stop':'length',message:{role:'assistant',content}}],usage}
+  const thoughts=keepThoughts?musing(choice.message,key):'';
+  return {choices:[{finish_reason:done?'stop':'length',message:{role:'assistant',content,...(thoughts&&{reasoning_content:thoughts})}}],usage}
 }
 
 function object(text){

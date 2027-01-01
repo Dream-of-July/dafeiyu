@@ -6,7 +6,7 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
-from . import emoji_library as private, model as client, outside
+from . import emoji_library as private, model as client, musing, outside
 
 ID=re.compile(r'[a-f0-9]{32}')
 MODEL=re.compile(r'[a-zA-Z0-9_@~][a-zA-Z0-9_.@:+/-]{0,159}')
@@ -621,6 +621,16 @@ class PaidModel(client.Model):
             text = choice['message']['content']
             if not isinstance(text, str) or key in text:
                 raise client.ModelError('invalid_output')
+            if not long:
+                # Read the thoughts before the text around the answer is dropped.
+                thoughts = (musing.claude(result['content'], key) if style == 'messages' else
+                            musing.responses(result.get('output') or [], key) if style == 'responses' else
+                            musing.chain(choice['message'], key))
+                choice['message'].pop('reasoning_content', None)
+                if thoughts:
+                    choice['message']['reasoning_content'] = thoughts
+                choice['message'].pop('reasoning', None)
+                choice['message'].pop('reasoning_details', None)
             if 'id' in route and choice['finish_reason'] == 'stop':
                 choice['message']['content'] = _tolerant(text, want_move)
             elif style == 'messages':

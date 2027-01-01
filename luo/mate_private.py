@@ -10,7 +10,7 @@ import re
 import threading
 from types import SimpleNamespace
 
-from . import character, fatigue, other_ai
+from . import character, fatigue, musing, other_ai
 from . import storage, emoji_library, mate_live, owner as owner_info
 from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, preview_image, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
@@ -517,6 +517,7 @@ class Turn:
         self.place = 'private:'+self.uid
         self.saves = ()
         self.burst, self.sent, self.trace = [], [], []
+        self.mused = ()  # when she was asked, and what she thought
         self.pictures = {}
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
         self.voices = getattr(getattr(self.app,'timeline',None),'voices',None)
@@ -889,6 +890,7 @@ class Turn:
                     raw = self.pool.generate(system, mate.request(candidate,tail), candidate.images, now)
                     self.encounter.extract(raw)
                 self.energy.extract(raw)
+                self.mused = now, musing.note(raw, view.names)
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -1399,10 +1401,12 @@ class Turn:
             self.opening.finish(status)
             if self.sent:
                 self.box._trace(self.last, ['想起：'+self.opening.why]+self.trace)
+                self.box._muse(self.last, self.mused)
             return
         self.box._update(self.last, status)
         trace = self.trace if len(self.trace)<=13 else self.trace[:6]+self.trace[-7:]
         self.box._trace(self.last, [f'已发 {len(self.sent)} 条']+trace)
+        self.box._muse(self.last, self.mused)
         if self.encounter:
             with other_ai.private(self.box) as db, db:
                 self.encounter.finish(db,base._now(),bool(self.sent))

@@ -5,6 +5,7 @@ import {button, empty, glass, group, picture, said, search, sideBar, tech, waiti
 import {thread, typing, local, content, ending, marking} from './ui-bubbles.mjs';
 import {why} from './ui-status.mjs';
 import {reasons} from './ui-why.mjs';
+import {mind} from './ui-mind.mjs';
 import {face} from './ui-sea.mjs';
 import {memberSide, openMember} from './ui-member.mjs';
 import {memberActions} from './ui-member-edit.mjs';
@@ -24,6 +25,7 @@ function lineSide(app, c) {
   return html`${sideBar(head)}
     ${mine ? group('回复内容', html`<div class="pad">${content(line)}</div>`) : ''}
     ${from ? group('回复的消息', html`<div class="pad"><b>${from.name}</b><p>${from.recalled ? '撤回了一条消息' : content(from)}</p></div>`) : ''}
+    ${mind(app, line, {room: app.room})}
     <section class="group">${mine ? html`<header><h2>参考信息</h2></header>` : ''}<div class="card">${basis.length ? html`<ul class="points pad">${basis.map(b => html`<li>${b}</li>`)}</ul>` : html`<div class="pad">${line.kind === 'history' ? '这是导入的历史消息，没有详细记录。' : mine ? '没有更多记录。' : '她会定期阅读整段对话，不会逐条判断。'}</div>`}</div></section>
     ${line.status === 'failed' || line.status === 'unknown' ? group('', html`<div class="pad ${line.status === 'failed' ? 'bad-text' : 'warn-text'}">${line.status === 'failed' ? '发送失败：' + why(line.reason) : '未收到 QQ 回执，无法确认是否送达。为避免重复，未再次发送。'}</div>`) : ''}
     ${mine && line.kind !== 'history' ? html`<div class="card" style="margin-top:20px">${tech([['时间', clock(line.ts, app.zone, {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit'})], ['用时', line.ms ? (line.ms / 1000).toFixed(1) + ' 秒' : ''], ['模型', line.model], ['话题', line.topic], ['动作', line.move], ['观点', line.point || line.stance], ['QQ 回执', line.out_id ? '已送达' : line.status === 'sent' ? '无记录' : '']])}</div>` : ''}`;

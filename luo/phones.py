@@ -325,7 +325,7 @@ ALLOWED = frozenset("""
     album amend bio-run bio-stop browse browse-refresh browse-toggle card controls
     chat-choices chat-groups chat-friend
     cooldown-clear diary-clear failures-seen fatigue-reset forget govern inbox learn lookup-check
-    media-pause member member-prefs mode model-options online-override pause people persons person person-card
+    media-pause member member-prefs mind mode model-options online-override pause people persons person person-card
     private private-switch private-visit reconnect release-mute retire review-sticker search-history
     self-voice settings state home-peek usage-history
     characters character-activate character-to-qq character-qq-state character-save character-create character-put-picture character-remove-picture
