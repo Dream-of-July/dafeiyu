@@ -95,6 +95,17 @@ function publicID(id){
   return typeof id==='string'&&id.length<=80&&!/(?:^|-)(?:sk|token|secret|key)-/i.test(id)&&
     /^(?:gpt-|chatgpt-|o[1-9][0-9]*(?:-|$)|tts-|whisper-|dall-e-|sora-|omni-|text-|codex-|computer-use-|babbage-|davinci-|imagegen-)[a-z0-9._-]*$/.test(id)
 }
+function paidFirst(){
+  // Kept apart from controls.json, which older builds refuse with an unknown key.
+  let raw;
+  try{raw=read('paid-first.json')}catch(err){
+    if(err.code==='ENOENT')return false;
+    throw err
+  }
+  const {on}=JSON.parse(raw);
+  requireOK(typeof on==='boolean');
+  return on
+}
 function controls(){
   if(transport)return {...defaults,route:'subscription'};
   let raw;
@@ -103,7 +114,7 @@ function controls(){
     throw err
   }
   requireOK(raw&&typeof raw==='object'&&!Array.isArray(raw));
-  const c={...defaults,...raw};
+  const c={...defaults,...raw,paidFirst:paidFirst()};
   requireOK(['auto','subscription','api'].includes(c.route)&&typeof c.retry==='boolean'&&
     [60,300,600,1800,3600].includes(c.cooldown)&&modelID(c.channelModel)&&openID(c.apiModel)&&
     ['openai','anthropic'].includes(c.apiProvider)&&['chat','responses'].includes(c.apiStyle)&&claudeID(c.claudeModel)&&
@@ -299,11 +310,20 @@ function ready(p){
   return Boolean(p?.eligible&&scopeOK(p)&&p.access_token&&!(p.blockedUntil>now())&&
     (p.expires>now()+90||(p.refresh_token&&!(p.earliest_refresh_at>now()))))
 }
+// With paidFirst the paid line answers and the subscription stands by. A failed paid line rests for a while.
+let rest=null;
+const leads=c=>c.route==='auto'&&c.paidFirst===true&&!transport;
+const lineID=(c,key)=>createHash('sha256').update([c.apiProfile,c.apiProvider,paidModel(c),key].join('\n')).digest('hex');
+/** Why the paid line rests now, or null. A new key, model or service starts afresh. */
+function resting(c,key){
+  return rest&&rest.until>now()&&rest.id===lineID(c,key)?rest.issue:null
+}
 function selection(c,subscription){
   if(!c)return {route:'auto',selected:'blocked',activeModel:model};
   const route=c.route;
-  const selected=route!=='api'&&subscription?'subscription':
-     route!=='subscription'&&apiKey(c)?'api':'blocked';
+  const key=route!=='subscription'&&apiKey(c),pause=key&&leads(c)?resting(c,key):null;
+  const first=key&&(route==='api'||leads(c)&&!(pause&&subscription));
+  const selected=first?'api':route!=='api'&&subscription?'subscription':key?'api':'blocked';
   const activeModel=selected==='api'||route==='api'?paidModel(c):c.channelModel;
   // Name the lane after the saved custom profile (public metadata only) when one is in use.
   let lane={};
@@ -313,7 +333,7 @@ function selection(c,subscription){
       if(custom)lane={lane:'custom',profile:{name:custom.name,model:custom.model}}
     }catch{}
   }
-  return {route,selected,activeModel,...lane}
+  return {route,selected,activeModel,...lane,...(pause&&{paidIssue:pause})}
 }
 async function catalog(key,subscription,facts){
   const failed={ids:[model],confirmed:-1,catalogued:-1,other:[],baseListed:false};
@@ -605,6 +625,11 @@ async function parseStream(stream,diag={},dev=false,capture){
   if(dev)return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:devUsage(u)};
   return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:chatUsage(u)}
 }
+function paidTurn(c){
+  if(!leads(c))return false;
+  const key=apiKey(c);
+  return Boolean(key)&&!resting(c,key)
+}
 const notSent=[503,null,true]; // refused here, before any provider was asked
 async function dispatch(body,signal,renewed=null){
   const multi=Object.hasOwn(body,'development'),dev=body.max_tokens===devOutput;
@@ -622,7 +647,7 @@ async function dispatch(body,signal,renewed=null){
     p=stored();
     if(c.route==='api'||!ready(p)||p.access_token!==renewed.access_token||p.refresh_token!==renewed.refresh_token)
       return [401,null]
-  }else if(c.route!=='api'){
+  }else if(c.route!=='api'&&!paidTurn(c)){
     try{p=await patient()}catch{}
     if(!p&&c.route==='subscription')return multi?unavailable:notSent
   }
@@ -651,7 +676,7 @@ async function dispatch(body,signal,renewed=null){
   const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom,Array.isArray(body.messages?.[1]?.content)):
     responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
-      ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{})}:
+      ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{}),...(!multi&&!dev?profiles.thinking(custom):{})}:
     {model:upstream,messages:multi?body.messages:chatMessages(body),response_format:{type:'json_object'},max_completion_tokens:cap,
       ...(upstream===model?{reasoning_effort:'medium'}:{}),stream:false,store:false};
   if(!custom&&!claude)requestBody.prompt_cache_key='luo-'+createHash('sha256').update(upstream+planBody.instructions).digest('hex').slice(0,32);
@@ -659,10 +684,17 @@ async function dispatch(body,signal,renewed=null){
   function backoff(){
     // 424 is internal. Only the host may reserve another metered generation.
     if(line)return false;
-    const spare=c.route==='auto'&&Boolean(apiKey(c));
+    const spare=c.route==='auto'&&!leads(c)&&Boolean(apiKey(c));
     const limit=['subscription_sharing_usage_limit_exceeded','usage_limit_reached','insufficient_quota'].includes(diag.category);
     const saved=cooldown(p,spare||limit?c.cooldown:Math.min(15,c.cooldown));
     return saved&&spare&&c.retry
+  }
+  // The paid line leads and failed before it answered. Returns whether this reply goes to the subscription now.
+  function yieldTurn(issue){
+    if(p||line||!leads(c))return false;
+    try{if(!ready(stored()))return false}catch{return false}
+    rest={id:lineID(c,token),until:now()+c.cooldown,issue:{at:now(),route:'api',...issue}};
+    return c.retry
   }
   signal.throwIfAborted();
   let result;
@@ -672,6 +704,9 @@ async function dispatch(body,signal,renewed=null){
   }catch(err){
     const summary={at:now(),route:selected,provider,custom:Boolean(custom),model:upstream,http:0,parsed:false,reason:'transport'};
     try{save('route-status.json',summary);if(p)save('plan-issue.json',summary)}catch{}
+    // Only a connection that was never made is known to have produced nothing.
+    const away=['ECONNREFUSED','ENOTFOUND','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH'].includes(err?.cause?.code??err?.code);
+    if(!signal.aborted&&yieldTurn({http:0,reason:'transport'})&&away)return [424,null];
     throw err
   }
   let parsed=false,receipt=null;
@@ -686,6 +721,7 @@ async function dispatch(body,signal,renewed=null){
   const diag={};
   try{
     if(!result.ok){
+      let broke=false;
       try{
         let buf=result.detail||'';
         for await(const part of result.body||[]){
@@ -697,9 +733,14 @@ async function dispatch(body,signal,renewed=null){
         if(multi&&profiles.contextError(issue))return tooLarge;
         if(multi&&profiles.imagesUnsupported(issue))return noImages;
         const code=issue?.code;
+        if(!p&&code==='insufficient_quota')broke=true;
         if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
       }catch{}
-      if(!p)return [result.status===424?503:result.status,receipt];
+      if(!p){
+        const gone=[401,402,403,404,429].includes(result.status)||result.status>=500;
+        if(gone&&yieldTurn({http:broke?402:result.status}))return [424,receipt];
+        return [result.status===424?503:result.status,receipt]
+      }
       if(result.status===401){
         await rejectLogin(p);
         let fresh=null;

@@ -5,7 +5,7 @@ import {button, fold, group, row, said, text} from './ui-kit.mjs';
 const BUSY = ['downloading', 'checking', 'installing'], LONG = 6 * 60000;
 const size = n => n ? `${Math.max(1, Math.round(n / 1e6))} MB` : '';
 /** 1.5.0 is spoken as 1.5, and 1.5.0-beta.1 as its first beta. */
-export const short = v => String(v || '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1').replace('-beta.', ' 测试版 ');
+export const short = v => String(v || '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1').replace('-beta.', ' Beta ');
 export const fresh = app => app.news?.available ? app.news : null;
 export const updating = app => BUSY.includes(app.fetching?.phase) || app.fetching?.phase === 'lost';
 const watching = app => updating(app) || app.fetching?.probation;

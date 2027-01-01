@@ -441,6 +441,19 @@ try{
   assert.ok(!('lane' in (await rpc())[1]));
   config(chat);
 
+  // A listed model is told to think briefly in chat, and gets room to do it in the connection test.
+  const {THINKING}=await import('../web/profile_gateway.mjs');
+  await success(chat);
+  assert.ok(!Object.hasOwn(local.at(-1).body,'reasoning_effort'));
+  THINKING.unshift(['127.0.0.1',/./,{reasoning_effort:'low'}]);
+  await success(chat);
+  assert.equal(local.at(-1).body.reasoning_effort,'low');
+  assert.equal((await rpc('/v1/chat/completions',{...fixture,max_tokens:8000}))[0],200);
+  assert.ok(!Object.hasOwn(local.at(-1).body,'reasoning_effort'));
+  await rpc('/profile-test/'+chat.id+'/'+createHash('sha256').update(chat.slot).digest('hex').slice(0,24));
+  assert.deepEqual([local.at(-1).body.reasoning_effort,local.at(-1).body.max_tokens],['low',1024]);
+  THINKING.shift();
+
   // 测试连接: one tiny request to a saved profile; the active profile and route do not change.
   config(chat);
   const digestOf=p=>createHash('sha256').update(p.slot).digest('hex').slice(0,24);

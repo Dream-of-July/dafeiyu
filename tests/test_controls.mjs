@@ -6,6 +6,8 @@ import {ApiError, words} from '../web/ui-api.mjs';
 import model from '../web/ui-model.mjs';
 import {catalog} from '../web/ui-model-facts.mjs';
 import {canonicalBase} from '../web/ui-connection.mjs';
+import {PRESETS} from '../web/ui-presets.mjs';
+import {customModel, shaped, thinking} from '../web/profile_gateway.mjs';
 import voice from '../web/ui-voice.mjs';
 import memory from '../web/ui-memory.mjs';
 import emoji from '../web/ui-emoji.mjs';
@@ -95,6 +97,7 @@ function setup(controls = {}, state = {}) {
 }
 
 const selected = (html, binding, value) => assert.match(html, new RegExp('<input[^>]*value="' + value + '"[^>]*' + binding + '[^>]*checked'));
+const order = (html, ...words) => assert.deepEqual([...html.matchAll(/data-key="line-\w+"><small>([^<]*)/g)].map(x => x[1]), words);
 const act = (app, name, el) => model.actions[name](app, el);
 const edit = (app, name, value) => act(app, 'draft', {name, value, checked: value});
 const openProfile = (app, id = '') => act(app, 'profile', element('', id));
@@ -109,7 +112,7 @@ await check('settings panels have one owner per control', () => {
   const html = Object.fromEntries(Object.entries({model, voice, memory, emoji, groups, usage, chats}).map(([name, page]) => [name, shown(page, app)]));
   html.tools = String(grants(app));
   const owners = {
-    route: ['model', 'data-change="route"'], retry: ['model', 'data-change="retry"'],
+    route: ['model', 'data-do="swap"'], backup: ['model', 'data-change="backup"'], retry: ['model', 'data-change="retry"'],
     cooldown: ['model'], channelModel: ['model', 'data-change="channelModel"'], lookup: ['tools'],
     stickers: ['emoji'], collect: ['emoji'], review: ['emoji'],
     background: ['memory'], moderateMute: ['groups'], moderateRecall: ['groups'], moderateRelease: ['groups'], shield: ['chats'],
@@ -150,24 +153,52 @@ await check('model controls explain absent provider or profile data', () => {
 await check('route cancellation and two confirmations describe recipients and cost', async () => {
   const {app, calls, asked} = setup({route: 'subscription'});
   let html = shown(model, app);
-  selected(html, 'data-change="route"', 'subscription');
+  order(html, '首选，使用中', '未使用');
   lacks(html, 'data-change="retry"', 'data-save="controls.cooldown"');
   app.answer = false;
-  await act(app, 'route', element('auto'));
+  await act(app, 'backup', {checked: true});
   assert.deepEqual(calls, []);
-  selected(shown(model, app), 'data-change="route"', 'subscription');
+  has(shown(model, app), '首选不可用时停止回复');
   app.answer = true;
-  await act(app, 'route', element('auto'));
+  await act(app, 'backup', {checked: true});
   html = shown(model, app);
-  has(html, 'data-change="retry"', 'data-save="controls.cooldown"');
-  selected(html, 'data-change="route"', 'auto');
+  has(html, 'data-change="retry"', 'data-save="controls.cooldown"', '备用线路按用量计费');
+  order(html, '首选，使用中', '备用');
   for (const message of asked) has(message.text, '群聊', '私聊', '图片', 'alpha.example.test', '按用量计费');
-  assert.deepEqual(calls, [controlsWrite({route: 'auto'}, VERSION, {}), stateRead]);
+  assert.deepEqual(calls, [controlsWrite({route: 'auto', paidFirst: false}, VERSION, {}), stateRead]);
+});
+
+await check('the order of the lines is swapped with or without a line standing by', async () => {
+  const {app, calls, asked} = setup();
+  app.answer = false;
+  await act(app, 'swap', element(''));
+  assert.deepEqual(calls, []);
+  app.answer = true;
+  await act(app, 'swap', element(''));
+  has(asked[1].title, '优先使用', '示例');
+  has(asked[1].text, '优先发送给 alpha.example.test，并按用量计费', '不可用时发送给 OpenAI');
+  let html = shown(model, app);
+  assert(html.indexOf('data-key="line-paid"') < html.indexOf('data-key="line-plan"'), 'the line asked first stands on the left');
+  has(html, '付费接口不可用，正在使用 ChatGPT 订阅', '稍后将自动重试');
+  lacks(html, '备用线路按用量计费');
+  app.S.modelLink = {...app.S.modelLink, paidIssue: {http: 402, at: 1}};
+  has(shown(model, app), '账户余额不足', '首选，暂时不可用');
+  app.S.modelLink.selected = 'api';
+  has(shown(model, app), '首选，使用中');
+  // Retrying on the subscription costs nothing, so it is not asked.
+  asked.length = 0;
+  await act(app, 'retry', {checked: true});
+  await turn();
+  assert.equal(asked.length, 0);
+  calls.length = 0;
+  await act(app, 'backup', {checked: false});
+  await act(app, 'swap', element(''));
+  assert.deepEqual(calls.filter(([route]) => route === 'controls').map(([, body]) => body.controls), [{route: 'api', paidFirst: true}, {route: 'subscription', paidFirst: false}]);
 });
 
 await check('API-only route refuses missing credentials', async () => {
   const {app, calls, asked} = setup({apiProfile: '', apiProvider: 'anthropic'});
-  await act(app, 'route', element('api'));
+  await act(app, 'swap', element(''));
   assert.deepEqual(calls, []);
   assert.deepEqual(asked, []);
   has(shown(model, app), '请先添加付费接口的密钥');
@@ -175,7 +206,7 @@ await check('API-only route refuses missing credentials', async () => {
 
 await check('a route or model the service refuses leaves the old one in place', async () => {
   // The service checks every value again. The page only has to say so and go back.
-  for (const [action, el, key] of [['route', element('subscription'), 'route'], ['channelModel', element('gpt-not-in-catalog'), 'channelModel']]) {
+  for (const [action, el, key] of [['backup', {checked: false}, 'route'], ['channelModel', element('gpt-not-in-catalog'), 'channelModel']]) {
     const {app} = setup(), before = app.S.controls[key];
     app.respond = () => { throw new ApiError(words('请检查供应商、密钥格式和模型名。', 400), 400); };
     await act(app, action, el);
@@ -292,15 +323,16 @@ await check('duplicate model save blocked while first POST is pending', async ()
   app.respond = (route, body) => route === 'controls'
     ? new Promise(resolve => { release = () => resolve(apply(route, body)); })
     : apply(route, body);
-  const first = act(app, 'route', element('api'));
+  const first = act(app, 'swap', element(''));
   await turn();
   assert(app.note('controls.route').busy);
-  await act(app, 'route', element('api'));
+  has(shown(model, app), 'aria-label="交换首选和备用线路" title="交换" disabled');
+  await act(app, 'swap', element(''));
   const pending = calls.length;
   release();
   await first;
   assert.equal(pending, 1);
-  assert.deepEqual(calls, [controlsWrite({route: 'api'}, VERSION, {}), stateRead]);
+  assert.deepEqual(calls, [controlsWrite({route: 'auto', paidFirst: true}, VERSION, {}), stateRead]);
 });
 
 await check('immediate switches save only changed keys in order without confirmation', async () => {
@@ -383,7 +415,7 @@ await check('a private message that met the daily limit says so', async () => {
 
 await check('the subscription retry interval saves at once and offers only the listed times', async () => {
   const {app, calls} = setup({cooldown: 600});
-  has(shown(model, app), 'data-save="controls.cooldown"', '重试订阅的间隔', '30 分钟');
+  has(shown(model, app), 'data-save="controls.cooldown"', '重试首选的间隔', '30 分钟');
   await app.save('controls.cooldown', 1800);
   assert.deepEqual(calls, [controlsWrite({cooldown: 1800})]);
 });
@@ -405,7 +437,7 @@ await check('immediate refusal keeps attempted value retryable and hides raw err
 await check('missing controls do not draw writable settings', () => {
   const {app, calls} = setup({}, {controls: undefined});
   const html = shown(model, app);
-  lacks(html, 'data-change="route"', 'data-submit="official-save"');
+  lacks(html, 'data-do="swap"', 'data-change="backup"', 'data-submit="official-save"');
   assert.deepEqual(calls, []);
 });
 
@@ -491,6 +523,42 @@ await check('profile addition validates all fields and saves without selecting',
   assert.equal(app.S.controls.route, 'subscription');
   assert.equal(app.S.apiProfiles.length, rows.length + 1);
   lacks(shown(model, app), sampleKey());
+});
+
+await check('a well-known service fills in everything but the key', async () => {
+  const {app, calls} = setup();
+  openProfile(app);
+  const form = profileForm('typed-for-another'), pick = value => act(app, 'vendor', {name: 'vendor', value, form});
+  assert.equal(new Set(PRESETS.map(p => p.name)).size, PRESETS.length);
+  for (const p of PRESETS) {
+    form.elements.key.value = 'typed-for-another';
+    pick(p.name);
+    assert.equal(form.elements.key.value, '', 'a key never follows to another company');
+    assert.equal(canonicalBase(p.base), p.base);
+    has(sheet(app), `value="${p.name}" selected`, `value="${p.models[0]}"`, '将发送给 ' + new URL(p.base).hostname);
+  }
+  // What the gateway sends along for each of them, held to the same list as the direct line.
+  const cases = JSON.parse(readFileSync(new URL('./fixtures/thinking_models.json', import.meta.url)));
+  for (const p of PRESETS) for (const name of p.models) assert(cases.some(([base, id]) => base === p.base && id === name), name);
+  for (const [base, name, extra] of cases) {
+    const p = {base, model: name, style: 'chat'}, mimo = base.includes('xiaomimimo');
+    assert.deepEqual(thinking(p), extra);
+    assert(customModel(name));
+    assert.deepEqual(shaped(p, {model: name, max_tokens: 9}), mimo ? {model: name, max_completion_tokens: 9} : {model: name, max_tokens: 9});
+  }
+  edit(app, 'base', 'https://other.example.test/v1');
+  lacks(sheet(app).split('name="format"')[0], ' selected');
+  pick('');
+  assert.deepEqual([app.ui.draft.name, app.ui.draft.base, app.ui.draft.model], ['', '', '']);
+  app.S.apiProfiles.push({...rows[0], id: '5'.repeat(32), name: 'gemini'});
+  pick('Gemini');
+  assert.equal(app.ui.draft.name, 'Gemini 2');
+  form.elements.key.value = sampleKey();
+  await act(app, 'profile-save', form);
+  const {name, base, models: [model]} = PRESETS[0];
+  assert.deepEqual(calls[0], profileWrite('save', {profile: {id: '', name: name + ' 2', model, base, format: 'openai', style: 'chat', key: sampleKey()}}));
+  openProfile(app, P2);
+  lacks(sheet(app), 'name="vendor"');
 });
 
 await check('profile editor requires new credentials when changing endpoint or format', async () => {
@@ -736,11 +804,11 @@ await check('official provider setup validates, clears keys and records exact pr
   assert.equal(form.elements.key.value, '');
   assert.equal(app.S.controls.apiProvider, 'anthropic');
   await act(app, 'pay', element('openai'));
-  await act(app, 'route', element('auto'));
+  await act(app, 'backup', {checked: true});
   await act(app, 'pay', element('anthropic'));
   assert.deepEqual(calls, [
     controlsWrite({apiProvider: 'openai', apiProfile: ''}, VERSION + 2, {}), stateRead,
-    controlsWrite({route: 'auto'}, VERSION + 3, {}), stateRead,
+    controlsWrite({route: 'auto', paidFirst: true}, VERSION + 3, {}), stateRead,
     controlsWrite({apiProvider: 'anthropic', apiProfile: ''}, VERSION + 4, {}), stateRead,
   ]);
   assert.deepEqual(app.S.providers, {openai: true, anthropic: true});

@@ -40,11 +40,14 @@ export function paid(S, controls = S.controls) {
   const o = OFFICIAL[controls.apiProvider] || OFFICIAL.openai;
   return {name: o.name, model: controls[o.key], to: `${o.to}（${o.host}）`, ready: S.providers?.[controls.apiProvider || 'openai'] === true};
 }
+/** Whether the paid line is asked first. */
+export const paidLeads = c => c.route === 'api' || c.route === 'auto' && c.paidFirst === true;
 /** Who reads the chat from now on, and who is paid. Said once before every change of line. */
 export function consequence(S, controls = S.controls) {
   const p = paid(S, controls);
   return controls.route === 'api' ? `群聊和私聊的内容及图片将发送给 ${p.to}，并按用量计费。`
     : controls.route === 'subscription' ? '群聊和私聊的内容及图片仅发送给 OpenAI，使用 ChatGPT 订阅额度，不产生额外费用。订阅不可用时停止回复。'
+    : controls.paidFirst ? `群聊和私聊的内容及图片优先发送给 ${p.to}，并按用量计费。不可用时发送给 OpenAI，使用 ChatGPT 订阅额度。`
     : `群聊和私聊的内容及图片优先发送给 OpenAI，使用 ChatGPT 订阅额度。订阅不可用时发送给 ${p.to}，并按用量计费。${p.ready ? '' : '添加密钥前不会发送。'}`;
 }
 
@@ -71,8 +74,9 @@ export function present(app) {
   if (m.status === 'node_missing' && m.selected === 'api') return {tone: 'warn', head: `正在使用 ${p.name}`, line: '未找到 Node.js，ChatGPT 订阅不可用。', on: 'paid'};
   if (m.status === 'node_missing') return {tone: 'bad', head: 'ChatGPT 订阅不可用', line: m.message};
   if (m.available === false) return {tone: 'bad', head: '模型未连接', line: '可以接收消息，但无法生成回复。', fix: 'reconnect'};
+  if (m.selected === 'subscription' && paidLeads(c)) return {tone: 'warn', head: '付费接口不可用，正在使用 ChatGPT 订阅', line: p.ready ? `${p.name}：${m.paidIssue ? trouble(m.paidIssue) : '暂时不可用'}。稍后将自动重试。` : `${p.name} 缺少有效密钥。`, on: 'plan', fix: p.ready ? '' : 'key'};
   if (m.selected === 'subscription') return {tone: good || !last?.at ? 'ok' : 'warn', head: '正在使用 ChatGPT 订阅', line: recent, on: 'plan'};
-  if (m.selected === 'api') return c.route === 'auto' ? {tone: 'warn', head: '订阅不可用，正在使用付费接口', line: `${SIGNIN[m.status] || (m.authorized ? '稍后将重试订阅' : '未登录 ChatGPT')}。${recent}`, on: 'paid', fix: m.authorized && !m.status ? '' : 'authorize'}
+  if (m.selected === 'api') return c.route === 'auto' && !c.paidFirst ? {tone: 'warn', head: '订阅不可用，正在使用付费接口', line: `${SIGNIN[m.status] || (m.authorized ? '稍后将重试订阅' : '未登录 ChatGPT')}。${recent}`, on: 'paid', fix: m.authorized && !m.status ? '' : 'authorize'}
     : {tone: good || !last?.at ? 'ok' : 'warn', head: `正在使用 ${p.name}`, line: recent, on: 'paid'};
   if (c.route === 'api') return {tone: 'bad', head: '无法生成回复', line: `${p.name} 缺少有效密钥。`, fix: 'key'};
   const why = SIGNIN[m.status] || (m.authorized ? `订阅出错${m.issue ? '（' + trouble(m.issue) + '）' : ''}，稍后将自动重试` : '未登录 ChatGPT');

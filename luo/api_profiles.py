@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from . import emoji_library as private, model as client, outside
 
 ID=re.compile(r'[a-f0-9]{32}')
-MODEL=re.compile(r'[a-zA-Z0-9_@][a-zA-Z0-9_.@:+/-]{0,159}')
+MODEL=re.compile(r'[a-zA-Z0-9_@~][a-zA-Z0-9_.@:+/-]{0,159}')
 SECRET_HINT=re.compile(r'(?:^|[/: .-])(?:sk-(?:ant-|proj-)?[a-z0-9_-]{8,}|bearer |api[_-]?key=)',re.I)
 FIELDS={'id','name','format','style','base','model'}
 STYLES={'openai':('chat','responses'),'anthropic':('messages',)}
@@ -199,7 +199,7 @@ def run_test(links,ident,receipt,clock=time.monotonic,*,direct_home=None):
                 row, key = _saved(direct_home, ident, receipt)
                 request = dict(messages=[dict(role='system', content=''), dict(role='user',
                     content='Reply with exactly this JSON and nothing else: {"ok":"pong"}')],
-                    max_tokens=16, stream=False, response_format=dict(type='json_object'))
+                    max_tokens=16 if thinking(row) is None else 1024, stream=False, response_format=dict(type='json_object'))
                 raw = _ask(row, key, _paid_request(request, row), 20)
                 text = _paid_reply(raw, row['style'])['choices'][0]['message']['content']
                 if not isinstance(text, str) or not text.strip() or key in text:
@@ -306,6 +306,37 @@ def _profile_connection(url, timeout):
     return conn
 
 
+_LOW, _OFF = dict(reasoning_effort='low'), dict(thinking=dict(type='disabled'))
+# Keep in step with THINKING in web/profile_gateway.mjs, which says why.
+THINKING = (
+    ('api.deepseek.com', r'deepseek-', {}),  # Only the connection test needs to know.
+    ('generativelanguage.googleapis.com', r'gemini-(?:helium|[3-9])', _LOW),
+    ('open.bigmodel.cn', r'glm-5\.[2-9]', _LOW),
+    ('api.z.ai', r'glm-5\.[2-9]', _LOW),
+    ('api.moonshot.cn', r'kimi-k3', _LOW),
+    ('api.moonshot.ai', r'kimi-k3', _LOW),
+    ('api.grok.com', r'grok-4\.7', _LOW),
+    ('dashscope.aliyuncs.com', r'qwen3\.[78]-', dict(enable_thinking=False)),
+    ('dashscope-intl.aliyuncs.com', r'qwen3\.[78]-', dict(enable_thinking=False)),
+    ('ark.cn-beijing.volces.com', r'doubao-seed-2-[12]-', _OFF),
+    ('tokenhub.tencentmaas.com', r'hy4', _OFF),
+    ('api.xiaomimimo.com', r'mimo-v2\.6', _OFF),
+    ('api.minimax.cn', r'MiniMax-M(?:3\.1|4)', _LOW),
+    ('api.minimax.io', r'MiniMax-M(?:3\.1|4)', _LOW),
+    ('api.stepfun.com', r'step-(?:3\.7|5)', _LOW),
+    ('api.siliconflow.cn', r'deepseek-ai/', {}),
+    ('api.mistral.ai', r'mistral-small-latest', dict(reasoning_effort='none')),
+    ('openrouter.ai', r'~(?:google|openai)/', _LOW),
+)
+
+
+def thinking(route):
+    if route['style'] != 'chat' or 'id' not in route:
+        return None
+    host = urlsplit(route.get('base', '')).hostname
+    return next((extra for name, models, extra in THINKING if name == host and re.match(models, route['model'])), None)
+
+
 def _paid_request(request, route, *, long=False, multi=False):
     style, name = route['style'], route['model']
     cap = request['max_tokens']
@@ -325,6 +356,10 @@ def _paid_request(request, route, *, long=False, multi=False):
             request['store'] = False
             if name == 'gpt-6.1-terra':
                 request['reasoning_effort'] = 'medium'
+        elif not long and not multi:
+            request.update(thinking(route) or {})
+        if 'id' in route and urlsplit(route.get('base', '')).hostname == 'api.xiaomimimo.com':
+            request['max_completion_tokens'] = request.pop('max_tokens')  # The only name it documents.
         return request
     if multi:
         from . import anthropic

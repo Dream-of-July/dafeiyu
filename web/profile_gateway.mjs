@@ -6,7 +6,7 @@ import {createRequire} from 'node:module';
 
 function check(ok){if(!ok)throw Error('invalid profile')}
 const id=s=>typeof s==='string'&&/^[a-f0-9]{32}$/.test(s);
-export const customModel=s=>typeof s==='string'&&/^[a-zA-Z0-9_@][a-zA-Z0-9_.@:+/-]{0,159}$/.test(s)&&
+export const customModel=s=>typeof s==='string'&&/^[a-zA-Z0-9_@~][a-zA-Z0-9_.@:+/-]{0,159}$/.test(s)&&
   !/\/\/|\.\.|(?:^|[/: .-])sk-[a-z0-9_-]{8,}/i.test(s);
 const denied=new BlockList();
 for(const [address,n] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],
@@ -100,6 +100,40 @@ function send(p,path,key,body,signal){
     request.end(payload)
   })
 }
+// Models that think before they answer, at length unless told otherwise: a chat reply would run into its cap
+// before the first word. Nothing is added for a service or model that is not listed. Keep in step with luo/api_profiles.py.
+const LOW={reasoning_effort:'low'},OFF={thinking:{type:'disabled'}};
+export const THINKING=[
+  ['api.deepseek.com',/^deepseek-/,{}], // Only the connection test needs to know.
+  ['generativelanguage.googleapis.com',/^gemini-(?:helium|[3-9])/,LOW],
+  ['open.bigmodel.cn',/^glm-5\.[2-9]/,LOW],
+  ['api.z.ai',/^glm-5\.[2-9]/,LOW],
+  ['api.moonshot.cn',/^kimi-k3/,LOW],
+  ['api.moonshot.ai',/^kimi-k3/,LOW],
+  ['api.grok.com',/^grok-4\.7/,LOW],
+  ['dashscope.aliyuncs.com',/^qwen3\.[78]-/,{enable_thinking:false}],
+  ['dashscope-intl.aliyuncs.com',/^qwen3\.[78]-/,{enable_thinking:false}],
+  ['ark.cn-beijing.volces.com',/^doubao-seed-2-[12]-/,OFF],
+  ['tokenhub.tencentmaas.com',/^hy4/,OFF],
+  ['api.xiaomimimo.com',/^mimo-v2\.6/,OFF],
+  ['api.minimax.cn',/^MiniMax-M(?:3\.1|4)/,LOW],
+  ['api.minimax.io',/^MiniMax-M(?:3\.1|4)/,LOW],
+  ['api.stepfun.com',/^step-(?:3\.7|5)/,LOW],
+  ['api.siliconflow.cn',/^deepseek-ai\//,{}],
+  ['api.mistral.ai',/^mistral-small-latest/,{reasoning_effort:'none'}],
+  ['openrouter.ai',/^~(?:google|openai)\//,LOW],
+];
+export function thinking(p){
+  if(p.style!=='chat')return null;
+  const host=new URL(p.base).hostname;
+  return THINKING.find(([name,models])=>name===host&&models.test(p.model))?.[2]??null
+}
+/** The one service that documents only the newer name of the cap. */
+export function shaped(p,body){
+  if(new URL(p.base).hostname!=='api.xiaomimimo.com'||body.max_tokens===undefined||p.style!=='chat')return body;
+  const {max_tokens,...rest}=body;
+  return {...rest,max_completion_tokens:max_tokens}
+}
 // Profiles whose upstream rejected response_format; remembered for the process lifetime.
 const noFormat=new Set();
 const hasFormat=b=>Boolean(b?.response_format||b?.text?.format);
@@ -141,6 +175,7 @@ export function modelFacts(row){
 export async function generate(p,key,body,signal,development=false){
   const path={chat:'/chat/completions',responses:'/responses',messages:'/messages'}[p.style];
   check(path);
+  body=shaped(p,body);
   if(!hasFormat(body))return send(p,path,key,body,signal);
   const slot=development?p.id+'/'+body.model:p.id;
   if(noFormat.has(slot))return send(p,path,key,stripFormat(body),signal);
@@ -309,7 +344,7 @@ function probeBody(p){
   if(p.style==='responses')return {model:p.model,input:[{role:'user',content:[{type:'input_text',text:PROBE}]}],
     store:false,stream:false,max_output_tokens:16,text:{format:{type:'json_object'}}};
   if(p.style==='messages')return {model:p.model,messages:[{role:'user',content:[{type:'text',text:PROBE}]}],max_tokens:16,stream:false};
-  return {model:p.model,messages:[{role:'user',content:PROBE}],max_tokens:16,stream:false,response_format:{type:'json_object'}}
+  return {model:p.model,messages:[{role:'user',content:PROBE}],max_tokens:thinking(p)?1024:16,stream:false,response_format:{type:'json_object'},...thinking(p)}
 }
 function probeText(p,raw){
   const parts=v=>Array.isArray(v)?v.map(x=>typeof x==='string'?x:x?.text).filter(x=>typeof x==='string').join(''):v;

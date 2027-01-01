@@ -1496,7 +1496,7 @@ class MateLive:
         name = getattr(e.model, 'model', '')
         if e.controls.get('route') == 'subscription':
             name = e.controls.get('channelModel', name)
-        elif e.controls.get('route') == 'api':
+        elif e.controls.get('route') == 'api' or e.controls.get('paidFirst'):
             name = next((p['model'] for p in e.controls.get('apiProfiles', ())
                          if p['id'] == e.controls.get('apiProfile')),
                         e.controls.get('claudeModel' if e.controls.get('apiProvider') == 'anthropic' else 'apiModel', name))

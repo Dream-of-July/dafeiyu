@@ -125,6 +125,16 @@ class Meter(unittest.TestCase):
         running.finish(self.now,True)
         self.assertTrue(self.m.state(self.now)['resting'])
 
+    def test_line_order_stays_out_of_the_file_older_builds_read(self):
+        import json
+        data = controls.load(self.app.home)
+        self.assertIs(data['paidFirst'], False)
+        self.assertTrue(controls._store(self.app.home, dict(data, paidFirst=True)))
+        self.assertIs(controls.load(self.app.home)['paidFirst'], True)
+        self.assertNotIn('paidFirst', json.loads((self.app.home/'controls.json').read_text()))
+        self.assertEqual(json.loads((self.app.home/'paid-first.json').read_text()), dict(on=True))
+        self.assertTrue(controls.client_change(data, dict(paidFirst=True), None))
+
     def test_beta_side_file_and_old_controls(self):
         import json
         old = dict(controls.DEFAULTS)

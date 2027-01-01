@@ -658,6 +658,21 @@ class Provider(TestCase):
         usage = client.usage(1)
         self.assertEqual((usage['calls'], usage['failures'], usage['charged_tokens'], usage['cached_tokens']), (4, 0, 4*59, 4*40))
 
+    def test_models_that_think_at_length_are_told_to_be_brief(self):
+        cases = json.loads((Path(__file__).parent/'fixtures'/'thinking_models.json').read_text(encoding='utf-8'))
+        plain = dict(messages=[dict(role='system', content='s'), dict(role='user', content='u')], max_tokens=1536, stream=False)
+        for base, name, extra in cases:
+            with self.subTest(model=name, base=base):
+                route = dict(id='a'*32, base=base, model=name, style='chat')
+                self.assertEqual(api_profiles.thinking(route), extra)
+                self.assertTrue(api_profiles.model_id(name))
+                self.assertEqual(api_profiles.base_url(base), base)
+                cap = 'max_completion_tokens' if 'xiaomimimo' in base else 'max_tokens'
+                sent = api_profiles._paid_request(dict(plain), route)
+                self.assertEqual(sent, {**{k: v for k, v in plain.items() if k != 'max_tokens'}, 'model': name, cap: 1536, **(extra or {})})
+                # Work on her own tools keeps the usual depth.
+                self.assertEqual(api_profiles._paid_request(dict(plain), route, long=True, multi=True).keys() & (extra or {}).keys(), set())
+
     def test_any_other_refusal_is_final(self):
         self.answer = lambda body: (400, dict(error=dict(message='context length exceeded')))
         with self.assertRaisesRegex(model.ModelError, 'http_400'):

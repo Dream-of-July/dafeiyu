@@ -44,7 +44,7 @@ def openai_api(home,c):
 BASE='gpt-6.1-terra'
 DEFAULTS=dict(route='auto',retry=True,cooldown=600,stickers='lively',lookup='adaptive',casual=True,tone=True,oldvoice=True,
               threads=True,writer=True,mate=True,bili_card=True,background=True,recipes=True,collect=True,review=True,
-              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,fatigue=True,beta=False,
+              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,fatigue=True,beta=False,paidFirst=False,
               channelModel=BASE,apiModel=BASE,apiProfiles=[],apiProfile='',**PROVIDERS)
 MODELS={'channelModel':'subscription','apiModel':'api'}
 
@@ -65,6 +65,7 @@ def validate(d):
     if d['mate'] is not True:raise ValueError()
     if 'fatigue' not in d:d=dict(d,fatigue=DEFAULTS['fatigue'])
     if 'beta' not in d:d=dict(d,beta=DEFAULTS['beta'])
+    if 'paidFirst' not in d:d=dict(d,paidFirst=DEFAULTS['paidFirst'])
     if 'visit' not in d:d=dict(d,visit=DEFAULTS['visit'])
     if 'shield' not in d:d=dict(d,shield=DEFAULTS['shield'])
     if 'hearing' not in d:d=dict(d,hearing=DEFAULTS['hearing'])
@@ -115,7 +116,8 @@ def edit_profile(app,p):
     return dict(saved=True,version=version(app.controls),id=ident)
 
 # Older builds refuse unknown keys in controls.json, so a rollback must not meet these there.
-SIDE=dict(fatigue='fatigue.json',beta='beta.json',visit='visit.json',shield='shield.json',hearing='hearing.json')
+# paidFirst is also read by web/plan.mjs: with route auto, the paid line answers and the subscription stands by.
+SIDE=dict(paidFirst='paid-first.json',fatigue='fatigue.json',beta='beta.json',visit='visit.json',shield='shield.json',hearing='hearing.json')
 # There is one way of chatting. The key stays for the code that reads it; mate.json is left for older builds.
 APART={'mate',*SIDE}
 
@@ -170,7 +172,7 @@ def load(home,session=None):
     return data
 
 # These fields are read by the gateway, including the paid fallback policy.
-CLIENT_KEYS={'route','retry','cooldown','apiProfile','apiProfiles',*MODELS,*PROVIDERS}
+CLIENT_KEYS={'route','paidFirst','retry','cooldown','apiProfile','apiProfiles',*MODELS,*PROVIDERS}
 REVOKE_KEYS={'lookup','background',*(k for k in DEFAULTS if k.startswith('moderate'))}
 
 def client_change(current,patch,credentials):

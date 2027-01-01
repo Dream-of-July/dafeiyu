@@ -1348,13 +1348,15 @@ await check('calendar days follow the chosen zone', async () => {
 await check('small files, real imports, no outside addresses', () => {
   // The SVG name, the sign-in page she may be sent to, and the examples in the form for her own model address.
   const allowed = new Set(['http://www.w3.org/2000/svg', 'https://auth.openai.com', 'https://api.example.com/v1', 'https://github.com/Dream-of-July/dafeiyu/blob/main/docs/CONFIG.md#接-qq', 'http://127.0.0.1:端口']);
+  // The model services offered by name: written into a form, never opened by the page.
+  const services = new Set(JSON.parse(readFileSync(new URL('./fixtures/thinking_models.json', import.meta.url))).map(([base]) => base));
   const file = path => assert(existsSync(new URL('.' + path, new URL('../web/', import.meta.url))), path + ' does not exist');
   for (const name of served) {
     const text = read(name);
     if (name.endsWith('.mjs')) assert(Buffer.byteLength(text) <= 12 * 1024, `${name} is ${Buffer.byteLength(text)} bytes, more than 12 KB`);
     for (const [, path] of text.matchAll(/(?:from|import)\s*\(?\s*['"`]\.?(\/[\w.-]+)['"`]/g)) if (path !== '/ui-preview.mjs') file(path);
     for (const [path] of text.matchAll(/\/ui-[\w-]+\.(?:webp|css|mjs)/g)) if (path !== '/ui-preview.mjs') file(path);
-    for (const [address] of text.matchAll(/https?:\/\/[^\s"'`<>)，。]+/g)) assert(allowed.has(address), `${name} mentions ${address}`);
+    for (const [address] of text.matchAll(/https?:\/\/[^\s"'`<>)，。]+/g)) assert(allowed.has(address) || name === 'ui-presets.mjs' && services.has(address), `${name} mentions ${address}`);
     // Only these may put markup on the page without escaping it.
     if (!['app.js', 'ui-dom.mjs'].includes(name)) assert.doesNotMatch(text, /\.(?:innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write/, name);
     if (!['ui-dom.mjs', 'ui-icons.mjs', 'ui-bubbles.mjs'].includes(name)) assert.doesNotMatch(text, /\braw\(/, name);
@@ -1654,7 +1656,7 @@ await check('beta releases are a switch, shown only where they can be installed'
   assert(/data-change="beta"[^>]* checked/.test(shown));
   Object.assign(app.news, {version: '2.4.0-beta.2', current: '2.3.0-beta.1'});
   const next = String(updateGroup(app));
-  assert(next.includes('大肥鱼 2.4 测试版 2') && next.includes('当前版本 2.3 测试版 1') && next.includes('data-arg="2.4.0-beta.2"'));
+  assert(next.includes('大肥鱼 2.4 Beta 2') && next.includes('当前版本 2.3 Beta 1') && next.includes('data-arg="2.4.0-beta.2"'));
   lacks(next, '测试版，');
   app.save = async () => false;
   await updateActions.beta(app, {checked: false});

@@ -50,7 +50,7 @@ function brain(app) {
   return stage(3, '连接模型', '选择一种。之后可随时在“模型”中更改。', html`<div class="block clear" data-lens>
       ${way('ChatGPT 订阅', m?.status === 'node_missing' ? '需要先安装 Node.js。' : '使用已有的订阅额度，不额外收费。', html`${said(app, 'authorize')}${button('登录', 'authorize', '', {cls: 'go', busy, disabled: !m || m.available === false || m.status === 'node_missing'})}`)}
       ${Object.entries(OFFICIAL).map(([id, o]) => way(o.name, '需要 API 密钥，按用量计费。', button('添加密钥', 'setup-key', id)))}
-      ${way('其他服务商', 'DeepSeek 等兼容接口，按用量计费。', button('添加', 'setup-other'))}
+      ${way('其他服务商', 'Gemini、DeepSeek、智谱 GLM 等，按用量计费。', button('添加', 'setup-other'))}
     </div>${said(app, 'controls.route')}
     <div class="hero-act"><button type="button" class="clear" data-lens data-do="setup-finish"${attr('disabled', app.note('setup-finish').busy)}>稍后再说</button></div>`);
 }

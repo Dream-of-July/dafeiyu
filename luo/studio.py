@@ -278,8 +278,7 @@ class Pool:
                         or self.studio.session.get('base')!='http://127.0.0.1:18766/v1'
                         or time.monotonic()-start>10):
                     raise
-                route=self.studio.links.status()
-                if not route.get('available') or route.get('subscription') is not False:
+                if not self._other_line():
                     raise
             # The first attempt has already reached the provider.
             if self.studio.halt.is_set() or called_off():
@@ -365,9 +364,19 @@ class Pool:
                 if (line is not None or retry or exc.code!='http_424' or not self._gateway()
                         or not self.studio.links or time.monotonic()-start>10):
                     raise
-                route=self.studio.links.status()
-                if not route.get('available') or route.get('subscription') is not False:
+                if not self._other_line():
                     raise
+
+    def _other_line(self):
+        """After a 424: whether the gateway has settled on the line that stands by."""
+        status=self.studio.links.status()
+        if not status.get('available'):return False
+        if self._paid_first():return status.get('selected') in ('subscription','api')
+        return status.get('subscription') is False
+
+    def _paid_first(self):
+        c=getattr(self.studio,'controls',controls.DEFAULTS)
+        return c.get('route')=='auto' and c.get('paidFirst') is True
 
     def _dev_cache(self):
         app=self.studio
@@ -390,7 +399,8 @@ class Pool:
     def _dev_default(self,status):
         c=getattr(self.studio,'controls',controls.DEFAULTS)
         if self._gateway() or getattr(self.studio,'without_node',False):
-            if self._gateway() and (c['route']=='subscription' or c['route']=='auto' and
+            if self._gateway() and (c['route']=='subscription' or self._paid_first() and
+                    status.get('selected')=='subscription' or c['route']=='auto' and not self._paid_first() and
                     status.get('subscription',capabilities.for_app(self.studio).supervisor_binding)):
                 return 'subscription',None,c['channelModel']
             if c['apiProfile']:

@@ -39,14 +39,16 @@
 .chart .day em { position: absolute; top: calc(100% + 5px); font-size: 11px; line-height: 16px; font-style: normal; color: var(--label2); white-space: nowrap; pointer-events: none; } .chart .day em.now { font-weight: 700; color: var(--label); }
 .usage .ops { width: 100%; margin-top: 14px; border-collapse: collapse; } .usage .ops caption { text-align: left; font-weight: 600; padding-bottom: 4px; } .usage .ops td { padding: 4px 10px 4px 0; border-top: 1px solid var(--line); } .usage .ops td:last-child { padding-right: 0; text-align: right; }
 
-/* 模型: the two lines side by side. The lit one is answering now, the link between them shows whether one may take over. */
-.lead .lines { display: grid; grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr); align-items: center; margin-top: 20px; }
+/* 模型: the left line answers first, the right one stands by. The lit one is answering now. Drag to change places. */
+.lead .lines { display: grid; grid-template-columns: minmax(0, 1fr) 60px minmax(0, 1fr); align-items: center; margin-top: 20px; }
 .lead .stop { display: grid; gap: 1px; min-width: 0; padding: 13px 18px 14px; border-radius: 20px; background: var(--fill); }
 .lead .stop small, .lead .stop span { font-size: 12.5px; line-height: 18px; color: var(--label2); } .lead .stop b { font-size: 15px; font-weight: 650; }
 .lead .stop.on { color: #fff; background: linear-gradient(168deg, var(--accent-hi), var(--accent) 70%); box-shadow: inset 0 1px 0 rgb(255 255 255/.5), inset 0 0 0 .5px rgb(255 255 255/.24), 0 8px 24px color-mix(in srgb, var(--accent) 32%, transparent); }
 .lead .stop.on small, .lead .stop.on span { color: rgb(255 255 255/.88); }
 .lead .stop.off { background: none; box-shadow: inset 0 0 0 1px var(--line); } .lead .stop.off b { color: var(--label2); }
-.lead .join { height: 0; margin: 0 8px; border-top: 2px dotted var(--label3); } .lead .join.live { border-top: 2px solid var(--accent-hi); }
+.lead .stop { cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; } .lead .stop.held { position: relative; z-index: 1; cursor: grabbing; } .lead .stop.held:not(.on) { background: var(--card); box-shadow: 0 6px 20px rgb(0 0 0/.16); }
+.lead .swap { display: grid; place-items: center; justify-self: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--label2); cursor: pointer; } .lead .swap.live { color: var(--accent); } .lead .swap:hover { background: var(--fill); } .lead .swap:disabled { opacity: .4; }
+.lead .lines + .said { display: block; margin-top: 10px; }
 .model .row .acts { gap: 16px; } .model .row > .radio { align-self: flex-start; margin-top: 2px; }
 .model .aside { margin: 10px 18px 0; font-size: 12.5px; color: var(--label2); } .model .aside .text { padding: 0 0 0 6px; }
 .model .row .main small.ok-text { color: var(--green-text); } .model .row .main small.bad-text { color: var(--red-text); }
@@ -88,7 +90,7 @@
   .chart .card { padding: 16px 14px 12px; } .chart .read ul { font-size: 13px; gap: 2px 14px; }
   .chart .days { left: 0; } .chart .plot .grid span { bottom: 100%; } .chart .plot .grid:not(.cap) + .grid:not(.cap) span { display: none; }
   .chart .day em { font-size: 11px; } .chart .day:not([data-on]):not(:nth-last-child(3n+1)) em { visibility: hidden; }
-  .lead .lines { grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr); } .lead .join { margin: 0 4px; } .lead .stop { padding: 12px 14px 13px; border-radius: 19px; }
+  .lead .lines { grid-template-columns: minmax(0, 1fr) 48px minmax(0, 1fr); } .lead .swap { width: 44px; height: 44px; } .lead .stop { padding: 12px 14px 13px; border-radius: 19px; }
   .pick.wide { height: 46px; border-radius: 23px; } .model .row .text { min-height: 44px; } .model .aside { font-size: 13.5px; } #sheet .field small { font-size: 13px; } .foot .left { width: 100%; } #sheet .foot { flex-wrap: wrap; }
   #sheet .foot .left .text { min-height: 44px; }
   .rare > summary { min-height: 44px; font-size: 21px; } .lead .track { font-size: 13px; }

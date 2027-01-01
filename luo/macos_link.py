@@ -81,7 +81,8 @@ class Links:
             need(info['service']=='DafeiyuModel')
             return dict(available=True,subscription=info['subscription'],authorized=info['authorized'],
                         status=info['status'],last=info['last'],issue=info.get('issue'),
-                        route=info.get('route','auto'),selected=info.get('selected'),activeModel=info.get('activeModel'))
+                        route=info.get('route','auto'),selected=info.get('selected'),activeModel=info.get('activeModel'),
+                        paidIssue=info.get('paidIssue'))
         except Exception:return dict(available=False)
     def ensure(self,live):
         with self.lock:

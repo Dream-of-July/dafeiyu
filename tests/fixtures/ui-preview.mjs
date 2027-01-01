@@ -217,7 +217,7 @@ function settingsRoutes(data, w, state) {
     if (!m?.available) return;
     const ready = c.apiProfile ? profile?.configured : data.providers[c.apiProvider];
     m.route = c.route;
-    m.selected = c.route !== 'api' && m.authorized && !m.status ? 'subscription' : c.route !== 'subscription' && ready && (c.route === 'api' || c.retry) ? 'api' : 'blocked';
+    m.selected = ready && c.route === 'auto' && c.paidFirst ? 'api' : c.route !== 'api' && m.authorized && !m.status ? 'subscription' : c.route !== 'subscription' && ready && (c.route === 'api' || c.retry) ? 'api' : 'blocked';
     m.activeModel = m.selected === 'subscription' ? c.channelModel : profile?.model || (c.apiProvider === 'anthropic' ? c.claudeModel : c.apiModel);
   };
   const restarted = extra => { const {patch_id: id, ...rest} = data.restart?.waiting || {}; data.restart = {...data.restart, waiting: null, busy: false, ...(id ? {probation: {patch_id: id, release: rest.release, restarted_at: data.now, seconds: 600, running: true}} : {}), ...extra}; updates.restart = data.restart; return w; };
