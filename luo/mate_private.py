@@ -495,7 +495,7 @@ _MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现
                      r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
                      r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
 _QUESTION = re.compile(r'[?？]|怎么|什么|谁|哪|为啥|几时|几点|多少|能不能|有没有|是不是|[吗呢嘛][。！! ]*$')
-_ERRORS = dict(forward=mate_live._ERRORS['forward'], keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'],
+_ERRORS = dict(**mate.ERRAND_ERRORS, forward=mate_live._ERRORS['forward'], keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'],
                sticker=mate_live._ERRORS['sticker'], unsaved=mate_live._ERRORS['unsaved'], note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
@@ -827,8 +827,9 @@ class Turn:
                 return
             diary = _diary(self.box, self.burst[0], now)
             question = any(_QUESTION.search(j.text) for j in self.burst)
-            required = not self.opening and bool(facts)
-            allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
+            required = getattr(self.opening,'report',False) or not self.opening and bool(facts)
+            allow = (not getattr(self.opening,'errand',False) and self.lookup is None
+                     and not facts and self.app.controls.get('lookup','off') != 'off')
             mixed = (names.hint('\n'.join(j.text for j in self.burst))
                      if allow and self.uid == str(self.app.july) else '')
             shared = self.box._shared(self.uid, now)
@@ -868,6 +869,7 @@ class Turn:
                 self.visit_epoch = self.box.visits.epoch if visit_on else None
                 system = mate.system(character.name, self.persona, self.tastes, private=True, rules=self.rules,
                                      stickers_on=stickers_on, collect=collect, visit=visit_on,
+                                     errand=self.app.controls.get('errand','owner'),
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
                 tail = mate.ai_tail(self.encounter,self.name) + self.energy.tail(self.name)
@@ -948,6 +950,16 @@ class Turn:
                         reply,reason = None,wrong  # Otherwise she says 喏 and nothing follows.
                     elif wrong:
                         self.trace.append('想发表情包，没翻到合适的')
+                if (reply and not self.opening and visit_on and type(raw) is dict and raw.get('errand')
+                        and not (required and not reply.say)):
+                    reason = 'errand_shape' if reply.need else self.box.visits.errands.accept(
+                        reply.errand,self.uid,self.name,self.last.mid,self.burst[0].ts,
+                        refs=[j.mid for j in self.burst],epoch=self.visit_epoch,
+                        mentions=[m for j in self.burst for m in getattr(j,'mentions',())])
+                    if reason:
+                        reply = None
+                    else:
+                        self.trace.insert(0,'托你：'+reply.errand.get('about','不用去了'))
                 if reply:
                     if required and not reply.say and not reply.need and not reply.sticker and not self.relay:
                         reason = 'empty'
@@ -1285,7 +1297,7 @@ class Turn:
             return
         urgent = any(mate_live._CRISIS.search(turns.norm(j.text)) for j in self.jobs)
         self.energy = fatigue.meter(self.app).begin(base._now(),owner=not self.opening and self.uid==str(self.app.july),
-                                                    urgent=urgent,normal=not self.opening)
+                                                    urgent=urgent or getattr(self.opening,'errand',False),normal=not self.opening)
         if not self.energy:
             if not self.opening:
                 for j in self.jobs:
@@ -1400,7 +1412,8 @@ class Turn:
         if self.opening:
             self.opening.finish(status)
             if self.sent:
-                self.box._trace(self.last, ['想起：'+self.opening.why]+self.trace)
+                label = '托你：' if getattr(self.opening,'errand',False) else '想起：'
+                self.box._trace(self.last, [label+self.opening.why]+self.trace)
                 self.box._muse(self.last, self.mused)
             return
         self.box._update(self.last, status)
@@ -1433,7 +1446,7 @@ def _wait_for_model(turn, *args):
 
 
 def visit(box):
-    opening = box.visits.next()
+    opening = box.visits.errands.next() or box.visits.next()
     if not opening:
         return
     init(box)

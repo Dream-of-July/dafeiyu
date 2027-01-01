@@ -43,7 +43,7 @@ _STOPS = dict(stop='对方叫停', newer='对方又说了新的', revoked='设�
               expired='消息过期', disconnected='掉线', empty='没查到也没说', repeat='刚说过同样的话',
               note='说了不该说的', shape='回答格式不对', code='回答格式不对', marker='回答格式不对', text='回答格式不对',
               link='带了没核实的链接', long='太长', need='这次不能查', unsupported='编了没发生的理由')
-_ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
+_ERRORS = dict(**mate.ERRAND_ERRORS, note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
                unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', had='那张图你早就存过了，别说刚存的。',
@@ -237,6 +237,7 @@ class _Turn:
     mid: str
     target: str = ''
     speaker: str = ''
+    report: tuple = ()
     job: live._Turn | None = None
     row: live._Turn | None = None
     cancel: str = ''
@@ -338,12 +339,44 @@ class MateLive:
             db.execute('CREATE TABLE IF NOT EXISTS owed(room TEXT,mid TEXT,peer TEXT,ts INTEGER,PRIMARY KEY(room,mid))')
             db.execute('DELETE FROM owed WHERE ts<?',(live._now()-_OWED,))
         self.owed = set()
+        self.reports = {}
+        self._report_retry = {}
+        self._sync_reports(start=True)
         self.seen.update(db.execute("SELECT room,max(seq) FROM lines WHERE side='self' AND kind<>'history' GROUP BY room"))
         self._overnight()
         for room in owner.rooms:
             self._resume(room)
 
-    def _resume(self,room):
+    def _errands(self):
+        return getattr(getattr(getattr(self.app,'inbox',None),'visits',None),'errands',None)
+
+    def _sync_reports(self,start=False):
+        # A tagged debt survives a restart without copying names or private results into the group DB.
+        queue = self._errands()
+        if not start and not self.reports and not (queue and queue.ready):
+            return
+        reports = queue.reports() if queue else {}
+        old = {(r,m):tag for r,m,tag in self.db.execute("SELECT room,mid,peer FROM owed WHERE peer LIKE 'errand:%'")}
+        with self.db:
+            for key,tag in old.items():
+                if key not in reports or tag!='errand:'+reports[key][0].id:
+                    self.db.execute('DELETE FROM owed WHERE room=? AND mid=?',key)
+                    self.owed.discard(key)
+                    if key in self.reports:
+                        state = self.attention._rooms[key[0]]
+                        for k,p in list(state.pending.items()):
+                            if p.reason=='missed' and p.mid==key[1]:
+                                del state.pending[k]
+            for key,(order,_) in reports.items():
+                if key not in old:
+                    self.db.execute('INSERT OR IGNORE INTO owed VALUES(?,?,?,?)',(*key,'errand:'+order.id,live._now()))
+        self.reports = reports
+        self._report_retry = {key:due for key,due in self._report_retry.items() if key in reports and due>live._now()}
+        if not start:
+            for room in {r for r,m in reports if r in self.live.rooms}:
+                self._resume(room, reports_only=True)
+
+    def _resume(self,room,reports_only=False):
         """Look again at what she promised to look up and lost on the way."""
         now = live._now()
         # Start with outstanding promises, often empty, and probe each line by its key.
@@ -352,6 +385,8 @@ class MateLive:
                 AND NOT EXISTS(SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
                 AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room
                 AND p.peer=l.speaker AND p.until_ts>?)''' + scene._VISIBLE + ' ORDER BY l.seq',(room,now-_OWED,now)).fetchall():
+            if self._report_retry.get((room,mid),0)>now or reports_only and (room,mid) not in self.reports:
+                continue
             busy = any(not t.cancel and t.room==room and mid in (t.mid,t.target) for t in self._items())
             if not busy and not self._withdrawn(room)(mid):
                 self.owed.add((room,mid))
@@ -541,6 +576,7 @@ class MateLive:
         return rate
 
     def _due(self, now, held=()):
+        self._sync_reports()
         rate = self._configure()
         modes = {}
         for room in self.live.rooms:
@@ -576,7 +612,7 @@ class MateLive:
             asks = look.asks or ((self._line(look.room,look.mid).get('speaker',''), look.mid),)
             batch = _Batch(look,len(asks),self.seen.get(look.room,0))
             for peer,mid in asks:
-                self.ready.append(_Turn(batch,peer,mid,mid,peer))
+                self.ready.append(_Turn(batch,peer,mid,mid,peer,report=self.reports.get((look.room,mid),())))
 
     def pick(self):
         now = time.time()
@@ -832,6 +868,8 @@ class MateLive:
         timeline = getattr(self.app,'timeline',None)
         if timeline and any(timeline.withdrawn(t.room,None,m) for m in (t.mid,t.target,t.source)):
             return False
+        if t.report and not self._errands().valid(self.reader,t.report[0]):
+            return False
         if t.look.reason == 'missed' and not self.reader.execute(
                 'SELECT 1 FROM lines l WHERE room=? AND mid=?' + scene._VISIBLE,(t.room,t.mid)).fetchone():
             return False
@@ -928,6 +966,12 @@ class MateLive:
                 continue  # The gallery must never interrupt a chat.
 
     def _finish(self,t,why='',*,failed=False):
+        if t.report:
+            t.trace.insert(0,'托你：'+t.report[0].about)
+            if t.row or t.sent:
+                self._errands().complete(t.report[0])
+            else:
+                self._report_retry[t.room,t.mid] = live._now()+60
         if t.energy:
             t.energy.finish(live._now(),bool(t.sent or t.gesture))
         if t.look.reason in ('missed','addressed') and t.energy and t.cancel != 'revoked' and not failed:
@@ -1200,6 +1244,8 @@ class MateLive:
             row = self._line(t.room,t.mid)
         who = self._who(t,cfg,view)
         n = line.n if line else ''
+        if getattr(t,'report',None):
+            return t.report[1]
         if row.get('kind')=='poke':
             why = f"{who}{row['body'].strip('[]') if row['body'].startswith('[') else '戳了戳你'}。"
         elif (t.room,t.mid) in self.owed:
@@ -1383,7 +1429,7 @@ class MateLive:
                 return None,'link'
             reply = replace(reply,say=tuple(p['text'] for p in packets))
         if not text:
-            if t.found:
+            if t.found or t.report:
                 return None,'empty'
             if not (reply.react or reply.poke or reply.need or reply.sticker or reply.forward) and t.look.reason in ('addressed','missed'):
                 said = raw.get('say') or []
@@ -1439,7 +1485,7 @@ class MateLive:
         stickers_on = mode != 'off' and hasattr(e.album,'search')
         available = stickers_on and retry != 'sticker' and e.album.available(self.db,e._sticker_place(room),now,mode)
         collect = e.controls['collect'] and hasattr(e.album,'keep')
-        allow = not t.found and t.look.reason in ('addressed','talk','mention','missed') and e.controls['lookup']!='off'
+        allow = not t.report and not t.found and t.look.reason in ('addressed','talk','mention','missed') and e.controls['lookup']!='off'
         admitted,choices = self._moderation(t,e,view,now)
         extra = [video._MISSING_PHOTO] if failed_image else []
         if 'unseen_video' in missing:
@@ -1468,7 +1514,11 @@ class MateLive:
             extra.append(poking)
         if stickers_on and not available:
             extra.append('这次没有表情包可发。')
+        visit_on = e.controls.get('visit',False)
+        queue = self._errands() if visit_on else None
+        epoch = queue.store.epoch if queue else None
         system = mate.system(cfg.name,persona,cfg.tastes,rules=t.rules,
+                             visit=visit_on,errand=e.controls.get('errand','owner'),
                              poke=known,stickers_on=stickers_on,collect=collect,grown=self_voice.current(self.app,persona))
         sent = images
         if t.look.optional:
@@ -1593,7 +1643,11 @@ class MateLive:
                 reply = mate.Reply(('没查成',),None,False,'','',False,'','','')
             else:
                 return self._finish(t,err)
+        if t.report:
+            reply = replace(reply,errand=None,forward='',poke=False,react='',sticker='',to=None,cites=())
         target = view.by_n(reply.to)
+        requested = visit_on and not t.report and type(raw) is dict and bool(raw.get('errand'))
+        source = target
         t.crisis = t.crisis or self._marked(room,t.peer) or any(
             x.new and x.who!='self' and _CRISIS.search(turns.norm(voice_text.own(x.text))) for x in view.lines)
         if target and not (t.encounter and t.encounter.ai) and target.who!='self' and other_ai.detail(
@@ -1654,6 +1708,19 @@ class MateLive:
                 t.trace.append('想发表情包，没翻到合适的')
         if not self._guard(t):
             return self._finish(t,'blocked')
+        if requested:
+            error = 'errand_to'
+            if source and source.who!='self' and not source.away and target is source and queue:
+                uid = self._uid(room,source.who)
+                mentions = [(self._uid(room,code),label) for code,label in zip(source.at_codes,source.at)
+                            if code.startswith('p')]
+                error = 'errand_shape' if reply.need else queue.accept(
+                    reply.errand,uid,source.name,source.mid,source.ts,room=room,mentions=mentions,epoch=epoch)
+            elif not queue:
+                error = 'errand_list'
+            if error:
+                return self._finish(t,error) if retry else error
+            t.trace.insert(0,'托你：'+reply.errand.get('about','不用去了'))
         packet = None
         if choices:
             evidence = raw.get('evidence')
@@ -1983,6 +2050,11 @@ class MateLive:
         if not self._guard(t) or packet.get('_sticker_only') and (
                 self._marked(t.room,t.speaker) or self._marked(t.room,t.peer) or e.controls['stickers']=='off'):
             return self._finish(t,'blocked')
+        if t.report and not t.row:
+            order,prompt = t.report
+            if not self._errands().claim_report(order):
+                return self._finish(t,'blocked')
+            t.report = order._replace(state='reporting'),prompt
         result = self._stage(t,e,packet)
         e.research = getattr(t.found,'session',None)
         if not self.live._deliver(self.db,t.row,e,result,self.live._blocked(t.row),trace=t.trace):

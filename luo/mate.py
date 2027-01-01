@@ -40,6 +40,7 @@ class Reply:
     forward: str = ''  # a message from the chat, passed on as it is
     cites: tuple[tuple[str, int], ...] = ()  # a bubble, and the line it quotes
     visit: dict | None = None
+    errand: dict | None = None
 
 
 def overlay(app):
@@ -47,10 +48,14 @@ def overlay(app):
     return shop.overlay().strip() if shop else ''
 
 
-def system(name, persona, tastes, *, private=False, rules='', poke=True, stickers_on=True, collect=True, grown=None, visit=False) -> str:
+def system(name, persona, tastes, *, private=False, rules='', poke=True, stickers_on=True, collect=True, grown=None, visit=False, errand=None) -> str:
     template = mate_text.PRIVATE if private else mate_text.GROUP
     if private and visit:
         template = mate_text.PRIVATE_VISIT
+    if visit and errand is not None:
+        anchor = '"visit"' if private else '"poke"'
+        template = '\n'.join(line + ('\n{errand}' if line.startswith(anchor) else '')
+                             for line in template.split('\n'))
     if not poke or not stickers_on or not collect:
         template = '\n'.join(line for line in template.split('\n')
                              if (poke or not line.startswith('"poke"')) and
@@ -68,7 +73,21 @@ def system(name, persona, tastes, *, private=False, rules='', poke=True, sticker
     if rules:
         persona += f'\n\n{owner_info.name}定的规矩，照做：\n' + rules + '\n'
     rendered = '；'.join(f"{item['topic']}：{item['stance']}"[:80] for item in tastes)
-    return template.format(name=name, persona=persona, tastes=rendered)
+    return template.format(name=name, persona=persona, tastes=rendered, errand=_errand(errand) if visit else '')
+
+
+def _errand(mode):
+    who_may = {'friends': f'只有{owner_info.name}和你的好友能这么使唤你。',
+               'all': '谁都可以托你。'}.get(mode, f'只有{owner_info.name}能这么使唤你，别人让你去就别接。')
+    return f'"errand"：有人让你去私聊别人说点什么，比如送祝福、带句话、问候一声，就记下来：{{"who":["名字"],"pick":0,"about":"新年祝福"}}。说了找谁就写 who，名字照聊天里或他说的写全；让你自己挑就空着 who，pick 写几个人，没说几个写 3，最多 5。about 写清去说什么，要带的原话也写上。{who_may}写了才算接下，say 里随口应一声就行，别说已经去过了；轮到每个人的时候会单独让你想怎么说，现在不用写。晚上十点半到早上九点不去吵人，那会儿接的要等早上才去，照实跟他说。他又说不用去了，写 {{"stop":true}}，已经发出去的收不回来。拿去骂人、烦人的不接。'
+
+
+ERRAND_ERRORS = dict(errand_denied='他还不能托你去私聊别人，这单接不了，直接跟他说。',
+                     errand_limit='今天跑腿的次数用完了，这单接不了，直接跟他说。',
+                     errand_busy='他托你的上一趟还没跑完，这单先接不了，直接跟他说。',
+                     errand_to='跑腿要在 to 里写清是哪条托你的，补上。',
+                     errand_list='现在看不到好友名单，这单接不了，直接跟他说。',
+                     errand_shape='跑腿没写对，按约定的格式重写，接不了就直接跟他说。')
 
 
 def _neutralise(text):
@@ -299,7 +318,8 @@ def parse(raw, scene, *, own=(), sources='', max_chars=300, stickers_on=False, a
                  short('need') if allow_need else '', short('later'), choice('signal', _SIGNALS),
                  worth if type(worth := raw.get('worth')) is int and 0 <= worth <= 3 else 1, saved, tuple(ats),
                  forward[:12] if isinstance(forward := raw.get('forward'), str) else '', tuple(cites),
-                 raw.get('visit') if type(raw.get('visit')) is dict else None), ''
+                 raw.get('visit') if type(raw.get('visit')) is dict else None,
+                 raw.get('errand') if type(raw.get('errand')) is dict else None), ''
 
 
 def echo(reply, scene):

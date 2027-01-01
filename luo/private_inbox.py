@@ -460,6 +460,8 @@ class Inbox:
             notice='poke' if packet.get('_notice')=='poke' else '',
             direct_text=any(x['type']=='text' and type(x['data'].get('text')) is str
                             and x['data']['text'].strip() for x in parts),
+            mentions=tuple((str(x['data'].get('qq','')),x['data'].get('name','')) for x in parts
+                           if x['type']=='at' and type(body) is list),
             pace_plain=uid==str(self.studio.july) and all(k=='text' for k in kinds),
             generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
             queued=time.monotonic(),stop=bool(boundary))

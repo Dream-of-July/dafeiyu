@@ -131,6 +131,16 @@ await check('she may write first only where the owner lets her', async () => {
   lacks(privately.view(app).side, '主动私聊对方');
   app.S.controls.visit = true;
   assert.match(String(privately.view(app).side), /data-change="visit"[^>]* checked/);
+  app.route.part = '';
+  app.ui.side = 'set';
+  lacks(privately.view(app).side, '接受谁的拜托');  // An older service does not know the setting.
+  app.S.controls.errand = 'friends';
+  assert.match(String(privately.view(app).side), /value="friends"[^>]*data-save="controls\.errand"[^>]* checked/);
+  app.S.controls.visit = false;
+  lacks(privately.view(app).side, '接受谁的拜托');
+  app.S.controls.visit = true;
+  app.ui.side = 'who';
+  app.route.part = contact.id;
   calls.length = 0;
   await privately.actions.visit(app, {dataset: {arg: contact.id}, checked: false});
   assert.deepEqual(calls, [['private-visit', {id: contact.id, on: false}]]);

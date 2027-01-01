@@ -187,7 +187,7 @@ function privateChats(data) {
   const visits = {'demo-dm-2': false};
   const seen = new Set((data.current?.looks || []).map(l => l.mid));
   for (const l of data.current?.lines || []) if (l.kind !== 'history' && (l.side === 'self' || seen.has(l.mid))) l.mind = l.side === 'self' ? 1 : 2;
-  if (live) { data.controls.visit ??= true; data.controls.fatigue ??= true; data.controls.beta ??= false; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
+  if (live) { data.controls.visit ??= true; data.controls.errand ??= 'owner'; data.controls.fatigue ??= true; data.controls.beta ??= false; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
   const talks = {
     'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), her('行 八点\n别赖', 30.7, '已发 2 条', '使用 9 行，模型 3120 毫秒')], notes: [['本人指定的称呼', '小七', 5000]]},
     'demo-dm-1': {mood: '很亲近', name: '小满', avatar: '/demo-icon/1.svg', items: [them('周末见！', 1500, 'sent'), her('你先把拼图带上', 1500, '已发 1 条', '使用 4 行，模型 1890 毫秒'), them('[图片]', 66, 'silent', '这次没有接话。'), them('这个手柄咋样', 65.8, 'sent'), her('摇杆会飘的那款吧', 65.8, '刚才用了搜网页', '已发 1 条', '搜网页 · 已核对', '使用 12 行，模型 5400 毫秒'), them('那买哪个', 64, 'sent'), her('等周末去店里摸一下再说', 64, '回复无效：long', '已发 1 条', '使用 14 行，模型 2600 毫秒'), them('好', 63, 'silent', '已发 0 条', '使用 15 行，模型 1500 毫秒', '这次没有接话。'), her('手柄摸到了没\n摇杆飘不飘', 12, '想起：周末要去店里试手柄', '已发 2 条')], notes: [['本人指定的称呼', '满满', 8000], ['本人指定的语气', '直接一点', 8000]]},

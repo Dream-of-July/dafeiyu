@@ -102,6 +102,9 @@ class PrivateChoices:
             elif not on or not old['people'].get(uid,old['others']) or uid not in box.contacts:
                 box.backlog.reset([uid])
             if not on:
+                with box.db:
+                    for peer in ([uid] if uid else [u for u in box.contacts if u!=self.owner and u not in doc['people']]):
+                        box.visits.errands.drop(peer)
                 # Also invalidate a first message still being parsed before _add.
                 if uid is not None:
                     box._epoch.setdefault(uid, 0)

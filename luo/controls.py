@@ -44,7 +44,7 @@ def openai_api(home,c):
 BASE='gpt-6.1-terra'
 DEFAULTS=dict(route='auto',retry=True,cooldown=600,stickers='lively',lookup='adaptive',casual=True,tone=True,oldvoice=True,
               threads=True,writer=True,mate=True,bili_card=True,background=True,recipes=True,collect=True,review=True,
-              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,fatigue=True,beta=False,paidFirst=False,
+              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,errand='owner',fatigue=True,beta=False,paidFirst=False,
               channelModel=BASE,apiModel=BASE,apiProfiles=[],apiProfile='',**PROVIDERS)
 MODELS={'channelModel':'subscription','apiModel':'api'}
 
@@ -66,6 +66,7 @@ def validate(d):
     if 'fatigue' not in d:d=dict(d,fatigue=DEFAULTS['fatigue'])
     if 'beta' not in d:d=dict(d,beta=DEFAULTS['beta'])
     if 'paidFirst' not in d:d=dict(d,paidFirst=DEFAULTS['paidFirst'])
+    if 'errand' not in d:d=dict(d,errand=DEFAULTS['errand'])
     if 'visit' not in d:d=dict(d,visit=DEFAULTS['visit'])
     if 'shield' not in d:d=dict(d,shield=DEFAULTS['shield'])
     if 'hearing' not in d:d=dict(d,hearing=DEFAULTS['hearing'])
@@ -82,6 +83,7 @@ def validate(d):
     for k,v in DEFAULTS.items():
         if type(d[k]) is not type(v):raise ValueError()
     if (d['route'] not in ('auto','api','subscription') or d['stickers'] not in ('off','lively','normal','quiet')
+            or d['errand'] not in ('owner','friends','all')
             or d['lookup'] not in ('off','local','adaptive')
             or not re.fullmatch('(?:openai|setup|[a-f0-9]{32})?',d['hearing'])
             or d['cooldown'] not in (60,300,600,1800,3600)):raise ValueError()
@@ -117,13 +119,21 @@ def edit_profile(app,p):
 
 # Older builds refuse unknown keys in controls.json, so a rollback must not meet these there.
 # paidFirst is also read by web/plan.mjs: with route auto, the paid line answers and the subscription stands by.
-SIDE=dict(paidFirst='paid-first.json',fatigue='fatigue.json',beta='beta.json',visit='visit.json',shield='shield.json',hearing='hearing.json')
+SIDE=dict(paidFirst='paid-first.json',fatigue='fatigue.json',beta='beta.json',visit='visit.json',errand='errand.json',shield='shield.json',hearing='hearing.json')
 # There is one way of chatting. The key stays for the code that reads it; mate.json is left for older builds.
 APART={'mate',*SIDE}
 
 def _side(home,k):
     path=home/SIDE[k]
     if not os.path.lexists(path):return dict(on=DEFAULTS[k])
+    if k=='errand':
+        try:
+            saved=emoji_library._load(path)
+            if type(saved) is dict and saved.get('on') in ('owner','friends','all'):
+                return saved
+        except (OSError,ValueError):
+            pass
+        return dict(on=DEFAULTS[k])
     saved=emoji_library._load(path)
     return saved if type(saved['on']) is type(DEFAULTS[k]) else dict(on=DEFAULTS[k])
 
@@ -211,9 +221,12 @@ def save(app,d,rev,credentials=None,manual=False):
     _store(app.home,data,session)
     if load(app.home,session)!=data:raise ValueError()
     disabled=app.controls.get('visit') and not data['visit']
+    changed=app.controls.get('errand','owner')!=data['errand']
     app.controls=data
     if disabled and getattr(app,'inbox',None):
         app.inbox.visits.clear()
+    elif changed and data['visit'] and getattr(app,'inbox',None):
+        app.inbox.visits.errands.restrict()
 
 def options(app):
     raw=app.links.rpc('model-options')
