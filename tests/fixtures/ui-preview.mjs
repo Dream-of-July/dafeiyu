@@ -176,6 +176,14 @@ function phoneRoutes(data) {
 const THOUGHTS = {
   1: {see: '小满在催我定时间，其实是想让我主动说一个。', ideas: ['那就周六下午', '你先说你几点醒', '我都行 别太早'],
     chain: '他们在商量周末拼图局的时间。小满问了两次，还没有人定下来。\n\n我可以直接给一个时间，这样大家好接。但是星河上次说周六上午要睡觉，所以放在下午比较稳。\n\n语气不用太正式，一句就够了。要不要提地点？还没人问，先不提。'},
+  3: {steps: [
+    {kind: 'think', lines: 18, see: '小满问新拼图哪天发售，我记不准，先查一下再说。', ideas: [], chain: '问的是日期，说错了会让人白跑一趟。\n\n上次聊到的是预售，不是正式发售。'},
+    {kind: 'need', text: '星港系列新拼图的发售日期'},
+    {kind: 'search', ok: true, query: '星港 拼图 发售日期', text: '官网写的是三月十二日，各家店同一天开卖。', pages: [
+      {title: '星港系列新品公告', url: 'https://www.example.com/news/starport'}, {title: '三月新品一览', url: 'https://shop.example.org/march'}]},
+    {kind: 'page', ok: true, pages: [{title: '星港系列新品公告', url: 'https://www.example.com/news/starport'}], text: '三月十二日上午十点开售，首批附赠海报。'},
+    {kind: 'found', ok: true, text: '三月十二日上午十点开售，首批附赠海报。'},
+    {kind: 'think', lines: 19, see: '日期有了，直接告诉小满，顺带提一句海报。', ideas: ['三月十二 早上十点', '十二号 首批送海报'], chain: ''}]},
   2: {see: '这句是木棉说给星河听的，没有叫我。', ideas: ['我也想去', '不插话'], chain: ''},
 };
 
@@ -186,7 +194,7 @@ function privateChats(data) {
   const her = (text, minutes, ...basis) => ({side: 'self', text, ts: at(minutes) + 9, images: [], basis: [...basis, '已收到平台回执。'], status: 'sent'});
   const visits = {'demo-dm-2': false};
   const seen = new Set((data.current?.looks || []).map(l => l.mid));
-  for (const l of data.current?.lines || []) if (l.kind !== 'history' && (l.side === 'self' || seen.has(l.mid))) l.mind = l.side === 'self' ? 1 : 2;
+  for (const l of data.current?.lines || []) if (l.kind !== 'history' && (l.side === 'self' || seen.has(l.mid))) l.mind = l.side === 'self' ? 3 : 2;
   if (live) { data.controls.visit ??= true; data.controls.errand ??= 'owner'; data.controls.fatigue ??= true; data.controls.beta ??= false; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
   const talks = {
     'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), {...her('行 八点\n别赖\n[表情：叉腰盯着你，催人时发]', 30.7, '已发 3 条', '使用 9 行，模型 3120 毫秒'), images: ['/demo-icon/3.svg']}], notes: [['本人指定的称呼', '小七', 5000]]},

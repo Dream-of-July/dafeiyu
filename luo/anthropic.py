@@ -19,7 +19,7 @@ def reusable(system, **options):
     return [dict(type='text', text=system, cache_control=dict(type='ephemeral', **options))] if system else system
 
 
-def mark_thread(content):
+def mark_thread(content, reminder='', *, prefix=0):
     # Mark the end of the previous turn and this one, including any sheets.
     # Reserve the fourth marker for room information shared across rebuilds.
     ends = [i for i in range(len(content)) if i+1 == len(content) or content[i+1]['type'] == 'text']
@@ -27,14 +27,24 @@ def mark_thread(content):
         # The next step follows in seconds and repeats all but the last text.
         if len(ends) > 1:
             content[ends[-2]]['cache_control'] = dict(type='ephemeral')
-        return
-    for i in ends[-2:]:
-        content[i]['cache_control'] = dict(type='ephemeral', ttl='1h')
-    first = content[0]
-    text = first['text']
-    if text.startswith('【这个群】') and (cut := re.search(r'\n\n【(?:前面的聊天|群聊)】\n', text)):
-        first['text'] = text[cut.start():]
-        content.insert(0, dict(type='text', text=text[:cut.start()], cache_control=dict(type='ephemeral', ttl='1h')))
+    else:
+        for i in ends[-2:]:
+            content[i]['cache_control'] = dict(type='ephemeral', ttl='1h')
+        first = content[0]
+        text = first['text']
+        if text.startswith('【这个群】') and (cut := re.search(r'\n\n【(?:前面的聊天|群聊)】\n', text)):
+            first['text'] = text[cut.start():]
+            content.insert(0, dict(type='text', text=text[:cut.start()], cache_control=dict(type='ephemeral', ttl='1h')))
+    # Pack near the end to preserve the longest prefix. Never cross an image or a cache mark.
+    excess = prefix + sum(b['type']=='text' for b in content) + bool(reminder) - model.MAX_TEXT_PARTS
+    for _ in range(excess):
+        i = next(i for i in range(len(content)-2, -1, -1)
+                 if content[i]['type']==content[i+1]['type']=='text'
+                 and 'cache_control' not in content[i] and 'cache_control' not in content[i+1])
+        content[i+1]['text'] = content[i]['text'] + content[i+1]['text']
+        del content[i]
+    if reminder:
+        content.append(dict(type='text', text=reminder))
 
 
 def development(messages):
@@ -142,7 +152,8 @@ class ClaudeModel(Model):
             raise ModelError('invalid_image')
         try:
             blocks = model._blocks(payload, images)
-            size = len(system.encode()) + sum(len(b['text'].encode()) for b in blocks if b['type']=='text')
+            reminder = getattr(payload, 'reminder', '')
+            size = len(system.encode()) + len(reminder.encode()) + sum(len(b['text'].encode()) for b in blocks if b['type']=='text')
             if size > 65536:
                 raise ModelError('input_too_large')
             content = []
@@ -152,7 +163,7 @@ class ClaudeModel(Model):
                     block = dict(type='image', source=dict(type='base64', media_type=meta[5:].split(';')[0], data=data))
                 content.append(block)
             if getattr(payload, 'parts', None):
-                mark_thread(content)
+                mark_thread(content, reminder)
             elif not images:
                 content = content[0]['text']
             body = _encode({

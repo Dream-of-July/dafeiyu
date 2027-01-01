@@ -328,6 +328,10 @@ try{
       assert.equal((await submit(images.length?fixture.messages[1].content:'synthetic input'))[0],200);
       const plain=local.at(-1).bytes;
       assert.equal((await submit([{type:'text',text:'synthetic '},{type:'text',text:'input'},...images]))[0],200);
+      assert.deepEqual(local.at(-1).bytes,plain);
+      const content=[{type:'text',text:'synthetic '},{type:'text',text:'in'},...images];
+      assert.equal((await rpc('/v1/chat/completions',{...fixture,reminder:'put',
+        messages:[fixture.messages[0],{role:'user',content}]}))[0],200);
       assert.deepEqual(local.at(-1).bytes,plain)
     }
   }

@@ -339,6 +339,7 @@ def thinking(route):
 
 def _paid_request(request, route, *, long=False, multi=False):
     style, name = route['style'], route['model']
+    reminder = request.get('reminder', '')
     cap = request['max_tokens']
     if not multi:
         request_user = request['messages'][1]['content']
@@ -401,6 +402,8 @@ def _paid_request(request, route, *, long=False, multi=False):
             turns = client._turns(converted[1:], 'input_text')
             turns[0].insert(0, converted[0])
             body['input'] = leading + [dict(role='user', content=run) for run in turns]
+            if reminder:
+                body['input'].append(dict(role='developer', content=reminder))
         return body
     request = dict(model=name, system=system, messages=messages, max_tokens=cap, stream=False)
     if 'id' not in route:  # other services may refuse these fields
@@ -409,7 +412,7 @@ def _paid_request(request, route, *, long=False, multi=False):
             request['system'] = anthropic.reusable(system, ttl='1h')
             if isinstance(request_user, list):  # a group thread, see anthropic.py
                 thread = converted[1:]
-                anthropic.mark_thread(thread)
+                anthropic.mark_thread(thread, reminder, prefix=1)
                 converted[1:] = thread
         else:
             request['system'] = anthropic.reusable(system)
@@ -576,7 +579,8 @@ class PaidModel(client.Model):
             raise client.ModelError('not_configured')
         route, _ = selected
         split = 'id' not in route
-        _, body, reserve = super()._request(system, payload, images, split=split)
+        _, body, reserve = super()._request(system, payload, images, split=split,
+                                            separate_reminder=split)
         self._selected = selected
         return selected, body, reserve
 

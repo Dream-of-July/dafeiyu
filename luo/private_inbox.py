@@ -816,12 +816,12 @@ class Inbox:
                 (j.uid,j.mid,j.ts,json.dumps(trace[:14],ensure_ascii=False)))
 
     def _muse(self,j,mused):
-        if not mused:return
+        if not mused.steps:return
         try:
             with self._sql,self.db:
                 # A message taken back while she was thinking may be in there.
-                if j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,j.mid) or self._taken_back.get(j.uid,0)>=mused[0]-2:return
-                musing.save(self.db,j.uid,j.mid,_now(),mused[1])
+                if j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,j.mid) or self._taken_back.get(j.uid,0)>=mused.at-2:return
+                musing.save(self.db,j.uid,j.mid,_now(),mused.body(self._taken_back.get(j.uid,0)))
         except sqlite3.Error:
             pass  # Only the optional history is missing.
 

@@ -66,7 +66,7 @@ function lineSide(app, contact, lines) {
   return html`${sideBar(line.about ? '主动私聊' : mine ? '回复依据' : line.head || '消息详情')}
     ${line.about ? group('想起的事', html`<div class="pad">${line.about}</div>`) : ''}
     ${from.length ? group('回复的消息', shown(from)) : ''}
-    ${mind(app, line, {contact: contact.id})}
+    ${mind(app, line, {contact: contact.id}, lines)}
     ${!mine && line.more ? html`<p class="aside-text">${line.more}</p>` : ''}
     ${points.length ? group(mine ? '参考信息' : '当时', html`<ul class="points pad">${points.map(p => html`<li>${p}</li>`)}</ul>`) : mine ? group('参考信息', html`<div class="pad">没有更多记录。</div>`) : ''}
     ${reply ? group('回复内容', shown([reply])) : ''}

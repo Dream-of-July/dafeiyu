@@ -161,7 +161,7 @@ const chatOutput=1536,devOutput=8000;
 // These answer 400 to an effort setting. Keep in sync with _NO_EFFORT in luo/anthropic.py.
 const noEffort=/^claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))/;
 const lookup=text=>text.startsWith('{');
-function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
+function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false,reminder=''){
   const content=plan.input.flatMap(m=>m.content).map(p=>{
     if(p.type==='input_text')return {type:'text',text:p.text};
     const [,media_type,data]=/^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(p.image_url)||[];
@@ -181,6 +181,16 @@ function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
       content[1].text=t.slice(i);
       content.splice(1,0,{type:'text',text:t.slice(0,i),cache_control})
     }
+    // As in anthropic.mark_thread, pack near the end without crossing an image or cache mark.
+    const limit=reminder?31:32;
+    while(content.filter(b=>b.type==='text').length>limit){
+      const at=content.findLastIndex((b,i)=>i>0&&b.type==='text'&&!b.cache_control&&
+        content[i+1]?.type==='text'&&!content[i+1].cache_control);
+      requireOK(at>0);
+      content[at+1].text=content[at].text+content[at+1].text;
+      content.splice(at,1)
+    }
+    if(reminder)content.push({type:'text',text:reminder});
   }
   if(!noEffort.test(model))body.output_config={effort:'medium'};
   if(body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral',...(cap===devOutput?{}:{ttl:'1h'})}}];
@@ -296,7 +306,7 @@ async function parseClaude(stream,dev=false,capture,key=''){
     usage.prompt_tokens=inputs.reduce((a,b)=>a+b);
     usage.completion_tokens=u.output_tokens;
     usage.total_tokens=usage.prompt_tokens+u.output_tokens;
-    Object.assign(usage,cachedCount(u.cache_read_input_tokens??0))
+    Object.assign(usage,cachedCount(u.cache_read_input_tokens))
   }
   if(Number.isSafeInteger(u.cache_creation_input_tokens)&&u.cache_creation_input_tokens>=0&&u.cache_creation_input_tokens<=1e10)
     usage.cache_creation_input_tokens=u.cache_creation_input_tokens;
@@ -527,6 +537,8 @@ function chatMessages(body){
   }
   return [system,...turns]
 }
+// The cache is written up to the last user message. Guidance for this one reply follows as a developer message.
+const aside=reminder=>reminder?[{role:'developer',content:reminder}]:[];
 function joined(body){
   const [system,user]=body.messages;
   const parts=[];
@@ -633,7 +645,8 @@ function paidTurn(c){
   return Boolean(key)&&!resting(c,key)
 }
 const notSent=[503,null,true]; // refused here, before any provider was asked
-async function dispatch(body,signal,renewed=null){
+async function dispatch(body,signal,transportInfo,renewed=null){
+  const original=body;
   const multi=Object.hasOwn(body,'development'),dev=body.max_tokens===devOutput;
   let planBody;
   if(multi){try{planBody=develop(body)}catch{return [400,null]}}
@@ -662,7 +675,23 @@ async function dispatch(body,signal,renewed=null){
   // This also covers a refresh timeout, a cooldown or changed settings before dispatch.
   if(!p&&token&&['subscription','local'].includes(body.reserved_route))return [424,null,true];
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
-  const parts=body.messages[1]?.content;
+  const reminder=body.reminder??'';
+  const version=/^gpt-(\d+)(?:\.(\d+))?/.exec(upstream);
+  const trailing=p&&version&&(+version[1]>6||+version[1]===6&&+version[2]>=2);
+  let parts=body.messages[1]?.content;
+  if(reminder){
+    requireOK(!dev&&!multi&&typeof reminder==='string'&&Array.isArray(parts));
+    if(custom||p&&!trailing){
+      // Restore the original bytes before joining blocks. Keep the source intact for a renewed login.
+      const i=parts.findLastIndex(b=>b.type==='text'),text=parts[i].text,at=body.reminder_at??text.length;
+      requireOK(Number.isInteger(at)&&at>=0&&at<=text.length);
+      parts=parts.slice();
+      parts[i]={...parts[i],text:text.slice(0,at)+reminder+text.slice(at)};
+      const [system,user]=body.messages;
+      body={...body,messages:[system,{...user,content:parts}]};
+      planBody=convert(body)
+    }
+  }
   if(!multi&&Array.isArray(parts)&&(custom||!claude&&lookup(parts[0].text))){
     body=joined(body);
     planBody=convert(body);
@@ -673,13 +702,13 @@ async function dispatch(body,signal,renewed=null){
     const route=p?'subscription':custom?'profile':provider;
     const actual=profiles.customModel(name)&&!name.includes(token)?name:upstream;
     const official=!p&&(!custom||['api.openai.com','api.anthropic.com','api.deepseek.com'].includes(new URL(custom.base).hostname));
-    return {route,model:actual,official,...(custom&&{profile:custom.id})}
+    return {route,model:actual,official,...(p&&!dev&&{connection:transportInfo.connection}),...(custom&&{profile:custom.id})}
   }
-  const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom,Array.isArray(body.messages?.[1]?.content)):
-    responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
+  const requestBody=p?{...leading(planBody),model:upstream,...(reminder&&trailing&&{instructions:reminder})}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom,Array.isArray(body.messages?.[1]?.content),reminder):
+    responses?{...(custom?planBody:leading(planBody)),...(reminder&&!custom&&{input:[...leading(planBody).input,...aside(reminder)]}),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
       ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{}),...(!multi&&!dev?profiles.thinking(custom):{})}:
-    {model:upstream,messages:multi?body.messages:chatMessages(body),response_format:{type:'json_object'},max_completion_tokens:cap,
+    {model:upstream,messages:multi?body.messages:[...chatMessages(body),...aside(reminder)],response_format:{type:'json_object'},max_completion_tokens:cap,
       ...(upstream===model?{reasoning_effort:'medium'}:{}),stream:false,store:false};
   if(!custom&&!claude)requestBody.prompt_cache_key='luo-'+createHash('sha256').update(upstream+planBody.instructions).digest('hex').slice(0,32);
   const headers={'Content-Type':'application/json',...(claude?claudeHeaders(token):{Authorization:'Bearer '+token})};
@@ -702,6 +731,7 @@ async function dispatch(body,signal,renewed=null){
   let result;
   try{
     if(p&&openLines)result=await openLines.send(token,requestBody,signal,dev?'dev':'chat');
+    if(p&&!dev)transportInfo.connection=result?.connection??'https';
     result??=custom?await profiles.generate(custom,token,requestBody,signal,multi):await fetchProvider(claude?anthropic+'/messages':api+(p||responses?'/responses':'/chat/completions'),{method:'POST',body:JSON.stringify(requestBody),headers,signal,redirect:'error',...(transport&&{long:dev})});
   }catch(err){
     const summary={at:now(),route:selected,provider,custom:Boolean(custom),model:upstream,http:0,parsed:false,reason:'transport'};
@@ -748,7 +778,7 @@ async function dispatch(body,signal,renewed=null){
         let fresh=null;
         if(!renewed){try{fresh=await patient()}catch{}}
         // The rejected request generated nothing. Only retry once on a renewed subscription.
-        if(fresh&&ready(fresh))return dispatch(body,signal,fresh);
+        if(fresh&&ready(fresh))return dispatch(original,signal,transportInfo,fresh);
         // A paid retry is still reserved and metered by the host, never here.
         if(backoff())return [424,receipt];
         return [401,receipt]
@@ -838,11 +868,13 @@ function handler(){
   let listing=false,probing=false;
   const key='Bearer '+read('model.secret');
   return async(req,res)=>{
+    const transportInfo={};
     function respond(status,body={},unsent=false){
       // Keep error bodies identical for older hosts, including rejected content.
       const meter=status!==200&&body.route&&body.usage;
       const payload=JSON.stringify(body);
       res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','connection':'close',
+        ...(status!==200&&transportInfo.connection&&{'x-model-connection':transportInfo.connection}),
         ...(unsent&&{'x-not-sent':'1'}),...(meter&&{'x-model-usage':payload})});
       res.end(meter?'{}':payload)
     }
@@ -891,7 +923,7 @@ function handler(){
       if(busy[wanted]>=limit[wanted])return respond(503,{},true);
       busy[lane=wanted]++;
       const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(lane==='dev'?175500:40500)]);
-      const [status,out,refused]=await dispatch(body,signal);
+      const [status,out,refused]=await dispatch(body,signal,transportInfo);
       respond(status,out||{},refused)
     }catch{if(!res.destroyed)respond(502)}finally{if(lane)busy[lane]--}
   };

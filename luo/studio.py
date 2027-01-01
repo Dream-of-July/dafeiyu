@@ -548,7 +548,9 @@ class Pool:
                 self.billed+=1
                 task='群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion')
                 record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0),
-                          bill=client.bill,restart=getattr(payload,'restart',None))
+                          bill=client.bill,restart=getattr(payload,'restart',None),
+                          kind=getattr(payload,'kind','other'),reminder=bool(getattr(payload,'reminder','')),
+                          cache_info=getattr(client,'cache_info',None))
             elif getattr(self,'no_charge',None):
                 self.no_charge()
             if db.isolation_level is not None:db.commit()

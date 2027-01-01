@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 from catalog_mode import requires_sdk
-from luo import (harness, mate_text, mate_tools, memory, public_reader, qq_broker, qq_policy,
+from luo import (harness, mate_text, mate_tools, musing, memory, public_reader, qq_broker, qq_policy,
                  research, sdk_shapes, search_policy, web_lookup, workshop_tools)
 from luo.model import ModelError
 
@@ -68,6 +68,28 @@ class ToolTurn(unittest.TestCase):
 
     def body(self, index=-1):
         return self.model.generate.call_args_list[index].args[1]
+
+    def test_steps_keep_the_pages_and_leave_chats_out(self):
+        found = self.collect(lookup(dict(op='web_search', q='星系', fresh=True)), lookup(dict(op='read_page', ref=1)), ANSWER)
+        search, page = found.steps
+        self.assertEqual((search['kind'], search['query'], search['text'], search['ok']), ('search', '星系', '摘要', True))
+        self.assertEqual([x['url'] for x in search['pages']], [SOURCE])
+        self.assertEqual((page['kind'], page['ok'], [x['url'] for x in page['pages']]), ('page', True, [SOURCE]))
+        trail = musing.Trail()
+        trail.think(100, dict(see='p1 在问'), {'p1': '样例甲'}, 7)
+        trail.found('p1 问的星系', found)
+        trail.think(200, dict(see='查到了', ideas=['好']), {}, 8)
+        kept = trail.body()
+        self.assertEqual([x['kind'] for x in kept['steps']], ['think', 'need', 'search', 'page', 'found', 'think'])
+        self.assertEqual((kept['see'], kept['steps'][1]['text']), ('查到了', '样例甲 问的星系'))
+        self.assertEqual([x['kind'] for x in trail.body(150)['steps']], ['think'])  # Somebody took a message back at 150.
+        # Lines of a chat are counted, never copied, and then the summary of them stays out as well.
+        step = musing.step('find', '查找发言', dict(q='机密词'), [dict(text='别人的原话')])
+        trail.found('翻一下', NS(steps=(step,), text='别人的原话', error=''))
+        self.assertEqual(step['count'], 1)
+        self.assertNotIn('别人的原话', str(trail.body()))
+        self.assertNotIn('机密词', str(trail.body()))
+        self.assertEqual(musing.step('read_page', '', {}, dict(available=True, url='javascript:x'))['pages'], [])
 
     def test_final_tools_depend_on_requester_only(self):
         member = set('groups find recent history around topics member members public web_search read_page '

@@ -1,7 +1,8 @@
 """What she thought before one reply, for the owner to read in the workbench.
 
-Two things are kept: the few words she writes herself before she answers, and the chain of
-thought of a model that hands it out. Neither is ever put into a later prompt.
+Kept are the few words she writes herself before she answers, the chain of thought of a model
+that hands it out, and the steps in between: what she looked up, which pages she opened and what
+came back. None of it is ever put into a later prompt.
 """
 from collections import deque
 import json
@@ -98,6 +99,67 @@ def note(raw, names=None):
     result = dict(see=plain(raw.get('see'), 400), ideas=list(filter(None, ideas)),
                   chain=plain(chain_of(raw), LONGEST))
     return result if any(result.values()) else None
+
+
+_WEB = frozenset(('web_search', 'read_page'))
+_FAILED = frozenset('refused denied sealed failed unavailable not_sent'.split())
+
+
+def _cut(value, size):
+    return ' '.join(value.split())[:size] if isinstance(value, str) else ''
+
+
+def _page(row):
+    url = row.get('url') if isinstance(row, dict) else None
+    if not isinstance(url, str) or not re.match(r'https?://[^\s]+$', url) or len(url) > 800:
+        return None
+    return dict(title=_cut(row.get('title'), 120), url=url)
+
+
+def step(key, title, call, result):
+    """One tool call. Public pages are kept as they were found. Of anything read from a chat only the
+    count stays, because a message taken back in another chat could not be found in here."""
+    done = dict(kind='tool', title=_cut(title, 40), ok=result is not None)
+    data = result if isinstance(result, dict) else {}
+    if data.get('status') in _FAILED or data.get('available') is False:
+        done['ok'] = False
+    if key == 'web_search':
+        pages = [page for row in data.get('items') or [] if (page := _page(row))]
+        done.update(kind='search', query=_cut(call.get('q'), 80), pages=pages[:8], text=_cut(data.get('answer'), 600))
+    elif key == 'read_page':
+        done.update(kind='page', pages=[page] if (page := _page(data)) else [],
+                    text=_cut(data.get('description') or data.get('excerpt'), 300))
+    elif isinstance(result, (list, tuple)):
+        done['count'] = len(result)
+    return done
+
+
+class Trail:
+    """Every step of one turn in order, each with the time from which its material dates."""
+    def __init__(self):
+        self.steps, self.at, self.names, self.last = [], 0, None, None
+
+    def think(self, at, raw, names=None, lines=0):
+        self.at, self.names = at, names
+        self.last = note(raw, names)
+        if self.last:
+            self.steps.append((at, dict(kind='think', lines=lines, **self.last)))
+
+    def found(self, need, found):
+        steps = list(getattr(found, 'steps', ()))
+        text = getattr(found, 'text', '')
+        public = steps and all(x['kind'] in ('search', 'page', 'think') for x in steps)
+        end = dict(kind='found', ok=bool(text), text=_cut(text if public and text else getattr(found, 'error', ''), 800))
+        for code, name in (self.names or {}).items():
+            need = re.sub(rf'(?<![A-Za-z0-9]){re.escape(code)}(?![A-Za-z0-9])', lambda _: name or code, need)
+        self.steps += [(self.at, x) for x in (dict(kind='need', text=_cut(need, 200)), *steps, end)]
+
+    def body(self, since=0):
+        """Without the steps that may quote something taken back at or after `since`."""
+        steps = [x for at, x in self.steps if not since or at > since+2]
+        if not steps:
+            return None
+        return dict(self.last or dict(see='', ideas=[], chain=''), steps=steps[-24:])
 
 
 def init(db, now=None):

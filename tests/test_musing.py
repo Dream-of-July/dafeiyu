@@ -205,9 +205,10 @@ class Private(test_mate_private.PrivateTurns):
     def test_optional_musing_write_failure_does_not_escape(self):
         self.script = [answer(say=['好'])]
         self.feed(1, '在吗')
-        job = NS(uid=test_mate_private.A, mid='1', ts=self.now)
+        job, trail = NS(uid=test_mate_private.A, mid='1', ts=self.now), musing.Trail()
+        trail.think(self.now, dict(ASIDE))
         with patch.object(musing, 'save', side_effect=sqlite3.OperationalError('synthetic failure')):
-            self.inbox._muse(job, (self.now, ASIDE))
+            self.inbox._muse(job, trail)
         self.assertEqual(self.rows()[0][1:3], ('sent', '好'))
 
     def kept(self, mid='1', uid=test_mate_private.A):

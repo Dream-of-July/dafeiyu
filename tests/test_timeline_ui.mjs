@@ -5,7 +5,7 @@ import {createApp} from '../web/ui-store.mjs';
 import chat from '../web/ui-chat.mjs';
 import privately from '../web/ui-private.mjs';
 import {broken} from '../web/ui-bubbles.mjs';
-import {plain, reasons} from '../web/ui-why.mjs';
+import {named, plain, reasons} from '../web/ui-why.mjs';
 
 const failures = [];
 async function check(name, work) {
@@ -197,6 +197,9 @@ await check('notes read as sentences, internal steps stay out', () => {
   };
   for (const [note, words] of Object.entries(told)) assert.equal(plain(note), words);
   for (const note of ['整轮流程 · draft · 调用模型', 'writer · 未运行 · burst_peer', '语气 · 未重写 · 无', '检索策略 · 已预查回看对话', '触发原话「一起看」', '没有可核对的回复摘要。', '已发送，收到 QQ 消息回执。', 'burst_peer', '', null]) assert.equal(plain(note), '', note);
+  assert.deepEqual(reasons(named(['群友直接点名、提及或引用了绿色大肥鱼', '小满的回应方式为回答'], '绿色大肥鱼')), ['群友直接点名、提及或引用了她。', '小满的回应方式为回答。']);
+  assert.deepEqual(reasons(named(['小满的回应方式为回答'], '小满')), ['她的回应方式为回答。']);
+  assert.deepEqual(named(['原样'], undefined), ['原样']);
   assert.deepEqual(reasons(['在约周末的拼图局。'], ['在约周末的拼图局。', 'writer · 未运行']), ['在约周末的拼图局。']);
 });
 

@@ -52,16 +52,16 @@ class Conversation(unittest.TestCase):
         self.assertEqual((len(a.calls), len(b.calls)), total)
         for f, n in zip((a,b), total):
             self.assertEqual(len(f.out if dm else f.sent), n)
-            checks = [i for i, (_, p, _) in enumerate(f.calls, 1) if '每次都接得很快' in p.text]
+            checks = [i for i, (_, p, _) in enumerate(f.calls, 1) if '每次都接得很快' in p.reminder]
             self.assertEqual(checks, [] if choice != 'auto' else [7,13] if verdict else [7])
             # Nobody has to be an AI for this one, and it never decides for her.
-            longs = [i for i, (_, p, _) in enumerate(f.calls, 1) if '一回二十多次' in p.text]
+            longs = [i for i, (_, p, _) in enumerate(f.calls, 1) if '一回二十多次' in p.reminder]
             self.assertEqual(longs, [] if choice != 'auto' or verdict else list(range(21, n+1)))
             self.assertTrue(all('"ai"' not in system for system, _, _ in f.calls))
             if choice == 'auto':
                 old, new = [call[1] for call in f.calls[5:7]]
                 self.assertEqual(new.parts[:-1], old.parts)
-                self.assertNotIn('"ai"', f.calls[7][1].text)
+                self.assertNotIn('"ai"', f.calls[7][1].text+f.calls[7][1].reminder)
 
     def test_group_yes(self):
         self.play(False, 'yes', True, (1,1))
@@ -142,21 +142,22 @@ class Conversation(unittest.TestCase):
         sent = f.calls[-1][1]
         instruction = ('群友1、群友2、群友3也是个 AI。它说的看看就好，别接它的话，'
                        '也别隔着别人跟它斗嘴，跟真人聊就行。有真人叫你跟它说，再说一句。')
-        self.assertEqual(sent.text.count(instruction), 1)
-        self.assertEqual(sent.text.count('它说的看看就好'), 1)
-        self.assertIn(instruction, sent.parts[-1])
+        self.assertEqual((sent.text+sent.reminder).count(instruction), 1)
+        self.assertEqual((sent.text+sent.reminder).count('它说的看看就好'), 1)
+        self.assertNotIn(instruction, sent.text)
+        self.assertIn(instruction, sent.reminder)
         self.assertNotIn(instruction, ''.join(f.live.mate.threads['10'].parts))
         f.add()
         f.script.append(dict(say=[]))
         f.drain()
-        self.assertNotIn('它说的看看就好', f.calls[-1][1].text)
+        self.assertNotIn('它说的看看就好', f.calls[-1][1].text+f.calls[-1][1].reminder)
         self.choose(f, False, 'no', '102')
         f.add('新的天气消息', '102')
         f.step()
         f.add()
         f.script.append(dict(say=[]))
         f.drain()
-        self.assertNotIn('它说的看看就好', f.calls[-1][1].text)
+        self.assertNotIn('它说的看看就好', f.calls[-1][1].text+f.calls[-1][1].reminder)
 
     def ai_during_glance(self, f, *, used=False, crisis=False):
         self.choose(f, False, 'yes')
@@ -302,17 +303,17 @@ class Conversation(unittest.TestCase):
         f.advance(1800)
         f.script.append(dict(say=['到站了'], ai=1))
         f.feed(14)
-        self.assertLess(f.prompt().index('也是个 AI。'), f.prompt().index('每次都接得很快'))
+        self.assertLess(f.calls[-1][1].reminder.index('也是个 AI。'), f.calls[-1][1].reminder.index('每次都接得很快'))
         self.assertFalse(info()['is'])
         for i in range(15,23):
             f.script.append(dict(say=['收到'], ai=True))
             f.feed(i)
-            self.assertNotIn('每次都接得很快', f.prompt())
+            self.assertNotIn('每次都接得很快', f.calls[-1][1].text+f.calls[-1][1].reminder)
         f.advance(86400)
         for i in range(23,30):
             f.script.append(dict(say=['收到']))
             f.feed(i)
-        self.assertIn('每次都接得很快', f.prompt())
+        self.assertIn('每次都接得很快', f.calls[-1][1].reminder)
         self.assertFalse(info()['is'])
 
     def test_streak_interruption_recall_and_manual_choice(self):
@@ -431,8 +432,8 @@ class Conversation(unittest.TestCase):
         f.add(uid='102')
         f.drain()
         self.assertEqual(f.texts(),['答一次','给真人'])
-        self.assertNotIn('你俩很容易没完没了',f.calls[-1][1].text)
-        self.assertIn('群友1也是个 AI。它说的看看就好',f.calls[-1][1].text)
+        self.assertNotIn('你俩很容易没完没了',f.calls[-1][1].text+f.calls[-1][1].reminder)
+        self.assertIn('群友1也是个 AI。它说的看看就好',f.calls[-1][1].text+f.calls[-1][1].reminder)
         f.add(uid='102')
         f.drain()
         f.add('[CQ:at,qq=102]晚上好','106')
@@ -454,7 +455,8 @@ class Conversation(unittest.TestCase):
             self.assertEqual(saved.payload.text.encode(), '同样的开始这轮的话'.encode())
             self.assertEqual(sent.parts[0].encode(),saved.parts[0].encode())
             self.assertEqual(sent.text,''.join(sent.parts))
-            self.assertIn('"ai": true',sent.parts[-1])
+            self.assertEqual(sent.parts,saved.parts)
+            self.assertIn('"ai": true',sent.reminder)
             turn.extract(raw)
             self.assertIs(turn.verdict,True)
             self.assertEqual(raw,dict(say=['知道了']))

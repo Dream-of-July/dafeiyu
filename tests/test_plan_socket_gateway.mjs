@@ -34,6 +34,7 @@ try{
   process.argv=[process.execPath,'plan.mjs','serve',data];
   await import(path.join(web,'plan.mjs'));
   let r=await call();assert.equal(r.status,200);assert.equal(fetched,1);assert.equal(opened.length,0);
+  assert.equal(r.data.connection,'https');
   began();reply=completed('{"say":["连着"]}');
   for(let i=0;i<3;i++){
     r=await call();assert.equal(r.status,200);
@@ -44,6 +45,32 @@ try{
   const sent=opened[0].sent;assert.equal(sent.length,3);
   assert.equal(sent[0].type,'response.create');assert.equal(sent[0].store,false);assert.equal(sent[0].stream,undefined);
   assert.equal(sent[0].input[0].role,'developer');assert.deepEqual(sent[0],sent[2]);
+  assert.equal(r.data.connection,'same');
+  const first={type:'text',text:'【甲】'},last={type:'text',text:'乙🐟说明'},reminder='\n\n提醒';
+  body.messages[1].content=[first,last];
+  body.reminder=reminder;body.reminder_at=3;
+  for(const version of ['6.1-terra','6.2-sol','6.3-astra','6.10','6.1-terra']){
+    write('controls.json',{route:'subscription',channelModel:'gpt-'+version});
+    assert.equal((await call()).status,200);
+    const modern=!version.startsWith('6.1-'),wire=sent.at(-1);
+    assert.equal(wire.input[0].role,'developer');
+    assert.equal(wire.input[0].content[0].text,'固定说明');
+    assert.equal(wire.instructions,modern?reminder:undefined);
+    assert.equal(wire.input.at(-1).content[0].text,modern?last.text:'乙🐟'+reminder+'说明');
+    assert.equal(wire.reminder,undefined);
+    if(!modern){
+      delete body.reminder;delete body.reminder_at;
+      body.messages[1].content=[first,{type:'text',text:'乙🐟'+reminder+'说明'}];
+      await call();assert.equal(JSON.stringify(sent.at(-1)),JSON.stringify(wire));
+      body.messages[1].content=[first,last];body.reminder=reminder;body.reminder_at=3;
+    }
+    if(modern){
+      body.messages[1].content.push({type:'text',text:'丙'});
+      delete body.reminder;delete body.reminder_at;
+      await call();assert.deepEqual(sent.at(-1).input.slice(0,-1),wire.input);
+      body.messages[1].content.pop();body.reminder=reminder;body.reminder_at=3;
+    }
+  }
 }finally{
   http.createServer=original.server;globalThis.fetch=original.fetch;globalThis.WebSocket=original.socket;process.argv=original.argv;
   fs.rmSync(temp,{recursive:true,force:true})

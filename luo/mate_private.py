@@ -517,7 +517,7 @@ class Turn:
         self.place = 'private:'+self.uid
         self.saves = ()
         self.burst, self.sent, self.trace = [], [], []
-        self.mused = ()  # when she was asked, and what she thought
+        self.mused = musing.Trail()
         self.pictures = {}
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
         self.voices = getattr(getattr(self.app,'timeline',None),'voices',None)
@@ -886,15 +886,24 @@ class Turn:
                 with self.box._lock:
                     if not self._same_thread():
                         continue
+                payload = candidate.payload if self.opening else mate.request(candidate,tail)
+                if extra:
+                    payload.kind = 'correction'
+                elif facts:
+                    payload.kind = 'after_lookup'
+                elif self.refreshed or self.opened:
+                    payload.kind = 'second_look'
+                elif self.opening:
+                    payload.kind = 'main'
                 if self.opening:
-                    raw = yield from _wait_for_model(self, system, candidate.payload, candidate.images, now)
+                    raw = yield from _wait_for_model(self, system, payload, candidate.images, now)
                 else:
                     if not self.guard():
                         return
-                    raw = self.pool.generate(system, mate.request(candidate,tail), candidate.images, now)
+                    raw = self.pool.generate(system, payload, candidate.images, now)
                     self.encounter.extract(raw)
                 self.energy.extract(raw)
-                self.mused = now, musing.note(raw, view.names)
+                self.mused.think(now, raw, view.names, len(view.lines))
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -1282,6 +1291,7 @@ class Turn:
         if found is None:
             return
         self.session = found.session
+        self.mused.found(need, found)
         # Keep host operation names and outcomes, never the queries or result text.
         titles = []
         for entry in found.trace:

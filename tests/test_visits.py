@@ -72,7 +72,7 @@ class Visits(unittest.TestCase):
         return self.status, str(8000+len(self.out)) if self.status == 'sent' else ''
 
     def generate(self, system, payload, images, now):
-        self.calls.append((system,payload.text))
+        self.calls.append((system,payload.text+getattr(payload,'reminder','')))
         reply = self.script.pop(0)
         if isinstance(reply, Exception):
             raise reply

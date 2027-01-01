@@ -200,6 +200,7 @@ def share(engine, room, event, now):
     for attempt in range(2):
         view,prompt = _prompt(system,source,[],cfg.timezone,extra=extra,**inputs)
         try:
+            prompt.kind = 'share'
             raw = engine.model.generate(system,prompt,[],now)
         except model.ModelError as error:
             if error.code not in ('invalid_output','bad_response'):
@@ -279,7 +280,8 @@ class _Turn:
     found: object = None
     query: object = None
     trace: list = field(default_factory=list)
-    mused: tuple = ()  # when she was asked, and what she thought
+    mused: musing.Trail = field(default_factory=musing.Trail)
+    answered: str = ''  # the model on the receipt of her last answer, not the configured one
     watching: dict = field(default_factory=dict)
     hearing: dict = field(default_factory=dict)
     opened: set = field(default_factory=set)  # forwarded chats she chose to read
@@ -1025,13 +1027,14 @@ class MateLive:
         except sqlite3.Error:
             pass  # Only the log. Raising here would finish the same turn twice.
         try:
-            if t.mused and t.cancel != 'revoked':
+            if t.mused.steps and t.cancel != 'revoked':
                 with self.db:
                     # Keep the recall check and write in the same write transaction.
                     self.db.execute('BEGIN IMMEDIATE')
                     if not self._withdrawn(t.room)(t.target) and not self.db.execute(
-                            'SELECT 1 FROM withdrawn WHERE room=? AND ts>=?', (t.room,t.mused[0]-2)).fetchone():
-                        musing.save(self.db,t.room,t.target,live._now(),t.mused[1])
+                            'SELECT 1 FROM withdrawn WHERE room=? AND ts>=?', (t.room,t.mused.at-2)).fetchone():
+                        lost = self.db.execute('SELECT MAX(ts) FROM withdrawn WHERE room=?',(t.room,)).fetchone()[0]
+                        musing.save(self.db,t.room,t.target,live._now(),t.mused.body(lost or 0))
         except sqlite3.Error:
             pass  # Optional thoughts cannot affect the turn or its lookup log.
 
@@ -1578,6 +1581,12 @@ class MateLive:
                 fresh = mate_thread.Thread().prepare(self.db,view,system,now,start=view.lines[0].seq,**options)
                 candidate = replace(fresh, reason=candidate.reason)
         payload = mate.request(candidate,tail)
+        if retry:
+            payload.kind = 'correction'
+        elif t.found:
+            payload.kind = 'after_lookup'
+        elif t.relook or t.opened:
+            payload.kind = 'second_look'
         start = time.monotonic()
         sent_request = False
         try:
@@ -1589,7 +1598,9 @@ class MateLive:
                 return self._finish(t,'blocked')
             asked_at = live._now()
             raw = e.model.generate(system,payload,outgoing,asked_at)
-            t.mused = asked_at, musing.note(raw,view.names)
+            t.mused.think(asked_at,raw,view.names,len(view.lines))
+            bill = getattr(getattr(getattr(e.model,'delegate',e.model),'client',None),'bill',None)
+            t.answered = bill.line.model if bill else ''
             if t.energy:
                 t.energy.extract(raw)
             if t.encounter:
@@ -1809,6 +1820,7 @@ class MateLive:
         except Exception:
             t.found = SimpleNamespace(text='',urls=(),error='工具没有返回结果',trace=(),session=None)
         t.spoke = False  # 「我查查」 was not the answer.
+        t.mused.found((t.ask or {}).get('need',''),t.found)
         if not self._guard(t):
             return self._finish(t,t.cancel or 'blocked')
         recheck = getattr(t.found.session,'recheck',None)
@@ -2029,7 +2041,7 @@ class MateLive:
                     k += 1
                     key = f'{mid}#{k}'
                 mid = key
-            t.row = replace(t.job,event=dict(group_id=room,message_id=mid),model=getattr(e.model,'model',''),
+            t.row = replace(t.job,event=dict(group_id=room,message_id=mid),model=t.answered or getattr(e.model,'model',''),
                             mate_guard=lambda:self._guard(t))
             return e._stage(room,t.speaker,now,t.target,mid,t.look.reason,packet)
 

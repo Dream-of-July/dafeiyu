@@ -78,4 +78,33 @@ const text=r=>r.body.map(x=>new TextDecoder().decode(x)).join('');
 { // Old connections are replaced before the provider ends them.
   const p=pool({life:20,watch:10});await p.send('t',{input:'x'});await wait(60);assert.equal(p.count,0);
 }
+{ // Affinity follows the stable beginning, even when the first line is free again.
+  const p=pool(),thread=(name,n=1)=>({input:[{role:'developer',content:'sys'},{role:'user',content:name},
+    {role:'user',content:String(n)}],instructions:'temporary '+n});
+  let finish;
+  answer=(ws,b)=>{finish=()=>good(ws,b)};
+  const first=p.send('t',thread('a'));await wait(10);
+  answer=good;
+  assert.equal((await p.send('t',thread('b'))).connection,'new');
+  finish();assert.equal((await first).connection,'new');
+  assert.equal((await p.send('t',thread('b',2))).connection,'same');
+  assert.equal(made[1].sent.length,2);
+  await p.send('t',thread('c'));
+  for(const name of ['a','b','c'])assert.equal((await p.send('t',thread(name,3))).connection,'same');
+  assert.equal(made.length,2);
+  const stop=new AbortController();
+  answer=(ws,b)=>{finish=()=>good(ws,b)};
+  const busy=p.send('t',thread('b',4),stop.signal);await wait(10);
+  stop.abort();await assert.rejects(busy);
+  answer=good;
+  assert.equal((await p.send('t',thread('b',5))).connection,'other');
+  assert.equal(made[0].sent.at(-1).input[1].content,'b');
+  finish();await wait(10);
+  assert.equal((await p.send('t',thread('b',6))).connection,'same');
+  assert.equal(made[0].sent.at(-1).input[2].content,'6');
+  made[0].close();await wait(10);
+  assert.equal((await p.send('t',thread('b',7))).connection,'new');
+  assert.equal((await p.send('renewed',thread('b',8))).connection,'new');
+  assert.equal(p.count,1);p.close();
+}
 console.log('plan socket ok');

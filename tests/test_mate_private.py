@@ -165,7 +165,8 @@ class PrivateTurns(unittest.TestCase):
                 self.studio.controls['stickers']='off'
             count=len(self.calls)
             self.feed(i,f'第{i}句')
-            told.append(mate_text.STICKER_DUE in self.prompt(count))
+            self.assertNotIn(mate_text.STICKER_DUE, self.prompt(count))
+            told.append(mate_text.STICKER_DUE in self.calls[count][1].reminder)
             self.advance(60)
         self.assertEqual(told,[False,False,True,False])
 
@@ -1483,6 +1484,7 @@ class PrivateTurns(unittest.TestCase):
         self.script = [lambda: self.submit(3, '又有一条') or dict(say=[]), dict(say=42), dict(say=['明白了'])]
         self.feed(2, '新来的话')
         self.assertEqual(len(self.calls), 4)
+        self.assertEqual([p.kind for _,p,_ in self.calls], ['main','main','second_look','correction'])
         for _, payload, _ in self.calls[1:]:
             self.assertEqual(payload.parts[:-1], first.parts)
             self.assertEqual(payload.text.count('新来的话'), 1)
@@ -1500,6 +1502,7 @@ class PrivateTurns(unittest.TestCase):
         last = self.calls[-1][1]
         self.assertEqual(self.calls[1][1].parts[:-1], first.parts)
         self.assertEqual(last.parts[:-1], first.parts)
+        self.assertEqual(last.kind,'after_lookup')
         for text in ('花期是哪天', '我去查一下', '核对结果'):
             self.assertEqual(last.text.count(text), 1)
         self.assertEqual(self._ask(3).parts[:-1], last.parts)

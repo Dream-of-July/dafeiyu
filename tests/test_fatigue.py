@@ -252,7 +252,8 @@ class Meter(unittest.TestCase):
                     request = mate.request(saved,t.tail('云'))
                     self.assertEqual(request.parts[0].encode(),'开头'.encode())
                     self.assertEqual(saved.payload.text,'开头末段')
-                    self.assertEqual('"rest": true' in request.parts[-1],bool(points))
+                    self.assertEqual(request.parts, saved.parts)
+                    self.assertEqual('"rest": true' in request.reminder,bool(points))
                 t.extract(raw)
                 self.assertEqual(raw,dict(say=['收到']))
                 t.finish(self.now,True)
@@ -306,7 +307,7 @@ class Workers(unittest.TestCase):
                 thread = f.live.mate.threads['10']
             self.assertEqual(len(f.calls),1)
             system,payload,_ = f.calls[0]
-            self.assertIn(mate_text.TIRED,payload.text)
+            self.assertIn(mate_text.TIRED,payload.reminder)
             self.assertNotIn('"rest"',system)
             self.assertNotIn('"rest"',thread.payload.text)
             self.assertTrue(f.m.state(f.now)['resting'])
@@ -323,7 +324,7 @@ class Workers(unittest.TestCase):
                 f.add('大肥鱼，哈哈','102')
                 f.drain()
                 self.assertFalse(f.texts())
-            self.assertIn(mate_text.LAST,f.calls[0][1].text)
+            self.assertIn(mate_text.LAST,f.calls[0][1].reminder)
             self.assertTrue(f.m.state(f.now)['resting'])
 
     def test_failed_look_does_not_send_her_away(self):
@@ -346,7 +347,7 @@ class Workers(unittest.TestCase):
             text = f.out[-1][1]
         self.assertTrue(45 <= i < 60)
         self.assertTrue(f.m.state(f.now)['resting'])
-        self.assertIn(mate_text.LAST,f.prompt())
+        self.assertIn(mate_text.LAST,f.calls[-1][1].reminder)
 
     def test_long_lookup_and_bubbles(self):
         f = self.worker(points=96)
@@ -381,8 +382,8 @@ class Workers(unittest.TestCase):
         f.add('我不想活了','106')
         f.pump(30)
         self.assertEqual(len(f.calls),2)
-        self.assertIn('你正歇着',f.calls[0][1].text)
-        self.assertNotIn('你正歇着',f.calls[1][1].text)
+        self.assertIn('你正歇着',f.calls[0][1].reminder)
+        self.assertNotIn('你正歇着',f.calls[1][1].text+f.calls[1][1].reminder)
         self.assertEqual(f.m.state(f.now),dict(on=True,value=round(100-3.5*(f.now-end+1200)/60),resting=True,until=end))
         f.live.mate.close()
         del f.app._fatigue
@@ -393,7 +394,7 @@ class Workers(unittest.TestCase):
         f.pump(120)
         self.assertEqual(len(f.calls),5)
         self.assertFalse(f.db.execute('SELECT 1 FROM rest_calls').fetchone())
-        self.assertEqual(sum('刚歇完' in p.text for _,p,_ in f.calls),1)
+        self.assertEqual(sum('刚歇完' in p.reminder for _,p,_ in f.calls),1)
         self.assertFalse(f.live._errors)
 
     def test_stop_after_restart_and_switch_wakes_other_room(self):
@@ -412,7 +413,7 @@ class Workers(unittest.TestCase):
         f.pump(20)
         self.assertEqual(len(f.calls),1)
         self.assertEqual(f.sent[0][0],'20')
-        self.assertNotIn('刚歇完',f.calls[0][1].text)
+        self.assertNotIn('刚歇完',f.calls[0][1].text+f.calls[0][1].reminder)
         self.assertFalse(f.db.execute('SELECT 1 FROM rest_calls').fetchone())
 
     def test_private_wait_restart_and_exceptions(self):
@@ -429,8 +430,8 @@ class Workers(unittest.TestCase):
         f.script.extend([dict(say=['看到了']),dict(say=['我在这里'])])
         f.feed(5,'找你',dm.OWNER)
         f.feed(6,'我不想活了',dm.B)
-        self.assertIn('你正歇着',f.prompt(0))
-        self.assertNotIn('你正歇着',f.prompt(1))
+        self.assertIn('你正歇着',f.calls[0][1].reminder)
+        self.assertNotIn('你正歇着',f.prompt(1)+f.calls[1][1].reminder)
         self.assertEqual(f.m.state(f.now)['until'],end)
         f.end()
         del f.studio._fatigue
@@ -476,7 +477,7 @@ class Workers(unittest.TestCase):
         f.inbox.resume_rests()
         f.inbox._q.join()
         self.assertEqual(f.out,[(dm.B,'来了')])
-        self.assertNotIn('刚歇完',f.prompt())
+        self.assertNotIn('刚歇完',f.prompt()+f.calls[-1][1].reminder)
 
     def test_switch_and_stop(self):
         f = self.worker(True)
@@ -488,4 +489,4 @@ class Workers(unittest.TestCase):
         f.inbox.resume_rests()
         f.inbox._q.join()
         self.assertEqual(f.out,[(dm.B,'来了')])
-        self.assertNotIn('刚歇完',f.prompt())
+        self.assertNotIn('刚歇完',f.prompt()+f.calls[-1][1].reminder)

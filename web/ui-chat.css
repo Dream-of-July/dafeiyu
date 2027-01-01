@@ -59,6 +59,11 @@
 .faces button { display: grid; justify-items: center; gap: 4px; padding: 0; border: 0; background: none; min-width: 0; font-size: 11px; }
 .faces button span:last-child { max-width: 100%; }
 .points li { position: relative; padding: 5px 0 5px 13px; line-height: 1.5; } .points li::before { content: ""; position: absolute; left: 1px; top: calc(3px + .75em); width: 4px; height: 4px; border-radius: 50%; background: var(--label3); }
+.steps { padding: 12px 0 4px; } .steps > li { position: relative; display: flex; gap: 12px; padding-bottom: 14px; line-height: 1.5; }
+.steps > li > svg { flex: none; width: 20px; height: 20px; color: var(--label2); } .steps > li > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.steps > li:not(:last-child)::before { content: ""; position: absolute; left: 9.5px; top: 25px; bottom: 3px; width: 1px; background: var(--line); }
+.steps b { font-weight: 600; } .steps p { margin-top: 2px; } .steps small { display: block; font-size: 12px; color: var(--label2); } .steps .sub { font-size: 13px; }
+.steps .fold > summary { min-height: 36px; padding: 6px 0; color: var(--label2); font-weight: 400; } .steps .fold > div { padding: 0 0 6px; } .pages li { padding: 5px 0; }
 .memes dt { font-weight: 600; margin-top: 7px; } .memes dt:first-child { margin-top: 0; } .memes dd { color: var(--label2); }
 .pad { padding: 10px 0; }
 .found { padding: 9px 0; } .found + .found { border-top: 1px solid var(--line); } .found small { color: var(--label2); font-size: 11px; } .found p { overflow-wrap: anywhere; }

@@ -8,7 +8,7 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
-from . import bili_card, harness, mate, mate_text, qq, qq_policy, qq_scope, research, search_policy, workshop_tools, writer
+from . import bili_card, harness, mate, mate_text, musing, qq, qq_policy, qq_scope, research, search_policy, workshop_tools, writer
 from .model import Model, ModelError
 
 
@@ -40,6 +40,7 @@ class Found:
     error: str = ''
     trace: tuple = ()
     session: object = None
+    steps: tuple = ()  # for the owner to read, see musing.step
 
 
 _SECONDS = 90
@@ -235,13 +236,20 @@ class _Clock:
 
 
 class _Model:
-    def __init__(self, model, clock):
+    def __init__(self, model, clock, steps=None):
         # Live group Harness adds unrelated chat previews using a thread-bound
         # connection. Its delegate still holds the original meter and guard.
         self.model = model.delegate if isinstance(model, harness.Harness) else model
         self.clock = clock
+        self.steps = [] if steps is None else steps
 
     def generate(self, *args):
+        answer = self._generate(*args)
+        if thoughts := musing.chain_of(answer):
+            self.steps.append(dict(kind='think', see='', ideas=[], chain=thoughts))
+        return answer
+
+    def _generate(self, *args):
         if not self.clock.active():
             raise ModelError('interrupted')
         if isinstance(self.model, Model):
@@ -266,7 +274,7 @@ def _host(url):
     return urlsplit(url).hostname or ''
 
 
-def _restrict(s, ask, owner, clock, urls, given):
+def _restrict(s, ask, owner, clock, urls, given, steps):
     s.tools = {key: tool for key, tool in s.tools.items()
                if (owner or key in _MEMBER or key.startswith(('ws_', 'custom_qq_')))
                and (not ask.opening or key in _MEMBER and key not in ('fix_name', 'reply_delay'))
@@ -276,6 +284,20 @@ def _restrict(s, ask, owner, clock, urls, given):
 
     def wrap(key, execute, *, workshop=False):
         def run(*args, **kwargs):
+            title = s.tools[key].title if key in s.tools else key
+            try:
+                value = call(*args, **kwargs)
+            except Exception:
+                steps.append(musing.step(key, title, kwargs, None))
+                raise
+            if value:
+                result = value[0]
+                if key == 'read_page' and isinstance(result, dict) and result.get('available') and getattr(s, 'read_pages', None):
+                    result = dict(result, url=next(reversed(s.read_pages)))  # The page just opened.
+                steps.append(musing.step(key, title, kwargs, result))
+            return value
+
+        def call(*args, **kwargs):
             nonlocal built
             if key == 'qq_action':
                 action = args[0] if args else kwargs.get('action')
@@ -371,6 +393,7 @@ def _error(exc):
 def collect(studio, db, model, ask, *, now, guard) -> Found:
     clock = _Clock(guard)
     s = None
+    steps = []
 
     def finish(error='', text='', urls=()):
         active = clock.active()
@@ -390,7 +413,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
                         error = '中断了'
                 except Exception:
                     error = '中断了'
-        return Found(text, tuple(urls), error, tuple(s.trace) if s else (), s)
+        return Found(text, tuple(urls), error, tuple(s.trace) if s else (), s, tuple(steps))
 
     try:
         scope = dict(room=ask.room, db=db) if ask.room else dict(private=ask.private)
@@ -408,7 +431,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         owner = bool(ask.uid and ask.uid == getattr(studio, 'july', None))
         urls = {}
         requested_urls = list(_links(ask.text))
-        rooms = _restrict(s, ask, owner, clock, urls, requested_urls)
+        rooms = _restrict(s, ask, owner, clock, urls, requested_urls, steps)
         _describe(s, ask)
         for card in s.card_sources:
             if isinstance(card, dict):
@@ -434,7 +457,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
                 del s.read_programs
         failure = ''
         try:
-            out = s.generate(_Model(model, clock), mate_text.TOOLS, payload, list(ask.images), now)
+            out = s.generate(_Model(model, clock, steps), mate_text.TOOLS, payload, list(ask.images), now)
         except Exception as exc:
             failure = _error(exc)
         # Keep the lazy room catalog intact during tool dispatch. Include QQ

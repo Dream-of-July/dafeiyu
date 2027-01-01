@@ -411,9 +411,8 @@ def sticker_tail(lines):
 
 
 def request(thread, tail):
-    """Attach the temporary instruction only to the outgoing last block."""
+    """Leave the stable parts intact until the sending route is known."""
     payload = thread.payload
-    if tail:
-        payload.text += tail
-        payload.parts = (*payload.parts[:-1], payload.parts[-1]+tail)
+    payload.reminder = tail
+    payload.kind = 'main'
     return payload

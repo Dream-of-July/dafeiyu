@@ -28,9 +28,24 @@ assert.equal(mind(app, {}, {room: '1'}), '');
 assert.match(String(mind(app, {mind: 3}, {room: '1'})), /正在读取/);
 await new Promise(r => setTimeout(r));
 const shown = String(mind(app, {mind: 3}, {room: '1'}));
-for (const part of ['她怎么看', '想过的几句', '思维链', '&lt;b&gt;看', '第一行\n第二行']) assert.ok(shown.includes(part), part);
+for (const part of ['想过的说法', '原始思考', '思维链', '&lt;b&gt;看', '第一行\n第二行']) assert.ok(shown.includes(part), part);
 mind(app, {mind: 9}, {contact: 'a'});
 await new Promise(r => setTimeout(r));
 assert.match(String(mind(app, {mind: 9}, {contact: 'a'})), /暂时无法读取/);
 assert.deepEqual([asked, drawn], [[['mind', {room: '1', id: 3}], ['mind', {contact: 'a', id: 9}]], 2]);
+
+// Every step in order, with the pages she opened and the lines she sent in the end.
+const steps = [{kind: 'think', lines: 12, see: '问发售时间', ideas: [], chain: ''}, {kind: 'need', text: '发售时间'},
+  {kind: 'search', ok: true, query: '拼图 发售', text: '三月', pages: [{title: '官网', url: 'https://www.example.com/a'}, {title: '坏', url: 'javascript:alert(1)'}]},
+  {kind: 'page', ok: true, pages: [{title: '公告', url: 'https://example.org/b'}], text: '节选'}, {kind: 'tool', title: '查找发言', ok: true, count: 3},
+  {kind: 'tool', title: '核对会话', ok: false}, {kind: 'found', ok: true, text: '三月十二日'}, {kind: 'think', lines: 14, see: '有答案了', ideas: ['三月'], chain: ''}];
+const look = {draw() {}, api: async () => ({steps})}, lines = [{side: 'self', mind: 5, text: '三月十二'}, {side: 'self', mind: 5, text: '没发出去', status: 'failed'}, {side: 'self', mind: 6, text: '别的回复'}];
+mind(look, {mind: 5}, {room: '1'}, lines);
+await new Promise(r => setTimeout(r));
+const trail = String(mind(look, {mind: 5}, {room: '1'}, lines));
+let from = 0;
+for (const part of ['看了 12 条消息', '决定先查一下', '搜索“拼图 发售”', '1 个网页', 'href="https://www.example.com/a"', 'example.com', '打开网页', '公告', '查找发言', '找到 3 条', '核对会话', '没查成', '得到的结果', '三月十二日', '看了 14 条消息', '想过的说法', '最后的回复', '三月十二']) {
+  const at = trail.indexOf(part, from); assert.ok(at >= 0, part); from = at;
+}
+for (const part of ['javascript:', '没发出去', '别的回复']) assert.ok(!trail.includes(part), part);
 console.log('ok test_musing');

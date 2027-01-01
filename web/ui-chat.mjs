@@ -4,7 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {button, empty, glass, group, picture, said, search, sideBar, tech, waiting} from './ui-kit.mjs';
 import {thread, typing, local, content, ending, marking} from './ui-bubbles.mjs';
 import {why} from './ui-status.mjs';
-import {reasons} from './ui-why.mjs';
+import {named, reasons} from './ui-why.mjs';
 import {mind} from './ui-mind.mjs';
 import {face} from './ui-sea.mjs';
 import {memberSide, openMember} from './ui-member.mjs';
@@ -19,13 +19,13 @@ function lineSide(app, c) {
   if (!line) return html`${sideBar('消息详情')}${empty('找不到此消息')}`;
   const mine = line.side === 'self', cause = line.cause || line.trigger, from = mine && c.lines.find(l => l.mid === cause);
   if (line.recalled || from?.recalled) return html`${sideBar(mine ? '回复依据' : '消息详情')}${empty(`${(line.recalled ? line : from).name || '群友'}撤回了一条消息`, '已撤回的消息及其记录不再显示。')}`;
-  const look = c.looks?.findLast(l => l.mid === (mine ? cause : line.mid)), basis = reasons(line.basis || [], look?.notes || []);
+  const look = c.looks?.findLast(l => l.mid === (mine ? cause : line.mid)), basis = reasons(named([...line.basis || [], ...look?.notes || []], app.S.settings?.name));
   const spoke = !mine && c.lines.some(l => l.side === 'self' && (l.cause || l.trigger) === line.mid);
   const head = mine ? '回复依据' : spoke ? '已阅读并回复' : look ? '已阅读，未发言' : '未针对此消息发言';
   return html`${sideBar(head)}
-    ${mine ? group('回复内容', html`<div class="pad">${content(line)}</div>`) : ''}
+    ${mine && !line.mind ? group('回复内容', html`<div class="pad">${content(line)}</div>`) : ''}
     ${from ? group('回复的消息', html`<div class="pad"><b>${from.name}</b><p>${from.recalled ? '撤回了一条消息' : content(from)}</p></div>`) : ''}
-    ${mind(app, line, {room: app.room})}
+    ${mind(app, line, {room: app.room}, c.lines)}
     <section class="group">${mine ? html`<header><h2>参考信息</h2></header>` : ''}<div class="card">${basis.length ? html`<ul class="points pad">${basis.map(b => html`<li>${b}</li>`)}</ul>` : html`<div class="pad">${line.kind === 'history' ? '这是导入的历史消息，没有详细记录。' : mine ? '没有更多记录。' : '她会定期阅读整段对话，不会逐条判断。'}</div>`}</div></section>
     ${line.status === 'failed' || line.status === 'unknown' ? group('', html`<div class="pad ${line.status === 'failed' ? 'bad-text' : 'warn-text'}">${line.status === 'failed' ? '发送失败：' + why(line.reason) : '未收到 QQ 回执，无法确认是否送达。为避免重复，未再次发送。'}</div>`) : ''}
     ${mine && line.kind !== 'history' ? html`<div class="card" style="margin-top:20px">${tech([['时间', clock(line.ts, app.zone, {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit'})], ['用时', line.ms ? (line.ms / 1000).toFixed(1) + ' 秒' : ''], ['模型', line.model], ['话题', line.topic], ['动作', line.move], ['观点', line.point || line.stance], ['QQ 回执', line.out_id ? '已送达' : line.status === 'sent' ? '无记录' : '']])}</div>` : ''}`;
