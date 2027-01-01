@@ -620,7 +620,7 @@ class Inbox:
                 self._q.put_nowait(j)
 
     def _loop(self):
-        from . import visits
+        from . import errands, visits
         next_visit = 0
         while not self._halt():
             try:
@@ -638,11 +638,14 @@ class Inbox:
                         self.resume_rests()
                     except (ValueError,OSError,sqlite3.Error):
                         pass
-                if self.visits.enabled() and time.monotonic() >= next_visit:
-                    next_visit = time.monotonic()+visits.INTERVAL
+                regular = self.visits.enabled() and time.monotonic() >= next_visit
+                if regular or self.visits.errands.due():
+                    if regular:
+                        next_visit = time.monotonic()+visits.INTERVAL
+                    self.visits.errands.wait(errands.LOOK)
                     try:
                         from . import mate_private
-                        mate_private.visit(self)
+                        mate_private.visit(self,regular)
                     except Exception:
                         pass  # Optional work must never take down the inbox.
                 continue
@@ -1345,7 +1348,7 @@ class Inbox:
             trace=json.loads(summary or '[]')
             if not mid.startswith(VISIT_PREFIX):
                 images = [link(id,'private',mid,i) for i in kept.get(mid,())] if link else []
-                text = text.replace('[图片]','',len(images)).strip()
+                text = text.replace('[图片]'+qq.STICKER,'[图片]').replace('[图片]','',len(images)).strip()
                 items.append(dict(side='human',name=contact['name'],_mid=mid,text=text,ts=ts,images=images,basis=(trace if status!='sent' else [])+[_BASIS[status]],status=status))
             if answer and self._receipts_ready:
                 from . import mate_private

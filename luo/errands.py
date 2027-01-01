@@ -5,6 +5,7 @@ import json
 import random
 import secrets
 import threading
+import time
 from typing import NamedTuple
 
 from . import cards, character, localtime, mate, model, names, other_ai, owner, rhythm, voice
@@ -19,6 +20,10 @@ SAY = """这次没人找你，是{asker}托你来跟他说：{about}。
 REPORT = """你刚才替他跑腿去说：{about}。结果：{results}。跟他说一声，随口讲给谁说了、谁没说成和为什么，别像报表。结果里没写的别编。"""
 DAILY, PER_PERSON, PER_ASKER, BATCH = 10, 2, 2, 5
 LIMIT = '今天跑腿的次数用完了'
+LOOK = 3  # seconds between two looks while an errand is under way
+GAP = 8, 25  # seconds between two people, about what typing to the next one takes
+TALKING = 120  # somebody who is chatting with her right now is left for later
+STATUS = '你正在替他跑腿去说：{about}。{parts}。他问起就照这个说清楚，这里没写的别编；没问就不用报。'
 
 
 class Order(NamedTuple):
@@ -44,6 +49,7 @@ class Queue:
         self.store, self.app, self.box = store, store.app, store.box
         self.db = self.box.db
         self.ready = bool(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='errands'").fetchone())
+        self.busy, self.look = self.ready, 0
         if self.ready:
             with self.db:
                 self.db.execute("""UPDATE errand_people SET status=CASE WHEN EXISTS(
@@ -107,9 +113,9 @@ class Queue:
                 if o.asker != str(self.app.july) and o.asker not in friends:
                     self._delete(o.id)
 
-    def _friends(self):
+    def _friends(self, age=0):
         try:
-            friends = self.store._friends(fresh=True)
+            friends = self.store._friends(age=age)
             return friends if friends or self.store.friends and friends is self.store.friends[3] else None
         except (AttributeError, ValueError, OSError, RuntimeError):
             return None
@@ -235,6 +241,7 @@ class Queue:
                 self.db.execute('INSERT INTO errand_counts VALUES(?,?,?)',(peer,source,now))
                 self.db.execute('INSERT INTO errands VALUES(?,?,?,?,?,?,?,?,?,?,?)',o)
                 self._add(o,rows)
+        self.busy, self.look = True, 0
         return ''
 
     def _add(self,o,rows):
@@ -330,7 +337,7 @@ class Queue:
         with self.box._sql:
             return (not self.db.execute('SELECT 1 FROM errand_delay WHERE due>?',(now,)).fetchone()
                     and not self.db.execute('SELECT 1 FROM inbox WHERE uid=? AND (ts>? OR sent_at>?) LIMIT 1',
-                                            (uid,now-visits.IDLE,now-visits.IDLE)).fetchone())
+                                            (uid,now-TALKING,now-TALKING)).fetchone())
 
     def _previous(self,db,o):
         from . import mate_private
@@ -358,13 +365,41 @@ class Queue:
                 recent = mate._sections(('',recent),('',self._previous(db,o)))
         return Opening(self,o,pool,uid,now,recent,refs,cutoff,prompt,report)
 
+    def due(self):
+        return self.busy and self.store.enabled() and time.monotonic() >= self.look
+
+    def wait(self, seconds):
+        self.look = time.monotonic()+seconds
+
+    def status(self, uid, room=''):
+        """How far his errand has come, for the turn that answers him. A group hears only of its own."""
+        with self.box._sql:
+            o = next((x for x in self._orders() if x.asker == uid and (not room or x.room == room)),None)
+            rows = self._people(o) if o else []
+        if not o:
+            return ''
+        zone = self.app.settings.get('timezone',localtime.DEFAULT)
+        late = not '09:00' <= localtime.local(base._now(),zone).strftime('%H:%M') <= '22:30'
+        private = o.pick and uid != str(self.app.july)
+        def who(*states):
+            found = [(name+(f'（{why}）' if why else '')) for _,name,s,why in rows if s in states]
+            return (f'{len(found)}个人' if private else '、'.join(found)) if found else ''
+        parts = ['还在想找谁' if o.state == 'pick' else '',
+                 *(label+names_ for label,names_ in (
+                     ('已经发给：',who('sent')),('正在发给：',who('sending')),('接下来要发给：',who('pending')),
+                     ('没发成：',who('failed')),('发了但不确定到没到：',who('unknown'))) if names_),
+                 '现在太晚，早上九点以后再去' if late and (o.state == 'pick' or who('pending')) else '']
+        return STATUS.format(about=o.about,parts='；'.join(filter(None,parts)))
+
     def next(self):
+        self.busy = False
         orders = self._orders()
         if not orders:
             return
+        self.busy = True
         now = base._now()
         awake = self.store._awake(now)
-        friends = self._friends() if awake else None
+        friends = self._friends(60) if awake else None
         pool = self.box.pool() if awake else None
         if pool:
             pool.background = True
@@ -470,7 +505,7 @@ class Opening(visits.Opening):
                 if not box.db.execute("""UPDATE errand_people SET status='sending',mid=?
                         WHERE ticket=? AND uid=? AND status='pending'""",(j.mid,o.id,j.uid)).rowcount:
                     return False
-                box.db.execute('INSERT OR REPLACE INTO errand_delay VALUES(1,?)',(j.ts+random.randint(60,180),))
+                box.db.execute('INSERT OR REPLACE INTO errand_delay VALUES(1,?)',(j.ts+random.randint(*GAP),))
             box.db.execute("INSERT INTO inbox VALUES(?,?,?,'','sending','',?,NULL)",(j.uid,j.mid,j.ts,j.ts))
             box._keep_person(j)
         self.reserved = True
@@ -479,6 +514,8 @@ class Opening(visits.Opening):
     def finish(self,status):
         box,j,q,o = self.box,self.job,self.queue,self.order
         self.cancelled = True
+        if status not in ('sent','unknown','silent'):
+            q.wait(5 if status=='skipped' else 60)  # Each new attempt may ask the model again.
         with box._sql,box.db:
             if self.reserved:
                 if status in ('sent','unknown'):

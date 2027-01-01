@@ -239,6 +239,7 @@ class TestInbox(unittest.TestCase):
         self.feed(A, '2', '这是什么')
         self.assertEqual(len(self.calls[1][2]), 1)
         self.assertIn('[图片]（表情包）', self.calls[1][1]['recent'][-1]['human'])
+        self.assertEqual([x['text'] for x in self.view()['items'] if x['side']=='human' and '（表情包）' in x['text']], [])
 
     def test_images_not_persisted_or_forwarded(self):
         with patch.object(mod.qq_media,'load',side_effect=AssertionError('remote')) as read:

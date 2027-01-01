@@ -200,6 +200,20 @@ await check('notes read as sentences, internal steps stay out', () => {
   assert.deepEqual(reasons(['在约周末的拼图局。'], ['在约周末的拼图局。', 'writer · 未运行']), ['在约周末的拼图局。']);
 });
 
+await check('each message of a private answer has its own bubble, and a sticker has no words', () => {
+  const answer = {mid: 'a1', side: 'self', ts: NOW, apart: true, body: '行 八点\n\n别赖\n[表情：合成小猫催人]', images: [photo]};
+  const shown = String(content(answer, {pick: 'line', chosen: true})), bubbles = [...shown.matchAll(/<div class="bubble"[^>]*>([^<]*)<\/div>/g)];
+  assert.deepEqual(bubbles.map(m => m[1]), ['行 八点', '别赖']);
+  assert.equal((shown.match(/data-do="line" data-arg="a1" aria-pressed="true"/g) || []).length, 2);
+  has(shown, `src="${photo}"`);
+  lacks(shown, '合成小猫', 'msg-info');
+  has(String(content({...answer, body: '[表情：合成小猫催人]'}, {pick: 'line'})), 'msg-info');
+  // One message typed on two lines stays one message.
+  assert.equal((String(content({mid: 'h1', side: 'human', ts: NOW, body: '第一行\n第二行', images: []})).match(/class="bubble"/g) || []).length, 1);
+  assert.equal(words({side: 'human', body: '[原图1]（表情包）', images: []}), '[原图1]');
+  assert.equal(words({side: 'human', body: '（表情包）', images: []}), '（表情包）', 'what a person typed stays');
+});
+
 await check('a sticker is its picture, never the note she files it under', async () => {
   const note = '[表情：合成小猫发懵，看不懂时发]', sent = {mid: 's1', seq: 9, side: 'self', ts: NOW, body: note, images: [photo]};
   const html = group(sent);

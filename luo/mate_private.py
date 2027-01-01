@@ -855,6 +855,8 @@ class Turn:
                     extensions.poke_known(self.app, ''), extensions.mate_poke(self.app, '', self.last.text)),mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
+            if not self.opening and self.app.controls.get('visit', False):
+                inputs['extra'] = '\n'.join(filter(None,(self.box.visits.errands.status(self.uid),inputs['extra'])))
             if self.opening:
                 inputs['why'] = self.opening.prompt(now, self.zone)
                 inputs['extra'] = mate._sections(('', inputs['extra']), ('', self.opening.extra))
@@ -1445,8 +1447,8 @@ def _wait_for_model(turn, *args):
     return result.result()
 
 
-def visit(box):
-    opening = box.visits.errands.next() or box.visits.next()
+def visit(box, regular=True):
+    opening = box.visits.errands.next() or (box.visits.next() if regular else None)
     if not opening:
         return
     init(box)

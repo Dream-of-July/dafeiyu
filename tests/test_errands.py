@@ -63,7 +63,7 @@ class Errands(unittest.TestCase):
         self.visit(dict(say='新年顺利呀'))
         self.assertEqual(self.out[-1],(A,'新年顺利呀'))
         self.restart()
-        self.visit(now=MONDAY+59)
+        self.visit(now=MONDAY+7)
         self.assertEqual(len(self.out),2)
         self.visit(dict(say='新的一年多睡好觉'),MONDAY+180)
         self.assertEqual(self.out[-1],(B,'新的一年多睡好觉'))
@@ -298,6 +298,48 @@ class Errands(unittest.TestCase):
         self.assertEqual(self.calls[-1][1].count('超过24小时'),2)
         self.assertEqual([u for u,_ in self.out],[D,D])
 
+    def test_she_knows_how_far_it_is(self):
+        q=self.roster()
+        self.assertEqual(q.status(D),'')
+        self.ask(request('小蓝','小白','谁呀'))
+        self.visit(dict(say='新年顺利呀'))
+        self.assertIn('已经发给：小蓝；接下来要发给：小白；没发成：谁呀（好友里没找到）',q.status(D))
+        self.receive('2','发了吗',D,dict(say='跟小蓝说啦 还差小白'))
+        self.assertIn(q.status(D),self.calls[-1][1])
+        self.assertEqual((q.status(A),q.status(D,ROOM)),('',''))  # Not for others, and not in a group.
+        self.now = MONDAY+5*3600
+        self.assertIn('早上九点以后再去',q.status(D))
+
+    def test_somebody_else_hears_only_numbers(self):
+        self.app.controls['errand']='friends'
+        q=self.roster()
+        self.assertFalse(q.accept(request(pick=2),A,'小蓝','1',self.now))
+        self.assertIn('还在想找谁',q.status(A))
+        self.script.append(dict(pick=['p1','p2']))
+        self.visit(dict(say='新年好哇'))
+        self.assertIn('已经发给：1个人；接下来要发给：1个人',q.status(A))
+        self.assertFalse(any(n in q.status(A) for n in ('小白','小绿','小红')))
+
+    def test_soon_while_under_way_and_patient_after_trouble(self):
+        q=self.roster()
+        self.assertFalse(q.due())
+        self.ask(request('小蓝'))
+        self.assertTrue(q.due())
+        q.next().finish('failed')
+        self.assertFalse(q.due())
+        q.wait(0)
+        self.assertTrue(q.due())
+        q.clear()
+        q.next()
+        self.assertFalse(q.due())
+        self.store.friends=None
+        asked=[]
+        self.wire.directory=lambda kind,guard:(asked.append(1),self.friends)[1]
+        q._friends(60);q._friends(60)
+        self.assertEqual(len(asked),1)
+        q._friends()
+        self.assertEqual(len(asked),2)
+
     def test_he_takes_it_back_in_words(self):
         q=self.roster()
         self.ask(request('小蓝'))
@@ -423,6 +465,17 @@ class Groups(unittest.TestCase):
         self.assertEqual(self.sent[-1][1][0],dict(type='reply',data=dict(id='1')))
         self.assertEqual(self.queue._orders(),[])
         self.assertEqual(self.db.execute('SELECT * FROM owed').fetchall(),[])
+
+    def test_group_question_on_the_way(self):
+        self.ask()
+        self.add('大肥鱼，去了吗',uid='101')
+        self.script.append(dict(say='还没轮到阿花',to=None))
+        self.drain()
+        self.assertIn('接下来要发给：阿花',self.calls[-1][1].text)
+        self.add('大肥鱼，在干嘛',uid='102')
+        self.script.append(dict(say='发呆',to=None))
+        self.drain()
+        self.assertNotIn('接下来要发给',self.calls[-1][1].text.rsplit('【这次】',1)[-1])
 
     def test_group_recall(self):
         self.ask()

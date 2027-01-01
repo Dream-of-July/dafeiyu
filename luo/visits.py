@@ -167,7 +167,7 @@ class Store:
     def _group_db(self):
         return closing(storage.connect(self.app.path.as_uri()+'?mode=ro', uri=True, timeout=1))
 
-    def _friends(self, refresh=True, *, fresh=False):
+    def _friends(self, refresh=True, *, age=FRIEND_TTL):
         wire = self.app.transport
         generation, epoch, now = wire.generation, self.epoch, base._now()
         def current():
@@ -176,7 +176,7 @@ class Store:
         if not current():
             return {}
         cached = self.friends
-        if not fresh and cached and cached[0] is wire and cached[1] == generation and 0 <= now-cached[2] < FRIEND_TTL:
+        if cached and cached[0] is wire and cached[1] == generation and 0 <= now-cached[2] < age:
             return cached[3]
         if not refresh:
             return {}

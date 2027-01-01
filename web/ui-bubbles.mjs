@@ -40,6 +40,7 @@ export function words(line, list = parts(line)) {
   const pics = photos(line).length, has = new Set(list.map(p => p.kind));
   // How she files a sticker is her own note. The picture says it.
   if (line.side === 'self') text = text.replace(/^\[表情：.*$/gm, pics ? '' : '[表情]').trim();
+  text = text.replace(/\]（表情包）/g, ']');  // A mark for the model. The picture says it.
   if (list.length) {
     text = text.replace(/[\[【〔]([^【〔\[\]】〕\n]{1,18})[\]】〕]/g, (all, name) => has.has(MARKS[name]) || name === '非文字消息' ? '' : all).replace(/\[CQ:[^\]]*\]/gi, '').trim();
     if (has.has('card')) text = text.replace(/https?:\/\/\S+/gi, '').trim();
@@ -68,11 +69,12 @@ export const marking = el => { const marked = getSelection(); return Boolean(mar
 export function content(line, {pick = '', chosen = false} = {}) {
   const list = parts(line), text = words(line, list), at = list.filter(p => p.kind === 'at'), rest = list.filter(p => !['at', 'reply', 'poke', 'recall'].includes(p.kind));
   const quote = list.filter(p => p.kind === 'reply').map(p => html`<span class="quote"><b>${p.label}</b> ${p.detail || '原消息不可用'}</span>`);
-  const said = [...at.map(p => html`<b class="at">@${p.label}</b> `), text];
-  const bubble = at.length || text ? html`<div class="bubble"${pick ? html` role="button" tabindex="0" data-do="${pick}"` : ''} data-arg="${line.mid ?? ''}"${attr('aria-pressed', chosen, 'true')} dir="auto">${said}</div>` : '';
+  // A private answer is kept whole, a line for each message that QQ showed.
+  const said = line.apart ? text.split('\n').map(s => s.trim()).filter(Boolean) : at.length || text ? [text] : [];
+  const bubble = said.map((s, i) => html`<div class="bubble"${pick ? html` role="button" tabindex="0" data-do="${pick}"` : ''} data-arg="${line.mid ?? ''}"${attr('aria-pressed', chosen, 'true')} dir="auto">${i ? '' : at.map(p => html`<b class="at">@${p.label}</b> `)}${s}</div>`);
   const pics = photos(line).map((src, i) => broken.has(src) ? html`<span class="file" data-key="${src}"><span class="file-line">${icon('picture')}<span><b>图片</b><small>无法显示 ${again(src)}</small></span></span></span>` : html`<button type="button" class="photo" data-do="zoom" data-arg="${src}" aria-label="查看第 ${i + 1} 张图片"><img src="${src}" alt="图片" loading="lazy" decoding="async"></button>`);
   // A picture or a file has its own click, so its details open from a small button beside it.
-  const info = !bubble && pick && line.mid && (pics.length || rest.length) ? html`<button type="button" class="msg-info" data-do="${pick}" data-arg="${line.mid}"${attr('aria-pressed', chosen, 'true')} aria-label="查看消息详情">${icon('info')}</button>` : '';
+  const info = !bubble.length && pick && line.mid && (pics.length || rest.length) ? html`<button type="button" class="msg-info" data-do="${pick}" data-arg="${line.mid}"${attr('aria-pressed', chosen, 'true')} aria-label="查看消息详情">${icon('info')}</button>` : '';
   return html`${quote}${bubble}${pics.length ? html`<span class="photos">${pics}</span>` : ''}${rest.map(attachment)}${info}`;
 }
 

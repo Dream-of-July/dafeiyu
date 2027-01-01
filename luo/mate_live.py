@@ -1517,6 +1517,9 @@ class MateLive:
         visit_on = e.controls.get('visit',False)
         queue = self._errands() if visit_on else None
         epoch = queue.store.epoch if queue else None
+        doing = queue.status(self._uid(room,t.peer),room) if queue and not t.report else ''
+        if doing:
+            extra.append(doing)
         system = mate.system(cfg.name,persona,cfg.tastes,rules=t.rules,
                              visit=visit_on,errand=e.controls.get('errand','owner'),
                              poke=known,stickers_on=stickers_on,collect=collect,grown=self_voice.current(self.app,persona))
