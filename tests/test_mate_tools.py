@@ -254,6 +254,16 @@ class ToolTurn(unittest.TestCase):
         self.assertIn(OTHER, found.urls)
         self.assertNotIn(away, found.urls)
 
+    def test_quoted_bili_miniapp_outside_recent(self):
+        url = 'https://b23.tv/AbCd123'
+        card = mate_tools.qq.card_source(dict(data=dict(meta=dict(detail_1=dict(
+            qqdocurl=url, title='测试卡片')))))
+        ask = replace(self.ask, text='这是哪个角色？', recent=(), quote=dict(said='[卡片 · 测试卡片]'),
+                      cards=(card, card))
+        self.collect(dict(move='answer', text='合成结果'), ask=ask)
+        self.assertEqual(self.body().get('bilibili_urls'), [url])
+        self.assertEqual(self.body()['quote'], ask.quote)
+
     def test_unmodified_factual_answer_and_payload(self):
         def attach(s):
             self.attach(s)
