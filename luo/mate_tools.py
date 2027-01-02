@@ -418,6 +418,13 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         payload = dict(task='群聊' if ask.room else '私聊', route='direct', speaker=ask.speaker,
                        text=ask.text, direct_text=ask.text, need=ask.need, recent=list(ask.recent),
                        quote=ask.quote, is_july=owner, local_time=s.date(now))
+        # A quoted miniapp may have scrolled out of recent. Its title alone
+        # gives the lookup model no URL to pass to read_page.
+        if ask.room:
+            videos = [card['url'] for card in s.card_sources if isinstance(card, dict)
+                      and card.get('host') == 'www.bilibili.com' and bili_card.video_link(card.get('url', ''))]
+            if videos:
+                payload['bilibili_urls'] = list(dict.fromkeys(videos))
         if ask.quote:
             payload['quote'] = {k: v for k, v in ask.quote.items()
                                 if k not in ('id', 'mid', 'message_id', 'sender_id', 'room_id', 'quote_id')}
