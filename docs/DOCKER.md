@@ -85,7 +85,7 @@ DAFEIYU_MODEL_UPSTREAM=host.docker.internal:11434
 DAFEIYU_LAN_IP=192.168.1.50
 ```
 
-运行 `docker compose up -d`，再到工作台的「设置 → 手机」扫码。局域网的掩码不是 `255.255.255.0` 时，再加一行 `DAFEIYU_LAN_ADVERTISE_IP=192.168.1.50/16`，斜杠后面换成你的网段长度。
+运行 `docker compose up -d`，再到工作台的「设置 → 手机访问」扫码。局域网的掩码不是 `255.255.255.0` 时，再加一行 `DAFEIYU_LAN_ADVERTISE_IP=192.168.1.50/16`，斜杠后面换成你的网段长度。
 
 手机和她之间也是没有加密的 HTTP，只在信得过的 WiFi 里用。`DAFEIYU_LAN_IP` 不要写成 `0.0.0.0`。Docker 会挡住真实的来源地址，她不一定分得清连接是不是来自同一个 WiFi，但没配对过的手机进不来。
 

@@ -501,18 +501,19 @@ class Broker:
             return self.tool(fds, req['memory_mb'], cancelled)
         require(not fds)
         if op in ('update_check', 'update_start', 'update_state'):
-            require(set(req) == ({'version'} if op == 'update_start' else set()))
+            beta = req.pop('beta', False) if op != 'update_state' else False
+            require(type(beta) is bool and set(req) == ({'version'} if op == 'update_start' else set()))
             with self.official_lock:
                 if self.official is None:
                     self.official = self.m._mac('updater').Update(self)
             if op == 'update_check':
-                return self.official.check(cancelled)
+                return self.official.check(cancelled, beta=beta)
             if op == 'update_state':
                 return self.official.state()
             require(self.update.acquire(False), '正在安装其他版本，请稍后再试。')
             try:
                 require(not cancelled())
-                return self.official.start(req['version'])
+                return self.official.start(req['version'], beta=beta)
             finally:
                 self.update.release()
         if op == 'file':

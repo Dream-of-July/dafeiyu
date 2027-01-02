@@ -1,14 +1,25 @@
 // Subscription replies over a connection that stays open. The provider keeps its
 // prompt cache next to the connection, so a new request per reply mostly missed it.
 // Anything that fails before the first event returns null and the caller uses HTTPS.
+import {createHash} from 'node:crypto';
+
+function beginning(input){
+  // Only the developer message and first user message survive as a thread grows.
+  const prefix=Array.isArray(input)?input.slice(0,input[0]?.role==='developer'?2:1):input;
+  return createHash('sha256').update(JSON.stringify(prefix??null)).digest('hex')
+}
+
 const encoder=new TextEncoder();
 const finished=/^response\.(completed|incomplete|failed)$/;
 
 export function sockets(url,{WebSocket=globalThis.WebSocket,open=4000,first=10000,drain=60000,
     life=55*60000,rest=5*60000,watch=15000,size=2,max=8388608}={}){
+  // CallGate has two chat seats. Share idle connections across threads instead of opening more.
+  const homes=new Map();
   let lines=[],resume=0,last=Date.now(),timer=null;
   function drop(line){
     lines=lines.filter(x=>x!==line);
+    for(const [key,home] of homes)if(home===line)homes.delete(key);
     clearTimeout(line.draining);
     try{line.ws.close()}catch{}
     line.lost?.();
@@ -21,7 +32,7 @@ export function sockets(url,{WebSocket=globalThis.WebSocket,open=4000,first=1000
     for(const line of [...lines])if(!line.busy&&(jumped||last-line.since>life))drop(line)
   }
   async function connect(token,lane){
-    const line={token,lane,busy:true,since:Date.now()};
+    const line={token,lane,threads:0,busy:true,since:Date.now()};
     try{line.ws=new WebSocket(url,{headers:{Authorization:'Bearer '+token}})}catch{return null}
     lines.push(line);
     if(!timer){last=Date.now();timer=setInterval(tick,watch);timer.unref?.()}
@@ -35,20 +46,25 @@ export function sockets(url,{WebSocket=globalThis.WebSocket,open=4000,first=1000
     line.ws.onmessage=e=>line.hear?.(e.data);
     return line
   }
-  async function take(token,lane){
+  async function take(token,lane,key){
     // A renewed login never travels on a connection opened with the previous one.
     for(const line of [...lines])if(line.token!==token&&!line.busy)drop(line);
     const mine=lines.filter(x=>x.lane===lane&&x.token===token);
-    const idle=mine.find(x=>!x.busy&&x.ws.readyState===1);
+    const available=mine.filter(x=>!x.busy&&x.ws.readyState===1);
+    const home=homes.get(key);
+    const idle=available.includes(home)?home:available.sort((a,b)=>a.threads-b.threads)[0];
     if(idle){idle.busy=true;return idle}
     if(!WebSocket||Date.now()<resume||mine.length>=size)return null;
     return connect(token,lane)
   }
   async function send(token,body,signal,lane='chat'){
     signal?.throwIfAborted();
-    const line=await take(token,lane);
+    const key=lane+':'+beginning(body.input);
+    const line=await take(token,lane,key);
     if(!line)return null;
     if(signal?.aborted){line.busy=false;signal.throwIfAborted()}
+    const home=homes.get(key);
+    const connection=home===line?'same':home?.token===token?'other':'new';
     const {stream:_,...fields}=body;
     return await new Promise((done,fail)=>{
       const events=[];
@@ -76,13 +92,20 @@ export function sockets(url,{WebSocket=globalThis.WebSocket,open=4000,first=1000
         if(event.type==='error'&&!events.length&&String(event.error?.code||'').startsWith('websocket_'))return drop(line);
         if(event.type==='error'&&!events.length&&Number.isInteger(status)&&status>=400&&status<600){
           stop();free();
-          return done({ok:false,status,body:[encoder.encode(JSON.stringify({error:event.error}))]})
+          return done({ok:false,connection,status,body:[encoder.encode(JSON.stringify({error:event.error}))]})
         }
         events.push(encoder.encode('data: '+JSON.stringify(event)+'\n\n'));
-        if(end){stop();free();done({ok:true,status:200,body:events})}
+        if(end){stop();free();done({ok:true,connection,status:200,body:events})}
       };
       signal?.addEventListener('abort',cancel,{once:true});
       silent=setTimeout(()=>drop(line),first);
+      // Record in send order. A cancelled request may drain after its successor finishes.
+      if(home){homes.delete(key);home.threads--}
+      homes.set(key,line);line.threads++;
+      if(homes.size>512){
+        const oldest=homes.keys().next().value;
+        homes.get(oldest).threads--;homes.delete(oldest)
+      }
       try{line.ws.send(JSON.stringify({type:'response.create',...fields}))}catch{drop(line)}
     })
   }

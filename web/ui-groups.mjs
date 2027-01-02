@@ -1,11 +1,10 @@
-// 群管理: may she keep order, how far, who is muted now, what she did, and how she takes part in each group.
+// 群管理: may she keep order, how far, who is muted now, what she did, and where she is an admin.
 import {html, attr, clock, when} from './ui-dom.mjs';
 import {button, empty, group, picture, said, stepper, text, toggle} from './ui-kit.mjs';
 import {icon} from './ui-icons.mjs';
 import {local} from './ui-bubbles.mjs';
 import {face} from './ui-sea.mjs';
 
-const MODES = [['auto', '自然参与'], ['direct', '点名回复'], ['mute', '暂停']];
 const WHY = {工作台请求: '由你解除', 心情冷却: '已平复情绪', 本人道歉: '对方已道歉', 持续辱骂: '持续辱骂', 明显辱骂: '辱骂', 恶意刷屏: '刷屏', 骚扰: '骚扰', 群聊请求: '群友提出'};
 const FIRST = 6;
 
@@ -71,13 +70,10 @@ function muted(app, on) {
   }), {key: 'muted', note: on ? list.some(m => !m.can_release) ? '没有“解除”按钮的禁言将在到期后自动解除。' : '' : '群管理已关闭，无法在此解除。禁言将在到期后自动解除。'});
 }
 
-function places(app, on) {
-  return group('各群聊的参与方式', app.S.rooms.map(r => {
-    const key = 'mode-' + r.room, [words, tone] = standing(app, r, on) || [];
-    return html`<div class="row place-row" data-key="${r.room}">${picture(local(r.avatar), r.alias, 38)}<span class="main"><b class="cut">${r.alias}</b>${words ? html`<small class="${tone}">${words}</small>` : ''}${said(app, key)}</span>
-      <span class="seg" role="radiogroup" aria-label="在“${r.alias}”中的参与方式">${MODES.map(([v, name]) => html`<label><input type="radio" name="${key}" value="${v}" data-change="mode" data-arg="${r.room}"${attr('checked', r.mode === v)}${attr('disabled', app.note(key).busy)}><span>${name}</span></label>`)}</span></div>`;
-  }), {key: 'places', note: html`自然参与：由她自行决定何时发言。点名回复：仅在提到她或回复她时发言。暂停：不读取新消息，也不发言。`, aside: html`<a class="text" href="#settings/chats">选择群聊</a>`});
-}
+const rights = (app, on) => on ? group('各群聊的权限', app.S.rooms.map(r => {
+  const [words, tone] = standing(app, r, on);
+  return html`<div class="row" data-key="${r.room}">${picture(local(r.avatar), r.alias, 38)}<span class="main"><b class="cut">${r.alias}</b><small class="${tone}">${words}</small></span></div>`;
+}), {key: 'rights'}) : '';
 
 const length = s => [s >= 60 && Math.floor(s / 60) + ' 分钟', s % 60 && s % 60 + ' 秒'].filter(Boolean).join(' ');
 const PAST = {mute: x => `禁言 ${x.seconds ? length(x.seconds) : ''}`.trim(), recall: () => '撤回一条消息', release: () => '解除禁言'};
@@ -105,7 +101,7 @@ export default {
       ${on || !S.current?.moderation ? '' : html`<p class="quiet" data-key="off">打开群管理后，可更改以下设置。</p>`}
       ${rules(app, on)}
       ${lately(app, on)}
-      ${places(app, on)}
+      ${rights(app, on)}
     </div>`};
   },
   actions: {
@@ -117,16 +113,10 @@ export default {
       if (!ok) return app.draw();
       await app.run('govern', async () => {
         try { app.S = await app.api('govern', {room: app.S.current.room, enabled}); }
-        catch (e) { throw Error(/检查参数/.test(e.message) ? '群管理规则文件缺失或已被修改。请在“维护”中重新启动后再试。' : e.message); }
+        catch (e) { throw Error(/检查参数/.test(e.message) ? '群管理规则文件缺失或已被修改。请在“状态和更新”中重新启动后再试。' : e.message); }
       }, enabled ? '已打开' : '已关闭');
       scan(app);
     },
-    mode: (app, el) => app.run('mode-' + el.dataset.arg, async () => {
-      const r = app.S.rooms.find(x => x.room === el.dataset.arg), old = r.mode;
-      r.mode = el.value;
-      try { await app.api('mode', {room: r.room, mode: el.value}); } catch (e) { r.mode = old; throw e; }
-      await app.refresh();
-    }, '已保存').then(() => scan(app)),
     async free(app, el) {
       const m = everywhere(app, 'active').find(x => x.id === el.dataset.arg);
       if (!m) return app.draw();

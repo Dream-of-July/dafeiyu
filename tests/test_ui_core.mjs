@@ -523,9 +523,9 @@ await check('every address, old ones included', () => {
   for (const hash of now) assert.equal(resolve(hash).hash, hash);
   const old = {
     connection: 'settings/model', supervision: 'settings/groups', persona: 'her/persona', memory: 'her/memory', emoji: 'her/emoji', browse: 'her/interests', library: 'her/interests',
-    'library/emoji': 'her/emoji', grow: 'skills/more', 'chat/private': 'private', 'her/schedule': 'her/rhythm', 'settings/persona': 'her/persona', 'settings/moderation': 'settings/groups',
+    'library/emoji': 'her/emoji', grow: 'skills/more', 'chat/private': 'private', 'her/rhythm': 'her/voice', 'her/schedule': 'her/voice', 'settings/persona': 'her/persona', 'settings/moderation': 'settings/groups',
     'settings/service': 'settings/system', workshop: 'skills', 'workshop/active': 'skills/known', 'workshop/abilities': 'skills/known', 'workshop/tools': 'skills/known', 'workshop/history': 'skills/more',
-    'workshop/self': 'skills/more', 'workshop/jobs': 'skills/known', 'workshop/faults': 'skills/known', 'workshop/grants': 'skills/more', 'workshop/overlay': 'her/persona', 'workshop/quota': 'skills/more',
+    'workshop/self': 'skills/more', 'workshop/jobs': 'skills/known', 'workshop/faults': 'skills/known', 'workshop/grants': 'skills/more', 'workshop/overlay': 'her/persona', 'workshop/quota': 'settings/usage',
     'skills/active': 'skills/known', 'skills/grants': 'skills/more', 'skills/history': 'skills/more',
   };
   for (const [from, to] of Object.entries(old)) {
@@ -548,12 +548,15 @@ await check('unknown and hostile addresses open the first page', () => {
 
 await check('wide windows open the first page, phones show the list', () => {
   const at = (hash, wide, room = '100') => settle(resolve(hash), wide, room).hash;
-  assert.deepEqual(['her', 'settings', 'chat', 'home', 'private', 'skills'].map(h => at(h, true)), ['her/persona', 'settings/usage', 'chat/100', 'home', 'private', 'skills/chat']);
+  assert.deepEqual(['her', 'settings', 'chat', 'home', 'private', 'skills'].map(h => at(h, true)), ['her/persona', 'settings/chats', 'chat/100', 'home', 'private', 'skills/chat']);
   assert.deepEqual(['her', 'settings', 'chat', 'skills'].map(h => at(h, false)), ['her', 'settings', 'chat', 'skills']);
   assert.equal(at('chat', true, ''), 'chat');
+  const last = {her: 'her/memory', settings: 'settings/usage'};
+  assert.deepEqual(['her', 'settings', 'her/voice'].map(h => settle(resolve(h), true, '', last).hash), ['her/memory', 'settings/usage', 'her/voice'], 'back to the page read last');
+  assert.equal(settle(resolve('her'), false, '', last).hash, 'her', 'a phone keeps its list');
   assert.equal(at('her/voice', true), 'her/voice');
   assert.deepEqual([...HER, ...SETTINGS].map(([id, name]) => [title(resolve((HER.some(x => x[0] === id) ? 'her/' : 'settings/') + id)), name]).filter(([a, b]) => a !== b), []);
-  assert.deepEqual(['her', 'settings', 'chat', 'private', 'skills'].map(h => title(resolve(h))), ['她', '设置', '聊天', '私聊', '能力']);
+  assert.deepEqual(['her', 'settings', 'chat', 'private', 'skills'].map(h => title(resolve(h))), ['角色', '设置', '聊天', '私聊', '能力']);
 });
 
 // ---- ui-status -------------------------------------------------------------
@@ -851,7 +854,7 @@ await check('the code is drawn dark on white with room around it', async () => {
   has(svg, 'viewBox="0 0 11 11"', '<path fill="#fff" d="M0 0h11v11H0z"/>', '<path d="M4 4h1v1h-1zM6 4h1v1h-1zM5 5h1v1h-1zM4 6h3v1h-3z"/>');
   assert.deepEqual([300, 65.2, 59.4, 0.2, -3].map(remaining), ['5 分 00 秒', '1 分 06 秒', '1 分 00 秒', '1 秒', '0 秒']);
 });
-await check('聊天对象: groups wait for 保存, people change at once', async () => {
+await check('群聊和私聊: groups wait for 保存, people change at once', async () => {
   const {default: page, changes} = await import(new URL('../web/ui-chats.mjs', import.meta.url));
   const answers = {groups: {max: 3, groups: [{id: '1', name: '甲<群>', members: 9, on: true}, {id: '2', name: '乙群', members: 0, on: true, gone: true}, {id: '3', name: '丙群', members: 5, on: false}]},
     friends: {others: true, partial: false, friends: [{id: 'a', name: '我', on: true, owner: true, tail: '0001'}, {id: 'b', name: '<b>坏</b>', nick: '原名', on: true, tail: '1234'}, {id: 'c', name: '丁', on: false, tail: '5678'}]}};
@@ -867,6 +870,8 @@ await check('聊天对象: groups wait for 保存, people change at once', async
   const body = () => String(page.view(app).body), tools = () => String(page.view(app).tools);
   app.ui = {}; app.confirm = async () => true;
   await page.enter(app);
+  has(body(), '参与方式', 'data-do="chats-choose"');
+  await page.actions['chats-choose'](app);
   has(body(), '已选择 2 个群聊', '甲&lt;群&gt;', '已退出该群');
   assert.equal(tools(), '', 'nothing to save yet');
   const flip = (name, arg, checked) => page.actions[name](app, {checked, dataset: {arg}});
@@ -887,7 +892,7 @@ await check('聊天对象: groups wait for 保存, people change at once', async
   assert.deepEqual(sent.at(-1), ['chat-groups', {chosen: ['1', '3']}]);
   has(body(), '正在重新启动'); assert.equal(tools(), '');
   // The last group cannot go.
-  app.ui = {}; await page.enter(app); flip('chats-group', '1', false); flip('chats-group', '2', false);
+  app.ui = {}; await page.enter(app); await page.actions['chats-choose'](app); flip('chats-group', '1', false); flip('chats-group', '2', false);
   const before = sent.length;
   await page.actions['chats-save'](app);
   has(tools(), '至少选择一个群聊'); assert.equal(sent.length, before);
@@ -905,7 +910,7 @@ await check('聊天对象: groups wait for 保存, people change at once', async
   await flip('chats-friend', 'c', false);
   await slow;
   assert(asked <= sent.length); assert.deepEqual(sent.at(-1), ['chat-friend', {id: 'c', on: true}]);
-  answers.friends.accepting = false; await page.actions['chats-again'](app);
+  app.dm = null; answers.friends.accepting = false; await page.actions['chats-again'](app);
   has(body(), '私聊回复已关闭');
   // A search that is still on keeps its field, however short the list became.
   page.actions['chats-find'](app, {value: '没有联系人详情'});
@@ -913,15 +918,16 @@ await check('聊天对象: groups wait for 保存, people change at once', async
   app.ui = {}; app.route = {rest: 'friends'}; await page.enter(app);
   has(body(), '主人'); app.route = {rest: ''};
   // A group that left the list leaves the choice too.
-  app.ui = {}; await page.enter(app); flip('chats-group', '3', true);
-  assert(page.unsaved(app));
+  app.ui = {}; await page.enter(app); await page.actions['chats-choose'](app); flip('chats-group', '3', true);
+  page.actions['chats-chosen'](app); has(body(), '参与方式'); has(tools(), 'chats-save');
+  assert(page.unsaved(app), 'the choice waits for 保存 beside the other list too');
   const all = answers.groups.groups; answers.groups.groups = all.slice(0, 2); await page.actions['chats-again'](app);
   assert.deepEqual([...app.ui.pick], ['1', '2']); assert(!page.unsaved(app)); answers.groups.groups = all;
   // An older answer never replaces a newer one.
-  app.ui = {}; const first = page.enter(app); answers.groups.groups = all.slice(0, 1); await page.enter(app); await first;
+  app.ui = {choosing: true}; const first = page.enter(app); answers.groups.groups = all.slice(0, 1); await page.enter(app); await first;
   assert.equal(app.ui.groups.groups.length, 1); answers.groups.groups = all;
   broken = '未连接 QQ，无法载入列表';
-  app.ui = {}; await page.enter(app);
+  app.ui = {choosing: true}; await page.enter(app);
   has(body(), '无法载入列表', broken, '重试');
 });
 await check('手机: every state has its own words, and a phone sees only itself', async () => {
@@ -1033,7 +1039,7 @@ await check('every module loads without a page', async () => {
   const menu = String(nav(app));
   assert.equal((menu.match(/aria-current="page"/g) || []).length, 1);
   assert(menu.indexOf('甲') < menu.indexOf('&lt;乙&gt;'), 'groups keep their order');
-  has(menu, '<em>1</em>', '#settings/model', '#her/rhythm');
+  has(menu, '<em>1</em>', 'href="#home"', 'href="#chat"', 'href="#her"', 'href="#skills"', 'href="#settings"', 'href="#private"');
 });
 
 await check('every page exists', async () => {
@@ -1175,7 +1181,7 @@ await check('a feed that is refused after its sheet was closed is still reported
 });
 
 await check('a zone that is saved late closes only its own sheet', async () => {
-  const {actions} = await load('rhythm'), {app, held} = waiting({zones: [ZONE, 'Europe/London']});
+  const {actions} = await load('voice'), {app, held} = waiting({zones: [ZONE, 'Europe/London']});
   actions.city(app);
   const saving = actions['city-pick'](app, el('Europe/London'));
   await settled();
@@ -1186,7 +1192,7 @@ await check('a zone that is saved late closes only its own sheet', async () => {
 });
 
 await check('the only saved time of her day cannot be removed beside a new, empty one', async () => {
-  const {actions, view} = await load('rhythm'), {app, calls} = waiting({phases: {free: '休息', sleep: '睡眠'}, schedulePhase: 'free', settings: {timezone: ZONE, schedule: [['08:00', 'free']]}, defaults: {schedule: [['08:00', 'free']]}});
+  const {actions, view} = await load('voice'), {app, calls} = waiting({phases: {free: '休息', sleep: '睡眠'}, schedulePhase: 'free', settings: {timezone: ZONE, schedule: [['08:00', 'free']]}, defaults: {schedule: [['08:00', 'free']]}});
   const drops = () => [...String(view(app).body).matchAll(/<button[^>]*data-do="slot-drop"[^>]*>/g)].map(([tag]) => tag);
   drops();
   actions['slot-add'](app);
@@ -1316,7 +1322,7 @@ await check('a page that did not load says so and can be loaded again, and a pag
     away = false;
     await page.press('reopen');
     assert.equal(page.reloads(), 1);
-    await page.go('her/rhythm');
+    await page.go('settings/system');
     lacks(page.text('body'), '无法打开此页面');
   } finally { console.error = error; page.undo(); rmSync(copy, {recursive: true, force: true}); }
 });
@@ -1348,13 +1354,15 @@ await check('calendar days follow the chosen zone', async () => {
 await check('small files, real imports, no outside addresses', () => {
   // The SVG name, the sign-in page she may be sent to, and the examples in the form for her own model address.
   const allowed = new Set(['http://www.w3.org/2000/svg', 'https://auth.openai.com', 'https://api.example.com/v1', 'https://github.com/Dream-of-July/dafeiyu/blob/main/docs/CONFIG.md#接-qq', 'http://127.0.0.1:端口']);
+  // The model services offered by name: written into a form, never opened by the page.
+  const services = new Set(JSON.parse(readFileSync(new URL('./fixtures/thinking_models.json', import.meta.url))).map(([base]) => base));
   const file = path => assert(existsSync(new URL('.' + path, new URL('../web/', import.meta.url))), path + ' does not exist');
   for (const name of served) {
     const text = read(name);
     if (name.endsWith('.mjs')) assert(Buffer.byteLength(text) <= 12 * 1024, `${name} is ${Buffer.byteLength(text)} bytes, more than 12 KB`);
     for (const [, path] of text.matchAll(/(?:from|import)\s*\(?\s*['"`]\.?(\/[\w.-]+)['"`]/g)) if (path !== '/ui-preview.mjs') file(path);
     for (const [path] of text.matchAll(/\/ui-[\w-]+\.(?:webp|css|mjs)/g)) if (path !== '/ui-preview.mjs') file(path);
-    for (const [address] of text.matchAll(/https?:\/\/[^\s"'`<>)，。]+/g)) assert(allowed.has(address), `${name} mentions ${address}`);
+    for (const [address] of text.matchAll(/https?:\/\/[^\s"'`<>)，。]+/g)) assert(allowed.has(address) || name === 'ui-presets.mjs' && services.has(address), `${name} mentions ${address}`);
     // Only these may put markup on the page without escaping it.
     if (!['app.js', 'ui-dom.mjs'].includes(name)) assert.doesNotMatch(text, /\.(?:innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write/, name);
     if (!['ui-dom.mjs', 'ui-icons.mjs', 'ui-bubbles.mjs'].includes(name)) assert.doesNotMatch(text, /\braw\(/, name);
@@ -1567,6 +1575,22 @@ await check('a sticker put aside can come back, unless the shop or QQ took it aw
   assert(acts({intent: '', note: '小猫挥手'}).includes('重新启用'));
   for (const more of [{locked: true}, {intent: ''}, {state: 'approved', usable: true}]) assert(!acts(more).includes('重新启用'));
 });
+await check('the picture chooser stays in the page until a picture is chosen', async () => {
+  const {choose} = await import(new URL('ui-cast-file.mjs', WEB)), kept = globalThis.document, page = [], got = [];
+  globalThis.document = {body: {append: x => page.push(x)}, createElement: () => ({files: [], click() { this.open = page.includes(this); }, remove() { if (page.includes(this)) page.splice(page.indexOf(this), 1); }})};
+  try {
+    choose(x => got.push(x));
+    const [first] = page;
+    assert(first.open, 'Safari on a phone drops an input that is in no page');
+    choose(x => got.push(x)); // The first one was closed without choosing.
+    assert.equal(page.length, 1);
+    const [second] = page;
+    assert.notEqual(second, first);
+    second.files = ['picture'];
+    second.onchange();
+    assert.deepEqual([got, page], [['picture'], []]);
+  } finally { globalThis.document = kept; }
+});
 await check('a small picture is not called too big', async () => {
   const {ready} = await import(new URL('ui-cast-file.mjs', WEB));
   const kept = [globalThis.createImageBitmap, globalThis.document, globalThis.FileReader], sizes = [];
@@ -1634,6 +1658,31 @@ await check('a failed update is told beside its own version only', async () => {
   assert(!shown(next('2.5.0')).includes('新版未能启动'));
   assert(shown({available: false, current: '2.5.0'}).includes('已是最新版本'));
   assert(shown({available: false, current: '2.3.0', error: '无法连接 GitHub'}).includes('新版未能启动'));
+});
+
+await check('beta releases are a switch, shown only where they can be installed', async () => {
+  const {updateGroup, updateActions} = await import(new URL('ui-update.mjs', WEB));
+  const app = {S: {version: '2.3.0', controls: {beta: false}}, news: {available: false, current: '2.3.0', channels: true}, note: () => ({}), ui: {}, draw() {}};
+  assert(/data-change="beta"(?![^>]*checked)/.test(String(updateGroup(app))));
+  app.news.channels = false;
+  lacks(String(updateGroup(app)), '接收测试版');
+  app.news = undefined;
+  lacks(String(updateGroup(app)), '接收测试版');
+  const asked = [];
+  Object.assign(app, {save: async (path, value) => { asked.push([path, value]); app.S.controls.beta = value; return true; },
+    api: async (route, body) => { asked.push([route, body]); return {available: true, current: '2.3.0', version: '2.3.1', size: 9e6, beta: true, channels: true}; }});
+  await updateActions.beta(app, {checked: true});
+  assert.deepEqual(asked, [['controls.beta', true], ['update-check', {force: true}]]);
+  const shown = String(updateGroup(app));
+  assert(shown.includes('测试版，当前版本 2.3'));
+  assert(/data-change="beta"[^>]* checked/.test(shown));
+  Object.assign(app.news, {version: '2.4.0-beta.2', current: '2.3.0-beta.1'});
+  const next = String(updateGroup(app));
+  assert(next.includes('大肥鱼 2.4 Beta 2') && next.includes('当前版本 2.3 Beta 1') && next.includes('data-arg="2.4.0-beta.2"'));
+  lacks(next, '测试版，');
+  app.save = async () => false;
+  await updateActions.beta(app, {checked: false});
+  assert.equal(asked.length, 2, 'a choice that was not saved asks nothing');
 });
 
 if (failures.length) {

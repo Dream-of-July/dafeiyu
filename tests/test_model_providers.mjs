@@ -149,6 +149,8 @@ try {
    assert.equal(await call(),200);assert.equal(seen.at(-1).request.model,model);assert.ok(!('output_config' in seen.at(-1).request));
  }
  config('api',only);
+ // What Claude thought is for the workbench. It may be in this one place and nowhere else.
+ assert.equal(result.choices[0].message.reasoning_content,'hidden');delete result.choices[0].message.reasoning_content;
  assert.ok(!JSON.stringify([result,catalog,await health()]).match(/hidden|local-api|local-anthropic|private/));
  mode='truncated';assert.notEqual((await api())[1].choices[0].finish_reason,'stop');
  assert.equal((await health()).last.parsed,false);

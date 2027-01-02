@@ -4,7 +4,7 @@ import json
 import time
 
 from . import character
-from . import curiosity, group_memory, learning, localtime, rhythm
+from . import curiosity, group_memory, learning, localtime, musing, rhythm
 from .memory import first, rows
 
 
@@ -247,11 +247,14 @@ def annotate(db, room, current):
                 if n and n['peer'] == card['peer'] and card['detail'] and not curiosity._blocked(card['detail']):
                     n['used_detail'] = card['detail']
 
+    minds = musing.ids(db, room, [x.get('cause') or x['mid'] for x in lines if x['kind'] != 'history'])
     for line in lines:
         if line.get('room', room) != room:
             line['basis'] = []
             continue
         mid = line['mid']
+        if mind := minds.get(line.get('cause') or mid):
+            line['mind'] = mind
         if line['side'] == 'self':
             note = notes.get(mid, {})
             turn = sent.get(mid, {})

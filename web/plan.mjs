@@ -95,6 +95,17 @@ function publicID(id){
   return typeof id==='string'&&id.length<=80&&!/(?:^|-)(?:sk|token|secret|key)-/i.test(id)&&
     /^(?:gpt-|chatgpt-|o[1-9][0-9]*(?:-|$)|tts-|whisper-|dall-e-|sora-|omni-|text-|codex-|computer-use-|babbage-|davinci-|imagegen-)[a-z0-9._-]*$/.test(id)
 }
+function paidFirst(){
+  // Kept apart from controls.json, which older builds refuse with an unknown key.
+  let raw;
+  try{raw=read('paid-first.json')}catch(err){
+    if(err.code==='ENOENT')return false;
+    throw err
+  }
+  const {on}=JSON.parse(raw);
+  requireOK(typeof on==='boolean');
+  return on
+}
 function controls(){
   if(transport)return {...defaults,route:'subscription'};
   let raw;
@@ -103,7 +114,7 @@ function controls(){
     throw err
   }
   requireOK(raw&&typeof raw==='object'&&!Array.isArray(raw));
-  const c={...defaults,...raw};
+  const c={...defaults,...raw,paidFirst:paidFirst()};
   requireOK(['auto','subscription','api'].includes(c.route)&&typeof c.retry==='boolean'&&
     [60,300,600,1800,3600].includes(c.cooldown)&&modelID(c.channelModel)&&openID(c.apiModel)&&
     ['openai','anthropic'].includes(c.apiProvider)&&['chat','responses'].includes(c.apiStyle)&&claudeID(c.claudeModel)&&
@@ -150,7 +161,7 @@ const chatOutput=1536,devOutput=8000;
 // These answer 400 to an effort setting. Keep in sync with _NO_EFFORT in luo/anthropic.py.
 const noEffort=/^claude-(?:3|(?:sonnet|haiku)-4-5|(?:sonnet|opus)-4(?:-[01])?(?:-20\d{6})?(?:$|@))/;
 const lookup=text=>text.startsWith('{');
-function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
+function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false,reminder=''){
   const content=plan.input.flatMap(m=>m.content).map(p=>{
     if(p.type==='input_text')return {type:'text',text:p.text};
     const [,media_type,data]=/^data:(image\/(?:jpeg|png|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(p.image_url)||[];
@@ -170,6 +181,16 @@ function claudeRequest(plan,model,cap=chatOutput,official=true,thread=false){
       content[1].text=t.slice(i);
       content.splice(1,0,{type:'text',text:t.slice(0,i),cache_control})
     }
+    // As in anthropic.mark_thread, pack near the end without crossing an image or cache mark.
+    const limit=reminder?31:32;
+    while(content.filter(b=>b.type==='text').length>limit){
+      const at=content.findLastIndex((b,i)=>i>0&&b.type==='text'&&!b.cache_control&&
+        content[i+1]?.type==='text'&&!content[i+1].cache_control);
+      requireOK(at>0);
+      content[at+1].text=content[at].text+content[at+1].text;
+      content.splice(at,1)
+    }
+    if(reminder)content.push({type:'text',text:reminder});
   }
   if(!noEffort.test(model))body.output_config={effort:'medium'};
   if(body.system)body.system=[{type:'text',text:body.system,cache_control:{type:'ephemeral',...(cap===devOutput?{}:{ttl:'1h'})}}];
@@ -271,7 +292,7 @@ function chatUsage(u={}){
   return usage
 }
 const cachedCount=n=>Number.isSafeInteger(n)&&n>=0&&n<=1e10?{prompt_tokens_details:{cached_tokens:n}}:{};
-async function parseClaude(stream,dev=false,capture){
+async function parseClaude(stream,dev=false,capture,key=''){
   const chunks=[];let size=0;
   for await(const part of stream){size+=part.length;requireOK(size<=524288);chunks.push(Buffer.from(part))}
   const obj=JSON.parse(Buffer.concat(chunks).toString());
@@ -285,7 +306,7 @@ async function parseClaude(stream,dev=false,capture){
     usage.prompt_tokens=inputs.reduce((a,b)=>a+b);
     usage.completion_tokens=u.output_tokens;
     usage.total_tokens=usage.prompt_tokens+u.output_tokens;
-    Object.assign(usage,cachedCount(u.cache_read_input_tokens??0))
+    Object.assign(usage,cachedCount(u.cache_read_input_tokens))
   }
   if(Number.isSafeInteger(u.cache_creation_input_tokens)&&u.cache_creation_input_tokens>=0&&u.cache_creation_input_tokens<=1e10)
     usage.cache_creation_input_tokens=u.cache_creation_input_tokens;
@@ -293,17 +314,27 @@ async function parseClaude(stream,dev=false,capture){
   let content=ok?obj.content.filter(b=>b.type==='text').map(b=>b.text).join('').trim():'';
   content=content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
   if(!dev&&u.cache_creation)usage.cache_creation=chatUsage(u).cache_creation;
-  return {model:obj.model,choices:[{finish_reason:ok&&obj.stop_reason==='end_turn'?'stop':'length',message:{role:'assistant',content}}],usage}
+  const thoughts=!dev&&ok?profiles.claudeMusing(obj.content,key):'';
+  return {model:obj.model,choices:[{finish_reason:ok&&obj.stop_reason==='end_turn'?'stop':'length',message:{role:'assistant',content,...(thoughts&&{reasoning_content:thoughts})}}],usage}
 }
 function ready(p){
   return Boolean(p?.eligible&&scopeOK(p)&&p.access_token&&!(p.blockedUntil>now())&&
     (p.expires>now()+90||(p.refresh_token&&!(p.earliest_refresh_at>now()))))
 }
+// With paidFirst the paid line answers and the subscription stands by. A failed paid line rests for a while.
+let rest=null;
+const leads=c=>c.route==='auto'&&c.paidFirst===true&&!transport;
+const lineID=(c,key)=>createHash('sha256').update([c.apiProfile,c.apiProvider,paidModel(c),key].join('\n')).digest('hex');
+/** Why the paid line rests now, or null. A new key, model or service starts afresh. */
+function resting(c,key){
+  return rest&&rest.until>now()&&rest.id===lineID(c,key)?rest.issue:null
+}
 function selection(c,subscription){
   if(!c)return {route:'auto',selected:'blocked',activeModel:model};
   const route=c.route;
-  const selected=route!=='api'&&subscription?'subscription':
-     route!=='subscription'&&apiKey(c)?'api':'blocked';
+  const key=route!=='subscription'&&apiKey(c),pause=key&&leads(c)?resting(c,key):null;
+  const first=key&&(route==='api'||leads(c)&&!(pause&&subscription));
+  const selected=first?'api':route!=='api'&&subscription?'subscription':key?'api':'blocked';
   const activeModel=selected==='api'||route==='api'?paidModel(c):c.channelModel;
   // Name the lane after the saved custom profile (public metadata only) when one is in use.
   let lane={};
@@ -313,7 +344,7 @@ function selection(c,subscription){
       if(custom)lane={lane:'custom',profile:{name:custom.name,model:custom.model}}
     }catch{}
   }
-  return {route,selected,activeModel,...lane}
+  return {route,selected,activeModel,...lane,...(pause&&{paidIssue:pause})}
 }
 async function catalog(key,subscription,facts){
   const failed={ids:[model],confirmed:-1,catalogued:-1,other:[],baseListed:false};
@@ -506,6 +537,8 @@ function chatMessages(body){
   }
   return [system,...turns]
 }
+// The cache is written up to the last user message. Guidance for this one reply follows as a developer message.
+const aside=reminder=>reminder?[{role:'developer',content:reminder}]:[];
 function joined(body){
   const [system,user]=body.messages;
   const parts=[];
@@ -535,7 +568,7 @@ function cooldown(p,seconds){
     return true
   }catch{return false}
 }
-async function parseStream(stream,diag={},dev=false,capture){
+async function parseStream(stream,diag={},dev=false,capture,key=''){
   const decoder=new TextDecoder();
   const parts=[];
   let size=0,raw='',tail='';
@@ -603,10 +636,17 @@ async function parseStream(stream,diag={},dev=false,capture){
   if(!cut&&(typeof value!=='string'||!value.trim())){diag.reason='empty_text';throw Error('missing text')}
   const u=completed.usage||usage||{};
   if(dev)return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:devUsage(u)};
-  return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value}}],usage:chatUsage(u)}
+  const thoughts=profiles.streamMusing(output,key);
+  return {model:completed.model,choices:[{finish_reason:cut?'length':'stop',message:{role:'assistant',content:value,...(thoughts&&{reasoning_content:thoughts})}}],usage:chatUsage(u)}
+}
+function paidTurn(c){
+  if(!leads(c))return false;
+  const key=apiKey(c);
+  return Boolean(key)&&!resting(c,key)
 }
 const notSent=[503,null,true]; // refused here, before any provider was asked
-async function dispatch(body,signal,renewed=null){
+async function dispatch(body,signal,transportInfo,renewed=null){
+  const original=body;
   const multi=Object.hasOwn(body,'development'),dev=body.max_tokens===devOutput;
   let planBody;
   if(multi){try{planBody=develop(body)}catch{return [400,null]}}
@@ -622,7 +662,7 @@ async function dispatch(body,signal,renewed=null){
     p=stored();
     if(c.route==='api'||!ready(p)||p.access_token!==renewed.access_token||p.refresh_token!==renewed.refresh_token)
       return [401,null]
-  }else if(c.route!=='api'){
+  }else if(c.route!=='api'&&!paidTurn(c)){
     try{p=await patient()}catch{}
     if(!p&&c.route==='subscription')return multi?unavailable:notSent
   }
@@ -635,7 +675,23 @@ async function dispatch(body,signal,renewed=null){
   // This also covers a refresh timeout, a cooldown or changed settings before dispatch.
   if(!p&&token&&['subscription','local'].includes(body.reserved_route))return [424,null,true];
   if(!token||multi&&token.length>=8&&upstream.includes(token))return multi?unavailable:notSent;
-  const parts=body.messages[1]?.content;
+  const reminder=body.reminder??'';
+  const version=/^gpt-(\d+)(?:\.(\d+))?/.exec(upstream);
+  const trailing=p&&version&&(+version[1]>6||+version[1]===6&&+version[2]>=2);
+  let parts=body.messages[1]?.content;
+  if(reminder){
+    requireOK(!dev&&!multi&&typeof reminder==='string'&&Array.isArray(parts));
+    if(custom||p&&!trailing){
+      // Restore the original bytes before joining blocks. Keep the source intact for a renewed login.
+      const i=parts.findLastIndex(b=>b.type==='text'),text=parts[i].text,at=body.reminder_at??text.length;
+      requireOK(Number.isInteger(at)&&at>=0&&at<=text.length);
+      parts=parts.slice();
+      parts[i]={...parts[i],text:text.slice(0,at)+reminder+text.slice(at)};
+      const [system,user]=body.messages;
+      body={...body,messages:[system,{...user,content:parts}]};
+      planBody=convert(body)
+    }
+  }
   if(!multi&&Array.isArray(parts)&&(custom||!claude&&lookup(parts[0].text))){
     body=joined(body);
     planBody=convert(body);
@@ -646,32 +702,43 @@ async function dispatch(body,signal,renewed=null){
     const route=p?'subscription':custom?'profile':provider;
     const actual=profiles.customModel(name)&&!name.includes(token)?name:upstream;
     const official=!p&&(!custom||['api.openai.com','api.anthropic.com','api.deepseek.com'].includes(new URL(custom.base).hostname));
-    return {route,model:actual,official,...(custom&&{profile:custom.id})}
+    return {route,model:actual,official,...(p&&!dev&&{connection:transportInfo.connection}),...(custom&&{profile:custom.id})}
   }
-  const requestBody=p?{...leading(planBody),model:upstream}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom,Array.isArray(body.messages?.[1]?.content)):
-    responses?{...(custom?planBody:leading(planBody)),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
+  const requestBody=p?{...leading(planBody),model:upstream,...(reminder&&trailing&&{instructions:reminder})}:claude?(multi?claudeDevelopment:claudeRequest)(planBody,upstream,cap,!custom,Array.isArray(body.messages?.[1]?.content),reminder):
+    responses?{...(custom?planBody:leading(planBody)),...(reminder&&!custom&&{input:[...leading(planBody).input,...aside(reminder)]}),model:upstream,stream:false,max_output_tokens:cap,text:{format:{type:'json_object'}}}:
     custom?{model:upstream,messages:body.messages,max_tokens:cap,stream:false,
-      ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{})}:
-    {model:upstream,messages:multi?body.messages:chatMessages(body),response_format:{type:'json_object'},max_completion_tokens:cap,
+      ...(custom.style==='chat'?{response_format:{type:'json_object'}}:{}),...(!multi&&!dev?profiles.thinking(custom):{})}:
+    {model:upstream,messages:multi?body.messages:[...chatMessages(body),...aside(reminder)],response_format:{type:'json_object'},max_completion_tokens:cap,
       ...(upstream===model?{reasoning_effort:'medium'}:{}),stream:false,store:false};
   if(!custom&&!claude)requestBody.prompt_cache_key='luo-'+createHash('sha256').update(upstream+planBody.instructions).digest('hex').slice(0,32);
   const headers={'Content-Type':'application/json',...(claude?claudeHeaders(token):{Authorization:'Bearer '+token})};
   function backoff(){
     // 424 is internal. Only the host may reserve another metered generation.
     if(line)return false;
-    const spare=c.route==='auto'&&Boolean(apiKey(c));
+    const spare=c.route==='auto'&&!leads(c)&&Boolean(apiKey(c));
     const limit=['subscription_sharing_usage_limit_exceeded','usage_limit_reached','insufficient_quota'].includes(diag.category);
     const saved=cooldown(p,spare||limit?c.cooldown:Math.min(15,c.cooldown));
     return saved&&spare&&c.retry
+  }
+  // The paid line leads and failed before it answered. Returns whether this reply goes to the subscription now.
+  function yieldTurn(issue){
+    if(p||line||!leads(c))return false;
+    try{if(!ready(stored()))return false}catch{return false}
+    rest={id:lineID(c,token),until:now()+c.cooldown,issue:{at:now(),route:'api',...issue}};
+    return c.retry
   }
   signal.throwIfAborted();
   let result;
   try{
     if(p&&openLines)result=await openLines.send(token,requestBody,signal,dev?'dev':'chat');
+    if(p&&!dev)transportInfo.connection=result?.connection??'https';
     result??=custom?await profiles.generate(custom,token,requestBody,signal,multi):await fetchProvider(claude?anthropic+'/messages':api+(p||responses?'/responses':'/chat/completions'),{method:'POST',body:JSON.stringify(requestBody),headers,signal,redirect:'error',...(transport&&{long:dev})});
   }catch(err){
     const summary={at:now(),route:selected,provider,custom:Boolean(custom),model:upstream,http:0,parsed:false,reason:'transport'};
     try{save('route-status.json',summary);if(p)save('plan-issue.json',summary)}catch{}
+    // Only a connection that was never made is known to have produced nothing.
+    const away=['ECONNREFUSED','ENOTFOUND','EAI_AGAIN','ENETUNREACH','EHOSTUNREACH'].includes(err?.cause?.code??err?.code);
+    if(!signal.aborted&&yieldTurn({http:0,reason:'transport'})&&away)return [424,null];
     throw err
   }
   let parsed=false,receipt=null;
@@ -686,6 +753,7 @@ async function dispatch(body,signal,renewed=null){
   const diag={};
   try{
     if(!result.ok){
+      let broke=false;
       try{
         let buf=result.detail||'';
         for await(const part of result.body||[]){
@@ -697,15 +765,20 @@ async function dispatch(body,signal,renewed=null){
         if(multi&&profiles.contextError(issue))return tooLarge;
         if(multi&&profiles.imagesUnsupported(issue))return noImages;
         const code=issue?.code;
+        if(!p&&code==='insufficient_quota')broke=true;
         if(planIssues.includes(code))Object.assign(diag,{category:code,stage:'error',reason:'provider_error'})
       }catch{}
-      if(!p)return [result.status===424?503:result.status,receipt];
+      if(!p){
+        const gone=[401,402,403,404,429].includes(result.status)||result.status>=500;
+        if(gone&&yieldTurn({http:broke?402:result.status}))return [424,receipt];
+        return [result.status===424?503:result.status,receipt]
+      }
       if(result.status===401){
         await rejectLogin(p);
         let fresh=null;
         if(!renewed){try{fresh=await patient()}catch{}}
         // The rejected request generated nothing. Only retry once on a renewed subscription.
-        if(fresh&&ready(fresh))return dispatch(body,signal,fresh);
+        if(fresh&&ready(fresh))return dispatch(original,signal,transportInfo,fresh);
         // A paid retry is still reserved and metered by the host, never here.
         if(backoff())return [424,receipt];
         return [401,receipt]
@@ -716,14 +789,30 @@ async function dispatch(body,signal,renewed=null){
     }
     let response;
     try{
-      if(claude)response=await parseClaude(result.body,multi,capture);
-      else if(p||responses)response=await parseStream(result.body,diag,multi,capture);
+      if(claude)response=await parseClaude(result.body,multi,capture,token);
+      else if(p||responses)response=await parseStream(result.body,diag,multi,capture,token);
       else{
         const raw=await result.json();
         capture(raw);
         if(multi&&profiles.contextError(raw?.error))return tooLarge;
         if(multi&&profiles.imagesUnsupported(raw?.error))return noImages;
-        response=custom?profiles.chatReply(raw):raw;
+        response=custom?profiles.chatReply(raw,token,!dev&&!multi):raw;
+        if(!custom){
+          if(!dev&&!multi)requireOK(!raw?.error);
+          for(const choice of raw.choices||[]){
+            const message=choice.message;
+            if(!message)continue;
+            const thoughts=!dev&&!multi?profiles.musing(message,token):'';
+            delete message.reasoning_content;
+            delete message.reasoning;
+            delete message.reasoning_details;
+            if(thoughts)message.reasoning_content=thoughts;
+            if(!dev&&!multi&&typeof message.content==='string'){
+              requireOK(!message.content.includes(token));
+              message.content=profiles.stripThoughts(message.content);
+            }
+          }
+        }
         if(custom||multi){
           response.model=raw.model;
           response.usage=multi?devUsage(raw.usage||{}):chatUsage(raw.usage)
@@ -735,6 +824,10 @@ async function dispatch(body,signal,renewed=null){
       if(p&&allowBackup(diag)&&backoff())return [424,receipt];
       if(diag.reason==='provider_error')return [503,receipt];
       throw err
+    }
+    if(dev||multi){
+      const message=response.choices?.[0]?.message;
+      if(message)delete message.reasoning_content;
     }
     if(custom){
       // Check the decoded content too, including escapes and split text blocks.
@@ -775,11 +868,13 @@ function handler(){
   let listing=false,probing=false;
   const key='Bearer '+read('model.secret');
   return async(req,res)=>{
+    const transportInfo={};
     function respond(status,body={},unsent=false){
       // Keep error bodies identical for older hosts, including rejected content.
       const meter=status!==200&&body.route&&body.usage;
       const payload=JSON.stringify(body);
       res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','connection':'close',
+        ...(status!==200&&transportInfo.connection&&{'x-model-connection':transportInfo.connection}),
         ...(unsent&&{'x-not-sent':'1'}),...(meter&&{'x-model-usage':payload})});
       res.end(meter?'{}':payload)
     }
@@ -828,7 +923,7 @@ function handler(){
       if(busy[wanted]>=limit[wanted])return respond(503,{},true);
       busy[lane=wanted]++;
       const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(lane==='dev'?175500:40500)]);
-      const [status,out,refused]=await dispatch(body,signal);
+      const [status,out,refused]=await dispatch(body,signal,transportInfo);
       respond(status,out||{},refused)
     }catch{if(!res.destroyed)respond(502)}finally{if(lane)busy[lane]--}
   };

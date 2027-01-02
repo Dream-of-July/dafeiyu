@@ -35,6 +35,8 @@ LOOKBACK = [
      '可选 hours 小时数、by 为 me 本人、bot 大肥鱼或 all。不填 hours 就从头找到现在，只含本机还留着的原话。'),
 ]
 HISTORY = ('scope 为单个群序号。day 写 2026-11-03 看那天的日记和原话，本机没有就去 QQ 里翻，多久以前都行；去年的今天这种先自己算出日期。day 只写到月，或者只给 q，就从日记里找是哪天。可选 at 从几点看起(0–23)、q 2–36字关键词、by 同 find。')
+SHARED = ('猜得到大概是什么就先去查，别先反问。', '猜得到大概是什么就先去查，别先反问。「[分享：标题]」是能点开的，'
+          '别人问里面讲什么，就写进 need 去打开看，不用再要链接。')
 MANNER = [
     # Examples show how she talks. They no longer carry a fixed answer.
     ('有人认真问显卡现在该不该买 → 别买 / 现在就是最贵的时候 / 等过完年\n', '有人认真问两个里该买哪个 → 轻的那个 / 你说要天天背\n'),
@@ -222,6 +224,10 @@ class Turns(unittest.TestCase):
         private = ('禁言、解禁和撤回要到群里说才办得了。私聊里让你发群公告、改群名或给头衔，得先在工作台授权一次。\\n'
                    '他让你引用哪条来回，就在这条开头写（回#编号），发出去是引用，括号他看不到。\\n').encode()
         group, personal = frozen.rsplit(before, 1)
+        # Groups show a shared card as its title only, so there she is told that it opens.
+        old, new = (text.encode() for text in SHARED)
+        self.assertEqual(group.count(old), 2)
+        group = group.replace(old, new)
         now = json.loads(self.shanghai_inputs())
         # The note-taker now gets its lines grouped by day. Put the day back on every line to compare.
         noted = json.loads(now['composition'])

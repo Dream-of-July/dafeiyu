@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from platforms import capabilities, native
 from windows import workshop, workshop_job
@@ -312,6 +312,24 @@ class Limits(unittest.TestCase):
         self.assertEqual(answers, [])
         with patch.object(workspace.os, 'scandir', side_effect=PermissionError(13, 'locked')):
             self.assertRaises(PermissionError, workspace.disk_check, base)
+
+    def test_only_the_shipped_tests_may_make_links_and_nothing_follows_them(self):
+        import stat
+        import threading
+        import time
+        from windows import workshop_job, workspace
+        base = Path('C:/box')
+        link = Mock(path=str(base/'link'), stat=Mock(return_value=Mock(
+            st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT, st_mode=stat.S_IFDIR, st_size=0)))
+        with patch.object(workspace.os, 'scandir') as scan:
+            scan.return_value.__enter__.return_value = [link]
+            self.assertRaisesRegex(ValueError, 'reparse point', workspace.disk_check, base)
+            scan.reset_mock()
+            workspace.disk_check(base, links=True)
+            scan.assert_called_once_with(base)
+            run = lambda **k: workshop_job.watch(lambda _: 0, base, time.monotonic()+5, lambda: False, threading.Event(), **k)
+            self.assertRaisesRegex(ValueError, 'reparse point', run)
+            self.assertEqual(run(links=True), 0)
 
     @staticmethod
     def fail_with(answers):

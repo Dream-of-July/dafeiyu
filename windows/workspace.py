@@ -73,8 +73,9 @@ def entries(root, parts=(), *, skip=lambda parts: False):
                 raise ValueError('invalid workspace entry')
 
 
-def disk_check(work):
-    """Measure a box while its program works in it. Holding a folder open would stop the program from deleting it."""
+def disk_check(work, *, links=False):
+    """Measure a box while its program works in it. Holding a folder open would stop the program from deleting it.
+    The shipped tests make links to see them refused. With `links` those are passed over, and never followed."""
     total = count = 0
     folders = [(Path(work), 0)]
     while folders:
@@ -90,6 +91,8 @@ def disk_check(work):
                     except (FileNotFoundError, PermissionError):
                         continue  # deleted just now
                     if getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        if links:
+                            continue
                         raise ValueError('reparse point')
                     count += 1
                     total += info.st_size if stat.S_ISREG(info.st_mode) else 0

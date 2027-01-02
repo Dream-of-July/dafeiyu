@@ -20,7 +20,7 @@ export function costs(app, title = '') {
   const s = app.ws.spend, {auto, talk} = s, used = auto.cap_usd || auto.cap_tokens ? Math.round((1 - auto.left) * 100) : 100, base = s.cap ?? auto.cap_usd;
   const loose = part => part.unpriced ? `另有 ${tokens(part.unpriced)} 查不到价格` : '';
   return html`${group(title, html`${row('跟你聊', html`<span class="value num">${usd(talk.usd)}</span>`, {sub: loose(talk) || '不设上限', key: 'talk'})}
-      ${row('自动改进', html`<span class="value num">${usd(auto.usd)} / ${usd(auto.cap_usd)}</span>`, {sub: loose(auto) || '她自己修复和改进时使用', key: 'auto'})}
+      ${row('自动改进', html`<span class="value num">${usd(auto.usd)} / ${usd(auto.cap_usd)}</span>`, {sub: loose(auto) || '用于日记、自我修复和改进，不计入每日上限', key: 'auto'})}
       <div class="spend"><div class="bar-track ${used >= 90 ? 'warn' : ''}"><i style="width:${used}%"></i></div>${auto.left > 0 || !base ? '' : html`<p class="sub">今天的额度已用完，${midnight(app)} 后继续。你仍然可以跟她聊。</p>${said(app, 'spend.more')}${button('今天再给一份', 'spend-more')}`}</div>
       ${pick(app, 'spend.cap', '自动改进每天最多', CAPS.map(n => [n, n ? '$' + n : '不使用']), base, 'spend-cap', {unusual: n => '$' + n})}`,
   {note: s.subscription ? '使用订阅时不会另外扣费，金额按服务商的价格折算。' : '金额是按服务商价格估算的，以账单为准。'})}`;

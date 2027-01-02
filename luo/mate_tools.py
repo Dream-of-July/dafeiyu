@@ -8,7 +8,7 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
-from . import bili_card, harness, mate, mate_text, qq, qq_policy, qq_scope, research, search_policy, workshop_tools, writer
+from . import bili_card, harness, mate, mate_text, musing, qq, qq_policy, qq_scope, research, search_policy, workshop_tools, writer
 from .model import Model, ModelError
 
 
@@ -31,6 +31,8 @@ class Ask:
     quote_id: str = ""
     quote_images: int | None = None
     opening: bool = False
+    video_resume: tuple = ()
+    on_watching: object = None
 
 
 @dataclass(frozen=True)
@@ -40,10 +42,11 @@ class Found:
     error: str = ''
     trace: tuple = ()
     session: object = None
+    steps: tuple = ()  # for the owner to read, see musing.step
 
 
 _SECONDS = 90
-_MEMBER = frozenset('groups find recent history around topics member members public web_search read_page '
+_MEMBER = frozenset('groups find recent history around topics member members public web_search read_page watch_video '
                     'snow_docs qq_action dev_status reply_delay direct image_match fix_name'.split())
 _LOCAL = frozenset('groups find recent history around topics member image_match'.split())
 # The account's request queue, filesets and posts, and the public feed/comment objects
@@ -235,13 +238,20 @@ class _Clock:
 
 
 class _Model:
-    def __init__(self, model, clock):
+    def __init__(self, model, clock, steps=None):
         # Live group Harness adds unrelated chat previews using a thread-bound
         # connection. Its delegate still holds the original meter and guard.
         self.model = model.delegate if isinstance(model, harness.Harness) else model
         self.clock = clock
+        self.steps = [] if steps is None else steps
 
     def generate(self, *args):
+        answer = self._generate(*args)
+        if thoughts := musing.chain_of(answer):
+            self.steps.append(dict(kind='think', see='', ideas=[], chain=thoughts))
+        return answer
+
+    def _generate(self, *args):
         if not self.clock.active():
             raise ModelError('interrupted')
         if isinstance(self.model, Model):
@@ -266,7 +276,7 @@ def _host(url):
     return urlsplit(url).hostname or ''
 
 
-def _restrict(s, ask, owner, clock, urls, given):
+def _restrict(s, ask, owner, clock, urls, given, steps):
     s.tools = {key: tool for key, tool in s.tools.items()
                if (owner or key in _MEMBER or key.startswith(('ws_', 'custom_qq_')))
                and (not ask.opening or key in _MEMBER and key not in ('fix_name', 'reply_delay'))
@@ -276,6 +286,20 @@ def _restrict(s, ask, owner, clock, urls, given):
 
     def wrap(key, execute, *, workshop=False):
         def run(*args, **kwargs):
+            title = s.tools[key].title if key in s.tools else key
+            try:
+                value = call(*args, **kwargs)
+            except Exception:
+                steps.append(musing.step(key, title, kwargs, None))
+                raise
+            if value:
+                result = value[0]
+                if key in ('read_page', 'watch_video') and isinstance(result, dict) and result.get('available') and getattr(s, 'read_pages', None):
+                    result = dict(result, url=next(reversed(s.read_pages)))  # The page just opened.
+                steps.append(musing.step(key, title, kwargs, result))
+            return value
+
+        def call(*args, **kwargs):
             nonlocal built
             if key == 'qq_action':
                 action = args[0] if args else kwargs.get('action')
@@ -302,6 +326,9 @@ def _restrict(s, ask, owner, clock, urls, given):
             else:
                 value = clock.call(execute, *args, **kwargs)
             if value:
+                # Persist before the model sees "watching", on the lookup connection's thread.
+                if (key == 'watch_video' and ask.on_watching and value[0].get('status') == 'watching'):
+                    ask.on_watching(s.db, s.video_tickets)
                 if key == 'snow_docs' and isinstance(value[0], dict):
                     workshop_tools.routes(value[0], dict(s.workshop_ids, kind='group' if ask.room else 'private'),
                                           broker=getattr(s.app.forge, 'qq', None), owner=owner,
@@ -328,7 +355,9 @@ def _restrict(s, ask, owner, clock, urls, given):
                     s.name_fixed = value[0]['message']  # It stays changed, whatever happens to the rest of the turn.
                 # Collect actual results before the loop trims old events.
                 found = list(_links(value[0]))
-                if key == 'read_page':
+                if key == 'watch_video':
+                    found = list(getattr(s, 'video_pages', ()))
+                elif key == 'read_page':
                     # A page may name any address. Pass on only the site she was sent to.
                     sites = {_host(url) for url in (*given, *urls)}
                     found = [url for url in found if _host(url) in sites]
@@ -371,6 +400,7 @@ def _error(exc):
 def collect(studio, db, model, ask, *, now, guard) -> Found:
     clock = _Clock(guard)
     s = None
+    steps = []
 
     def finish(error='', text='', urls=()):
         active = clock.active()
@@ -390,7 +420,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
                         error = '中断了'
                 except Exception:
                     error = '中断了'
-        return Found(text, tuple(urls), error, tuple(s.trace) if s else (), s)
+        return Found(text, tuple(urls), error, tuple(s.trace) if s else (), s, tuple(steps))
 
     try:
         scope = dict(room=ask.room, db=db) if ask.room else dict(private=ask.private)
@@ -404,11 +434,13 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         s.moderation_succeeded = s.other_results = False
         s.observing = False
         s.search_request = ask.text
+        s.video_resume = ask.video_resume
+        s.lookup_end = clock.end
         s.limits = dict(s.limits, turn_seconds=min(_SECONDS, s.limits['turn_seconds']))
         owner = bool(ask.uid and ask.uid == getattr(studio, 'july', None))
         urls = {}
         requested_urls = list(_links(ask.text))
-        rooms = _restrict(s, ask, owner, clock, urls, requested_urls)
+        rooms = _restrict(s, ask, owner, clock, urls, requested_urls, steps)
         _describe(s, ask)
         for card in s.card_sources:
             if isinstance(card, dict):
@@ -418,6 +450,13 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         payload = dict(task='群聊' if ask.room else '私聊', route='direct', speaker=ask.speaker,
                        text=ask.text, direct_text=ask.text, need=ask.need, recent=list(ask.recent),
                        quote=ask.quote, is_july=owner, local_time=s.date(now))
+        if ask.video_resume:
+            from . import bili_text
+            payload['video_urls'] = bili_text.links(ask.video_resume)
+        # A quoted card may have scrolled out of recent. Its title alone
+        # gives the lookup model no URL to pass to read_page.
+        if ask.room and (shared := [card['url'] for card in s.card_sources if isinstance(card, dict)]):
+            payload['card_urls'] = list(dict.fromkeys(shared))
         if ask.quote:
             payload['quote'] = {k: v for k, v in ask.quote.items()
                                 if k not in ('id', 'mid', 'message_id', 'sender_id', 'room_id', 'quote_id')}
@@ -434,7 +473,7 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
                 del s.read_programs
         failure = ''
         try:
-            out = s.generate(_Model(model, clock), mate_text.TOOLS, payload, list(ask.images), now)
+            out = s.generate(_Model(model, clock, steps), mate_text.TOOLS, payload, list(ask.images), now)
         except Exception as exc:
             failure = _error(exc)
         # Keep the lazy room catalog intact during tool dispatch. Include QQ

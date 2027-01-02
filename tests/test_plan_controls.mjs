@@ -20,7 +20,7 @@ const now=()=>Math.floor(Date.now()/1000);
 const plan=(overrides={})=>write('subscription.json',{eligible:true,scope:'resource.invoke chatgpt.tokens.use.direct',expires:now()+3000,access_token:'local-sub',...overrides});
 const config=(route,extra={})=>write('controls.json',{route,retry:true,cooldown:60,channelModel:'gpt-5.1',apiModel:'gpt-5-mini',...extra});
 const body={model:terra,stream:false,max_tokens:1536,response_format:{type:'json_object'},messages:[{role:'system',content:'format'},{role:'user',content:'data'}]};
-let listener, mode='ok', fields;
+let listener, mode='ok', paidMode=null, fields;
 const pair=generateKeyPairSync('rsa',{modulusLength:2048});
 const part=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
 let nonce;
@@ -81,6 +81,9 @@ try {
      const ids=['gpt-5.1','gpt-6','gpt-5.1','gpt-5-pro','gpt-5-codex','gpt-4o','gpt-5-mini','gpt-6.1-audio','gpt-5\nbad','evil'];
      return Response.json(sub?{models:[...ids.map(slug=>({slug,visibility:'list'})),{slug:'gpt-5.2',visibility:'hide'}]}:{data:[...ids.map(id=>({id})),{id:'gpt-5.3'}]});
    }
+   if(!sub&&paidMode==='away')throw Object.assign(new TypeError('fetch failed'),{cause:{code:'ECONNREFUSED'}});
+   if(!sub&&paidMode==='cut')throw Object.assign(new TypeError('fetch failed'),{cause:{code:'ECONNRESET'}});
+   if(!sub&&paidMode)return Response.json({error:{code:paidMode==='broke'?'insufficient_quota':'other'}},{status:paidMode==='broke'?429:paidMode});
    if(!sub) return Response.json({choices:[{message:{content:'{}'}}]});
    if(mode==='auth-rejected'||(mode==='auth-renew'&&key==='Bearer local-sub'))return Response.json({error:{code:'invalid_api_key'}},{status:401});
    if(mode==='quota')return Response.json({error:{code:'subscription_sharing_usage_limit_exceeded'}},{status:429});
@@ -140,6 +143,55 @@ try {
  mode='error';
  assert.equal(await call(),424);
  plan();mode='ok';
+ // The paid line may lead, with the subscription standing by.
+ const order=on=>write('paid-first.json',{on}),lane=async()=>(await health()).selected,sub=()=>seen.at(-1).sub;
+ order(true);
+ for(const route of ['api','subscription']){config(route);assert.equal(await lane(),route);}
+ config('auto');
+ assert.equal(await lane(),'api');
+ assert.equal((await health()).activeModel,'gpt-5-mini');
+ assert.equal(await call(),200);assert.equal(sub(),false);
+ for(const [fail,http] of [[401,401],[402,402],[404,404],[429,429],[500,500],['broke',402],['away',0]]){
+   paidMode=fail;
+   // A different model each time, so that the last rest does not carry over.
+   config('auto',{apiModel:{401:'gpt-5-mini',402:'gpt-5.1',404:'gpt-5',429:'gpt-5.2',500:'gpt-6',broke:'gpt-5-nano',away:'gpt-4o'}[fail]});
+   assert.equal(await call({...body,reserved_route:'openai'}),424,String(fail));
+   assert.equal(sub(),false);
+   assert.equal(await lane(),'subscription');
+   assert.equal((await health()).paidIssue.http,http);
+   const asked=seen.length;
+   assert.equal(await call({...body,reserved_route:'subscription'}),200);
+   assert.deepEqual([seen.length-asked,sub()],[1,true]);
+ }
+ // A bad request is hers, and a cut connection may have been billed. Neither is answered twice.
+ paidMode=400;config('auto');
+ assert.equal(await call(),400);assert.equal(await lane(),'api');
+ paidMode='cut';
+ assert.equal(await call(),502);assert.equal(await lane(),'subscription');
+ // Another model is another line, and switching at once can be turned off.
+ paidMode=500;config('auto',{apiModel:'gpt-5.1-2026-01-01',retry:false});
+ assert.equal(await lane(),'api');
+ assert.equal(await call(),500);assert.equal(await lane(),'subscription');
+ // Both out: say so, then ask the paid line again and never bounce between the two.
+ config('auto',{apiModel:'gpt-5.1-2026-01-02'});
+ assert.equal(await call(),424);
+ mode='quota';
+ assert.equal(await call(),429);
+ assert.equal(await lane(),'api');
+ assert.equal(await call(),500);
+ paidMode=null;
+ assert.equal(await call(),200);assert.equal(sub(),false);
+ // Without a key the subscription answers.
+ plan();mode='ok';
+ fs.unlinkSync(path.join(data,'openai.secret'));
+ assert.equal(await lane(),'subscription');
+ assert.equal(await call(),200);assert.equal(sub(),true);
+ write('openai.secret','local-api');
+ write('paid-first.json','{"on":1}');
+ assert.equal(await lane(),'blocked');
+ fs.unlinkSync(path.join(data,'paid-first.json'));
+ config('auto');
+ assert.equal(await lane(),'subscription');
  const count=seen.length;
  assert.equal((await rpc('/model-options',undefined,{authorization:'Bearer bad'}))[0],403);
  assert.equal((await rpc('/model-options',undefined,{origin:'https://untrusted.invalid'}))[0],403);

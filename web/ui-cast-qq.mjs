@@ -1,6 +1,6 @@
 // Her QQ account follows the character: the picture she has there, her nickname, and her name in every group.
 import {html, attr} from './ui-dom.mjs';
-import {button, said, text} from './ui-kit.mjs';
+import {button, fold, said, text} from './ui-kit.mjs';
 import {inUse, portrait} from './ui-sea.mjs';
 import {SCENES} from './ui-scenes.mjs';
 import {change, hold, isOn, noteOf, viewed} from './ui-cast.mjs';
@@ -48,10 +48,9 @@ export function news(app) {
 }
 export function account(app) {
   const c = viewed(app), {src, sky, own} = shown(c), key = noteOf(app, 'qq');
-  return html`<section class="group" data-key="qq"><header><h2>QQ 头像</h2>${said(app, key)}${button('更换', 'qq-pick', '', {busy: app.note(key).busy})}</header>
-    <div class="block clear" data-lens><div class="row"><span class="qq-pic"${attr('data-scene', sky && c.theme.scene)}><img src="${src}" alt=""></span>
-      <span class="main">${c.name}</span>${own ? text('移除', 'qq-drop') : ''}${isOn(app) ? button('同步到 QQ', 'qq-now', '', {busy: app.qq?.phase === 'running'}) : ''}</div>
-      ${isOn(app) && app.cast?.before ? html`<div class="row"><span class="qq-pic"><img src="${app.cast.before}" alt=""></span><span class="main">原来的头像</span>${button('换回', 'qq-before', '', {busy: app.qq?.phase === 'running'})}</div>` : ''}</div></section>`;
+  return fold('QQ 头像', html`<div class="row"><span class="qq-pic"${attr('data-scene', sky && c.theme.scene)}><img src="${src}" alt=""></span>
+      <span class="main"></span>${own ? text('移除', 'qq-drop') : ''}${button('更换', 'qq-pick', '', {busy: app.note(key).busy})}${isOn(app) ? button('同步到 QQ', 'qq-now', '', {busy: app.qq?.phase === 'running'}) : ''}</div>
+      ${isOn(app) && app.cast?.before ? html`<div class="row"><span class="qq-pic"><img src="${app.cast.before}" alt=""></span><span class="main">原来的头像</span>${button('换回', 'qq-before', '', {busy: app.qq?.phase === 'running'})}</div>` : ''}`, {key: 'qq', aside: said(app, key)});
 }
 
 const put = async (app, route, body, done) => { if (await change(app, noteOf(app, 'qq'), route, {id: viewed(app).id, kind: 'qq', state: '', ...body}, done, {timeout: 30000}) && isOn(app)) await toQQ(app); };

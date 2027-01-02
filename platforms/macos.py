@@ -164,13 +164,15 @@ class Setup:
 class Updates:
     """Only the manager downloads, validates and installs the requested release."""
 
-    def check(self):
-        from luo import outside
-        return outside.call('update_check')
+    channels = True
 
-    def install(self, version):
+    def check(self, beta=False):
         from luo import outside
-        return outside.call('update_start', version=version)
+        return outside.call('update_check', beta=beta)
+
+    def install(self, version, beta=False):
+        from luo import outside
+        return outside.call('update_start', version=version, beta=beta)
 
     def state(self):
         from luo import outside

@@ -29,7 +29,7 @@ from platforms.base import atomic_write
 from . import __version__, billing, character, character_pictures, character_qq, storage, owner as owner_info
 from .loopback import ThreadingHTTPServer
 from . import dev_files, official
-from . import fatigue, forge, hearing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
+from . import fatigue, forge, hearing, musing, snow_tools, research, recall, controls, biography, moderation, evolution, media_repair, preview_image, private_inbox, room_context, public_feed, directory as presentation, emoji_library, liveconfig, live, onebot, discovery, events, memory, rhythm, voice, voice_lines, stickers, carry_closeness
 from .anthropic import ClaudeModel
 from .engine import Config, Engine
 from . import api_profiles, card_page, card_worker, cards, mate_live, person, self_voice, writer
@@ -278,8 +278,7 @@ class Pool:
                         or self.studio.session.get('base')!='http://127.0.0.1:18766/v1'
                         or time.monotonic()-start>10):
                     raise
-                route=self.studio.links.status()
-                if not route.get('available') or route.get('subscription') is not False:
+                if not self._other_line():
                     raise
             # The first attempt has already reached the provider.
             if self.studio.halt.is_set() or called_off():
@@ -365,9 +364,19 @@ class Pool:
                 if (line is not None or retry or exc.code!='http_424' or not self._gateway()
                         or not self.studio.links or time.monotonic()-start>10):
                     raise
-                route=self.studio.links.status()
-                if not route.get('available') or route.get('subscription') is not False:
+                if not self._other_line():
                     raise
+
+    def _other_line(self):
+        """After a 424: whether the gateway has settled on the line that stands by."""
+        status=self.studio.links.status()
+        if not status.get('available'):return False
+        if self._paid_first():return status.get('selected') in ('subscription','api')
+        return status.get('subscription') is False
+
+    def _paid_first(self):
+        c=getattr(self.studio,'controls',controls.DEFAULTS)
+        return c.get('route')=='auto' and c.get('paidFirst') is True
 
     def _dev_cache(self):
         app=self.studio
@@ -390,7 +399,8 @@ class Pool:
     def _dev_default(self,status):
         c=getattr(self.studio,'controls',controls.DEFAULTS)
         if self._gateway() or getattr(self.studio,'without_node',False):
-            if self._gateway() and (c['route']=='subscription' or c['route']=='auto' and
+            if self._gateway() and (c['route']=='subscription' or self._paid_first() and
+                    status.get('selected')=='subscription' or c['route']=='auto' and not self._paid_first() and
                     status.get('subscription',capabilities.for_app(self.studio).supervisor_binding)):
                 return 'subscription',None,c['channelModel']
             if c['apiProfile']:
@@ -538,7 +548,9 @@ class Pool:
                 self.billed+=1
                 task='群聊写稿' if isinstance(payload,writer.Payload) else payload.get('task','opinion')
                 record_op(db,actual,self.lane,task,outcome,prompt,output,charge,getattr(client,'cached',0),
-                          bill=client.bill,restart=getattr(payload,'restart',None))
+                          bill=client.bill,restart=getattr(payload,'restart',None),
+                          kind=getattr(payload,'kind','other'),reminder=bool(getattr(payload,'reminder','')),
+                          cache_info=getattr(client,'cache_info',None))
             elif getattr(self,'no_charge',None):
                 self.no_charge()
             if db.isolation_level is not None:db.commit()
@@ -1743,10 +1755,10 @@ class Studio:
             try:
                 if route=='update-check':
                     check(not p or set(p)=={'force'} and p['force'] is True)
-                    return self.official.check(force=bool(p))
+                    return self.official.check(force=bool(p),beta=self.controls.get('beta',False))
                 if route=='update-start':
                     check(set(p)=={'version'} and type(p['version']) is str)
-                    return self.official.start(p['version'])
+                    return self.official.start(p['version'],beta=self.controls.get('beta',False))
                 check(not p)
                 return self.official.state()
             except ValueError as error:
@@ -1897,6 +1909,8 @@ class Studio:
                 except LookupError:raise Problem('请先填写所选 API 的密钥。',409) from None
                 except ValueError:raise Problem('请检查供应商、密钥格式和模型名。',400) from None
                 else:
+                    if before['beta']!=self.controls['beta']:
+                        self.official.invalidate()
                     if before['fatigue']!=self.controls['fatigue']:
                         self._check_rest(int(time.time()))
                     # Invalidate pending work before a queued request can see the new recipient.
@@ -2080,6 +2094,14 @@ class Studio:
         if route=='home-peek':
             check(room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
             return self._home_peek(room)
+        if route=='mind':
+            ident=number(p.get('id'),1,2**53)
+            if 'contact' in p:
+                check(self.inbox and self.inbox.binding_current() and self.inbox.ids.get(string(p['contact'],48)),'私聊配置已变更',403)
+                return self.inbox.mind(p['contact'],ident)
+            check(room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
+            with closing(_conn(self.path)) as db:
+                return musing.read(db,room,ident)
         if route=='state':
             check(not room or room in self.rooms,'无法访问此群聊，请重新打开工作台',409)
             return _poll_reply(p, self.state(room))
@@ -2148,6 +2170,11 @@ class Studio:
             check(self.live and not self.halt.is_set(),'表情功能暂不可用',409)
             self._save_manual(mediaPaused=paused)
             if paused and getattr(self,'timeline',None):self.timeline.films.drop()
+        elif route=='fatigue-reset':
+            check(set(p)<={'room'})
+            now=int(time.time())
+            fatigue.meter(self).reset(now)
+            self._check_rest(now)
         elif route=='online-override':
             hours=p.get('hours')
             check((type(hours) is int and hours in (0,1,3)) or hours=='next')

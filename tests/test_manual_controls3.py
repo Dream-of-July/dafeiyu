@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from private_permissions import assert_private_file
-from luo import biography, emoji_library, evolution, live, media_repair, rhythm, studio
+from luo import biography, emoji_library, evolution, fatigue, live, media_repair, rhythm, studio
 from luo.engine import Config, Engine
 
 
@@ -205,6 +205,52 @@ class ManualControls(unittest.TestCase):
         self.assertEqual(state['fatigue'],dict(on=False,value=0,resting=False,until=0))
         self.assertFalse(self.restart().state('')['fatigue']['on'])
 
+    def test_beta_switch_invalidates_inflight_and_persists(self):
+        from luo import outside
+        app = self.app
+        app.official.managed = True
+        entered, resume = threading.Event(), threading.Event()
+        results = []
+        handler = studio.Handler.__new__(studio.Handler)
+        handler.server = NS(studio=app)
+
+        def check_update():
+            return handler._action('update-check', {})
+
+        def update(op, beta):
+            if beta:
+                entered.set()
+                resume.wait(5)
+            return dict(newer=beta, beta=beta, version='2.0.0' if beta else '1.5.0')
+
+        def switch(value):
+            state = self.post('state')
+            with patch.object(studio.liveconfig, 'exists_unchanged', return_value=True):
+                self.post('controls', dict(controls=dict(beta=value), version=state['controlVersion']))
+
+        with patch.object(outside, 'call', side_effect=update) as call:
+            self.assertFalse(self.post('state')['controls']['beta'])
+            self.assertFalse(app.official.check()['available'])
+            switch(True)
+            worker = threading.Thread(target=lambda: results.append(check_update()))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                switch(False)
+                switch(True)
+            finally:
+                resume.set()
+                worker.join(5)
+            self.assertTrue(results[0]['available'])
+            self.assertTrue(check_update()['available'])
+            self.assertEqual(call.call_count, 3)
+            self.assertTrue(check_update()['available'])
+            self.assertEqual(call.call_count, 3)
+            switch(False)
+            self.assertFalse(check_update()['available'])
+            self.assertEqual(call.call_count, 4)
+        self.assertFalse(self.restart().state('')['controls']['beta'])
+
     def test_online_override_durations_expiry_and_live_away(self):
         app = self.app
         zone = 'Asia/Tokyo'
@@ -231,6 +277,17 @@ class ManualControls(unittest.TestCase):
             self.assertEqual(app.live._blocked(turn), 'away')
             self.assertEqual(app.online_until, now+3600)
             self.assertEqual(self.restart().online_until, now+3600)
+
+    def test_fatigue_reset_ends_the_rest(self):
+        now = epoch('2026-12-19', '12:00', 'Asia/Shanghai')
+        with patch.object(time, 'time', return_value=now):
+            meter = fatigue.meter(self.app)
+            meter.at, meter.points = now, fatigue.TOP
+            self.assertTrue(self.post('state')['fatigue']['resting'])
+            state = self.post('fatigue-reset')
+            self.assertEqual(state['fatigue'], dict(on=True, value=0, resting=False, until=0))
+            self.assertFalse(meter.blocked(now))
+        self.post('fatigue-reset', {'value': 50}, status=400)
 
     def test_boundary_wraps_midnight_and_handles_daylight_saving(self):
         zone = 'Europe/London'

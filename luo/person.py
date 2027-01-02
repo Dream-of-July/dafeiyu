@@ -6,7 +6,7 @@ import re
 import time
 import unicodedata
 
-from . import other_ai, cards, curiosity, emoji_library, localtime, memory, names, owner as owner_info, rhythm, turns
+from . import other_ai, cards, curiosity, emoji_library, localtime, memory, musing, names, owner as owner_info, rhythm, turns
 from .directory import _closeness_score, clean
 
 
@@ -316,6 +316,8 @@ def forget_all(app, db, uid, cutoff):
         db.execute('BEGIN IMMEDIATE')
         rooms = forget(db, uid, app.bot, app.july, cutoff, directory=directory)
         cutoff = db.execute('SELECT ts FROM person_cutoff WHERE uid=?', (uid,)).fetchone()[0]
+        for room in rooms:
+            musing.erase(db, room)
     from . import workshop_runs
     workshop_runs.erase(app, sender=uid)
     inbox = app.inbox

@@ -100,6 +100,8 @@ class Store:
         self.epoch = 0
         self.ready = bool(box.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='visits'").fetchone())
+        from . import errands
+        self.errands = errands.Queue(self)
         if self.ready:
             # The inbox has already converted interrupted sends to unknown.
             with box.db:
@@ -125,6 +127,7 @@ class Store:
         with self.box._sql, self.box.db:
             self.epoch += 1
             self.friends = None
+            self.errands.clear()
             if self.ready:
                 self.box.db.execute('DELETE FROM visits')
 
@@ -145,6 +148,7 @@ class Store:
 
     def drop(self, uid, mid=None, cutoff=None):
         # Called inside the inbox's existing forget, stop or recall transaction.
+        self.errands.drop(uid,mid,cutoff)
         if not self.ready:
             return
         if mid is None and cutoff is None:
@@ -163,7 +167,7 @@ class Store:
     def _group_db(self):
         return closing(storage.connect(self.app.path.as_uri()+'?mode=ro', uri=True, timeout=1))
 
-    def _friends(self, refresh=True):
+    def _friends(self, refresh=True, *, age=FRIEND_TTL):
         wire = self.app.transport
         generation, epoch, now = wire.generation, self.epoch, base._now()
         def current():
@@ -172,7 +176,7 @@ class Store:
         if not current():
             return {}
         cached = self.friends
-        if cached and cached[0] is wire and cached[1] == generation and 0 <= now-cached[2] < FRIEND_TTL:
+        if cached and cached[0] is wire and cached[1] == generation and 0 <= now-cached[2] < age:
             return cached[3]
         if not refresh:
             return {}
@@ -331,7 +335,7 @@ class Store:
             zone = self.app.settings.get('timezone', localtime.DEFAULT)
             start = base._day(now, zone)
             end = localtime.midnight_from(start+1, zone)
-            sent = box.db.execute("""SELECT uid FROM inbox WHERE mid LIKE ? AND mid<>?
+            sent = box.db.execute("""SELECT uid FROM inbox WHERE mid LIKE ? AND mid NOT LIKE 'visit:%:%' AND mid<>?
                 AND sent_at>=? AND sent_at<? AND status IN ('sending','unknown','sent')""",
                 (base.VISIT_PREFIX+'%', mid, start, end)).fetchall()
             if len(sent) >= DAILY or (uid,) in sent:

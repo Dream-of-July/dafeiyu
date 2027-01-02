@@ -3,6 +3,7 @@ import {html, attr} from './ui-dom.mjs';
 import {said, text} from './ui-kit.mjs';
 import {patient, safe} from './ui-settings-kit.mjs';
 import {OFFICIAL, hostOf} from './ui-model-facts.mjs';
+import {modelsOf, presetActions, vendorField} from './ui-presets.mjs';
 import {canonicalBase, change, foot, help, openOfficial, openSheet, secret, wrong} from './ui-connection.mjs';
 
 const PATHS = {chat: '/chat/completions', responses: '/responses', messages: '/messages'};
@@ -27,10 +28,11 @@ function profileSheet(app) {
   const input = (name, label, more = {}, under = '') => html`<label class="field"><span>${label}</span><input class="input" name="${name}" value="${d[name]}" data-input="draft" maxlength="${more.max}" placeholder="${more.hint}" autocomplete="off" autocapitalize="off" spellcheck="false"${attr('list', more.list, more.list)}${attr('aria-invalid', d.error?.at === name, 'true')}>${help(d, name)}${under}</label>`;
   return html`<form data-submit="profile-save"><h2>${d.prior ? d.prior.name : d.copy ? '复制服务商' : '添加服务商'}</h2>
     <p>${live ? '此服务商正在使用或作为备用。保存后，聊天内容和图片将发送到此地址，费用由服务商收取。' : '仅保存设置。选用后，聊天内容和图片才会发送到此地址，费用由服务商收取。'}</p>
+    ${d.prior || d.copy ? '' : vendorField(d)}
     ${input('name', '名称', {max: 48, hint: '例如：日常聊天'})}
     ${input('base', '地址', {max: 512, hint: 'https://api.example.com/v1'}, base && !d.error ? html`<small>将发送给 ${hostOf(base)}</small>` : '')}
     ${secret(d, reuse ? '已保存，留空则保持不变' : '粘贴服务商提供的密钥')}
-    ${input('model', '模型', {max: 160, hint: '服务商提供的模型名称', list: 'profile-names'})}<datalist id="profile-names">${(d.names || []).map(id => html`<option value="${id}"></option>`)}</datalist>
+    ${input('model', '模型', {max: 160, hint: '服务商提供的模型名称', list: 'profile-names'})}<datalist id="profile-names">${(d.names || modelsOf(d.base)).map(id => html`<option value="${id}"></option>`)}</datalist>
     ${reuse && !d.typed ? html`<div class="under">${text(d.names ? `已找到 ${d.names.length} 个模型，可在上方选择` : '载入模型列表', 'profile-names', '', {disabled: app.note('names').busy || d.names})}${said(app, 'names')}</div>` : ''}
     <label class="field"><span>接口</span><select class="pick wide" name="format" data-change="draft">${FORMATS.map(([v, t]) => html`<option value="${v}"${attr('selected', v === d.format)}>${t}</option>`)}</select></label>
     ${base ? html`<details class="fold tech" data-keep><summary><span style="flex:1">完整地址</span></summary><div>${base + PATHS[d.format.split(':')[1]]}</div></details>` : ''}
@@ -39,6 +41,7 @@ function profileSheet(app) {
 }
 const openProfile = (app, prior, error) => openSheet(app, profileSheet, {prior, error, name: prior?.name || '', base: prior?.base || '', model: prior?.model || '', format: prior ? `${prior.format}:${prior.style}` : 'openai:chat'}, 'profile');
 export const profileActions = {
+  ...presetActions,
   profile: (app, el) => openProfile(app, app.S.apiProfiles.find(p => p.id === el.dataset.arg)),
   async pay(app, el) {
     const id = el.value, S = app.S, own = S.apiProfiles?.find(p => p.id === id);

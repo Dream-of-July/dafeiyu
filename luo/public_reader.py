@@ -178,7 +178,7 @@ def _request(url,end,guard):
     return _send(p,p.path+('?'+p.query if p.query else ''),end,guard)
 
 
-def _send(p,target,end,guard):
+def _send(p,target,end,guard,*,audio=None,strict=False):
     """Transport only. Each caller must authorize its exact endpoint first."""
     if (p.scheme!='https' or p.netloc!=p.hostname or not valid_host(p.hostname) or p.fragment
             or target!=p.path+('?'+p.query if p.query else '') or not target.startswith('/')
@@ -190,7 +190,11 @@ def _send(p,target,end,guard):
     if not ips or any(not _public_ip(x) for x in ips):
         raise ValueError('not public')
     address=min(ips,key=lambda x:x.version)
-    wire=('GET '+target+' HTTP/1.1\r\nHost: '+p.hostname+'\r\n'
+    headers=''
+    if audio is not None:
+        start,stop,maximum=audio
+        headers=f'Referer: https://www.bilibili.com/\r\nRange: bytes={start}-{stop}\r\n'
+    wire=('GET '+target+' HTTP/1.1\r\nHost: '+p.hostname+'\r\n'+headers+
           'Accept-Encoding: identity\r\nUser-Agent: Dafeiyu/1.0 (+public preview)\r\n'
           'Connection: close\r\n\r\n').encode('ascii')
     ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -210,12 +214,28 @@ def _send(p,target,end,guard):
                     if not loc or len(loc)>1536:
                         raise ValueError('redirect')
                     return resp.status,loc,b''
-                if (resp.status!=200 or resp.getheader('Content-Encoding','identity').lower()!='identity'
-                        or resp.getheader('Content-Disposition','').lower().startswith('attachment')):
+                if (resp.status!=(206 if audio else 200) or resp.getheader('Content-Encoding','identity').lower()!='identity'
+                        or not audio and resp.getheader('Content-Disposition','').lower().startswith('attachment')):
                     raise ValueError('unsupported')
                 size=resp.getheader('Content-Length')
+                if audio:
+                    match=re.fullmatch(r'bytes ([0-9]{1,8})-([0-9]{1,8})/([0-9]{1,8})',resp.getheader('Content-Range',''))
+                    if not match:raise ValueError('missing range')
+                    first,last,total=map(int,match.groups())
+                    if first!=start or last!=min(stop,total-1) or not first<=last<total<=maximum:
+                        raise ValueError('invalid range')
+                    length=last-first+1
+                    if size is not None and size!=str(length):raise ValueError('invalid length')
+                    data=bytearray()
+                    while len(data)<length:
+                        tls.settimeout(_check(guard,end))
+                        chunk=resp.read1(min(32768,length-len(data)))
+                        if not chunk:raise ValueError('truncated')
+                        data.extend(chunk)
+                    if size is None and resp.read1(1):raise ValueError('oversize')
+                    return 206,str(total),bytes(data)
                 content_type=resp.getheader('Content-Type','')
-                html=content_type.partition(';')[0].strip().lower() in ('text/html','application/xhtml+xml')
+                html=not strict and content_type.partition(';')[0].strip().lower() in ('text/html','application/xhtml+xml')
                 if size is not None and (not re.fullmatch('[0-9]{1,8}',size) or int(size)>_MAX and not html):
                     raise ValueError('oversize')
                 data=bytearray()

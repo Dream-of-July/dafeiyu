@@ -1,4 +1,5 @@
 // Her own stickers: a wall of pictures with what she wrote down about each, and beside it the one you picked.
+import {pronoun, read} from './ui-cast.mjs';
 import {html, attr, when} from './ui-dom.mjs';
 import {button, empty, found, group, link, said, segments, sideBar, toggle, waiting} from './ui-kit.mjs';
 import {local} from './ui-bubbles.mjs';
@@ -6,8 +7,8 @@ import {pick} from './ui-settings-kit.mjs';
 
 const USE = [['off', '从不'], ['quiet', '较少'], ['normal', '适中'], ['lively', '不限']];
 const USE_NOTE = {off: '只发送文字。', quiet: '在同一聊天中，至少间隔 30 分钟且有 20 条新消息后，才会再次发送。', normal: '在同一聊天中，至少间隔 8 分钟且有 6 条新消息后，才会再次发送。', lively: '由她自行决定，不限制间隔。'};
-const SHELVES = [['all', '全部', 'total'], ['approved', '使用中', 'approved'], ['pending', '未收藏', 'pending'], ['disabled', '停用', 'disabled']];
-const NONE = {all: ['暂无表情', '她在聊天中存下的表情会显示在这里。'], approved: ['暂无可用表情', '她存下表情后即可使用。'], pending: ['没有未收藏的表情'], disabled: ['没有已停用的表情', '可在表情详情中停用。']};
+const SHELVES = [['all', '全部', 'total'], ['approved', '使用中', 'approved'], ['pending', '没收下', 'pending'], ['disabled', '停用', 'disabled']];
+const NONE = {all: ['暂无表情', '她在聊天中存下的表情会显示在这里。'], approved: ['暂无可用表情', '她存下表情后即可使用。'], pending: ['没有没收下的表情'], disabled: ['没有已停用的表情', '可在表情详情中停用。']};
 const PAGE = 24;
 const PACE = [[10, '10 张'], [30, '30 张'], [100, '100 张'], [300, '300 张'], [1000, '1,000 张'], [5000, '5,000 张']];
 const SPACE = [[500, '500 MB'], [1000, '1 GB'], [2000, '2 GB'], [5000, '5 GB'], [10000, '10 GB'], [20000, '20 GB']];
@@ -15,7 +16,7 @@ const size = mb => mb < 1000 ? `${Math.round(mb)} MB` : `${+(mb / 1000).toFixed(
 
 const on = (item, shelf) => shelf === 'all' || item.state === shelf;
 /** What stands under a picture. */
-const caption = x => x.usable ? x.note || x.intent : x.state === 'disabled' ? '已停用' : x.auto_reviewable ? '待整理' : '未收藏';
+const caption = (app, x) => x.usable ? x.note || x.intent : x.state === 'disabled' ? '已停用' : x.auto_reviewable ? `等${pronoun(app)}整理` : '没收下';
 
 async function load(app, more = false) {
   const u = app.ui, shelf = u.shelf || 'all', turn = u.turn = (u.turn || 0) + 1;
@@ -53,8 +54,8 @@ function wall(app) {
   const pick = places.length > 1 || from !== 'all' ? html`<select class="pick" data-change="from" aria-label="来源"><option value="all">全部来源</option>${places.map(p => html`<option value="${p.id}"${attr('selected', p.id === from)}>${p.name}（${p.count}）</option>`)}</select>` : '';
   const shelves = u.stats ? html`<div class="seg shelves" role="radiogroup" aria-label="筛选">${SHELVES.map(([id, name, n]) => html`<label><input type="radio" name="shelf" value="${id}" data-change="shelf"${attr('checked', id === shelf)}><span>${name} <small class="num">${u.stats[n]}</small></span></label>`)}</div>` : '';
   const body = u.error && !items ? empty('无法载入表情库', u.error, button('重试', 'reload')) : !items ? waiting('正在载入…')
-    : !items.length ? empty(...NONE[shelf]) : html`<div class="stickers">${items.map(x => html`<button type="button" class="sticker ${x.usable ? '' : 'idle'}" data-key="${x.id}" data-do="pick" data-arg="${x.id}"${attr('aria-pressed', u.side === x.id, 'true')} aria-label="${caption(x)}">
-        <span class="art">${found(local(x.url)) ? html`<img src="${local(x.url)}" alt="" loading="lazy" decoding="async" data-fallback>` : ''}</span><b class="cut">${caption(x)}</b></button>`)}</div>`;
+    : !items.length ? empty(...NONE[shelf]) : html`<div class="stickers">${items.map(x => html`<button type="button" class="sticker ${x.usable ? '' : 'idle'}" data-key="${x.id}" data-do="pick" data-arg="${x.id}"${attr('aria-pressed', u.side === x.id, 'true')} aria-label="${caption(app, x)}">
+        <span class="art">${found(local(x.url)) ? html`<img src="${local(x.url)}" alt="" loading="lazy" decoding="async" data-fallback>` : ''}</span><b class="cut">${caption(app, x)}</b></button>`)}</div>`;
   return html`<section class="group" data-key="wall"><header><h2>表情库</h2>${pick}</header>${shelves}${body}
     ${items && left > 0 ? html`<p class="more">${button(`显示其余 ${Math.min(PAGE, left)} 张`, 'more', '', {busy: u.loading})}${u.error ? html`<span class="said err" role="alert">${u.error}</span>` : ''}</p>` : ''}
   </section>`;
@@ -66,8 +67,8 @@ function details(app) {
   if (!x) return null;
   const names = (x.from || []).map(id => u.places?.find(p => p.id === id)?.name).filter(Boolean);
   const line = x.usable ? '' : x.state === 'disabled' ? '已停用，不会发送。'
-    : x.auto_reviewable ? '等待她整理。' : '她没有收藏，不会发送。';
-  return html`${sideBar(x.usable && x.note ? '表情' : caption(x))}
+    : x.auto_reviewable ? `等待${pronoun(app)}整理。` : '她没有收藏，不会发送。';
+  return html`${sideBar(x.usable && x.note ? '表情' : caption(app, x))}
     <div class="big-art">${found(local(x.url)) ? html`<img data-key="art-${x.id}" src="${local(x.url)}" alt="表情详情" data-fallback>` : ''}</div>
     ${line || x.still ? html`<p class="about">${line}${x.still ? '原图为动态图片，发送时使用其中一帧。' : ''}</p>` : ''}
     ${x.usable ? html`<label class="field remark"><span>备注</span><input class="input" data-key="note-${x.id}" data-change="note" value="${x.note || ''}" maxlength="40" placeholder="${x.intent}" autocomplete="off"${attr('disabled', busy)}></label>` : ''}
@@ -87,8 +88,8 @@ function collecting(app) {
 }
 
 export default {
-  title: '表情',
-  enter: app => load(app),
+  title: '表情包',
+  enter(app) { if (!app.cast) read(app); return load(app); },
   view(app) {
     const now = app.S.controls.stickers;
     return {side: details(app), body: html`<div class="page wide">

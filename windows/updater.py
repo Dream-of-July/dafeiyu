@@ -16,14 +16,16 @@ ROLLED_BACK = '新版未能启动，已恢复原版本。'
 
 
 class Updates:
+    channels = True
+
     def __init__(self, client):
         self.client = client
 
-    def check(self):
-        return self.client.manage('update', 'check')
+    def check(self, beta=False):
+        return self.client.manage('update', 'check', dict(beta=beta))
 
-    def install(self, version):
-        result = self.client.manage('update', 'install', version)
+    def install(self, version, beta=False):
+        result = self.client.manage('update', 'install', dict(version=version, beta=beta))
         if result['phase'] == 'failed':
             raise feed.Invalid(result['reason'])
         return result
@@ -157,21 +159,21 @@ class Manager:
         with self.lock:
             self.status.update(values)
 
-    def _latest(self, cancelled):
+    def _latest(self, cancelled, beta=False):
         current = self.app._state()['active']['version']
         if current.startswith('1.0.'):
             raise feed.Invalid('没有找到正式发布的版本。')
-        return feed.latest(current, cancelled=cancelled, windows=True)
+        return feed.latest(current, cancelled=cancelled, windows=True, beta=beta)
 
-    def check(self):
+    def check(self, beta=False):
         try:
-            return feed.public(self._latest(self.cancel.is_set))
+            return feed.public(self._latest(self.cancel.is_set, beta=beta))
         except feed.Invalid:
             raise
         except Exception:
             raise feed.Invalid(feed.NETWORK) from None
 
-    def install(self, version):
+    def install(self, version, beta=False):
         feed.version_key(version)
         with self.lock:
             if (self.cancel.is_set() or self.status['phase'] in ('checking', 'downloading', 'installing')
@@ -182,15 +184,15 @@ class Manager:
                 return dict(phase='failed', version=version, received=0, total=0,
                             reason='正在更新，请稍后再试。')
             self.status.update(phase='checking', version=version, received=0, total=0, reason='')
-            self.job = threading.Thread(target=self._run, args=(version,), daemon=True)
+            self.job = threading.Thread(target=self._run, args=(version, beta), daemon=True)
             self.job.start()
             return self.status.copy()
 
-    def _run(self, version):
+    def _run(self, version, beta=False):
         from .lifecycle import locked
         cancelled = self.cancel.is_set
         try:
-            info = self._latest(cancelled)
+            info = self._latest(cancelled, beta=beta)
             if not info['newer'] or info['version'] != version:
                 raise feed.Invalid('版本信息有变化，请重新检查更新。')
             with locked(self.app.operation), tempfile.TemporaryDirectory(

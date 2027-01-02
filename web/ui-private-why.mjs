@@ -64,7 +64,7 @@ export function prepare(items, contact) {
     const id = x.mid || (x.side === 'self' ? 'h' : 'p') + x.ts, n = seen.get(id) || 0, text = String(x.body ?? x.text ?? '');
     seen.set(id, n + 1);
     const lost = !x.recalled && /\[图片\]/.test(text), body = text.replace(/\s*\[图片\]\s*/g, ' ').trim();
-    return {...x, mid: n ? id + '-' + n : id, body: lost ? body : text, lost,
+    return {...x, apart: x.side === 'self', mid: n ? id + '-' + n : id, body: lost ? body : text, lost,
       parts: lost ? [...(x.parts || []), {kind: 'image', label: '图片', detail: '无法显示'}] : x.parts,
       ...(x.side === 'human' ? {speaker: 'them', name: contact.name, avatar: contact.avatar} : {})};
   });

@@ -1,0 +1,13 @@
+[
+ ["chat", {"reasoning_content": " 先想一下。 ", "content": "{}"}, "先想一下。"],
+ ["chat", {"reasoning": "路由给的", "reasoning_details": [{"type": "reasoning.text", "text": "路由给的"}], "content": "{}"}, "路由给的"],
+ ["chat", {"reasoning_details": [{"type": "reasoning.text", "text": "一"}, {"type": "reasoning.encrypted", "data": "x"}, {"type": "reasoning.summary", "summary": "s"}, {"type": "reasoning.text", "text": "二"}], "content": "{}"}, "一\n二"],
+ ["chat", {"content": "<think>写在前面</think>{\"say\":[]}"}, "写在前面"],
+ ["chat", {"reasoning_content": null, "content": "{\"say\":[]}"}, ""],
+ ["chat", {"reasoning_content": 7, "content": "{}"}, ""],
+ ["claude", [{"type": "thinking", "thinking": "想"}, {"type": "redacted_thinking", "data": "x"}, {"type": "text", "text": "{}"}], "想"],
+ ["claude", [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "{}"}], ""],
+ ["responses", [{"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "原文"}]}, {"type": "message", "content": [{"type": "output_text", "text": "{}"}]}], "原文"],
+ ["responses", [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "摘要"}]}], "摘要"],
+ ["responses", [{"type": "reasoning", "summary": [], "encrypted_content": "x"}], ""]
+]

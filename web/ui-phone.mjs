@@ -100,7 +100,7 @@ function mac(app, p) {
 }
 
 export default {
-  title: '手机',
+  title: '手机访问',
   enter: app => { if (!app.S?.unavailable?.includes('手机访问')) quietly(app); },
   tick: (app, beat) => { if (beat % 2 === 0 && !app.ui.watching && !app.S?.unavailable?.includes('手机访问')) quietly(app); },
   view(app) {

@@ -73,6 +73,21 @@ class Meter(unittest.TestCase):
                 last.finish(self.now,True)
                 self.assertTrue(self.m.state(self.now)['resting'])
 
+    def test_reset_starts_fresh_and_a_turn_on_its_way_out_keeps_it(self):
+        self.fill(97)
+        last = self.m.begin(self.now)
+        last.tail('云')
+        self.m.reset(self.now)
+        last.finish(self.now,True)
+        self.assertEqual(self.m.state(self.now),dict(on=True,value=0,resting=False,until=0))
+        self.assertEqual(self.m.active,0)
+        self.fill(100)
+        self.assertTrue(self.m.state(self.now)['resting'])
+        self.m.reset(self.now+60)
+        self.assertEqual(fatigue.Meter(self.app).state(self.now+60),dict(on=True,value=0,resting=False,until=0))
+        self.assertFalse(self.m.blocked(self.now+61))
+        self.assertEqual(self.m.begin(self.now+61).tail('云'),'')
+
     def test_a_new_frequency_counts_from_the_next_reply(self):
         self.fill(40)
         self.app.settings['join'] = 28
@@ -109,6 +124,43 @@ class Meter(unittest.TestCase):
         self.assertIsNone(self.m.begin(self.now))
         running.finish(self.now,True)
         self.assertTrue(self.m.state(self.now)['resting'])
+
+    def test_line_order_stays_out_of_the_file_older_builds_read(self):
+        import json
+        data = controls.load(self.app.home)
+        self.assertIs(data['paidFirst'], False)
+        self.assertTrue(controls._store(self.app.home, dict(data, paidFirst=True)))
+        self.assertIs(controls.load(self.app.home)['paidFirst'], True)
+        self.assertNotIn('paidFirst', json.loads((self.app.home/'controls.json').read_text()))
+        self.assertEqual(json.loads((self.app.home/'paid-first.json').read_text()), dict(on=True))
+        self.assertTrue(controls.client_change(data, dict(paidFirst=True), None))
+
+    def test_beta_side_file_and_old_controls(self):
+        import json
+        old = dict(controls.DEFAULTS)
+        old.pop('beta', None)
+        controls.emoji_library._write(self.app.home/'controls.json', json.dumps(old).encode())
+        self.assertIs(controls.load(self.app.home)['beta'], False)
+        data = controls.load(self.app.home)
+        for value in (1, 'true', None):
+            with self.assertRaises(ValueError):
+                controls.validate(dict(data, beta=value))
+        for enabled in (True, False):
+            self.assertTrue(controls._store(self.app.home, dict(data, beta=enabled)))
+            self.assertNotIn('beta', json.loads((self.app.home/'controls.json').read_text()))
+            self.assertEqual(json.loads((self.app.home/'beta.json').read_text()), dict(on=enabled))
+            self.assertIs(controls.load(self.app.home)['beta'], enabled)
+        original = controls.load(self.app.home)
+        write = controls.emoji_library._write
+
+        def fail_beta(path, data):
+            if path.name == 'beta.json':
+                raise OSError('synthetic failure')
+            return write(path, data)
+
+        with patch.object(controls.emoji_library, '_write', side_effect=fail_beta):
+            self.assertFalse(controls._store(self.app.home, dict(original, beta=True, fatigue=False)))
+        self.assertEqual(controls.load(self.app.home), original)
 
     def test_old_controls_disable_online_and_sleep(self):
         old = dict(controls.DEFAULTS)
@@ -200,7 +252,8 @@ class Meter(unittest.TestCase):
                     request = mate.request(saved,t.tail('云'))
                     self.assertEqual(request.parts[0].encode(),'开头'.encode())
                     self.assertEqual(saved.payload.text,'开头末段')
-                    self.assertEqual('"rest": true' in request.parts[-1],bool(points))
+                    self.assertEqual(request.parts, saved.parts)
+                    self.assertEqual('"rest": true' in request.reminder,bool(points))
                 t.extract(raw)
                 self.assertEqual(raw,dict(say=['收到']))
                 t.finish(self.now,True)
@@ -254,7 +307,7 @@ class Workers(unittest.TestCase):
                 thread = f.live.mate.threads['10']
             self.assertEqual(len(f.calls),1)
             system,payload,_ = f.calls[0]
-            self.assertIn(mate_text.TIRED,payload.text)
+            self.assertIn(mate_text.TIRED,payload.reminder)
             self.assertNotIn('"rest"',system)
             self.assertNotIn('"rest"',thread.payload.text)
             self.assertTrue(f.m.state(f.now)['resting'])
@@ -271,7 +324,7 @@ class Workers(unittest.TestCase):
                 f.add('大肥鱼，哈哈','102')
                 f.drain()
                 self.assertFalse(f.texts())
-            self.assertIn(mate_text.LAST,f.calls[0][1].text)
+            self.assertIn(mate_text.LAST,f.calls[0][1].reminder)
             self.assertTrue(f.m.state(f.now)['resting'])
 
     def test_failed_look_does_not_send_her_away(self):
@@ -294,7 +347,7 @@ class Workers(unittest.TestCase):
             text = f.out[-1][1]
         self.assertTrue(45 <= i < 60)
         self.assertTrue(f.m.state(f.now)['resting'])
-        self.assertIn(mate_text.LAST,f.prompt())
+        self.assertIn(mate_text.LAST,f.calls[-1][1].reminder)
 
     def test_long_lookup_and_bubbles(self):
         f = self.worker(points=96)
@@ -329,8 +382,8 @@ class Workers(unittest.TestCase):
         f.add('我不想活了','106')
         f.pump(30)
         self.assertEqual(len(f.calls),2)
-        self.assertIn('你正歇着',f.calls[0][1].text)
-        self.assertNotIn('你正歇着',f.calls[1][1].text)
+        self.assertIn('你正歇着',f.calls[0][1].reminder)
+        self.assertNotIn('你正歇着',f.calls[1][1].text+f.calls[1][1].reminder)
         self.assertEqual(f.m.state(f.now),dict(on=True,value=round(100-3.5*(f.now-end+1200)/60),resting=True,until=end))
         f.live.mate.close()
         del f.app._fatigue
@@ -341,7 +394,7 @@ class Workers(unittest.TestCase):
         f.pump(120)
         self.assertEqual(len(f.calls),5)
         self.assertFalse(f.db.execute('SELECT 1 FROM rest_calls').fetchone())
-        self.assertEqual(sum('刚歇完' in p.text for _,p,_ in f.calls),1)
+        self.assertEqual(sum('刚歇完' in p.reminder for _,p,_ in f.calls),1)
         self.assertFalse(f.live._errors)
 
     def test_stop_after_restart_and_switch_wakes_other_room(self):
@@ -360,7 +413,7 @@ class Workers(unittest.TestCase):
         f.pump(20)
         self.assertEqual(len(f.calls),1)
         self.assertEqual(f.sent[0][0],'20')
-        self.assertNotIn('刚歇完',f.calls[0][1].text)
+        self.assertNotIn('刚歇完',f.calls[0][1].text+f.calls[0][1].reminder)
         self.assertFalse(f.db.execute('SELECT 1 FROM rest_calls').fetchone())
 
     def test_private_wait_restart_and_exceptions(self):
@@ -377,8 +430,8 @@ class Workers(unittest.TestCase):
         f.script.extend([dict(say=['看到了']),dict(say=['我在这里'])])
         f.feed(5,'找你',dm.OWNER)
         f.feed(6,'我不想活了',dm.B)
-        self.assertIn('你正歇着',f.prompt(0))
-        self.assertNotIn('你正歇着',f.prompt(1))
+        self.assertIn('你正歇着',f.calls[0][1].reminder)
+        self.assertNotIn('你正歇着',f.prompt(1)+f.calls[1][1].reminder)
         self.assertEqual(f.m.state(f.now)['until'],end)
         f.end()
         del f.studio._fatigue
@@ -415,6 +468,17 @@ class Workers(unittest.TestCase):
         self.assertTrue(f.inbox.rest_waiting)
         self.assertEqual(asked.call_count,1)
 
+    def test_reset_brings_her_back_to_who_was_waiting(self):
+        f = self.worker(True)
+        f.feed(1,'有空吗',dm.B)
+        self.assertFalse(f.out)
+        f.script.append(dict(say=['来了']))
+        f.m.reset(f.now)
+        f.inbox.resume_rests()
+        f.inbox._q.join()
+        self.assertEqual(f.out,[(dm.B,'来了')])
+        self.assertNotIn('刚歇完',f.prompt()+f.calls[-1][1].reminder)
+
     def test_switch_and_stop(self):
         f = self.worker(True)
         f.feed(1,'等你')
@@ -425,4 +489,4 @@ class Workers(unittest.TestCase):
         f.inbox.resume_rests()
         f.inbox._q.join()
         self.assertEqual(f.out,[(dm.B,'来了')])
-        self.assertNotIn('刚歇完',f.prompt())
+        self.assertNotIn('刚歇完',f.prompt()+f.calls[-1][1].reminder)

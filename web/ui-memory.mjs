@@ -27,8 +27,7 @@ function diary(app, c) {
   const part = (title, items) => items?.length ? html`<h3>${title}</h3><ul>${items.map(x => html`<li>${x}</li>`)}</ul>` : '';
   const blank = '暂无日记。群聊告一段落后，她会自动写下当天的日记。';
   return html`<section class="group" data-key="diary"><header><h2>日记</h2>${said(app, 'diary')}
-      ${app.S.rooms.length > 1 ? html`<select class="pick" data-change="room" aria-label="选择群聊">${app.S.rooms.map(r => html`<option value="${r.room}"${attr('selected', r.room === c.room)}>${r.alias}</option>`)}</select>` : html`<small>${c.alias}</small>`}
-      ${days.length ? text('清空', 'diary-clear', '', {cls: 'bad'}) : ''}</header>
+      ${app.S.rooms.length > 1 ? html`<select class="pick" data-change="room" aria-label="选择群聊">${app.S.rooms.map(r => html`<option value="${r.room}"${attr('selected', r.room === c.room)}>${r.alias}</option>`)}</select>` : html`<small>${c.alias}</small>`}</header>
     <div class="book">
       ${days.length ? html`<div class="book-days" role="tablist" aria-label="日期">${days.map(x => { const t = dated(x.day, today); return html`<button type="button" role="tab" data-key="${x.day}" data-do="day" data-arg="${x.day}" aria-selected="${String(x === day)}"><small>${t.tab}</small><b class="num">${t.d}</b></button>`; })}</div>` : ''}
       ${day ? html`<div class="book-open" data-key="${c.room + day.day}">
@@ -36,7 +35,8 @@ function diary(app, c) {
         <section class="leaf">${part('想法', day.views)}${part('约定', day.promises)}</section></div>`
     : html`<div class="book-open" data-key="blank"><section class="leaf"><p>${blank}</p></section><section class="leaf"></section></div>`}
     </div>
-    <footer>每个群聊单独记录，这里显示最近 7 天。发言时会参考最近两天的内容。</footer></section>`;
+    <footer>每个群聊单独记录，这里显示最近 7 天。发言时会参考最近两天的内容。</footer>
+    ${days.length ? html`<p class="people-more">${text('清空日记', 'diary-clear', '', {cls: 'bad'})}</p>` : ''}</section>`;
 }
 
 const textOf = x => x.text;
@@ -66,9 +66,9 @@ function known(app) {
 function keeping(app) {
   const S = app.S, auto = S.settings.auto, on = S.controls.background, b = app.ws?.budget, spent = b && b.remaining <= 0;
   return group('学习与记忆', html`
-    ${toggle(app, 'settings.auto', '自动学习', {sub: '自动记录群友、写日记、整理旧表情，并自行制作工具。'})}
+    ${toggle(app, 'settings.auto', '自动学习', {sub: auto ? '自动记录群友、写日记、整理旧表情，并自行制作工具。' : '已停止记录群友、写日记、整理旧表情、自行制作工具和主动私聊。'})}
     ${toggle(app, 'controls.background', '记录群友和日记', {disabled: !auto, sub: !auto ? '需要先打开“自动学习”。' : on ? '在群聊空闲时整理。' : '已暂停更新。聊天时仍会参考已有记录。'})}
-    ${auto && on && spent ? link('settings/usage', html`<span class="warn">今日记录已暂停</span>`, '', {sub: `“学习与日记”的额度已用完，${S.usage.resets_at ? clock(S.usage.resets_at, app.zone) : '明天'} 后继续。`}) : ''}`);
+    ${auto && on && spent ? link('settings/usage', html`<span class="warn">今日记录已暂停</span>`, '', {sub: `“自动改进”的额度已用完，${S.usage.resets_at ? clock(S.usage.resets_at, app.zone) : '明天'} 后继续。`}) : ''}`);
 }
 
 async function readPeople(app) {

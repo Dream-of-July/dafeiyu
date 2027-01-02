@@ -4,8 +4,8 @@ import {button, fold, group, row, said, text} from './ui-kit.mjs';
 
 const BUSY = ['downloading', 'checking', 'installing'], LONG = 6 * 60000;
 const size = n => n ? `${Math.max(1, Math.round(n / 1e6))} MB` : '';
-/** 1.5.0 is spoken as 1.5. */
-export const short = v => String(v || '').replace(/^(\d+\.\d+)\.0$/, '$1');
+/** 1.5.0 is spoken as 1.5, and 1.5.0-beta.1 as its first beta. */
+export const short = v => String(v || '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1').replace('-beta.', ' Beta ');
 export const fresh = app => app.news?.available ? app.news : null;
 export const updating = app => BUSY.includes(app.fetching?.phase) || app.fetching?.phase === 'lost';
 const watching = app => updating(app) || app.fetching?.probation;
@@ -66,6 +66,9 @@ function progress(app) {
   const line = {downloading: `正在下载，${percent}%`, checking: '正在检查', installing: '正在安装，约 1 分钟内无法回复', lost: '正在重新启动，完成后自动重新连接'}[f.phase];
   return html`<div class="row col" data-key="progress"><span class="main">正在更新到 ${short(f.version)}<small role="status">${line}</small></span><div class="bar-track" role="progressbar" aria-label="更新进度" aria-valuemin="0" aria-valuemax="100"${attr('aria-valuenow', true, String(percent))}><i style="width:${percent}%"></i></div></div>`;
 }
+/** Small versions come out first for whoever asks for them. Only where this copy can install them itself. */
+const early = app => !app.news?.channels || typeof app.S.controls?.beta !== 'boolean' ? '' : html`<label class="row" data-key="beta"><span class="main">接收测试版<small>更早用上新功能，可能不稳定。</small></span>${said(app, 'controls.beta')}<input class="switch" type="checkbox" role="switch" data-change="beta" aria-label="接收测试版"${attr('checked', app.S.controls.beta)}></label>`;
+
 export function updateGroup(app) {
   const n = app.news, f = app.fetching, S = app.S, now = short(n?.current || S.version);
   if (updating(app)) return group('软件更新', progress(app), {key: 'update'});
@@ -73,15 +76,16 @@ export function updateGroup(app) {
   // An old failure says nothing about another version. Without an answer from GitHub, the last attempt is all there is.
   const failed = f?.phase === 'failed' && (n?.available ? f.version === n.version : !n || n.error);
   const failure = failed ? html`<span class="bad-text">${f.reason || '更新失败。'}</span>` : '';
-  if (f?.phase === 'done' && (!n?.available || n.version === f.version)) return group('软件更新', row(`大肥鱼 ${short(f.version)}`, '', {sub: '更新已完成。', key: 'now'}), {key: 'update', aside: again});
-  if (!n?.available) return group('软件更新', row(`大肥鱼 ${now}`, '', {sub: failure || (n?.error ? n.error : n ? '已是最新版本。' : ''), key: 'now'}), {key: 'update', aside: again});
+  if (f?.phase === 'done' && (!n?.available || n.version === f.version)) return group('软件更新', html`${row(`大肥鱼 ${short(f.version)}`, '', {sub: '更新已完成。', key: 'now'})}${early(app)}`, {key: 'update', aside: again});
+  if (!n?.available) return group('软件更新', html`${row(`大肥鱼 ${now}`, '', {sub: failure || (n?.error ? n.error : n ? '已是最新版本。' : ''), key: 'now'})}${early(app)}`, {key: 'update', aside: again});
   return group('软件更新', html`${row(`大肥鱼 ${short(n.version)}`, html`${said(app, 'update-start')}${n.installable === false ? page(n) : button(failed ? '重试' : '更新', 'update-start', n.version, {cls: 'go', busy: app.note('update-start').busy, disabled: S.restart?.probation?.running})}`,
-    {sub: failure || [`当前版本 ${now}`, n.installable === false ? '' : size(n.size)].filter(Boolean).join('，'), key: 'new'})}
+    {sub: failure || [n.beta && !n.version.includes('-beta') ? '测试版' : '', `当前版本 ${now}`, n.installable === false ? '' : size(n.size)].filter(Boolean).join('，'), key: 'new'})}
     ${n.installable === false ? html`<div class="row"><span class="main"><small>${HOW[S.platform] || '请从 GitHub 下载新版本，然后双击其中的 Install.command。'}</small>${n.command ? html`<code class="copy">${n.command}</code>` : ''}</span></div>` : ''}
-    ${n.notes ? fold('更新内容', html`<div class="notes">${notes(n)}</div>${n.installable === false ? '' : page(n)}`, {key: 'notes'}) : ''}`, {key: 'update', aside: again});
+    ${n.notes ? fold('更新内容', html`<div class="notes">${notes(n)}</div>${n.installable === false ? '' : page(n)}`, {key: 'notes'}) : ''}${early(app)}`, {key: 'update', aside: again});
 }
 
 export const updateActions = {
+  async beta(app, el) { if (await app.save('controls.beta', el.checked)) return lookForUpdate(app, true).catch(() => {}); },
   'update-check': app => app.run('update-check', async () => { await lookForUpdate(app, true); if (app.news?.error) throw Error(app.news.error); }),
   async 'update-start'(app, el) {
     const n = app.news, version = el.dataset.arg;

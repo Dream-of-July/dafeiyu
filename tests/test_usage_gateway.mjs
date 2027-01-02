@@ -13,7 +13,7 @@ const data=fs.mkdtempSync(path.join(os.tmpdir(),'usage-gateway-'));
 const write=(name,value)=>fs.writeFileSync(path.join(data,name),
   typeof value==='string'?value:JSON.stringify(value),{mode:0o600});
 const old={fetch,createServer:http.createServer,request:https.request,argv:process.argv,mask:process.umask()};
-let listener,raw,status=200,paid=0,refresh=0;
+let connection,requests=[],listener,raw,status=200,paid=0,refresh=0;
 async function chat(expected=200,fields={}){
   const body=Buffer.from(JSON.stringify({model:'gpt-6.1-terra',max_tokens:1536,stream:false,
     messages:[{role:'system',content:'sys'},{role:'user',content:'request'}],response_format:{type:'json_object'},...fields}));
@@ -21,7 +21,7 @@ async function chat(expected=200,fields={}){
     headers:{host:'127.0.0.1:18766',authorization:'Bearer fixture-host',
       'content-type':'application/json','content-length':String(body.length)}});
   const res=new EventEmitter();
-  res.writeHead=(n,headers)=>{res.status=n;res.receipt=headers['x-model-usage']};
+  res.writeHead=(n,headers)=>{res.status=n;res.receipt=headers['x-model-usage'];connection=headers['x-model-connection']};
   res.end=value=>{res.body=JSON.parse(value)};
   await listener(req,res);
   assert.equal(res.status,expected);
@@ -44,6 +44,7 @@ try{
   write('controls.json',{route:'auto'});
   http.createServer=fn=>{listener=fn;return {listen(){}}};
   globalThis.fetch=async(url,opts)=>{
+    requests.push(opts.body);
     if(url.endsWith('/oauth/token')){refresh++;return Response.json({error:'invalid_grant'},{status:400})}
     if(opts.headers.Authorization==='Bearer fixture-open')paid++;
     return Response.json(raw,{status})
@@ -74,13 +75,24 @@ try{
   assert.equal(refresh,3);
   assert.equal(paid,0);
   write('subscription.json',subscription);
+  const tail='\n\n提醒',thread=text=>({messages:[{role:'system',content:'sys'},{role:'user',
+    content:[{type:'text',text:'【这个群】甲\n\n【群聊】\n乙'},{type:'text',text}]}]});
+  const separate={...thread('丙'),reminder:tail};
+  write('controls.json',{route:'auto',channelModel:'gpt-6.2-sol'});
   status=429;
   raw={error:{code:'subscription_sharing_usage_limit_exceeded'}};
-  await chat(424);
+  await chat(424,separate);
+  assert.equal(connection,'https');
+  assert.equal(JSON.parse(requests.at(-1)).instructions,tail);
   status=200;
   raw={model:'gpt-4o',choices:[{finish_reason:'stop',message:{content:'{}'}}],
     usage:{prompt_tokens:11,completion_tokens:1}};
-  reply=await chat();
+  reply=await chat(200,separate);
+  // OpenAI stores the prompt up to the last user message, so the reminder comes after it.
+  const fallback=JSON.parse(requests.at(-1)),plain=thread('丙');
+  await chat(200,plain);
+  const bare=JSON.parse(requests.at(-1));
+  assert.deepEqual(fallback,{...bare,messages:[...bare.messages,{role:'developer',content:tail}]});
   assert.deepEqual([reply.route,reply.official,reply.model],['openai',true,'gpt-4o']);
   status=502;
   raw={model:'gpt-4o',error:{message:'private'},usage:{prompt_tokens:11,completion_tokens:0,unknown:'private'}};
@@ -97,11 +109,32 @@ try{
   assert.deepEqual([reply.route,reply.official,reply.model],['anthropic',true,raw.model]);
   assert.deepEqual(reply.usage,{prompt_tokens:16,completion_tokens:1,total_tokens:17,
     prompt_tokens_details:{cached_tokens:7},cache_creation_input_tokens:5,cache_creation:split});
-  raw={...raw,type:'invalid'};
+  await chat(200,separate);
+  const claude=JSON.parse(requests.at(-1)),blocks=claude.messages[0].content;
+  assert.deepEqual(blocks.at(-1),{type:'text',text:tail});
+  assert.equal(blocks.at(-2).text,'丙');assert.ok(blocks.at(-2).cache_control);
+  assert.equal(JSON.stringify(claude).match(/cache_control/g).length,4);
+  await chat(200,{...separate,messages:[separate.messages[0],{role:'user',content:[
+    ...separate.messages[1].content,...Array.from({length:30},()=>({type:'text',text:'段'}))]}]});
+  const full=JSON.parse(requests.at(-1));
+  assert.ok(full.messages[0].content.length<=32);
+  assert.equal(JSON.stringify(full).match(/cache_control/g).length,4);
+  assert.deepEqual(full.messages[0].content.at(-1),{type:'text',text:tail});
+  assert.deepEqual(full.messages[0].content.filter(b=>b.cache_control).slice(-2).map(b=>b.text),['段','段']);
+  const saved=raw;
+  raw={...raw,usage:{input_tokens:5,output_tokens:1}};
+  assert.equal((await chat()).usage.prompt_tokens_details,undefined);
+  raw={...saved,type:'invalid'};
   reply=await chat(502);
   assert.equal(reply.usage.prompt_tokens,16);
   assert.deepEqual(reply.usage.cache_creation,split);
   write('controls.json',{route:'api',apiStyle:'responses'});
+  raw={model:'gpt-6.2-sol',status:'completed',output_text:'{}',usage:{input_tokens:4,output_tokens:1}};
+  await chat(200,separate);
+  const responses=JSON.parse(requests.at(-1));
+  await chat(200,plain);
+  const short=JSON.parse(requests.at(-1));
+  assert.deepEqual(responses,{...short,input:[...short.input,{role:'developer',content:tail}]});
   raw={type:'response.failed',response:{error:{code:'server_error'},model:'gpt-4o',
     usage:{input_tokens:77,output_tokens:1,input_tokens_details:{cache_write_tokens:17}}}};
   reply=await chat(503);

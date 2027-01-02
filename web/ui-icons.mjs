@@ -27,6 +27,7 @@ const PATHS = {
   up: '<path d="M10 16V4.4M5.2 9.2 10 4.4l4.8 4.8" stroke-width="2"/>',
   back: '<path d="M12.3 4.5 6.8 10l5.5 5.5"/>', go: '<path d="M7.7 4.5 13.2 10l-5.5 5.5"/>', down: '<path d="m4.5 7.5 5.5 5.5 5.5-5.5"/>',
   close: '<path d="m5.5 5.5 9 9M14.5 5.5l-9 9"/>', plus: '<path d="M10 4.3v11.4M4.3 10h11.4"/>', check: '<path d="m4.6 10.6 3.6 3.6 7.2-8"/>',
+  swap: '<path d="M3.8 7.4h12M12.8 4.3l3.1 3.1-3.1 3.1M16.2 12.8h-12M7.2 9.7l-3.1 3.1 3.1 3.1"/>',
   info: '<circle cx="10" cy="10" r="7"/><path d="M10 9.3v4M10 6.7v.1" stroke-width="1.8"/>',
   warn: '<path d="M10 3.6 17.2 16H2.8Z"/><path d="M10 8.3v3.5M10 13.9v.1" stroke-width="1.7"/>',
   file: '<path d="M5.5 3.2h5.8l3.5 3.5v10.1H5.5Z"/><path d="M11 3.4v3.5h3.6"/>', link: '<path d="m8.4 11.6 3.2-3.2M9 6l1.4-1.4a3.5 3.5 0 0 1 5 5L14 11M11 14l-1.4 1.4a3.5 3.5 0 0 1-5-5L6 9"/>',

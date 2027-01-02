@@ -10,7 +10,7 @@ import re
 import threading
 from types import SimpleNamespace
 
-from . import character, fatigue, other_ai
+from . import character, fatigue, musing, other_ai
 from . import storage, emoji_library, mate_live, owner as owner_info
 from . import bili_card, cards, chat_style, extensions, limits, localtime, mate, mate_thread, model, names, onebot, pacing, preview_image, rhythm, scene, self_voice, selfupdate, timeline, turns, video, voice, voice_text
 from . import private_inbox as base
@@ -47,6 +47,59 @@ def init(box):
         box.db.execute('DELETE FROM inbox_receipt_times WHERE ts<?', (base._now()-14*86400,))
         box._receipts_ready = True
         box._receipts_pruned = base._now()
+
+
+def _owe_video(box, j, need, tickets):
+    with box._sql, box.db:
+        if (getattr(j,'video_resume',()) or j.ts <= box._cutoff(j.uid) or box._recalled(j.uid, j.mid)
+                or j.epoch != box._epoch[j.uid]):
+            return
+        box.db.execute("""CREATE TABLE IF NOT EXISTS inbox_video(
+            uid TEXT,mid TEXT,stamp INTEGER,quoted TEXT,need TEXT,tickets TEXT,PRIMARY KEY(uid,mid))""")
+        box.db.execute('''INSERT INTO inbox_video VALUES(?,?,?,?,?,?)
+            ON CONFLICT(uid,mid) DO UPDATE SET tickets=excluded.tickets''',
+                       (j.uid, j.mid, base._now(), j.quoted, need, json.dumps(tickets)))
+        box.backlog.paid(j)
+        box.video_epochs[j.uid,j.mid] = j.epoch
+        box.video_waiting = True
+
+
+def resume_videos(box):
+    """The inbox thread claims the original line, with its existing bubble receipts."""
+    from . import bili_text
+    app, now = box.studio, base._now()
+    wire = app.transport
+    with box._sql, box._lock, box.db:
+        rows = box.db.execute('''SELECT v.uid,v.mid,v.stamp,v.quoted,v.need,v.tickets,
+            i.ts,i.text,i.answer,i.receipt,i.sent_at FROM inbox_video v LEFT JOIN inbox i USING(uid,mid)
+            ORDER BY v.stamp''').fetchall()
+        box.video_waiting = bool(rows)
+        box.video_epochs = {(u,m):box.video_epochs.get((u,m),box._epoch.get(u)) for u,m,*_ in rows}
+        for uid,mid,stamp,quoted,need,raw,ts,text,answer,receipt,sent in rows:
+            if (not bili_text.enabled(app) or not app.controls.get('mate') or app.controls.get('lookup')!='adaptive'
+                    or not box._accepting or not ts or ts<=box._cutoff(uid) or stamp+900<now
+                    or box.video_epochs[uid,mid] != box._epoch.get(uid)
+                    or uid not in box.contacts or box._key(uid) in box._refusals or not box.choices.allowed(uid)
+                    or box._recalled(uid,mid) or box._recalled(uid,quoted) or getattr(app,'paused',False)
+                    or box.db.execute('SELECT 1 FROM inbox_ai WHERE uid=? AND mid=?',(uid,mid)).fetchone()):
+                box.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid=?',(uid,mid))
+                continue
+            if not wire.connected or box._q.full() or any(peer==uid for peer,_ in box._pending):
+                continue
+            tickets = tuple(json.loads(raw))
+            reason = bili_text.completed(app,tickets)
+            if reason is None or fatigue.meter(app).blocked(now):
+                continue
+            packet = dict(message=[dict(type='text',data=dict(text=text or ' '.join(bili_text.links(tickets))))])
+            j = box._job(packet,uid,mid,ts,box._epoch[uid],wire.generation,wire)
+            j.packet,j.quoted,j.pace_plain = None,quoted,False
+            j.recovery,j.need,j.ack = True,need,(answer,receipt,sent)
+            j.video_resume,j.video_until,j.video_error = tickets,stamp+900,reason
+            if not box._allowed(j) or not box._under_limit(uid):
+                box.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid=?',(uid,mid))
+                continue
+            box._pending.add((uid,mid))
+            box._q.put_nowait(j)
 
 
 def _receipts(box, uid, mid, db=None):
@@ -495,7 +548,7 @@ _MARKER = re.compile(r'【(?:你|这|在场的人|群聊|刚查到的|表情|现
                      r'(?<![a-z0-9_])p\d+(?![a-z0-9_])|[#＃]\d+|\[图[A-Z]\]|<\s*/?\s*(?:analysis|reasoning|think)|\[CQ:|'
                      r'\bsk-[\w-]{10,}|\bBearer\s+\S+', re.I)
 _QUESTION = re.compile(r'[?？]|怎么|什么|谁|哪|为啥|几时|几点|多少|能不能|有没有|是不是|[吗呢嘛][。！! ]*$')
-_ERRORS = dict(forward=mate_live._ERRORS['forward'], keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'],
+_ERRORS = dict(**mate.ERRAND_ERRORS, forward=mate_live._ERRORS['forward'], keep=mate_live._ERRORS['keep'], had=mate_live._ERRORS['had'],
                sticker=mate_live._ERRORS['sticker'], unsaved=mate_live._ERRORS['unsaved'], note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
@@ -517,6 +570,7 @@ class Turn:
         self.place = 'private:'+self.uid
         self.saves = ()
         self.burst, self.sent, self.trace = [], [], []
+        self.mused = musing.Trail()
         self.pictures = {}
         self.films = getattr(getattr(self.app,'timeline',None),'films',None)
         self.voices = getattr(getattr(self.app,'timeline',None),'voices',None)
@@ -826,8 +880,9 @@ class Turn:
                 return
             diary = _diary(self.box, self.burst[0], now)
             question = any(_QUESTION.search(j.text) for j in self.burst)
-            required = not self.opening and bool(facts)
-            allow = self.lookup is None and not facts and self.app.controls.get('lookup','off') != 'off'
+            required = getattr(self.opening,'report',False) or not self.opening and bool(facts)
+            allow = (not getattr(self.opening,'errand',False) and self.lookup is None
+                     and not facts and self.app.controls.get('lookup','off') != 'off')
             mixed = (names.hint('\n'.join(j.text for j in self.burst))
                      if allow and self.uid == str(self.app.july) else '')
             shared = self.box._shared(self.uid, now)
@@ -853,6 +908,8 @@ class Turn:
                     extensions.poke_known(self.app, ''), extensions.mate_poke(self.app, '', self.last.text)),mixed,voice_text.hint(view,self.last.mid),
                     voice_text.chats(view,self.voices,self.scope,self.opened),video._MISSING if unseen else '',
                     video._MISSING_PHOTO if len(view.images)<len(photos) else ''))))
+            if not self.opening and self.app.controls.get('visit', False):
+                inputs['extra'] = '\n'.join(filter(None,(self.box.visits.errands.status(self.uid),inputs['extra'])))
             if self.opening:
                 inputs['why'] = self.opening.prompt(now, self.zone)
                 inputs['extra'] = mate._sections(('', inputs['extra']), ('', self.opening.extra))
@@ -867,6 +924,7 @@ class Turn:
                 self.visit_epoch = self.box.visits.epoch if visit_on else None
                 system = mate.system(character.name, self.persona, self.tastes, private=True, rules=self.rules,
                                      stickers_on=stickers_on, collect=collect, visit=visit_on,
+                                     errand=self.app.controls.get('errand','owner'),watch=self.app.controls.get('watch',False),
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
                 tail = mate.ai_tail(self.encounter,self.name) + self.energy.tail(self.name)
@@ -881,14 +939,24 @@ class Turn:
                 with self.box._lock:
                     if not self._same_thread():
                         continue
+                payload = candidate.payload if self.opening else mate.request(candidate,tail)
+                if extra:
+                    payload.kind = 'correction'
+                elif facts:
+                    payload.kind = 'after_lookup'
+                elif self.refreshed or self.opened:
+                    payload.kind = 'second_look'
+                elif self.opening:
+                    payload.kind = 'main'
                 if self.opening:
-                    raw = yield from _wait_for_model(self, system, candidate.payload, candidate.images, now)
+                    raw = yield from _wait_for_model(self, system, payload, candidate.images, now)
                 else:
                     if not self.guard():
                         return
-                    raw = self.pool.generate(system, mate.request(candidate,tail), candidate.images, now)
+                    raw = self.pool.generate(system, payload, candidate.images, now)
                     self.encounter.extract(raw)
                 self.energy.extract(raw)
+                self.mused.think(now, raw, view.names, len(view.lines))
             except model.ModelError as exc:
                 error = exc.code if re.fullmatch('[a-z][a-z0-9_]{0,39}', exc.code) else 'model_error'
             elapsed = round((base.time.monotonic()-started)*1000)
@@ -946,6 +1014,16 @@ class Turn:
                         reply,reason = None,wrong  # Otherwise she says 喏 and nothing follows.
                     elif wrong:
                         self.trace.append('想发表情包，没翻到合适的')
+                if (reply and not self.opening and visit_on and type(raw) is dict and raw.get('errand')
+                        and not (required and not reply.say)):
+                    reason = 'errand_shape' if reply.need else self.box.visits.errands.accept(
+                        reply.errand,self.uid,self.name,self.last.mid,self.burst[0].ts,
+                        refs=[j.mid for j in self.burst],epoch=self.visit_epoch,
+                        mentions=[m for j in self.burst for m in getattr(j,'mentions',())])
+                    if reason:
+                        reply = None
+                    else:
+                        self.trace.insert(0,'托你：'+reply.errand.get('about','不用去了'))
                 if reply:
                     if required and not reply.say and not reply.need and not reply.sticker and not self.relay:
                         reason = 'empty'
@@ -1218,6 +1296,7 @@ class Turn:
         images = self.attached
         ask = mate_tools.Ask(room='', uid=self.uid, mid=j.mid, name=self.name, speaker='',
             text='\n'.join(job.text for job in self.burst), need=need, recent=recent, quote=quote,
+            video_resume=getattr(j,'video_resume',()), on_watching=lambda db,tickets: _owe_video(self.box,j,need,tickets),
             opening=bool(self.opening),
             quote_id=quote_id, quote_images=quote_images, images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
         self.lookup = self.app.controls.get('lookup','off')
@@ -1266,6 +1345,7 @@ class Turn:
         if found is None:
             return
         self.session = found.session
+        self.mused.found(need, found)
         # Keep host operation names and outcomes, never the queries or result text.
         titles = []
         for entry in found.trace:
@@ -1283,7 +1363,7 @@ class Turn:
             return
         urgent = any(mate_live._CRISIS.search(turns.norm(j.text)) for j in self.jobs)
         self.energy = fatigue.meter(self.app).begin(base._now(),owner=not self.opening and self.uid==str(self.app.july),
-                                                    urgent=urgent,normal=not self.opening)
+                                                    urgent=urgent or getattr(self.opening,'errand',False),normal=not self.opening)
         if not self.energy:
             if not self.opening:
                 for j in self.jobs:
@@ -1334,7 +1414,10 @@ class Turn:
             self._images()
             self.view,_ = self._scene(base._now())
             self.attached = tuple(self.pictures[mid][idx-1] for _,mid,idx in self.view.images)
-            reply = yield from self._research(self.last.need)
+            if getattr(j,'video_error',''):
+                reply = yield from self._generate('没看成：'+j.video_error)
+            else:
+                reply = yield from self._research(self.last.need)
         else:
             reply = yield from self._generate()
         while True:
@@ -1398,11 +1481,14 @@ class Turn:
         if self.opening:
             self.opening.finish(status)
             if self.sent:
-                self.box._trace(self.last, ['想起：'+self.opening.why]+self.trace)
+                label = '托你：' if getattr(self.opening,'errand',False) else '想起：'
+                self.box._trace(self.last, [label+self.opening.why]+self.trace)
+                self.box._muse(self.last, self.mused)
             return
         self.box._update(self.last, status)
         trace = self.trace if len(self.trace)<=13 else self.trace[:6]+self.trace[-7:]
         self.box._trace(self.last, [f'已发 {len(self.sent)} 条']+trace)
+        self.box._muse(self.last, self.mused)
         if self.encounter:
             with other_ai.private(self.box) as db, db:
                 self.encounter.finish(db,base._now(),bool(self.sent))
@@ -1428,8 +1514,8 @@ def _wait_for_model(turn, *args):
     return result.result()
 
 
-def visit(box):
-    opening = box.visits.next()
+def visit(box, regular=True):
+    opening = box.visits.errands.next() or (box.visits.next() if regular else None)
     if not opening:
         return
     init(box)

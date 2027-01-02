@@ -18,8 +18,9 @@ class Setup(Protocol):
 
 
 class Update(Protocol):
-    def check(self) -> dict: ...
-    def install(self, version: str) -> dict: ...
+    channels: bool
+    def check(self, beta: bool = False) -> dict: ...
+    def install(self, version: str, beta: bool = False) -> dict: ...
     def state(self) -> dict: ...
 
 
@@ -76,6 +77,14 @@ def _windows():
 
 def windows_host():
     return sys.platform == 'win32'
+
+
+def bili_text(app):
+    # macOS and Docker already use the public reader's direct HTTPS transport.
+    if not windows_host() and runtime(app) is None:
+        return True
+    broker = getattr(native, 'network_broker', lambda: None)()
+    return bool(getattr(broker, 'bili_text', False))
 
 
 def standalone_mac():

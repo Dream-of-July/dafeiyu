@@ -44,7 +44,7 @@ def openai_api(home,c):
 BASE='gpt-6.1-terra'
 DEFAULTS=dict(route='auto',retry=True,cooldown=600,stickers='lively',lookup='adaptive',casual=True,tone=True,oldvoice=True,
               threads=True,writer=True,mate=True,bili_card=True,background=True,recipes=True,collect=True,review=True,
-              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,fatigue=True,
+              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,watch=False,errand='owner',fatigue=True,beta=False,paidFirst=False,
               channelModel=BASE,apiModel=BASE,apiProfiles=[],apiProfile='',**PROVIDERS)
 MODELS={'channelModel':'subscription','apiModel':'api'}
 
@@ -64,7 +64,11 @@ def validate(d):
     if 'mate' not in d:d=dict(d,mate=True)
     if d['mate'] is not True:raise ValueError()
     if 'fatigue' not in d:d=dict(d,fatigue=DEFAULTS['fatigue'])
+    if 'beta' not in d:d=dict(d,beta=DEFAULTS['beta'])
+    if 'paidFirst' not in d:d=dict(d,paidFirst=DEFAULTS['paidFirst'])
+    if 'errand' not in d:d=dict(d,errand=DEFAULTS['errand'])
     if 'visit' not in d:d=dict(d,visit=DEFAULTS['visit'])
+    if 'watch' not in d:d=dict(d,watch=DEFAULTS['watch'])
     if 'shield' not in d:d=dict(d,shield=DEFAULTS['shield'])
     if 'hearing' not in d:d=dict(d,hearing=DEFAULTS['hearing'])
     if 'bili_card' not in d:d=dict(d,bili_card=DEFAULTS['bili_card'])
@@ -80,6 +84,7 @@ def validate(d):
     for k,v in DEFAULTS.items():
         if type(d[k]) is not type(v):raise ValueError()
     if (d['route'] not in ('auto','api','subscription') or d['stickers'] not in ('off','lively','normal','quiet')
+            or d['errand'] not in ('owner','friends','all')
             or d['lookup'] not in ('off','local','adaptive')
             or not re.fullmatch('(?:openai|setup|[a-f0-9]{32})?',d['hearing'])
             or d['cooldown'] not in (60,300,600,1800,3600)):raise ValueError()
@@ -114,13 +119,23 @@ def edit_profile(app,p):
     return dict(saved=True,version=version(app.controls),id=ident)
 
 # Older builds refuse unknown keys in controls.json, so a rollback must not meet these there.
-SIDE=dict(fatigue='fatigue.json',visit='visit.json',shield='shield.json',hearing='hearing.json')
+# paidFirst is also read by web/plan.mjs: with route auto, the paid line answers and the subscription stands by.
+SIDE=dict(paidFirst='paid-first.json',fatigue='fatigue.json',beta='beta.json',visit='visit.json',watch='watch.json',errand='errand.json',shield='shield.json',hearing='hearing.json')
 # There is one way of chatting. The key stays for the code that reads it; mate.json is left for older builds.
 APART={'mate',*SIDE}
 
 def _side(home,k):
     path=home/SIDE[k]
     if not os.path.lexists(path):return dict(on=DEFAULTS[k])
+    if k in ('errand','watch'):
+        try:
+            saved=emoji_library._load(path)
+            value=saved.get('on') if type(saved) is dict else None
+            if (k=='watch' and type(value) is bool) or (k=='errand' and value in ('owner','friends','all')):
+                return saved
+        except (OSError,ValueError,RecursionError):
+            pass
+        return dict(on=DEFAULTS[k])
     saved=emoji_library._load(path)
     return saved if type(saved['on']) is type(DEFAULTS[k]) else dict(on=DEFAULTS[k])
 
@@ -169,7 +184,7 @@ def load(home,session=None):
     return data
 
 # These fields are read by the gateway, including the paid fallback policy.
-CLIENT_KEYS={'route','retry','cooldown','apiProfile','apiProfiles',*MODELS,*PROVIDERS}
+CLIENT_KEYS={'route','paidFirst','retry','cooldown','apiProfile','apiProfiles',*MODELS,*PROVIDERS}
 REVOKE_KEYS={'lookup','background',*(k for k in DEFAULTS if k.startswith('moderate'))}
 
 def client_change(current,patch,credentials):
@@ -208,9 +223,12 @@ def save(app,d,rev,credentials=None,manual=False):
     _store(app.home,data,session)
     if load(app.home,session)!=data:raise ValueError()
     disabled=app.controls.get('visit') and not data['visit']
+    changed=app.controls.get('errand','owner')!=data['errand']
     app.controls=data
     if disabled and getattr(app,'inbox',None):
         app.inbox.visits.clear()
+    elif changed and data['visit'] and getattr(app,'inbox',None):
+        app.inbox.visits.errands.restrict()
 
 def options(app):
     raw=app.links.rpc('model-options')

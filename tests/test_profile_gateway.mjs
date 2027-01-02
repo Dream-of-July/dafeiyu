@@ -13,7 +13,8 @@ const original={createServer:http.createServer,fetch:globalThis.fetch,argv:proce
 const hex=()=>randomBytes(16).toString('hex');
 const owner='local-'+hex(),sub='subscription-'+hex(),paid='official-'+hex(),claude='anthropic-'+hex();
 const hidden='synthetic-private-'+hex();
-const blocked=[owner,sub,paid,claude,hidden];
+const thought='synthetic-thought-'+hex();
+const blocked=[owner,sub,paid,claude,hidden,thought];
 const baseModel='gpt-6.1-terra';
 const fixture={model:baseModel,max_tokens:1536,stream:false,response_format:{type:'json_object'},
   messages:[{role:'system',content:'Return JSON.'},{role:'user',content:[{type:'text',text:'synthetic input'},
@@ -54,6 +55,15 @@ const response=kind=>JSON.stringify({answer:kind});
 const chatReply=kind=>({choices:[{message:{role:'assistant',content:response(kind)},finish_reason:'stop'}],
                         usage:{prompt_tokens:5,completion_tokens:4,total_tokens:9}});
 const responsesReply=kind=>({status:'completed',output_text:response(kind),usage:{input_tokens:5,output_tokens:4,total_tokens:9}});
+function withThought(style,kind,value){
+  if(style==='messages')return {type:'message',role:'assistant',content:[{type:'thinking',thinking:value},{type:'text',text:response(kind)}],
+    stop_reason:'end_turn',usage:{input_tokens:3,cache_read_input_tokens:2,output_tokens:4}};
+  if(style==='responses')return {...responsesReply(kind),output:[{type:'reasoning',summary:[{text:value}]}]};
+  const result=chatReply(kind);
+  result.choices[0].message.reasoning_content=value;
+  return result;
+}
+const thoughtValue=key=>['muse-key','muse-raw-key'].includes(mode)?'x'.repeat(11998)+key:mode==='muse-safe'?thought:mode==='muse-absent'?undefined:'';
 let listener,mode='ok',subscription='ok',redirectTarget;
 async function endpoint(){
   // Use the native server, never the gateway capture hook.
@@ -96,6 +106,14 @@ async function endpoint(){
         res.statusCode=400;
         return res.end(JSON.stringify({error:{message:"Invalid parameter: 'response_format' of type 'json_object' is not supported with this model."}}));
       }
+      if(mode.startsWith?.('muse-')){
+        const style=req.url.endsWith('/messages')?'messages':req.url.endsWith('/responses')?'responses':'chat';
+        const key=req.headers['x-api-key']||req.headers.authorization.slice(7);
+        const raw=JSON.stringify(withThought(style,style,thoughtValue(key)));
+        // The raw byte guard already rejects literal key echoes. Also exercise
+        // the decoded-thought guard with the same key escaped on the wire.
+        return res.end(mode==='muse-key'?raw.replace(key,key.split('').map(c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0')).join('')):raw);
+      }
       if(['cut','cached','tool','thought'].includes(mode)){
         const text=mode==='cached'?'{}':mode==='thought'?null:' {"tool":"write","args":{"note":{"a":1}',reason=mode==='cached'?'stop':'length';
         return res.end(JSON.stringify(req.url==='/sub/v1/messages'?{type:'message',role:'assistant',content:[{type:'text',text}],
@@ -107,7 +125,7 @@ async function endpoint(){
             usage:{prompt_tokens:5,completion_tokens:4,total_tokens:9,prompt_tokens_details:{cached_tokens:2}}}));
       }
       const result=req.url==='/sub/v1/messages'?{
-        type:'message',role:'assistant',content:[{type:'thinking',thinking:hidden},{type:'text',text:response('messages')}],
+        type:'message',role:'assistant',content:[{type:'thinking',thinking:thought},{type:'text',text:response('messages')}],
         stop_reason:'end_turn',usage:{input_tokens:3,cache_read_input_tokens:2,output_tokens:4}
       }:req.url==='/sub/v1/responses'?responsesReply('responses'):chatReply('chat');
       res.end(JSON.stringify(result));
@@ -146,10 +164,17 @@ async function guardedFetch(input,opts={}){
     errors.push('attempted unintended destination or credential');
     throw Error('offline test destination denied');
   }
+  if(opts.body)clean(opts.body);
   remote.push({route,path:url.pathname,model:opts.body&&JSON.parse(opts.body).model});
   if(url.pathname==='/v1/models'){
     if(route==='official-claude')return Response.json({data:[{id:'claude-sonnet-5-5'}]});
     return Response.json({models:[{slug:'gpt-5.1',visibility:'list'}],data:[{id:'gpt-5-mini'}]});
+  }
+  if(mode==='muse-error')return Response.json({error:{message:hidden}});
+  if(mode==='muse-content-key')return Response.json(chatReply(x||auth.slice(7)));
+  if(mode.startsWith?.('muse-')){
+    const style=url.pathname.endsWith('/messages')?'messages':url.pathname.endsWith('/responses')?'responses':'chat';
+    return Response.json(withThought(style,route,thoughtValue(x||auth.slice(7))));
   }
   if(route==='subscription'){
     if(subscription==='quota')return Response.json({error:{code:'subscription_sharing_usage_limit_exceeded',message:hidden}},{status:429});
@@ -170,7 +195,11 @@ async function rpc(url='/health',body){
   res.end=payload=>{res.value=JSON.parse(payload)};
   await listener(req,res);
   assert.deepEqual(errors,[]);
-  cleanResult(res.value);
+  const checked=structuredClone(res.value);
+  const message=checked.choices?.[0]?.message;
+  if(res.status===200&&body?.max_tokens!==8000&&!body?.development&&message?.reasoning_content===thought)
+    delete message.reasoning_content;
+  cleanResult(checked);
   diagnostics();
   return [res.status,res.value];
 }
@@ -220,6 +249,7 @@ async function success(p){
   assertDelta(before,1,0);
   assert.equal(JSON.parse(result.choices[0].message.content).answer,p.style);
   assert.equal(result.usage.total_tokens,9);
+  if(p.style==='messages'&&mode==='ok')assert.equal(result.choices[0].message.reasoning_content,thought);
   checkLocal(p);
 }
 
@@ -257,6 +287,39 @@ try{
   http.createServer=original.createServer;
   assert.equal(typeof listener,'function');
 
+  // The same response shape with an empty or credential-bearing thought must
+  // have no added field. Only normal chat may return a safe thought.
+  for(const settings of profiles.map(p=>[p,{}]).concat([
+    [null,{}],[null,{apiStyle:'responses'}],[null,{apiProvider:'anthropic'}],[null,{route:'subscription'}]])){
+    config(...settings);
+    mode='muse-absent';
+    const [oldStatus,old]=await call();
+    assert.equal(oldStatus,200);
+    mode='muse-empty';
+    const [emptyStatus,empty]=await call();
+    assert.equal(emptyStatus,200);
+    assert.ok(!Object.hasOwn(empty.choices[0].message,'reasoning_content'));
+    assert.equal(JSON.stringify(empty),JSON.stringify(old));
+    if(settings[0]){
+      mode='muse-raw-key';
+      assert.deepEqual(await call(),[502,{}]);
+    }
+    mode='muse-key';
+    assert.deepEqual(await call(),[200,empty]);
+    mode='muse-safe';
+    const [status,result]=await call();
+    assert.equal(status,200);
+    assert.equal(result.choices[0].message.reasoning_content,thought);
+    delete result.choices[0].message.reasoning_content;
+    assert.deepEqual(result,empty);
+  }
+  config(null);
+  mode='muse-error';
+  assert.deepEqual(await call(),[502,{}]);
+  mode='muse-content-key';
+  assert.deepEqual(await call(),[502,{}]);
+  mode='ok';
+
   // An internal text split must be invisible to all compatible providers.
   for(const p of profiles){
     config(p);
@@ -265,6 +328,10 @@ try{
       assert.equal((await submit(images.length?fixture.messages[1].content:'synthetic input'))[0],200);
       const plain=local.at(-1).bytes;
       assert.equal((await submit([{type:'text',text:'synthetic '},{type:'text',text:'input'},...images]))[0],200);
+      assert.deepEqual(local.at(-1).bytes,plain);
+      const content=[{type:'text',text:'synthetic '},{type:'text',text:'in'},...images];
+      assert.equal((await rpc('/v1/chat/completions',{...fixture,reminder:'put',
+        messages:[fixture.messages[0],{role:'user',content}]}))[0],200);
       assert.deepEqual(local.at(-1).bytes,plain)
     }
   }
@@ -426,8 +493,8 @@ try{
   config(chat);
   // Thinking used up the whole cap: an empty step, not a broken line.
   mode='thought';
-  const [thoughtStatus,thought]=await rpc('/v1/chat/completions',{...fixture,max_tokens:8000});
-  assert.deepEqual([thoughtStatus,thought.choices[0].finish_reason,thought.choices[0].message.content,thought.usage.total_tokens],[200,'length','',9]);
+  const [thoughtStatus,thoughtResult]=await rpc('/v1/chat/completions',{...fixture,max_tokens:8000});
+  assert.deepEqual([thoughtStatus,thoughtResult.choices[0].finish_reason,thoughtResult.choices[0].message.content,thoughtResult.usage.total_tokens],[200,'length','',9]);
   mode='tool';
   assert.equal((await rpc('/v1/chat/completions',{...fixture,max_tokens:8000}))[1].choices[0].message.content,'');
   mode='ok';
@@ -440,6 +507,19 @@ try{
   config(null);
   assert.ok(!('lane' in (await rpc())[1]));
   config(chat);
+
+  // A listed model is told to think briefly in chat, and gets room to do it in the connection test.
+  const {THINKING}=await import('../web/profile_gateway.mjs');
+  await success(chat);
+  assert.ok(!Object.hasOwn(local.at(-1).body,'reasoning_effort'));
+  THINKING.unshift(['127.0.0.1',/./,{reasoning_effort:'low'}]);
+  await success(chat);
+  assert.equal(local.at(-1).body.reasoning_effort,'low');
+  assert.equal((await rpc('/v1/chat/completions',{...fixture,max_tokens:8000}))[0],200);
+  assert.ok(!Object.hasOwn(local.at(-1).body,'reasoning_effort'));
+  await rpc('/profile-test/'+chat.id+'/'+createHash('sha256').update(chat.slot).digest('hex').slice(0,24));
+  assert.deepEqual([local.at(-1).body.reasoning_effort,local.at(-1).body.max_tokens],['low',1024]);
+  THINKING.shift();
 
   // 测试连接: one tiny request to a saved profile; the active profile and route do not change.
   config(chat);

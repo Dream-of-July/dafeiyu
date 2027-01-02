@@ -9,9 +9,10 @@ const WIRE = {
 };
 const NET = {
   starting: '正在连接 QQ。', verifying: '正在验证 QQ 账号。', reconnecting: '正在重新连接。恢复后将继续接收消息。',
+  unreachable: '连不上 SnowLuma。请打开它并登录 QQ，之后会自动连接。',
   unauthorized: '未通过 QQ 验证。请检查 SnowLuma。', invalid_handshake: '与 SnowLuma 的协议不匹配。',
   identity_mismatch: '当前登录的 QQ 号与设置不符。', identity_unverified: '尚未验证当前登录的 QQ 号。',
-  overflow: '待处理的消息较多，正在处理。', consumer_error: '处理消息时出错。', stopped: 'QQ 连接已断开。',
+  overflow: '待处理的消息较多，正在处理。', consumer_error: '处理消息时出错。', stopped: '无法接收消息。请打开 SnowLuma 并登录 QQ，然后重新启动。',
 };
 const ALARM = {album: '表情库未启动', workshop: '“能力”未启动'};
 
@@ -37,7 +38,7 @@ export function wakesAt(S) {
   return '';
 }
 
-/** Returns {mood, tone, head, line, also[], short, ways[]}. ways: the settings pages where a problem can be looked at. tone: ok, warn, bad. mood: awake, asleep, paused. */
+/** Returns {mood, tone, head, line, also[], short, ways[]}. ways: the pages where it can be looked at or changed. tone: ok, warn, bad. mood: awake, asleep, paused. */
 export function status(S) {
   const found = [], add = (tone, head, line, go) => found.push({tone, head, line, short: head, go});
   const u = S.usage || {}, link = S.modelLink, zone = S.settings?.timezone;
@@ -60,9 +61,9 @@ export function status(S) {
   if (found.length) return {...found[0], mood, also: found.slice(1).map(x => x.head), ways: [...new Set(found.map(x => x.go).filter(Boolean))]};
   const said = (S.rooms || []).reduce((n, r) => n + Number(r.sent || 0), 0), read = (S.rooms || []).reduce((n, r) => n + Number(r.received || 0), 0);
   if (!S.rooms?.length) return {tone: 'warn', mood, head: '暂无群聊', line: '加入群聊后，动态将显示在这里。', short: '暂无群聊', also: []};
-  if (asleep) return {tone: 'ok', mood, head: '她睡着了', line: `群聊中暂不发言，私聊照常回复。${wakesAt(S) ? wakesAt(S) + ' 起床。' : ''}`, short: '睡着了', also: []};
-  if (S.fatigue?.resting) return {tone: 'ok', mood, head: '聊累了，歇会儿', line: `${clock(S.fatigue.until, zone)} 左右回来。期间只回复你和急事，其他消息等她回来再看。`, short: '在休息', also: []};
-  if (S.enabled === 0) return {tone: 'warn', mood, head: '所有群聊均已暂停', line: '私聊照常回复。可在各群聊中恢复。', short: '所有群聊均已暂停', also: []};
+  if (asleep) return {tone: 'ok', mood, head: '她睡着了', line: `群聊中暂不发言，私聊照常回复。${wakesAt(S) ? wakesAt(S) + ' 起床。' : ''}`, short: '睡着了', also: [], ways: ['voice']};
+  if (S.fatigue?.resting) return {tone: 'ok', mood, head: '聊累了，歇会儿', line: `${clock(S.fatigue.until, zone)} 左右回来。期间只回复你和急事，其他消息等她回来再看。`, short: '在休息', also: [], ways: ['voice']};
+  if (S.enabled === 0) return {tone: 'warn', mood, head: '所有群聊均已暂停', line: '私聊照常回复。', short: '所有群聊均已暂停', also: [], ways: ['chats']};
   return {tone: 'ok', mood, head: phaseText(S), line: `${feels(S) && feels(S) + '。'}今天阅读了 ${num(read)} 条消息，发言 ${num(said)} 次。`, short: phaseText(S), also: []};
 }
 

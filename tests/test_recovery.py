@@ -16,7 +16,7 @@ from types import SimpleNamespace as NS
 from unittest import TestCase
 from unittest.mock import patch
 
-from luo import anthropic, api_profiles, bridge, directory, live, model, names, onebot, public_reader, qq_broker, qq_policy, research, storage, timeline
+from luo import anthropic, api_profiles, bridge, directory, live, model, musing, names, onebot, public_reader, qq_broker, qq_policy, research, storage, timeline
 
 
 BOT, ROOM, PEER = '1000001', '2000001', '1000002'
@@ -658,6 +658,21 @@ class Provider(TestCase):
         usage = client.usage(1)
         self.assertEqual((usage['calls'], usage['failures'], usage['charged_tokens'], usage['cached_tokens']), (4, 0, 4*59, 4*40))
 
+    def test_models_that_think_at_length_are_told_to_be_brief(self):
+        cases = json.loads((Path(__file__).parent/'fixtures'/'thinking_models.json').read_text(encoding='utf-8'))
+        plain = dict(messages=[dict(role='system', content='s'), dict(role='user', content='u')], max_tokens=1536, stream=False)
+        for base, name, extra in cases:
+            with self.subTest(model=name, base=base):
+                route = dict(id='a'*32, base=base, model=name, style='chat')
+                self.assertEqual(api_profiles.thinking(route), extra)
+                self.assertTrue(api_profiles.model_id(name))
+                self.assertEqual(api_profiles.base_url(base), base)
+                cap = 'max_completion_tokens' if 'xiaomimimo' in base else 'max_tokens'
+                sent = api_profiles._paid_request(dict(plain), route)
+                self.assertEqual(sent, {**{k: v for k, v in plain.items() if k != 'max_tokens'}, 'model': name, cap: 1536, **(extra or {})})
+                # Work on her own tools keeps the usual depth.
+                self.assertEqual(api_profiles._paid_request(dict(plain), route, long=True, multi=True).keys() & (extra or {}).keys(), set())
+
     def test_any_other_refusal_is_final(self):
         self.answer = lambda body: (400, dict(error=dict(message='context length exceeded')))
         with self.assertRaisesRegex(model.ModelError, 'http_400'):
@@ -676,6 +691,22 @@ class Provider(TestCase):
         with self.assertRaisesRegex(model.ModelError, 'invalid_output'):
             self.client().generate('s', {}, [], 1)
         self.assertEqual(self.client().generate('输出{"move":"answer","text":""}', {}, [], 1), dict(move='answer', text='你好呀'))
+
+    def test_the_thoughts_of_a_model_come_along(self):
+        chat, claude, other = (self.reply(style, '{"say":["好"]}') for style in ('chat', 'messages', 'responses'))
+        chat['choices'][0]['message']['reasoning_content'] = '先想想'
+        claude['content'].insert(0, dict(type='thinking', thinking='先想想'))
+        other['output'] = [dict(type='reasoning', content=[dict(type='reasoning_text', text='先想想')])]
+        think = self.reply('chat', '<think>先想想</think>{"say":["好"]}')
+        for style, answer in (('chat', chat), ('messages', claude), ('responses', other), ('chat', think)):
+            with self.subTest(style=style):
+                self.answer = lambda body: (200, answer)
+                found = self.client(style).generate('s', {}, [], 1)
+                self.assertEqual((found, musing.chain_of(found)), (dict(say=['好']), '先想想'))
+                self.assertIs(type(found), dict)  # Many readers accept nothing else.
+        chat['choices'][0]['message']['reasoning_content'] = 'vendor-key-1'
+        self.answer = lambda body: (200, chat)
+        self.assertEqual(musing.chain_of(self.client().generate('s', {}, [], 1)), '')
 
     def test_only_a_long_step_keeps_the_text_of_a_cut_reply(self):
         for style in ('chat', 'responses', 'messages'):

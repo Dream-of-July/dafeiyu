@@ -14,6 +14,7 @@ import {broken} from './ui-bubbles.mjs';
 import {sticker} from './ui-stick.mjs';
 import {sheets} from './ui-sheet.mjs';
 import {nav, tabs} from './ui-nav.mjs';
+import {column} from './ui-sections.mjs';
 import {readChanges, todos} from './ui-todos.mjs';
 import {waitingFiles} from './ui-talk-files.mjs';
 
@@ -49,8 +50,9 @@ export async function start() {
     }
     pose(S, page?.her?.(app));
     const view = page ? page.view(app) : {body: html`<div class="boot">${missing ? html`<b>无法打开此页面</b><button type="button" class="btn" data-do="reopen">重新载入</button>` : html`<i class="spin"></i>`}</div>`};
+    const list = view.list || (wide() && ['her', 'settings'].includes(app.route.page) && app.route.part ? column(app) : '');
     stick.measure();
-    box.className = [view.list && 'has-list', view.side && 'has-side', view.flush && 'flush', view.deep && 'deep'].filter(Boolean).join(' ');
+    box.className = [view.alone && 'alone', list && 'has-list', view.side && 'has-side', view.flush && 'flush', view.deep && 'deep'].filter(Boolean).join(' ');
     $('#scene').className = view.flush ? 'near' : '';
     document.documentElement.dataset.light = light(hourOf(app.now, app.zone));
     patch($('#scene'), sea(hourOf(app.now, app.zone), status(S).mood, app.look));
@@ -63,8 +65,8 @@ export async function start() {
     const notice = app.error || availability;
     $('#alert').hidden = !notice;
     patch($('#alert'), html`${icon('warn')}<span>${notice}</span>`);
-    $('#list').hidden = !view.list;
-    patch($('#list'), html`${view.list}`);
+    $('#list').hidden = !list;
+    patch($('#list'), html`${list}`);
     $('#side').hidden = !view.side;
     patch($('#side'), html`${view.side}`);
     patch($('#body'), html`${view.body}`);
@@ -140,14 +142,16 @@ export async function start() {
   // Office puts a picture beside copied words. The words are what was meant.
   document.addEventListener('paste', e => { const picked = [...e.clipboardData?.files || []]; if (picked.length && page?.files && !e.clipboardData.getData('text/plain')) { e.preventDefault(); page.files(app, picked); } });
 
+  const last = {}; // The page read last in 角色 and in 设置.
   let first = true; // The page she opens on is entered too.
   async function travel() {
-    const route = settle(resolve(location.hash.slice(1) || 'home'), wide(), app.room);
+    const route = settle(resolve(location.hash.slice(1) || 'home'), wide(), app.room, last);
     if (location.hash !== '#' + route.hash) history.replaceState(null, '', '#' + route.hash);
     const moved = first || app.route?.hash !== route.hash;
     first = false;
     if (moved) { app.ui = {}; fresh = true; lost.clear(); sheet.leave(); }
     app.route = route;
+    if (route.part && ['her', 'settings'].includes(route.page)) last[route.page] = route.hash;
     if (route.page === 'chat' && route.part && route.part !== app.room) { app.room = route.part; if (app.S) app.refresh(); }
     const name = moduleOf(route);
     page = pages.get(name) || null;

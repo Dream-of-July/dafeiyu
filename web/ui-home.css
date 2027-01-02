@@ -25,7 +25,7 @@
 .talk + .talk { border-top: 1px solid var(--line); }
 .talk-from { display: flex; align-items: center; gap: 9px; color: var(--label2); } .talk-from b { font-weight: 600; color: var(--label); margin-right: 5px; }
 .talk-her { display: grid; justify-items: start; gap: 4px; margin: 8px 0 6px 33px; }
-.talk-her span:not(.photo) { max-width: 100%; padding: 7px 15px; border-radius: 19px; background: linear-gradient(var(--accent-hi), var(--accent) 80%); box-shadow: inset 0 1px 0 rgb(255 255 255/.4); color: #fff; font-weight: 500; overflow-wrap: anywhere; }
+.talk-her span:not(.photo) { max-width: 100%; padding: 7px 15px; border-radius: 19px; background: var(--accent); box-shadow: none; color: #fff; font-weight: 500; overflow-wrap: anywhere; }
 .talk-her .photo { display: block; } .talk-her .photo img { display: block; max-width: 132px; max-height: 132px; }
 .talk small { display: block; margin-left: 33px; font-size: 12px; color: var(--label2); }
 @media (max-width: 999px) { .open { margin: 0 auto; padding-top: 50vh; } }

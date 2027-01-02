@@ -8,8 +8,8 @@
 
 /* 用量: one calm meter, with a mark where she goes quiet. */
 .lead .meter { position: relative; height: 14px; margin-top: 20px; border-radius: 7px; background: var(--fill); box-shadow: inset 0 1px 2px rgb(8 20 56/.12); }
-.lead .meter i { display: block; height: 100%; min-width: 14px; border-radius: 7px; background: linear-gradient(90deg, var(--accent), var(--accent-hi)); box-shadow: inset 0 1px 0 rgb(255 255 255/.45); transition: width .7s var(--smooth); }
-.warn .meter i { background: linear-gradient(90deg, #e87d1c, #ffb05a); } .bad .meter i { background: linear-gradient(90deg, #d8323f, #ff7a80); }
+.lead .meter i { display: block; height: 100%; min-width: 14px; border-radius: 7px; background: var(--accent); box-shadow: none; transition: width .7s var(--smooth); }
+.warn .meter i { background: var(--orange); } .bad .meter i { background: var(--red); }
 .lead .meter b { position: absolute; top: -4px; bottom: -4px; width: 2px; border-radius: 1px; background: var(--label2); }
 .lead .meter-note { display: flex; flex-wrap: wrap; gap: 0 20px; margin-top: 10px; font-size: 12.5px; line-height: 19px; color: var(--label2); }
 .lead .meter-note .mark { margin-left: auto; }
@@ -39,14 +39,16 @@
 .chart .day em { position: absolute; top: calc(100% + 5px); font-size: 11px; line-height: 16px; font-style: normal; color: var(--label2); white-space: nowrap; pointer-events: none; } .chart .day em.now { font-weight: 700; color: var(--label); }
 .usage .ops { width: 100%; margin-top: 14px; border-collapse: collapse; } .usage .ops caption { text-align: left; font-weight: 600; padding-bottom: 4px; } .usage .ops td { padding: 4px 10px 4px 0; border-top: 1px solid var(--line); } .usage .ops td:last-child { padding-right: 0; text-align: right; }
 
-/* 模型: the two lines side by side. The lit one is answering now, the link between them shows whether one may take over. */
-.lead .lines { display: grid; grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr); align-items: center; margin-top: 20px; }
+/* 模型: the left line answers first, the right one stands by. The lit one is answering now. Drag to change places. */
+.lead .lines { display: grid; grid-template-columns: minmax(0, 1fr) 60px minmax(0, 1fr); align-items: center; margin-top: 20px; }
 .lead .stop { display: grid; gap: 1px; min-width: 0; padding: 13px 18px 14px; border-radius: 20px; background: var(--fill); }
 .lead .stop small, .lead .stop span { font-size: 12.5px; line-height: 18px; color: var(--label2); } .lead .stop b { font-size: 15px; font-weight: 650; }
-.lead .stop.on { color: #fff; background: linear-gradient(168deg, var(--accent-hi), var(--accent) 70%); box-shadow: inset 0 1px 0 rgb(255 255 255/.5), inset 0 0 0 .5px rgb(255 255 255/.24), 0 8px 24px color-mix(in srgb, var(--accent) 32%, transparent); }
+.lead .stop.on { color: #fff; background: var(--accent); box-shadow: inset 0 0 0 .5px rgb(255 255 255/.24), 0 8px 24px color-mix(in srgb, var(--accent) 32%, transparent); }
 .lead .stop.on small, .lead .stop.on span { color: rgb(255 255 255/.88); }
 .lead .stop.off { background: none; box-shadow: inset 0 0 0 1px var(--line); } .lead .stop.off b { color: var(--label2); }
-.lead .join { height: 0; margin: 0 8px; border-top: 2px dotted var(--label3); } .lead .join.live { border-top: 2px solid var(--accent-hi); }
+.lead .stop { cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; } .lead .stop.held { position: relative; z-index: 1; cursor: grabbing; } .lead .stop.held:not(.on) { background: var(--card); box-shadow: 0 6px 20px rgb(0 0 0/.16); }
+.lead .swap { display: grid; place-items: center; justify-self: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--label2); cursor: pointer; } .lead .swap.live { color: var(--link); } .lead .swap:hover { background: var(--fill); } .lead .swap:disabled { opacity: .4; }
+.lead .lines + .said { display: block; margin-top: 10px; }
 .model .row .acts { gap: 16px; } .model .row > .radio { align-self: flex-start; margin-top: 2px; }
 .model .aside { margin: 10px 18px 0; font-size: 12.5px; color: var(--label2); } .model .aside .text { padding: 0 0 0 6px; }
 .model .row .main small.ok-text { color: var(--green-text); } .model .row .main small.bad-text { color: var(--red-text); }
@@ -74,7 +76,7 @@
 .lead .track li::before { content: ""; position: absolute; top: 6px; left: 0; right: 0; height: 4px; background: var(--fill); } .lead .track li:first-child::before { border-radius: 2px 0 0 2px; } .lead .track li:last-child::before { border-radius: 0 2px 2px 0; }
 .lead .track li.past::before { background: var(--accent-hi); } .lead .track li.here::before { background: linear-gradient(90deg, var(--accent-hi) calc(50% + 50% * var(--part)), var(--fill) 0); } .lead .track li.here:first-child::before { background: var(--fill); }
 .lead .track i { position: absolute; z-index: 1; top: 0; left: 50%; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; background: light-dark(#fff, #33405f); box-shadow: inset 0 0 0 2px var(--label3); } .lead .track li:first-child i { left: 8px; } .lead .track li:last-child i { left: auto; right: 0; }
-.lead .track .past i { background: var(--accent-hi); box-shadow: inset 0 1px 0 rgb(255 255 255/.5); } .lead .track .here { color: var(--label); font-weight: 650; } .lead .track .here i { background: #fff; box-shadow: inset 0 0 0 4.5px var(--accent), 0 0 0 5px color-mix(in srgb, var(--accent) 20%, transparent); }
+.lead .track .past i { background: var(--accent-hi); box-shadow: none; } .lead .track .here { color: var(--label); font-weight: 650; } .lead .track .here i { background: #fff; box-shadow: inset 0 0 0 4.5px var(--accent), 0 0 0 5px color-mix(in srgb, var(--accent) 20%, transparent); }
 .rare { margin-top: 30px; } .rare > summary { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 18px; list-style: none; font-size: 18px; font-weight: 700; } .rare > summary::-webkit-details-marker { display: none; }
 .rare > summary::after { content: ""; width: 7px; height: 7px; border: solid var(--label2); border-width: 0 2px 2px 0; border-radius: 1px; rotate: -45deg; transition: rotate .3s var(--spring); } .rare[open] > summary::after { rotate: 45deg; }
 .rare > .group { margin-top: 22px; }  .rare > .group:has(> header) { margin-top: 26px; }
@@ -88,7 +90,7 @@
   .chart .card { padding: 16px 14px 12px; } .chart .read ul { font-size: 13px; gap: 2px 14px; }
   .chart .days { left: 0; } .chart .plot .grid span { bottom: 100%; } .chart .plot .grid:not(.cap) + .grid:not(.cap) span { display: none; }
   .chart .day em { font-size: 11px; } .chart .day:not([data-on]):not(:nth-last-child(3n+1)) em { visibility: hidden; }
-  .lead .lines { grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr); } .lead .join { margin: 0 4px; } .lead .stop { padding: 12px 14px 13px; border-radius: 19px; }
+  .lead .lines { grid-template-columns: minmax(0, 1fr) 48px minmax(0, 1fr); } .lead .swap { width: 44px; height: 44px; } .lead .stop { padding: 12px 14px 13px; border-radius: 19px; }
   .pick.wide { height: 46px; border-radius: 23px; } .model .row .text { min-height: 44px; } .model .aside { font-size: 13.5px; } #sheet .field small { font-size: 13px; } .foot .left { width: 100%; } #sheet .foot { flex-wrap: wrap; }
   #sheet .foot .left .text { min-height: 44px; }
   .rare > summary { min-height: 44px; font-size: 21px; } .lead .track { font-size: 13px; }

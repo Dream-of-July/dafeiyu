@@ -282,6 +282,15 @@ class Worker(TestCase):
         self.assertFalse(self.calls)
         self.assertIsNone(self.live.mate.attention.next_at())
 
+    def test_turn_names_the_model_that_answered(self):
+        # Configured is one thing; the receipt says who really replied.
+        pool = NS(client=NS(bill=NS(line=NS(model='example-answering-model'))))
+        self.model.delegate = pool  # The live engine wraps its pool like this.
+        self.script.append(dict(say='在呢',to=None))
+        self.add('大肥鱼，在吗')
+        self.drain()
+        self.assertEqual(self.db.execute('SELECT status,model FROM live_turns').fetchone(),('sent','example-answering-model'))
+
     def test_stop_in_model(self):
         def stop():
             self.add('别说了')
@@ -504,7 +513,9 @@ class Worker(TestCase):
             self.plan(answer)
             self.drain()
             self.now += 60
-            return mate_text.STICKER_DUE in self.calls[count][1].text.split('【这次】')[-1]
+            payload = self.calls[count][1]
+            self.assertNotIn(mate_text.STICKER_DUE,payload.text.split('【这次】')[-1])
+            return mate_text.STICKER_DUE in payload.reminder
         self.assertEqual([turn(dict(say=['好','好呀'])) for _ in range(3)],[False,False,True])
         self.assertTrue(turn(dict(sticker='赞同')))
         self.assertEqual([turn(dict(say=['嗯'])) for _ in range(3)],[False,False,True])
@@ -1003,6 +1014,7 @@ class Worker(TestCase):
         with patch.object(live.events,'suggest',return_value=item):
             self.assertEqual(self.step(),'share')
         self.assertEqual(self.texts(),['分享测试 '+item['url']])
+        self.assertEqual(self.calls[0][1].kind,'share')
         self.assertIn('标题：测试标题',self.calls[0][1].text)
         self.assertNotIn(item['url'],self.calls[0][1].text)
         self.assertIs(self.model.background,True)
@@ -1509,6 +1521,7 @@ class Worker(TestCase):
             self.add('合成补充')
             self.script.append(dict(say=['保留回答'], worth=0))
             self.drain()
+        self.assertEqual(self.calls[-1][1].kind,'second_look')
         self.assertIn('你刚才正要说：「第一段 / 第二段」。还合适就原样发，不合适就换。',self.calls[-1][1].text)
         self.assertEqual(gate.call_count, 1)
         self.assertEqual(self.texts(), ['保留回答'])
@@ -1525,6 +1538,7 @@ class Worker(TestCase):
         self.script.extend([dict(need='测试',to=2),dict(say=['合成答复'])])
         self.drain()
         ask, = asks
+        self.assertEqual(self.calls[-1][1].kind,'after_lookup')
         self.assertEqual((ask.uid,ask.mid,ask.raw['message_id'],ask.text),
                          ('101','4','4','合成前句\n大肥鱼，新的请求'))
         self.assertEqual(self.db.execute('SELECT peer FROM notes').fetchone(),(ask.speaker,))

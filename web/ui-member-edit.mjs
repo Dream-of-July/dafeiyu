@@ -35,6 +35,7 @@ function personEditor(app) {
   if (!s) return '';
   return html`<form data-submit="person-save"><h2>对 ${d.name} 的印象</h2><p>在所有群聊和私聊中使用。手动修改的内容不会被自动覆盖。</p>
     ${s.name || !s.nicknames ? lineField('name', '备注名', 24, s.name, '仅显示在工作台中，她看不到') : ''}
+    ${s.nicknames ? lineField('nick', '平时叫 TA', 10, s.called, '例如：小青') : ''}
     ${d.no_call || s.nicknames ? '' : lineField('call', '称呼', 16, s.call, '她在聊天中如何称呼 TA')}
     ${d.groups.length ? html`${listField('into', LISTS.into, s.into.draft)}
     ${lineField('note', '备注', 80, s.note.value, HINT)}` : html`<p class="sub">爱好和备注要在 TA 加入的群聊中填写，目前没有这样的群聊。</p>`}${foot(app.note('person'))}</form>`;
@@ -63,7 +64,15 @@ export const memberActions = {
     if (s.into.held && into.length || JSON.stringify(into) !== JSON.stringify(s.into.draft)) card.into = into;
     const {sheet} = app;
     if (refused(app, 'person', card)) return;
-    if (!Object.keys(card).length || await change(app, 'person', {op: 'edit', card}, '已保存')) app.close(sheet);
+    if (Object.keys(card).length && !await change(app, 'person', {op: 'edit', card}, '已保存')) return;
+    // The name she uses is one of the nicknames, so a new one joins them first.
+    const nick = form.elements.nick ? oneLine(form.elements.nick.value) : '', names = app.ui.member.data.shared;
+    if (nick && nick !== names.called) {
+      if (refused(app, 'person', {nick})) return;
+      if (!names.nicknames.includes(nick) && !await change(app, 'person', {op: 'name-add', value: nick}, '已保存')) return;
+      if (app.ui.member.data.shared.called !== nick && !await change(app, 'person', {op: 'name-use', value: nick}, '已保存')) return;
+    }
+    app.close(sheet);
   },
   'person-drop': async (app, el) => {
     const {arg: field, value} = el.dataset;

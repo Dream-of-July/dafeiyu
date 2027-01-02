@@ -15,4 +15,6 @@ export function plain(note) {
   text = text.replaceAll('大肥鱼', '她').replaceAll('本轮', '本次').replace(/ · /g, '，');
   return /[\u4e00-\u9fff]/.test(text) ? text + (/[。！？!?…]$/.test(text) ? '' : '。') : '';
 }
+/** The name she goes by now, which an owner can change, reads like the usual one. */
+export const named = (notes, name) => notes.map(note => name?.length > 1 ? String(note ?? '').replaceAll(name, '大肥鱼') : note);
 export const reasons = (...notes) => [...new Set(notes.flat().map(plain).filter(Boolean))];

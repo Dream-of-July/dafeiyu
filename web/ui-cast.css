@@ -1,7 +1,7 @@
 /* 形象: the characters to choose from, each on a card with the light of her own place */
 .cast { display: flex; gap: 10px; margin: 26px -6px 0; padding: 6px 6px 12px; overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; }
 .cast::-webkit-scrollbar { display: none; }
-.cast-one { position: relative; flex: 1 0 96px; max-width: 128px; height: 150px; padding: 0; border: 0; border-radius: 24px; overflow: hidden; scroll-snap-align: center; color: #fff; background: linear-gradient(var(--from), var(--to)); box-shadow: 0 6px 18px rgb(6 18 52/.2), inset 0 0 0 1px rgb(255 255 255/.34); transition: scale .3s var(--spring), box-shadow .2s; }
+.cast-one { position: relative; flex: 1 0 70px; max-width: 128px; height: 150px; padding: 0; border: 0; border-radius: 24px; overflow: hidden; scroll-snap-align: center; color: #fff; background: linear-gradient(var(--from), var(--to)); box-shadow: 0 6px 18px rgb(6 18 52/.2), inset 0 0 0 1px rgb(255 255 255/.34); transition: scale .3s var(--spring), box-shadow .2s; }
 .cast-one:hover { scale: 1.03; } .cast-one:active { scale: .96; }
 .cast-one, .cast-one[data-scene=sea] { --from: #3b83d0; --to: #a5d5f3; } .cast-one[data-scene=nest] { --from: #1f99a6; --to: #c2efea; } .cast-one[data-scene=glasshouse] { --from: #d9813c; --to: #ffe3b4; } .cast-one[data-scene=rooftop] { --from: #6b4dc0; --to: #eec4ea; }
 .cast-one img { position: absolute; left: 50%; top: 10px; height: 118px; translate: -50% 0; }
@@ -10,7 +10,7 @@
 .cast-one[aria-pressed=true] { box-shadow: 0 0 0 3px #fff, 0 10px 26px rgb(6 18 52/.34); }
 .cast-one.new { background: rgb(var(--ink, 10 30 96)/.5); box-shadow: inset 0 0 0 1.5px rgb(255 255 255/.5); } .cast-one.new b { background: none; } .cast-one.new .ic { position: absolute; left: 50%; top: 52px; width: 28px; height: 28px; translate: -50% 0; }
 .cast-say { display: grid; justify-items: start; gap: 5px; margin-top: 18px; animation: appear .4s; } .cast-say small { font-size: 13px; color: rgb(255 255 255/.9); text-shadow: 0 1px 10px rgb(8 22 64/.5); }
-.cast-say span { padding: 8px 16px; border-radius: 20px; background: linear-gradient(var(--accent-hi), var(--accent) 80%); box-shadow: inset 0 1px 0 rgb(255 255 255/.4); font-weight: 500; }
+.cast-say span { padding: 8px 16px; border-radius: 20px; background: var(--accent); box-shadow: none; font-weight: 500; }
 .cast-note { margin-top: 12px; font-size: 13px; color: rgb(255 255 255/.92); text-shadow: 0 1px 10px rgb(8 22 64/.5); } .hero .cast-note { font-size: 13px; } .cast-note .text { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
 
 .qq-pic { flex: none; width: 56px; height: 56px; border-radius: 50%; overflow: hidden; background: linear-gradient(var(--from), var(--to)); --from: #3b83d0; --to: #a5d5f3; } .qq-pic[data-scene=nest] { --from: #1f99a6; --to: #c2efea; } .qq-pic[data-scene=glasshouse] { --from: #d9813c; --to: #ffe3b4; } .qq-pic[data-scene=rooftop] { --from: #6b4dc0; --to: #eec4ea; } .qq-pic img { display: block; width: 100%; height: 100%; object-fit: cover; }

@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from . import billing, model_facts, preview_image
+from . import billing, model_facts, musing, preview_image
 from .billing import share
 
 
@@ -28,6 +28,7 @@ class ModelError(Exception):
         super().__init__(code)
         self.code = code
         self.unsent = unsent  # certain that no model was asked
+        self.cache_info = None
         self.billing_info = None
         self.meter = None  # sanitized provider counts, even when the reply was rejected
 
@@ -141,6 +142,9 @@ MAX_TEXT_PARTS = 32  # web/plan.mjs convert also allows four interleaved images.
 class TextPayload(dict):
     """A user message sent word for word. The mapping only carries host labels such as `task`."""
 
+    reminder = ''
+    kind = 'other'
+
     def __init__(self, text, *, parts=None, **labels):
         super().__init__(labels)
         self.text = text
@@ -167,6 +171,7 @@ def growing(body):
     rest = _encode(tail).decode()[1:]
     parts.append(']' + (',' if tail else '') + rest)
     payload = TextPayload(''.join(parts), parts=parts)
+    payload.kind = 'lookup_step'
     payload.update(body)
     return payload
 
@@ -231,6 +236,10 @@ def _openai_chat(request, *, multi=False):
         messages = [dict(role='user', content=run[0]['text'] if run[0]['type']=='text' else run)
                     for run in _turns(parts, 'text')]
         request['messages'] = [system, *messages]
+    # The cache is written up to the last user message, so guidance for this one reply follows it.
+    request.pop('reminder_at', None)
+    if reminder := request.pop('reminder', ''):
+        request['messages'] = [*request['messages'], dict(role='developer', content=reminder)]
 
 
 def _content(payload):
@@ -393,6 +402,7 @@ def _failure_usage(exc, issue, endpoint, key):
                                           or 'error' in issue or issue.get('status') in ('failed', 'incomplete')):
         return
     style = 'messages' if path.endswith('/messages') else 'responses' if path.endswith('/responses') else 'chat'
+    exc.cache_info = _cache_info(issue, gateway=(host, port)==('127.0.0.1', 18766))
     counts = _dev_usage(issue, style)
     if not counts:
         return
@@ -466,6 +476,11 @@ def _post(endpoint, key, data, timeout, limit=131072, *, unsupported=None, conne
                             _failure_usage(failure, json.loads(header or error), endpoint, key)
                     except (OSError, http.client.HTTPException, ValueError, RecursionError):
                         pass
+                if (host, port) == ('127.0.0.1', 18766) and not own:
+                    # A quota refusal can trigger a paid retry without returning a usage receipt.
+                    connection = response.getheader('X-Model-Connection')
+                    if connection in _CONNECTIONS:
+                        failure.cache_info = dict(failure.cache_info or {}, connection=connection)
                 raise failure
             body = bytearray()
             while True:
@@ -513,15 +528,29 @@ def _meter(result, *, responses=False):
     return max(total, prompt + output), prompt, output
 
 
-def _cached(result):
+def _cached(result, missing=0):
     """Prompt tokens the provider served from its cache, already part of the prompt count."""
     usage = result.get('usage')
     if not isinstance(usage, dict):
-        return 0
+        return missing
     details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details')
     fallback = usage.get('cache_read_input_tokens', usage.get('prompt_cache_hit_tokens'))
     value = details.get('cached_tokens', fallback) if isinstance(details, dict) else fallback
-    return value if type(value) is int and 0 <= value <= 10**10 else 0
+    return value if type(value) is int and 0 <= value <= 10**10 else missing
+
+
+def _cache_info(result, *, gateway):
+    usage = result.get('usage')
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details')
+    reported = usage.get('cache_creation_input_tokens',
+                         details.get('cache_write_tokens') if isinstance(details, dict) else None)
+    written, hours = billing.writes(usage)
+    if hours is None and not (type(reported) is int and 0 <= reported <= 10**10):
+        written = None
+    connection = result.get('connection') if gateway and result.get('route')=='subscription' else None
+    return dict(known=_cached(result, None) is not None, written=written,
+                connection=connection if connection in _CONNECTIONS else None)
 
 
 _ops_lock = billing._LOCK
@@ -531,6 +560,7 @@ def init_ops(db):
     db.execute("""CREATE TABLE IF NOT EXISTS ops(
         ts INTEGER,lane TEXT,task TEXT,outcome TEXT,prompt INTEGER,completion INTEGER,charged INTEGER)""")
     _init_cached(db)
+    _init_cache_calls(db)
     billing.init_ops(db)
 
 
@@ -539,21 +569,47 @@ def _init_cached(db):
     db.execute('CREATE TABLE IF NOT EXISTS ops_cached(op INTEGER PRIMARY KEY,cached INTEGER NOT NULL)')
 
 
-def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *, bill=None, restart=None):
+def _init_cache_calls(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS ops_cache_calls(
+        op INTEGER PRIMARY KEY, ts INTEGER NOT NULL, kind TEXT NOT NULL, known INTEGER NOT NULL,
+        written INTEGER, reminder INTEGER NOT NULL, restart TEXT, connection TEXT)""")
+    db.execute('CREATE INDEX IF NOT EXISTS ops_cache_time ON ops_cache_calls(ts)')
+
+
+_CONNECTIONS = ('same', 'other', 'new', 'https')
+_KINDS = ('main', 'second_look', 'correction', 'after_lookup', 'lookup_step', 'share', 'other')
+_RESTARTS = ('cold', 'room', 'system', 'zone', 'cutoff', 'idle', 'expired', 'cleared', 'identity',
+             'changed', 'number', 'history', 'parts', 'images', 'bytes', 'cost')
+
+
+def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *, bill=None, restart=None,
+              kind='other', reminder=False, cache_info=None):
     # Threads share this connection. Not lastrowid: an insert into another table can change it.
     with billing.atomic(db):
         (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
                             (ts, lane, task, outcome, prompt, output, charged)).fetchall()
+        billing.record(db, op, task, bill)
+        if lane == 'speech':
+            return
         if cached:
             _init_cached(db)
             db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
+        _init_cache_calls(db)
+        info = cache_info or {}
+        connection = info.get('connection')
+        written = info.get('written')
+        restart = restart if restart in _RESTARTS else None
+        db.execute('INSERT OR REPLACE INTO ops_cache_calls VALUES(?,?,?,?,?,?,?,?)',
+                   (op, ts, kind if kind in _KINDS else 'other', int(bool(cached or info.get('known'))),
+                    written if type(written) is int and 0 <= written <= 10**10 else None,
+                    int(bool(reminder)), restart, connection if connection in _CONNECTIONS else None))
+        db.execute('DELETE FROM ops_cache_calls WHERE ts<?', (ts-14*86400,))
         if restart:
             db.execute('CREATE TABLE IF NOT EXISTS ops_restart(op INTEGER PRIMARY KEY, reason TEXT NOT NULL)')
             db.execute('INSERT OR REPLACE INTO ops_restart VALUES(?,?)', (op, restart))
-        billing.record(db, op, task, bill)
 
 
-def _answer(result):
+def _answer(result, key=''):
     try:
         choice = result['choices'][0]
         if choice.get('finish_reason') not in ('stop', None):
@@ -565,7 +621,7 @@ def _answer(result):
         if not isinstance(obj, dict):
             raise ModelError('invalid_output')
         _encode(obj)  # Reject non-finite numbers and invalid Unicode.
-        return obj
+        return musing.keep(obj, musing.chain(choice['message'], key))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
         raise ModelError('invalid_output') from None
 
@@ -575,7 +631,7 @@ _REFUSED = frozenset('http_%d' % n for n in (400, 401, 402, 403, 404, 413, 422, 
 
 
 class _Result(threading.local):
-    receipt = bill = None
+    receipt = bill = cache_info = None
     cached = 0
 
 
@@ -592,6 +648,10 @@ class Model:
     @property
     def bill(self):
         return self._result.bill
+
+    @property
+    def cache_info(self):
+        return self._result.cache_info
 
     @property
     def cached(self):
@@ -645,7 +705,7 @@ class Model:
         return billing.usage(self.db, _day(now), now, self._line(), self.daily_calls,
                              self.daily_tokens, self.daily_usd, self.max_output)
 
-    def _request(self, system, payload, images, *, split=None):
+    def _request(self, system, payload, images, *, split=None, separate_reminder=False):
         if not self.base or not self.model:
             raise ModelError('not_configured')
         if self.key and not re.fullmatch(r'[!-~]{1,4096}', self.key):
@@ -658,9 +718,17 @@ class Model:
             raise ModelError('images_too_large')
         try:
             official = split is None and self.base == 'https://api.openai.com/v1'
-            separate = official or split or split is None and self.base == 'http://127.0.0.1:18766/v1'
+            gateway = split is None and self.base == billing.GATEWAY
+            separate = official or split or gateway
+            reminder = getattr(payload, 'reminder', '')
+            if reminder and not (separate_reminder or gateway or official):
+                # Legacy providers expect it before the animation note, even for joined text.
+                payload = copy.copy(payload)
+                payload.text += reminder
+                payload.parts = (*payload.parts[:-1], payload.parts[-1]+reminder)
+                reminder = ''
             blocks = _blocks(payload, images, separate)
-            size = len(system.encode()) + sum(len(b['text'].encode()) for b in blocks if b['type']=='text')
+            size = len(system.encode()) + len(reminder.encode()) + sum(len(b['text'].encode()) for b in blocks if b['type']=='text')
             if size > 65536:
                 raise ModelError('input_too_large')
             content = blocks if images or separate and getattr(payload, 'parts', None) else blocks[0]['text']
@@ -671,6 +739,12 @@ class Model:
                 'max_tokens': self.max_output,
                 'stream': False,
             }
+            if reminder:
+                request['reminder'] = reminder
+                last = next(b['text'] for b in reversed(blocks) if b['type']=='text')
+                if last != payload.parts[-1]:
+                    # JavaScript slices by UTF-16 units. Reinsert before the image note on legacy routes.
+                    request['reminder_at'] = len(payload.parts[-1].encode('utf-16-le')) // 2
             if official:
                 _openai_chat(request)
             body = _encode(request)
@@ -686,9 +760,13 @@ class Model:
         self.tick = time.monotonic()
         self.written, self.hours, self.searches = 0, None, 0
         self.input_estimate = self._estimate(reserve, images)
-        self.hold = self.line.quote(self.input_estimate, self.max_output, self.started,
-                                    searches=3 if search_cap is not None else 0)
-        priced = self.hold is not None
+        hold = self.line.quote(self.input_estimate, self.max_output, self.started,
+                               searches=3 if search_cap is not None else 0)
+        self._reserve_usage(day, reserve, hold, images, search_cap)
+
+    def _reserve_usage(self, day, reserve, hold, images=0, search_cap=None):
+        self.hold = hold
+        priced = hold is not None
         with billing.atomic(self.db):
             self.db.execute('INSERT OR IGNORE INTO luo_model_usage(day) VALUES (?)', (day,))
             self.db.execute('INSERT OR IGNORE INTO luo_daily_cost(day) VALUES (?)', (day,))
@@ -713,6 +791,7 @@ class Model:
                     priced_tokens=priced_tokens+? WHERE day=?""", (self.hold, reserve, day))
             self.reservation = billing.reserve(self.db, day, reserve, self.hold, images, search_cap is not None)
         self._result.cached = 0
+        self._result.cache_info = None
         self._result.bill = None
         self.receipt = 0, 0, 0, reserve  # stays if the disk refuses the settlement
 
@@ -730,6 +809,7 @@ class Model:
         return self.line.actual(name, key)
 
     def _capture(self, result, key=None):
+        self._result.cache_info = _cache_info(result, gateway=self.base == billing.GATEWAY and key is None)
         if self.base == billing.GATEWAY and key is None:
             self.line = billing.gateway(result, self.line, self.key, getattr(self, 'profile_line', None))
         else:
@@ -737,6 +817,8 @@ class Model:
         self.written, self.hours = billing.writes(result.get('usage'))
 
     def _failure(self, error):
+        if error.cache_info is not None:
+            self._result.cache_info = error.cache_info
         total, prompt, self._result.cached, self.written, output = error.meter
         if error.billing_info:
             meta, (written, self.hours), self.searches = error.billing_info
@@ -762,7 +844,13 @@ class Model:
                                                            self.written, self.line.entry)
             micros = self.line.quote(inputs, output + extra, self.started, end, cached=self.cached,
                                      written=self.written, hours=self.hours, searches=self.searches)
-        self._result.bill = billing.Bill(self.line, micros, band and band['period'], estimated and micros is not None)
+        bill = billing.Bill(self.line, micros, band and band['period'], estimated and micros is not None)
+        return self._settle_usage(day, bill, failed, reserve=reserve, total=total, prompt=prompt,
+                                  output=output, charge=charge)
+
+    def _settle_usage(self, day, bill, failed, *, reserve=0, total=0, prompt=0, output=0, charge=0):
+        self._result.bill = bill
+        micros, estimated = bill.micros, bill.estimated
         with billing.atomic(self.db):
             self.db.execute("""UPDATE luo_model_usage SET failures=failures+?,
                 reserved_tokens=max(0,reserved_tokens-?),actual_tokens=actual_tokens+?, charged_tokens=charged_tokens+?,
@@ -814,13 +902,15 @@ class Model:
             result = self._send(endpoint, body, self.timeout)
             total, prompt, output = _meter(result)
             self._count_cached(day, result)
-            answer = _answer(result)
+            answer = _answer(result, self.key)
             failed = 0
             return answer
         except ModelError as error:
             code = error.code
             if error.meter is not None:
                 total, prompt, output = self._failure(error)
+            elif error.cache_info is not None:
+                self._result.cache_info = error.cache_info
             if error.unsent:
                 estimate = 0
             raise

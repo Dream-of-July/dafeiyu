@@ -1,6 +1,6 @@
 // Everything that waits for the owner: permissions, updates to herself, repairs she gave up on, messages that did not go out.
 import {html, attr, when} from './ui-dom.mjs';
-import {button, tech, said, text} from './ui-kit.mjs';
+import {button, fold, tech, said, text} from './ui-kit.mjs';
 import {why} from './ui-status.mjs';
 import {short, titleOf} from './ui-skill-logic.mjs';
 
@@ -98,11 +98,15 @@ export const readChanges = (app, el) => app.run('diff-' + el.dataset.arg, async 
   app.ui['diff-' + el.dataset.arg] = {diff: diff || '没有更改内容', clipped};
 });
 
-/** The list on the home page. */
-export const todoList = app => todos(app).map(t => {
+const where = (app, t) => [t.where, when(t.at, app.now, app.zone)].filter(Boolean).join('，');
+/** Everything there is to know before an answer, as it stands in a conversation. */
+export const todoList = app => todos(app).map(t => card(app, t));
+/** One line each on the home page. Nothing can be answered before it was opened. */
+export const todoRows = app => todos(app).map(t => fold(t.title, card(app, t, true), {key: 'open-' + t.key, sub: where(app, t)}));
+function card(app, t, opened) {
   const busy = app.note(t.key).busy, choosing = t.targets?.length > 1, picked = app.ui['pick-' + t.key] ?? '-1';
   return html`<article class="todo" data-key="${t.key}">
-    <div class="todo-main"><h3>${t.title}</h3><p class="where">${[t.where, when(t.at, app.now, app.zone)].filter(Boolean).join('，')}</p><p>${t.text}</p>${t.warn ? html`<p class="sub">${t.warn}</p>` : ''}
+    <div class="todo-main">${opened ? '' : html`<h3>${t.title}</h3><p class="where">${where(app, t)}</p>`}<p>${t.text}</p>${t.warn ? html`<p class="sub">${t.warn}</p>` : ''}
       ${t.widen ? html`<label class="todo-wide"><input type="checkbox" class="check" data-change="todo-wide" data-arg="${t.key}"${attr('checked', app.ui['wide-' + t.key])}${attr('disabled', busy)}> 在所有群聊和私聊中允许</label>` : ''}
       ${choosing ? html`<select class="pick" data-target data-change="todo-pick" data-arg="${t.key}" aria-label="选择群聊"${attr('disabled', busy)}><option value="-1">选择群聊</option>${t.targets.map((g, i) => html`<option value="${i}"${attr('selected', picked === String(i))}>${g.label}</option>`)}</select>` : ''}
       ${tech(t.detail, t.id ? changes(app, t.id, t.diff) : '')}
@@ -110,7 +114,7 @@ export const todoList = app => todos(app).map(t => {
     <div class="todo-acts">${said(app, t.key)}${t.about ? button('跟她聊', 'talk-about', t.about, {disabled: busy}) : ''}${t.no ? button(t.no, 'todo-no', t.key, {disabled: busy}) : ''}${t.mac ? html`<span class="sub">请在电脑上批准</span>` : button(t.yes, 'todo-yes', t.key, {cls: t.key.startsWith('lost') ? '' : 'go', disabled: !t.ready || choosing && picked === '-1', busy})}</div>
     ${t.ready ? '' : html`<p class="sub">请求信息不完整，无法批准。</p>`}
   </article>`;
-});
+}
 
 todos.pick = (app, el) => { app.ui['pick-' + el.dataset.arg] = el.value; app.draw(); };
 todos.wide = (app, el) => { app.ui['wide-' + el.dataset.arg] = el.checked; app.draw(); };

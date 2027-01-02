@@ -141,9 +141,9 @@ test('usage counts only auto and uses remaining for legacy state', () => {
   app.S = {usage: {calls: 1, daily_calls: 10, charged_tokens: 1, daily_tokens: 100}, settings: {daily: 200, tokens: 500000}};
   app.ws.budget = {used: 300, limit: 100, remaining: 80};
   app.ws.spend = {auto: {left: .9, cap_tokens: 100, cap_usd: 2}};
-  assert.match(String(usage.view(app).body), /学习与日记[\s\S]*?已用 10%/);
+  assert.match(String(usage.view(app).body), /自动改进[\s\S]*?已用 10%/);
   delete app.ws.spend;
-  assert.match(String(usage.view(app).body), /学习与日记[\s\S]*?已用 20%/);
+  assert.match(String(usage.view(app).body), /自动改进[\s\S]*?已用 20%/);
 });
 
 test('model catalog retries on poll, not paint', async () => {

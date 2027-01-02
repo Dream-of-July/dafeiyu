@@ -1,0 +1,29 @@
+/* Where things stand: what stays in view, the second column, and the window of a first visit. Colours and shapes live in the other files. */
+.chat-top { position: sticky; top: 62px; z-index: 4; width: min(100% - 48px, var(--page)); margin: 0 auto; border-radius: 22px; background: var(--pane-solid); }
+.chat-top .halt { margin: 0; }
+@media (max-width: 799px) { .chat-top { top: calc(60px + env(safe-area-inset-top)); width: calc(100% - 32px); } }
+
+/* The second column of 角色 and 设置. */
+.sections .folks { padding-bottom: 6px; }
+.sections .item .ic { flex: none; width: 20px; height: 20px; }
+.sections .item .dot { flex: none; } .sections .item[aria-current] small { color: inherit; }
+.nav[aria-current="true"] { font-weight: 600; }
+/* Her picture starts where the second column ends. */
+#app.has-list.flush { grid-template-columns: [nav] var(--side) [list] 220px [main] minmax(0, 1fr); }
+html:has(#app.has-list.flush) { --lane: calc(var(--side) + 220px + 2*var(--gap)); --open: clamp(420px, 34vw, 540px); --open-left: 32px; }
+/* The house stood where the words are now. */
+@media (min-width: 1000px) { html:has(#app.has-list.flush) .sea[data-scene=glasshouse] .sea-isles { right: -3%; width: min(36vw, 500px); } }
+/* Too narrow for her beside the words: she stands above them, as in every narrow window. */
+@media (min-width: 1000px) and (max-width: 1239px) {
+  html:has(#app.has-list.flush) .sea { --mid-x: calc(50% - var(--lane) / 2); }
+  html:has(#app.has-list.flush) .sea-her { right: var(--mid-x); translate: 50% 0; bottom: 49%; height: 39vh; }
+  html:has(#app.has-list.flush) .sea-ripple { right: var(--mid-x); translate: 50% 0; bottom: 51%; width: 39vh; }
+  html:has(#app.has-list.flush) .sea-wave.far { height: 64%; } html:has(#app.has-list.flush) .sea-wave.mid { height: 58%; } html:has(#app.has-list.flush) .sea-wave.near { height: 49%; }
+  #app.has-list.flush .open { margin: 0 auto; padding-top: 50vh; }
+}
+/* A first visit has one thing to do, so nothing else is offered. The links stay in the page for the moment it is done. */
+#app.alone { --side: 0px; }
+#app.alone > :is(#nav, .rim-nav), #app.alone ~ #tabs { display: none; }
+.setup .cast-note .text { min-height: 44px; }
+/* Beside the second column a long choice stands under its name, as on a phone. */
+@media (min-width: 800px) and (max-width: 1239px) { #app.has-list .row:has(> .seg) { flex-wrap: wrap; } #app.has-list .row:has(> .seg) > .main { flex-basis: 70%; } #app.has-list .row > .seg { width: 100%; } }

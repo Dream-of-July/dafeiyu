@@ -1,6 +1,7 @@
 // How much of today is used, the last two weeks as a chart, and the limits that stop her.
 import {html, attr, clock, num, when} from './ui-dom.mjs';
-import {button, empty, group, link, row, tech, waiting} from './ui-kit.mjs';
+import {auto, autoActions} from './ui-usage-auto.mjs';
+import {button, empty, group, row, tech, waiting} from './ui-kit.mjs';
 import {lead, pick, tokens, wan} from './ui-settings-kit.mjs';
 import {amount, dollarUse, halted, hits, priced, share as used, tokenUse, unpriced, usd} from './ui-spend.mjs';
 
@@ -63,15 +64,6 @@ function history(app) {
       <tbody>${days.map((x, i) => html`<tr><th>${name(x, i)}</th><td>${num(x.calls)}</td><td>${paid ? amountOf(x) : num(x.tokens)}</td>${PARTS.map(([id]) => html`<td>${paid ? usd(x[id]) : num(x[id])}${share(x[id], x.tokens)}</td>`)}<td>${hits(x) || '没有记录'}</td></tr>`)}</tbody></table></div>`;
 }
 
-/** Learning and diaries have their own share, changed on the skills page. */
-function study(app) {
-  const b = app.ws?.budget, auto = app.ws?.spend?.auto;
-  if (!auto && !b?.limit) return '';
-  const left = Math.max(0, Math.min(1, auto?.left ?? (b.remaining ?? b.limit - b.used) / b.limit));
-  const used = Math.round((1 - left) * 100);
-  return group('', link('skills', '学习与日记', left ? `已用 ${used}%` : '已用完', {sub: left ? '使用独立额度，不影响聊天。' : `今日已暂停，${back(app)} 恢复。`}), {key: 'study'});
-}
-
 function details(app) {
   const u = app.S.usage, ops = app.S.operations || [];
   return group('', tech([['模型调用', `${num(u.calls)} / ${num(u.daily_calls)}`], ['计入额度的 Token', u.mode === 'usd' ? num(u.charged_tokens) : `${num(tokenUse(u))} / ${num(u.daily_tokens)}`], ['其中估算的金额', u.estimated_usd ? usd(u.estimated_usd) : ''], ['模型报告的 Token', num(u.actual_tokens)],
@@ -119,9 +111,9 @@ export default {
   tick: (app, beat) => { if (beat % 14 === 0) load(app); },
   view: app => ({body: html`<div class="page usage">
       ${today(app)}
-      ${group('最近两周', history(app), {cls: 'chart', key: 'history', aside: units(app), note: app.history?.days?.some(d => d.tokens) && `每日用量在 ${clock(resets(app), app.zone)} 重置。模型未报告用量时按估算计入。日记和印象使用“学习与日记”额度，不计入每日上限。`})}
+      ${group('最近两周', history(app), {cls: 'chart', key: 'history', aside: units(app), note: app.history?.days?.some(d => d.tokens) && `每日用量在 ${clock(resets(app), app.zone)} 重置。模型未报告用量时按估算计入。日记和印象使用“自动改进”额度，不计入每日上限。`})}
       ${limits(app)}
-      ${study(app)}
+      ${auto(app)}
       ${details(app)}
     </div>`}),
   painted(app, el) {
@@ -133,6 +125,7 @@ export default {
     box.addEventListener('pointerleave', () => peek(undefined));
   },
   actions: {
+    ...autoActions,
     history: load,
     day: (app, el) => { app.ui.day = Number(el.value); app.ui.peek = undefined; app.draw(); },
     unit: (app, el) => { app.ui.unit = el.value; app.draw(); },

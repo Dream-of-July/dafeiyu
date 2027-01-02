@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from platforms import native
-from . import character, fatigue, other_ai
+from . import character, fatigue, musing, other_ai
 from . import storage, owner as owner_info
 from . import agent_loop, bili_card, commands, research, bridge, limits, link_card, workshop_tools, onebot, qq, qq_faces, qq_media, turns, voice, emoji_library, controls, pacing
 from .quote import request_quote
@@ -156,6 +156,7 @@ class Inbox:
         self._q = queue.Queue(64)
         self._pending = set()
         self._visual = {}
+        self._taken_back = {}  # when a private message was last withdrawn
         self._private_threads = {}
         self._reply=None
         self._thread = threading.Thread(target=self._loop, name='friend-inbox', daemon=True)
@@ -220,6 +221,7 @@ class Inbox:
                         (self._key(uid) not in self._legacy or self.choices.allowed(uid,explicit=True))):
                     self._add(uid,name)
             self.db.execute('DELETE FROM inbox_tools WHERE ts<?',(_now()-14*86400,))
+            musing.init(self.db, _now())
             self.db.execute('''CREATE TABLE IF NOT EXISTS inbox_rest(
                 uid TEXT,mid TEXT,quoted TEXT,notice TEXT,PRIMARY KEY(uid,mid))''')
             self.db.execute('CREATE INDEX IF NOT EXISTS inbox_time ON inbox(uid,ts DESC)')
@@ -233,6 +235,10 @@ class Inbox:
                 (SELECT 1 FROM inbox i WHERE i.uid=inbox_rest.uid AND i.mid=inbox_rest.mid
                  AND i.receipt IS NULL AND i.status IN ('silent','skipped'))''')
             self.rest_waiting = bool(self.db.execute('SELECT 1 FROM inbox_rest LIMIT 1').fetchone())
+            self.video_epochs = {}
+            self.video_waiting = bool(self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_video'").fetchone()
+                and self.db.execute('SELECT 1 FROM inbox_video LIMIT 1').fetchone())
             self._rest_next = 0
 
         from .private_catchup import Backlog
@@ -330,6 +336,10 @@ class Inbox:
         if type(enabled) is not bool:
             raise ValueError()
         with self._sql,self._lock:
+            if self.video_waiting:
+                with self.db:
+                    self.db.execute('DELETE FROM inbox_video')
+                self.video_waiting = False
             self.backlog.reset(self.contacts)
             emoji_library._write(self._pause,b'{"paused":false}' if enabled else b'{"paused":true}')
             self.revoke()
@@ -347,10 +357,16 @@ class Inbox:
                             DO UPDATE SET ts=max(ts,excluded.ts)""",(uid,cutoff))
             cutoff=self._cutoff(uid)
             self.visits.drop(uid,cutoff=cutoff)
+            if self.video_waiting:
+                self.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute('DELETE FROM inbox_rest WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute("UPDATE inbox SET text='',answer='' WHERE uid=? AND ts<=?",(uid,cutoff))
             self.db.execute('DELETE FROM inbox_tools WHERE uid=? AND ts<=?',(uid,cutoff))
+            musing.erase(self.db,uid,until=cutoff)
+            if musing.ready(self.db):
+                self.db.execute('''DELETE FROM musings WHERE scope=? AND mid IN
+                    (SELECT mid FROM inbox WHERE uid=? AND ts<=?)''', (uid,uid,cutoff))
             self.db.execute('DELETE FROM inbox_media WHERE uid=? AND ts<=?',(uid,cutoff))
             self.db.execute('DELETE FROM inbox_pacing WHERE peer=? AND ts<=?',(self._key(uid),cutoff))
         with self._lock:
@@ -370,7 +386,12 @@ class Inbox:
         with other_ai.private(self) as db, db:
             other_ai.recalled(db,'private:'+uid,mid)
         with self._sql,self.db:
+            if self.video_waiting:
+                self.db.execute('DELETE FROM inbox_video WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.visits.drop(uid,mid)
+            row=self.db.execute('SELECT min(ts) FROM inbox WHERE uid=? AND (mid=? OR receipt=?)',(uid,mid,mid)).fetchone()
+            musing.erase(self.db,uid,(row[0] or _now()-240)-60)
+            self._taken_back[uid]=_now()
             self.db.execute('DELETE FROM inbox_rest WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.db.execute("UPDATE inbox SET text='' WHERE uid=? AND mid=?",(uid,mid))
@@ -398,6 +419,11 @@ class Inbox:
 
     def _allowed(self, j, *, ignore_age=False):
         try:
+            if getattr(j,'video_resume',()):
+                from . import bili_text
+                if (not bili_text.enabled(self.studio) or _now()>j.video_until or self._recalled(j.uid,j.quoted)
+                        or self.studio.controls.get('lookup')!='adaptive' or not self.choices.allowed(j.uid)):
+                    return False
             rested=getattr(j,'rested',False)
             if rested and (j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,j.quoted)):return False
             recovery=getattr(j,'recovery',False)
@@ -451,6 +477,8 @@ class Inbox:
             notice='poke' if packet.get('_notice')=='poke' else '',
             direct_text=any(x['type']=='text' and type(x['data'].get('text')) is str
                             and x['data']['text'].strip() for x in parts),
+            mentions=tuple((str(x['data'].get('qq','')),x['data'].get('name','')) for x in parts
+                           if x['type']=='at' and type(body) is list),
             pace_plain=uid==str(self.studio.july) and all(k=='text' for k in kinds),
             generation=generation,wire=transport,epoch=epoch,boundary=boundary,segments=workshop_tools.segments(parts),
             queued=time.monotonic(),stop=bool(boundary))
@@ -609,7 +637,7 @@ class Inbox:
                 self._q.put_nowait(j)
 
     def _loop(self):
-        from . import visits
+        from . import errands, visits
         next_visit = 0
         while not self._halt():
             try:
@@ -619,6 +647,12 @@ class Inbox:
                     if self._since is not None and self._since>_now()+15:self._since=_now()
                     for key,entry in list(self._visual.items()):
                         if entry[0]<time.monotonic():self._visual.pop(key,None)
+                if self.video_waiting:
+                    from . import mate_private
+                    try:
+                        mate_private.resume_videos(self)
+                    except (ValueError,OSError,sqlite3.Error):
+                        pass
                 if self.rest_waiting and time.monotonic() >= self._rest_next:
                     # A line that must not be answered now, such as one from a friend who was
                     # switched off, stays for ten hours. Do not ask for it five times a second.
@@ -627,11 +661,14 @@ class Inbox:
                         self.resume_rests()
                     except (ValueError,OSError,sqlite3.Error):
                         pass
-                if self.visits.enabled() and time.monotonic() >= next_visit:
-                    next_visit = time.monotonic()+visits.INTERVAL
+                regular = self.visits.enabled() and time.monotonic() >= next_visit
+                if regular or self.visits.errands.due():
+                    if regular:
+                        next_visit = time.monotonic()+visits.INTERVAL
+                    self.visits.errands.wait(errands.LOOK)
                     try:
                         from . import mate_private
-                        mate_private.visit(self)
+                        mate_private.visit(self,regular)
                     except Exception:
                         pass  # Optional work must never take down the inbox.
                 continue
@@ -801,6 +838,22 @@ class Inbox:
             self.db.execute('INSERT OR REPLACE INTO inbox_tools VALUES(?,?,?,?)',
                 (j.uid,j.mid,j.ts,json.dumps(trace[:14],ensure_ascii=False)))
 
+    def _muse(self,j,mused):
+        if not mused.steps:return
+        try:
+            with self._sql,self.db:
+                # A message taken back while she was thinking may be in there.
+                if j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,j.mid) or self._taken_back.get(j.uid,0)>=mused.at-2:return
+                musing.save(self.db,j.uid,j.mid,_now(),mused.body(self._taken_back.get(j.uid,0)))
+        except sqlite3.Error:
+            pass  # Only the optional history is missing.
+
+    def mind(self,id,ident):
+        uid=self.ids.get(id) if isinstance(id,str) else None
+        if uid is None:raise ValueError('联系人不可用')
+        with self._sql:
+            return musing.read(self.db,uid,ident,now=_now())
+
     def _quoted(self,j):
         """Use only an unambiguous retained message of these same two peers."""
         if self._recalled(j.uid,j.quoted):return None
@@ -852,12 +905,15 @@ class Inbox:
             if rested:
                 if not self.db.execute('SELECT 1 FROM inbox_rest WHERE uid=? AND mid=?',(j.uid,j.mid)).fetchone():return
                 self.db.execute("UPDATE inbox SET status='thinking' WHERE uid=? AND mid=?",(j.uid,j.mid))
+            elif getattr(j,'video_resume',()):
+                if not self.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid=?',(j.uid,j.mid)).rowcount:return
             elif getattr(j,'recovery',False):
                 if not self.backlog.claim(j):return
             elif not persisted_stop and not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)
                  VALUES(?,?,?,?,'thinking')""",(j.uid,j.mid,j.ts,saved)).rowcount:
                 return
             self.db.execute('DELETE FROM inbox WHERE ts<?',(_now()-14*86400,))
+            musing.prune(self.db, _now())
             self.db.execute('DELETE FROM inbox_people WHERE ts<?',(_now()-14*86400,))
             self.db.execute('DELETE FROM inbox_pacing WHERE ts<?',(_now()-14*86400,))
             self._keep_person(j)
@@ -1306,6 +1362,7 @@ class Inbox:
                     LEFT JOIN inbox_tools t ON t.uid=i.uid AND t.mid=i.mid AND i.ts=t.ts
                     WHERE i.uid=? AND i.ts>=? ORDER BY i.ts DESC,i.rowid DESC LIMIT 80""",
                     (uid,max(_now()-14*86400,self._cutoff(uid)+1))).fetchall()
+            minds = musing.ids(self.db,uid,[row[6] for row in rows],now=now)
             kept = {}
             for mid,index in self.db.execute('SELECT mid,idx FROM inbox_media WHERE uid=? AND ts>? ORDER BY idx',
                                              (uid,max(_now()-14*86400,self._cutoff(uid)))):
@@ -1316,14 +1373,15 @@ class Inbox:
             trace=json.loads(summary or '[]')
             if not mid.startswith(VISIT_PREFIX):
                 images = [link(id,'private',mid,i) for i in kept.get(mid,())] if link else []
-                text = text.replace('[图片]','',len(images)).strip()
+                text = text.replace('[图片]'+qq.STICKER,'[图片]').replace('[图片]','',len(images)).strip()
                 items.append(dict(side='human',name=contact['name'],_mid=mid,text=text,ts=ts,images=images,basis=(trace if status!='sent' else [])+[_BASIS[status]],status=status))
             if answer and self._receipts_ready:
                 from . import mate_private
                 receipt,answer=mate_private.visible(self,uid,mid,receipt,answer)
+            if mid in minds and items and items[-1].get('_mid')==mid:items[-1]['mind']=minds[mid]
             if mid.startswith(VISIT_PREFIX) and not answer and status!='sent':continue
             if status=='sent' or (status=='unknown' and answer and self._receipts_ready):
-                items.append(dict(side='self',_mid=receipt,text=answer,ts=sent,images=emoji_library.sent(self.studio,answer),basis=trace+[_BASIS['sent']],status='sent'))
+                items.append(dict(side='self',_mid=receipt,text=answer,ts=sent,images=emoji_library.sent(self.studio,answer),basis=trace+[_BASIS['sent']],status='sent',**({'mind':minds[mid]} if mid in minds else {})))
         timeline=getattr(self.studio,'timeline',None)
         if timeline is not None:timeline.private(uid,items)
         for item in items:

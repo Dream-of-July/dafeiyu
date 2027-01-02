@@ -1,7 +1,7 @@
 /* Pages about her: 性格 作息 记忆 表情 兴趣 */
 .open .prose { padding: 16px 0; font-size: 15px; }
 .open .group > header { align-items: center; }
-.open .group > header .btn { height: 30px; padding: 0 14px; color: #fff; background: rgb(var(--ink, 10 30 96)/.62); box-shadow: inset 0 1px 0 rgb(255 255 255/.5), inset 0 0 0 .5px rgb(255 255 255/.25); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.open .group > header .btn { height: 30px; padding: 0 14px; color: #fff; background: rgb(var(--ink, 10 30 96)/.62); box-shadow: inset 0 0 0 .5px rgb(255 255 255/.25); }
 .open .group > header .btn:hover { background: rgb(var(--ink, 10 30 96)/.6); }
 .open .group > header h2 { flex: 1; font-size: 19px; text-shadow: 0 1px 10px rgb(8 22 64/.5); }
 .count { margin-top: 7px; font-size: 12px; text-align: right; color: var(--label2); }
@@ -44,7 +44,7 @@
 .book-days [aria-selected=true], .book-days [aria-selected=true]:hover { background: var(--paper); color: var(--label); }
 .book-days small { font-size: 11px; line-height: 14px; } .book-days b { font-size: 17px; line-height: 21px; }
 .book-open { position: relative; display: grid; grid-template-columns: 1fr 1fr; border-radius: 20px; background: var(--paper); color: var(--ink);
-  box-shadow: 0 4px 0 -1px color-mix(in srgb, var(--paper) 84%, #5d79b4), 0 8px 0 -3px color-mix(in srgb, var(--paper) 70%, #5d79b4), 0 20px 44px rgb(8 20 56/.17), inset 0 1px 0 light-dark(#fff, rgb(255 255 255/.2)); }
+  box-shadow: 0 4px 0 -1px color-mix(in srgb, var(--paper) 84%, #5d79b4), 0 8px 0 -3px color-mix(in srgb, var(--paper) 70%, #5d79b4), 0 20px 44px rgb(8 20 56/.17); }
 .book-open::before { content: ""; position: absolute; inset: 0 calc(50% - 26px); background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--fold) 55%, transparent) 49%, var(--fold) 50%, color-mix(in srgb, var(--fold) 35%, transparent) 52%, transparent); pointer-events: none; }
 .leaf { min-height: 316px; margin: 0 26px 26px; padding-top: 30px; line-height: 32px; background: repeating-linear-gradient(transparent 0 31px, var(--rule) 31px 32px) 0 30px / 100% calc(100% - 30px) no-repeat; animation: leaf .3s ease-out; }
 @keyframes leaf { from { opacity: 0; } }

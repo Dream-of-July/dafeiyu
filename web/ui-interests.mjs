@@ -1,6 +1,7 @@
-// What she has been reading, where she looks, the feeds the owner added, and whether she may search by herself.
+// What she has been reading, what she passes on, where she looks, and the feeds the owner added.
 import {html, attr, clock} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
+import {sharing, sharingActions, watching} from './ui-sharing.mjs';
 import {GONE, button, empty, group, link, row, said, text, waiting} from './ui-kit.mjs';
 
 const FEW = 4, MOST = 16, SOURCES = 'settings.sources';
@@ -100,21 +101,22 @@ async function keep(app, list) {
 }
 
 export default {
-  title: '兴趣',
+  title: '浏览和分享',
   enter: app => read(app, 'browse-refresh'),
   tick: (app, beat) => { if (app.ui.feed?.refreshing || beat % 7 === 0) read(app); },
   view(app) {
-    const S = app.S, feed = app.ui.feed, can = S.forge?.autonomy?.search, tools = S.controls.lookup === 'adaptive', s = S.settings;
+    const S = app.S, feed = app.ui.feed, can = S.forge?.autonomy?.search, tools = S.controls.lookup === 'adaptive';
     return {body: html`<div class="page">
+      ${sharing(app)}
+      ${watching(app)}
       <section class="group" data-key="paper"><header><h2>最近浏览</h2>${feed?.refreshing ? html`<small><i class="spin"></i> 正在更新</small>` : feed?.updated ? html`<small>${clock(feed.updated, app.zone)} 更新</small>` : ''}</header>${paper(app)}</section>
       ${places(app)}
       ${feeds(app)}
-      ${group('相关设置', html`${link('her/voice', '分享到群聊', s.share ? `每个群聊每天最多 ${s.shareDaily} 条` : '已关闭')}
-        ${link('her/persona', '喜好', s.tastes?.length ? `${s.tastes.length} 条` : '未添加')}
-        ${typeof can === 'boolean' ? link('skills/more', '联网搜索', can && tools ? '已打开' : '已关闭') : ''}`)}
+      ${typeof can === 'boolean' ? group('相关设置', link('skills/more', '联网搜索', can && tools ? '已打开' : '已关闭')) : ''}
     </div>`};
   },
   actions: {
+    ...sharingActions,
     read: app => read(app), refresh: app => read(app, 'browse-refresh'),
     more: (app, el) => { app.ui.open = [...(app.ui.open || []), el.dataset.arg]; app.draw(); },
     async place(app, el) {

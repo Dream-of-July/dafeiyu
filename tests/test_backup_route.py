@@ -98,6 +98,19 @@ class Routing(unittest.TestCase):
             self.assertEqual(step.generate('sys',{},[],int(time.time())),{})
         self.assertLess(post.call_args.args[3],2.001)  # A clock that has not moved leaves a rounding error.
         self.assertEqual(self.pool.client.timeout,usual)
+    def test_a_failed_paid_line_hands_this_reply_to_the_subscription(self):
+        from luo import controls
+        self.s.controls=dict(controls.DEFAULTS,paidFirst=True)
+        state=dict(available=True,subscription=True,selected='subscription',activeModel=controls.BASE)
+        self.s.links.status=lambda:state
+        self.assertEqual(self.call(),{})
+        self.assertEqual(self.post.call_count,2)
+        line=self.pool._dev_default(state)
+        self.assertEqual(line[0],'subscription')
+        self.assertEqual(self.pool._dev_default(dict(state,selected='api'))[0],'openai')
+        state['selected']='blocked'
+        self.s.settings['daily']=9
+        with self.assertRaisesRegex(model.ModelError,'http_424'):self.call()
     def test_not_switched(self):
         self.s.links.status=lambda:dict(available=True,subscription=True)
         with self.assertRaisesRegex(model.ModelError,'http_424'):self.call()

@@ -25,6 +25,7 @@ export function createApi(data) {
     pause: p => { data.paused = p.paused; return state(p.room); },
     mode: p => { data.rooms.find(r => r.room === p.room).mode = p.mode; if (data.current.room === p.room) data.current.mode = p.mode; return state(p.room); },
     settings: p => { const {moderation, ...rest} = p.patch; Object.assign(data.settings, rest); Object.assign(data.settings.moderation, moderation); data.usage.daily_calls = data.settings.daily; data.usage.daily_tokens = data.settings.tokens; if ('usd' in rest) { data.usage.daily_usd = rest.usd; data.usage.share = Math.max(data.usage.usd / rest.usd, data.usage.calls / data.usage.daily_calls); } return state(p.room); },
+    'fatigue-reset': p => { Object.assign(data.fatigue, {value: 0, resting: false, until: 0}); return state(p.room); },
     'online-override': p => { data.onlineOverride.until = p.hours ? data.now + (p.hours === 'next' ? 7200 : p.hours * 3600) : 0; return state(p.room); },
     'failures-seen': p => { data.recent = data.recent.filter(r => r.status !== 'failed' || p.room && r.room !== p.room); return state(p.room); },
     'forge-search': p => { data.forge.autonomy.search = p.enabled; return state(); },
@@ -43,6 +44,7 @@ export function createApi(data) {
     'forge-qq-revoke': p => { w.qq.grants = w.qq.grants.filter(x => x.action !== p.action || x.scope !== p.scope); data.forge.qq = w.qq; return state(p.room); },
     'private-visit': p => { visits[p.id] = p.on; return inbox(); },
     'private-switch': p => { reply.inbox.accepting = p.enabled; return inbox(); },
+    mind: ({id}) => THOUGHTS[id] || null,
     inbox: () => inbox(), private: p => {
       const out = record(p.id), person = {'demo-dm-1': 'person-1', 'demo-dm-2': 'person-7'}[out.contact.id];
       if (person) Object.assign(out.contact, {person, ai: own.person({id: person}).ai});
@@ -170,15 +172,32 @@ function phoneRoutes(data) {
   };
 }
 
+/** What she thought: with the chain of a model that gives one, and without. */
+const THOUGHTS = {
+  1: {see: '小满在催我定时间，其实是想让我主动说一个。', ideas: ['那就周六下午', '你先说你几点醒', '我都行 别太早'],
+    chain: '他们在商量周末拼图局的时间。小满问了两次，还没有人定下来。\n\n我可以直接给一个时间，这样大家好接。但是星河上次说周六上午要睡觉，所以放在下午比较稳。\n\n语气不用太正式，一句就够了。要不要提地点？还没人问，先不提。'},
+  3: {steps: [
+    {kind: 'think', lines: 18, see: '小满问新拼图哪天发售，我记不准，先查一下再说。', ideas: [], chain: '问的是日期，说错了会让人白跑一趟。\n\n上次聊到的是预售，不是正式发售。'},
+    {kind: 'need', text: '星港系列新拼图的发售日期'},
+    {kind: 'search', ok: true, query: '星港 拼图 发售日期', text: '官网写的是三月十二日，各家店同一天开卖。', pages: [
+      {title: '星港系列新品公告', url: 'https://www.example.com/news/starport'}, {title: '三月新品一览', url: 'https://shop.example.org/march'}]},
+    {kind: 'page', ok: true, pages: [{title: '星港系列新品公告', url: 'https://www.example.com/news/starport'}], text: '三月十二日上午十点开售，首批附赠海报。'},
+    {kind: 'found', ok: true, text: '三月十二日上午十点开售，首批附赠海报。'},
+    {kind: 'think', lines: 19, see: '日期有了，直接告诉小满，顺带提一句海报。', ideas: ['三月十二 早上十点', '十二号 首批送海报'], chain: ''}]},
+  2: {see: '这句是木棉说给星河听的，没有叫我。', ideas: ['我也想去', '不插话'], chain: ''},
+};
+
 /** Private chats of the connected scenario: every state a message can end in. Other scenarios keep the small sample. */
 function privateChats(data) {
   const box = data.responses.inbox, live = Boolean(data.responses.people), at = minutes => data.now - minutes * 60;
   const them = (text, minutes, status, ...basis) => ({side: 'human', text, ts: at(minutes), images: [], basis, status});
   const her = (text, minutes, ...basis) => ({side: 'self', text, ts: at(minutes) + 9, images: [], basis: [...basis, '已收到平台回执。'], status: 'sent'});
   const visits = {'demo-dm-2': false};
-  if (live) { data.controls.visit ??= true; data.controls.fatigue ??= true; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
+  const seen = new Set((data.current?.looks || []).map(l => l.mid));
+  for (const l of data.current?.lines || []) if (l.kind !== 'history' && (l.side === 'self' || seen.has(l.mid))) l.mind = l.side === 'self' ? 3 : 2;
+  if (live) { data.controls.visit ??= true; data.controls.errand ??= 'owner'; data.controls.fatigue ??= true; data.controls.beta ??= false; data.fatigue ??= {on: true, value: 42, resting: false, until: 0}; }
   const talks = {
-    'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), her('行 八点\n别赖', 30.7, '已发 2 条', '使用 9 行，模型 3120 毫秒')], notes: [['本人指定的称呼', '小七', 5000]]},
+    'demo-dm-0': {mood: '小满', is_july: true, name: '小满', avatar: '', items: [them('明天几点叫我', 190, 'sent'), her('八点 你自己说的', 190, '已发 1 条', '使用 6 行，模型 2210 毫秒'), them('改九点', 31, 'silent', '这次没有接话。'), them('算了还是八点', 30.7, 'sent'), {...her('行 八点\n别赖\n[表情：叉腰盯着你，催人时发]', 30.7, '已发 3 条', '使用 9 行，模型 3120 毫秒'), images: ['/demo-icon/3.svg']}], notes: [['本人指定的称呼', '小七', 5000]]},
     'demo-dm-1': {mood: '很亲近', name: '小满', avatar: '/demo-icon/1.svg', items: [them('周末见！', 1500, 'sent'), her('你先把拼图带上', 1500, '已发 1 条', '使用 4 行，模型 1890 毫秒'), them('[图片]', 66, 'silent', '这次没有接话。'), them('这个手柄咋样', 65.8, 'sent'), her('摇杆会飘的那款吧', 65.8, '刚才用了搜网页', '已发 1 条', '搜网页 · 已核对', '使用 12 行，模型 5400 毫秒'), them('那买哪个', 64, 'sent'), her('等周末去店里摸一下再说', 64, '回复无效：long', '已发 1 条', '使用 14 行，模型 2600 毫秒'), them('好', 63, 'silent', '已发 0 条', '使用 15 行，模型 1500 毫秒', '这次没有接话。'), her('手柄摸到了没\n摇杆飘不飘', 12, '想起：周末要去店里试手柄', '已发 2 条')], notes: [['本人指定的称呼', '满满', 8000], ['本人指定的语气', '直接一点', 8000]]},
     'demo-dm-2': {mood: '普通朋友', name: '一个名字特别特别长的朋友', avatar: '/demo-icon/5.svg', items: [them('在吗', 900, 'limit', '今天已达到私聊回复上限。'), them('帮我看看这个文件', 880, 'unsupported', '消息内容无法完整读取，未回复。'), them('别回我了', 870, 'stopped', '已遵守停止回复的请求。'), them('可以继续回复我了', 860, 'resumed', '对方已明确恢复私聊，自下一条新消息生效。'), them('海边今天风大吗', 850, 'failed', '模型失败：timeout', '处理失败，未再尝试。'), them('？', 840, 'skipped', '已停止或本次授权失效。'), them('那晚安', 830, 'unknown', '没有确认送达，不会重发。'), them('在忙啊', 0.2, 'thinking', '已核对发送者身份，正在处理新私信。')], notes: []},
   };
@@ -188,7 +207,7 @@ function privateChats(data) {
   const record = id => {
     const t = live ? talks[id] : null, small = data.responses.private;
     if (live && !t) throw Error('请检查参数格式');
-    return t ? {contact: card([id, t]), items: t.items, memories: [{title: '相处方式', text: t.mood, ts: 0}, ...t.notes.map(([title, text, ago]) => ({title, text, ts: data.now - ago}))]}
+    return t ? {contact: card([id, t]), items: t.items.map(x => x.side === 'self' ? {...x, mind: 1} : x), memories: [{title: '相处方式', text: t.mood, ts: 0}, ...t.notes.map(([title, text, ago]) => ({title, text, ts: data.now - ago}))]}
       : {...small, items: small.items.map(({body, ...x}) => ({text: body, status: 'sent', basis: ['已收到平台回执。'], images: [], ...x})), memories: []};
   };
   return {inbox, record, visits};
@@ -216,7 +235,7 @@ function settingsRoutes(data, w, state) {
     if (!m?.available) return;
     const ready = c.apiProfile ? profile?.configured : data.providers[c.apiProvider];
     m.route = c.route;
-    m.selected = c.route !== 'api' && m.authorized && !m.status ? 'subscription' : c.route !== 'subscription' && ready && (c.route === 'api' || c.retry) ? 'api' : 'blocked';
+    m.selected = ready && c.route === 'auto' && c.paidFirst ? 'api' : c.route !== 'api' && m.authorized && !m.status ? 'subscription' : c.route !== 'subscription' && ready && (c.route === 'api' || c.retry) ? 'api' : 'blocked';
     m.activeModel = m.selected === 'subscription' ? c.channelModel : profile?.model || (c.apiProvider === 'anthropic' ? c.claudeModel : c.apiModel);
   };
   const restarted = extra => { const {patch_id: id, ...rest} = data.restart?.waiting || {}; data.restart = {...data.restart, waiting: null, busy: false, ...(id ? {probation: {patch_id: id, release: rest.release, restarted_at: data.now, seconds: 600, running: true}} : {}), ...extra}; updates.restart = data.restart; return w; };
@@ -387,7 +406,7 @@ function firstRoutes(data) {
   const names = ['小满', '木棉', '星河', '青柠', '小葵', '南风', '阿禾', '一个名字特别特别长的朋友', '橘子', '冬至'], places = ['海边放映室', '周末散步社', '桌游局', '夜跑小分队', '猫片交流', '胶片摄影', '旧书交换', '拼图互助会', '城市散步'];
   let run = 1;
   const setup = {step: 'qq', url: '', saved_token: false, bot: null, error: null}, job = {phase: 'idle', received: 0, total: 5e6, version: '', reason: ''};
-  const news = {available: Boolean(data.news), installable: !data.unavailable?.includes('自我更新'), current: data.version, version: '9.1.0', title: '大肥鱼 9.1', url: 'https://github.com/Dream-of-July/dafeiyu/releases', size: 5e6, modified: false, error: '', checked_at: data.now,
+  const news = {available: Boolean(data.news), installable: !data.unavailable?.includes('自我更新'), current: data.version, version: '9.1.0', title: '大肥鱼 9.1', url: 'https://github.com/Dream-of-July/dafeiyu/releases', size: 5e6, modified: false, beta: Boolean(data.news && data.controls?.beta), channels: true, error: '', checked_at: data.now,
     notes: '## 新增\n- 在工作台里直接更新\n- 首次设置改为在网页里完成\n\n## 修复\n- 分享网页时发送卡片'};
   let timer;
   return {

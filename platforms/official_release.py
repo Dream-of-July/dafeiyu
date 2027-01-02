@@ -11,7 +11,7 @@ API = 'https://api.github.com/repos/Dream-of-July/dafeiyu/releases/latest'
 RELEASES = 'https://github.com/Dream-of-July/dafeiyu/releases/'
 LIMIT = 64 << 20
 NUMBER = r'(?:0|[1-9][0-9]{0,8})'
-VERSION = rf'{NUMBER}\.{NUMBER}\.{NUMBER}'
+VERSION = rf'({NUMBER})\.({NUMBER})\.({NUMBER})(?:-beta\.([1-9][0-9]{{0,2}}))?'
 NETWORK = '连接 GitHub 失败，请检查网络后重试。'
 
 
@@ -20,22 +20,28 @@ class Invalid(ValueError):
 
 
 def version_key(version):
-    if type(version) is not str or not re.fullmatch(VERSION, version):
+    parts = re.fullmatch(VERSION, version) if type(version) is str else None
+    if not parts:
         raise Invalid('版本号无效，请重新检查更新。')
-    return tuple(map(int, version.split('.')))
+    return *map(int, parts.groups()[:3]), int(parts[4] or 1000)  # A beta comes before its release.
 
 
-def parse(data, current, *, windows=False):
-    if not isinstance(data, dict) or data.get('draft') or data.get('prerelease'):
+def parse(data, current, *, windows=False, beta=False):
+    if not isinstance(data, dict) or data.get('draft') or (data.get('prerelease') and not beta):
+        raise Invalid('没有找到正式发布的版本。')
+    if beta and (data.get('draft') is not False or type(data.get('prerelease')) is not bool
+                 or not isinstance(data.get('assets'), list)):
         raise Invalid('没有找到正式发布的版本。')
     tag = data.get('tag_name')
     if not isinstance(tag, str) or not tag.startswith('v'):
         raise Invalid('没有找到正式发布的版本。')
     version = tag[1:]
     newer = version_key(version) > version_key(current)
+    if '-' in version and not data.get('prerelease'):
+        raise Invalid('没有找到正式发布的版本。')
     names = {f'dafeiyu-{version}.zip', f'dafeiyu-{version.removesuffix(".0")}.zip'}
     if windows:
-        if (data.get('draft') is not False or data.get('prerelease') is not False
+        if (data.get('draft') is not False or (not beta and data.get('prerelease') is not False)
                 or version.startswith('1.0.') or current.startswith('1.0.')):
             raise Invalid('没有找到正式发布的版本。')
         names = {name[:-4] + '-windows-x64-preview.zip' for name in names}
@@ -56,7 +62,7 @@ def parse(data, current, *, windows=False):
         raise Invalid('安装包大小异常或超过 64 MB。')
     if not isinstance(digest, str) or not re.fullmatch('sha256:[0-9a-fA-F]{64}', digest):
         raise Invalid('安装包缺少有效的校验信息。')
-    return dict(version=version, current=current, newer=newer, url=url, size=size,
+    return dict(version=version, current=current, newer=newer, beta=bool(data.get('prerelease')), url=url, size=size,
                 title=str(data.get('name') or tag)[:512], notes=str(data.get('body') or '')[:20000],
                 published_at=str(data.get('published_at') or '')[:64], download=download, digest=digest.lower())
 
@@ -170,15 +176,29 @@ def chunks(url, certificates, cancelled, seconds):
         stop.set()
 
 
-def latest(current, certificates=(), cancelled=lambda: False, *, windows=False):
+def latest(current, certificates=(), cancelled=lambda: False, *, windows=False, beta=False):
     body = bytearray()
-    for chunk in chunks(API, certificates, cancelled, 15 if windows else 60):
+    url = API.removesuffix('/latest') + '?per_page=30' if beta else API
+    for chunk in chunks(url, certificates, cancelled, 15 if windows else 60):
         body.extend(chunk)
         if len(body) > 2 << 20:
             raise Invalid('发布信息过大，请稍后重试。')
-    if windows:
-        return parse(json.loads(body), current, windows=True)
-    return parse(json.loads(body), current)
+    data = json.loads(body)
+    if not beta:
+        return parse(data, current, windows=True) if windows else parse(data, current)
+    version_key(current)
+    selected = None
+    if isinstance(data, list):
+        for release in data:
+            try:
+                info = parse(release, current, windows=windows, beta=True)
+            except Invalid:
+                continue
+            if selected is None or version_key(info['version']) > version_key(selected['version']):
+                selected = info
+    if selected is None:
+        raise Invalid('没有找到正式发布的版本。')
+    return selected
 
 
 def public(info):

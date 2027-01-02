@@ -15,7 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from . import character, fatigue, other_ai
+from . import character, fatigue, musing, other_ai
 from . import storage, owner as owner_info
 from . import (attention, bili_card, cards, chat_style, curiosity, directory, evolution, extensions, forwarded, live, localtime,
                mate, mate_text, mate_thread, memory, model, names, onebot, person, preview_image, public_feed, qq, qq_faces, qq_policy,
@@ -43,7 +43,7 @@ _STOPS = dict(stop='对方叫停', newer='对方又说了新的', revoked='设�
               expired='消息过期', disconnected='掉线', empty='没查到也没说', repeat='刚说过同样的话',
               note='说了不该说的', shape='回答格式不对', code='回答格式不对', marker='回答格式不对', text='回答格式不对',
               link='带了没核实的链接', long='太长', need='这次不能查', unsupported='编了没发生的理由')
-_ERRORS = dict(note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
+_ERRORS = dict(**mate.ERRAND_ERRORS, note='刚才那句说了不该说的，换一句。', shape='请用约定的格式回答。', code='别写说话人代号。', marker='别写图片编号。',
                text='只写能直接发出去的文字。', long='短一点。', link='只发查到的一个链接。',
                repeat='这句你刚说过，换一句。', need='这次查不了，别说去查，按你知道的说。',
                unsupported='别编没试过的理由。', keep='那张图存不进去，别说存了。', had='那张图你早就存过了，别说刚存的。',
@@ -200,6 +200,7 @@ def share(engine, room, event, now):
     for attempt in range(2):
         view,prompt = _prompt(system,source,[],cfg.timezone,extra=extra,**inputs)
         try:
+            prompt.kind = 'share'
             raw = engine.model.generate(system,prompt,[],now)
         except model.ModelError as error:
             if error.code not in ('invalid_output','bad_response'):
@@ -237,6 +238,9 @@ class _Turn:
     mid: str
     target: str = ''
     speaker: str = ''
+    report: tuple = ()
+    video_resume: tuple = ()
+    video_until: int = 0
     job: live._Turn | None = None
     row: live._Turn | None = None
     cancel: str = ''
@@ -278,6 +282,8 @@ class _Turn:
     found: object = None
     query: object = None
     trace: list = field(default_factory=list)
+    mused: musing.Trail = field(default_factory=musing.Trail)
+    answered: str = ''  # the model on the receipt of her last answer, not the configured one
     watching: dict = field(default_factory=dict)
     hearing: dict = field(default_factory=dict)
     opened: set = field(default_factory=set)  # forwarded chats she chose to read
@@ -332,24 +338,100 @@ class MateLive:
             cards.init(db)
             directory.init(db)
             evolution.init(db)
+            musing.init(db, live._now())
             # What she went to look up and has not answered yet. The lookup itself ends with the process or the connection.
             db.execute('CREATE TABLE IF NOT EXISTS owed(room TEXT,mid TEXT,peer TEXT,ts INTEGER,PRIMARY KEY(room,mid))')
             db.execute('DELETE FROM owed WHERE ts<?',(live._now()-_OWED,))
         self.owed = set()
+        self.video_due = {}
+        self.video_epochs = {}
+        self.video_waiting = bool(db.execute("SELECT 1 FROM owed WHERE peer LIKE 'video:%' LIMIT 1").fetchone())
+        self.reports = {}
+        self._report_retry = {}
+        self._sync_reports(start=True)
         self.seen.update(db.execute("SELECT room,max(seq) FROM lines WHERE side='self' AND kind<>'history' GROUP BY room"))
         self._overnight()
         for room in owner.rooms:
             self._resume(room)
 
-    def _resume(self,room):
+    def _errands(self):
+        return getattr(getattr(getattr(self.app,'inbox',None),'visits',None),'errands',None)
+
+    def _sync_reports(self,start=False):
+        # A tagged debt survives a restart without copying names or private results into the group DB.
+        queue = self._errands()
+        if not start and not self.reports and not (queue and queue.ready):
+            return
+        reports = queue.reports() if queue else {}
+        old = {(r,m):tag for r,m,tag in self.db.execute("SELECT room,mid,peer FROM owed WHERE peer LIKE 'errand:%'")}
+        with self.db:
+            for key,tag in old.items():
+                if key not in reports or tag!='errand:'+reports[key][0].id:
+                    self.db.execute('DELETE FROM owed WHERE room=? AND mid=?',key)
+                    self.owed.discard(key)
+                    if key in self.reports:
+                        state = self.attention._rooms[key[0]]
+                        for k,p in list(state.pending.items()):
+                            if p.reason=='missed' and p.mid==key[1]:
+                                del state.pending[k]
+            for key,(order,_) in reports.items():
+                if key not in old:
+                    self.db.execute('INSERT OR IGNORE INTO owed VALUES(?,?,?,?)',(*key,'errand:'+order.id,live._now()))
+        self.reports = reports
+        self._report_retry = {key:due for key,due in self._report_retry.items() if key in reports and due>live._now()}
+        if not start:
+            for room in {r for r,m in reports if r in self.live.rooms}:
+                self._resume(room, reports_only=True)
+
+    def _sync_videos(self,now):
+        if not self.video_waiting:
+            return
+        from . import bili_text
+        rows = self.db.execute("SELECT room,mid,peer,ts FROM owed WHERE peer LIKE 'video:%'").fetchall()
+        self.video_waiting = bool(rows)
+        for room,mid,tag,stamp in rows:
+            key = room,mid
+            row = self.db.execute('''SELECT l.speaker FROM lines l WHERE l.room=? AND l.mid=?
+                AND NOT EXISTS(SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
+                AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room AND p.peer=l.speaker AND p.until_ts>?)
+                '''+scene._VISIBLE,(room,mid,now)).fetchone()
+            if (not row or room not in self.live.rooms or not self.app.live_allowed(room)
+                    or self.video_epochs.setdefault(key,self.live._epoch[room]) != self.live._epoch[room]
+                    or getattr(self.app,'modes',{}).get(room)=='mute'
+                    or self._withdrawn(room)(mid) or now>stamp+_OWED or not bili_text.enabled(self.app)
+                    or self.app.controls.get('lookup')!='adaptive' or cards.hidden(self.db,self._uid(room,row[0]))):
+                with self.db:
+                    self.db.execute('DELETE FROM owed WHERE room=? AND mid=? AND peer=?',(*key,tag))
+                self.video_due.pop(key,None)
+                self.video_epochs.pop(key,None)
+                self.owed.discard(key)
+                if room in self.live.rooms:
+                    state = self.attention._rooms[room]
+                    for k,p in list(state.pending.items()):
+                        if p.reason=='missed' and p.mid==mid:
+                            del state.pending[k]
+                continue
+            if key not in self.video_due:
+                tickets = tuple(json.loads(tag[6:]))
+                reason = bili_text.completed(self.app,tickets)
+                if reason is None:
+                    continue
+                self.video_due[key] = tickets,stamp+_OWED,reason
+            self._resume(room,videos_only=True)
+
+    def _resume(self,room,reports_only=False,videos_only=False):
         """Look again at what she promised to look up and lost on the way."""
         now = live._now()
         # Start with outstanding promises, often empty, and probe each line by its key.
-        for mid,peer,ts,seq in self.db.execute('''SELECT l.mid,l.speaker,l.ts,l.seq FROM owed o CROSS JOIN lines l USING(room,mid)
+        for mid,peer,ts,seq,tag in self.db.execute('''SELECT l.mid,l.speaker,l.ts,l.seq,o.peer FROM owed o CROSS JOIN lines l USING(room,mid)
                 WHERE o.room=? AND o.ts>=?
                 AND NOT EXISTS(SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
                 AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room
                 AND p.peer=l.speaker AND p.until_ts>?)''' + scene._VISIBLE + ' ORDER BY l.seq',(room,now-_OWED,now)).fetchall():
+            if tag.startswith('video:') != videos_only or videos_only and (room,mid) not in self.video_due:
+                continue
+            if self._report_retry.get((room,mid),0)>now or reports_only and (room,mid) not in self.reports:
+                continue
             busy = any(not t.cancel and t.room==room and mid in (t.mid,t.target) for t in self._items())
             if not busy and not self._withdrawn(room)(mid):
                 self.owed.add((room,mid))
@@ -357,7 +439,7 @@ class MateLive:
 
     def _promise(self,t):
         """Off to the tools. Until she is back, this answer is owed."""
-        if t.speaker and not t.target.startswith('notice.'):
+        if t.speaker and not t.target.startswith('notice.') and not t.video_resume:
             with self.db:
                 self.db.execute('INSERT OR IGNORE INTO owed VALUES(?,?,?,?)',(t.room,t.target,t.speaker,live._now()))
         t.tool_at = time.monotonic()
@@ -365,7 +447,7 @@ class MateLive:
 
     def _paid(self,t):
         with self.db:
-            self.db.execute('DELETE FROM owed WHERE room=? AND mid IN (?,?)',(t.room,t.target,t.mid))
+            self.db.execute("DELETE FROM owed WHERE room=? AND mid IN (?,?) AND peer NOT LIKE 'video:%'",(t.room,t.target,t.mid))
         self.owed -= {(t.room,t.target),(t.room,t.mid)}
 
     def _defer(self,room,mid,peer):
@@ -539,6 +621,8 @@ class MateLive:
         return rate
 
     def _due(self, now, held=()):
+        self._sync_reports()
+        self._sync_videos(now)
         rate = self._configure()
         modes = {}
         for room in self.live.rooms:
@@ -574,7 +658,16 @@ class MateLive:
             asks = look.asks or ((self._line(look.room,look.mid).get('speaker',''), look.mid),)
             batch = _Batch(look,len(asks),self.seen.get(look.room,0))
             for peer,mid in asks:
-                self.ready.append(_Turn(batch,peer,mid,mid,peer))
+                key = look.room,mid
+                turn = _Turn(batch,peer,mid,mid,peer,report=self.reports.get(key,()))
+                if key in self.video_due:
+                    turn.video_resume,turn.video_until,reason = self.video_due.pop(key)
+                    self.video_epochs.pop(key,None)
+                    with self.db:
+                        self.db.execute("DELETE FROM owed WHERE room=? AND mid=? AND peer LIKE 'video:%'",key)
+                    if reason:
+                        turn.found = SimpleNamespace(text='',urls=(),error=reason,trace=(),session=None)
+                self.ready.append(turn)
 
     def pick(self):
         now = time.time()
@@ -611,6 +704,8 @@ class MateLive:
                 return None, None
             wait = live._IDLE_CHECK
         waits = [wait, *(t.due-now for t in replies)]
+        if self.video_waiting:
+            waits.append(1)
         if held:
             waits.append(1)
         rest = self.energy.state(now)
@@ -824,13 +919,21 @@ class MateLive:
         return (self._valid(t) and (not allowed or allowed())
                 and (t.sent or not t.encounter or t.encounter.allowed(self.reader)))
 
-    def _valid(self,t):
-        if t.cancel or not self.live._member() or self.live._blocked(t.job):
+    def _valid(self,t,*,background=False):
+        if t.cancel or not self.live._member() or self.live._blocked(t.job,lifetime=_OWED if background else None):
             return False
+        if t.video_resume:
+            from . import bili_text
+            if (not bili_text.enabled(self.app) or live._now()>t.video_until or self.app.controls.get('lookup')!='adaptive'
+                    or cards.hidden(self.reader,memory.first(self.reader,'SELECT user FROM handles WHERE room=? AND id=?',
+                                                            t.room,t.peer[1:]).get('user',''))):
+                return False
         timeline = getattr(self.app,'timeline',None)
         if timeline and any(timeline.withdrawn(t.room,None,m) for m in (t.mid,t.target,t.source)):
             return False
-        if t.look.reason == 'missed' and not self.reader.execute(
+        if t.report and not self._errands().valid(self.reader,t.report[0]):
+            return False
+        if (t.look.reason == 'missed' or t.video_resume) and not self.reader.execute(
                 'SELECT 1 FROM lines l WHERE room=? AND mid=?' + scene._VISIBLE,(t.room,t.mid)).fetchone():
             return False
         alone = t.look.peers[0] if len(t.look.peers)==1 else ''
@@ -860,7 +963,7 @@ class MateLive:
                     if t.look.reason in ('addressed','missed') and not t.cancel:
                         self._defer(t.room,t.mid,t.peer)
                     return self._finish(t,'blocked')
-            if first and t.look.reason == 'addressed' and not self.db.execute(
+            if first and t.look.reason == 'addressed' and not t.video_resume and not self.db.execute(
                     'SELECT 1 FROM rest_calls WHERE room=? AND mid=?',(t.room,t.mid)).fetchone():
                 row = memory.first(self.db,'SELECT done FROM live_turns WHERE room=? AND mid=?',t.room,t.mid)
                 if row.get('done') and live._now()-row['done'] > live.limits.get(
@@ -872,7 +975,7 @@ class MateLive:
             if first:
                 with self.db:
                     t.encounter = other_ai.begin(self.db,t.room,self._uid(t.room,t.peer),engine.cfg.july,
-                                                 self._line(t.room,t.mid).get('ts',live._now()),missed=t.look.reason!='addressed',mid=t.mid)
+                                                 self._line(t.room,t.mid).get('ts',live._now()),missed=bool(t.video_resume) or t.look.reason!='addressed',mid=t.mid)
                 if not t.encounter:
                     return self._finish(t,'blocked')
                 t.rules = mate.overlay(self.app)
@@ -926,6 +1029,12 @@ class MateLive:
                 continue  # The gallery must never interrupt a chat.
 
     def _finish(self,t,why='',*,failed=False):
+        if t.report:
+            t.trace.insert(0,'托你：'+t.report[0].about)
+            if t.row or t.sent:
+                self._errands().complete(t.report[0])
+            else:
+                self._report_retry[t.room,t.mid] = live._now()+60
         if t.energy:
             t.energy.finish(live._now(),bool(t.sent or t.gesture))
         if t.look.reason in ('missed','addressed') and t.energy and t.cancel != 'revoked' and not failed:
@@ -945,7 +1054,7 @@ class MateLive:
                 del self.outbox[t.room]
             b.left -= 1
             b.failed |= failed
-            if failed:
+            if failed and not t.video_resume:
                 b.lost.append((t.peer,t.mid))
             if not b.left:
                 outcome = 'said' if b.answered else 'failed' if b.failed else 'pass'
@@ -978,6 +1087,17 @@ class MateLive:
                 self.db.execute('DELETE FROM lookup_log WHERE ts<?',(live._now()-14*86400,))
         except sqlite3.Error:
             pass  # Only the log. Raising here would finish the same turn twice.
+        try:
+            if t.mused.steps and t.cancel != 'revoked':
+                with self.db:
+                    # Keep the recall check and write in the same write transaction.
+                    self.db.execute('BEGIN IMMEDIATE')
+                    if not self._withdrawn(t.room)(t.target) and not self.db.execute(
+                            'SELECT 1 FROM withdrawn WHERE room=? AND ts>=?', (t.room,t.mused.at-2)).fetchone():
+                        lost = self.db.execute('SELECT MAX(ts) FROM withdrawn WHERE room=?',(t.room,)).fetchone()[0]
+                        musing.save(self.db,t.room,t.target,live._now(),t.mused.body(lost or 0))
+        except sqlite3.Error:
+            pass  # Optional thoughts cannot affect the turn or its lookup log.
 
     def _stored(self,key,start=0):
         stored = []
@@ -1188,6 +1308,11 @@ class MateLive:
             row = self._line(t.room,t.mid)
         who = self._who(t,cfg,view)
         n = line.n if line else ''
+        if getattr(t,'report',None):
+            return t.report[1]
+        if getattr(t,'video_resume',()):
+            said = f'（#{n}）' if line else f"：「{row['body'][:80]}」"
+            return f'你答应了{who}看视频{said}。'+('' if t.found else '视频文字已存好。')
         if row.get('kind')=='poke':
             why = f"{who}{row['body'].strip('[]') if row['body'].startswith('[') else '戳了戳你'}。"
         elif (t.room,t.mid) in self.owed:
@@ -1371,7 +1496,7 @@ class MateLive:
                 return None,'link'
             reply = replace(reply,say=tuple(p['text'] for p in packets))
         if not text:
-            if t.found:
+            if t.found or t.report:
                 return None,'empty'
             if not (reply.react or reply.poke or reply.need or reply.sticker or reply.forward) and t.look.reason in ('addressed','missed'):
                 said = raw.get('say') or []
@@ -1427,7 +1552,7 @@ class MateLive:
         stickers_on = mode != 'off' and hasattr(e.album,'search')
         available = stickers_on and retry != 'sticker' and e.album.available(self.db,e._sticker_place(room),now,mode)
         collect = e.controls['collect'] and hasattr(e.album,'keep')
-        allow = not t.found and t.look.reason in ('addressed','talk','mention','missed') and e.controls['lookup']!='off'
+        allow = not t.report and not t.found and t.look.reason in ('addressed','talk','mention','missed') and e.controls['lookup']!='off'
         admitted,choices = self._moderation(t,e,view,now)
         extra = [video._MISSING_PHOTO] if failed_image else []
         if 'unseen_video' in missing:
@@ -1456,7 +1581,14 @@ class MateLive:
             extra.append(poking)
         if stickers_on and not available:
             extra.append('这次没有表情包可发。')
+        visit_on = e.controls.get('visit',False)
+        queue = self._errands() if visit_on else None
+        epoch = queue.store.epoch if queue else None
+        doing = queue.status(self._uid(room,t.peer),room) if queue and not t.report else ''
+        if doing:
+            extra.append(doing)
         system = mate.system(cfg.name,persona,cfg.tastes,rules=t.rules,
+                             visit=visit_on,errand=e.controls.get('errand','owner'),watch=e.controls.get('watch',False),
                              poke=known,stickers_on=stickers_on,collect=collect,grown=self_voice.current(self.app,persona))
         sent = images
         if t.look.optional:
@@ -1496,7 +1628,7 @@ class MateLive:
         name = getattr(e.model, 'model', '')
         if e.controls.get('route') == 'subscription':
             name = e.controls.get('channelModel', name)
-        elif e.controls.get('route') == 'api':
+        elif e.controls.get('route') == 'api' or e.controls.get('paidFirst'):
             name = next((p['model'] for p in e.controls.get('apiProfiles', ())
                          if p['id'] == e.controls.get('apiProfile')),
                         e.controls.get('claudeModel' if e.controls.get('apiProvider') == 'anthropic' else 'apiModel', name))
@@ -1513,6 +1645,12 @@ class MateLive:
                 fresh = mate_thread.Thread().prepare(self.db,view,system,now,start=view.lines[0].seq,**options)
                 candidate = replace(fresh, reason=candidate.reason)
         payload = mate.request(candidate,tail)
+        if retry:
+            payload.kind = 'correction'
+        elif t.found:
+            payload.kind = 'after_lookup'
+        elif t.relook or t.opened:
+            payload.kind = 'second_look'
         start = time.monotonic()
         sent_request = False
         try:
@@ -1522,7 +1660,11 @@ class MateLive:
                 outgoing = sent
             if not self._guard(t):
                 return self._finish(t,'blocked')
-            raw = e.model.generate(system,payload,outgoing,live._now())
+            asked_at = live._now()
+            raw = e.model.generate(system,payload,outgoing,asked_at)
+            t.mused.think(asked_at,raw,view.names,len(view.lines))
+            bill = getattr(getattr(getattr(e.model,'delegate',e.model),'client',None),'bill',None)
+            t.answered = bill.line.model if bill else ''
             if t.energy:
                 t.energy.extract(raw)
             if t.encounter:
@@ -1579,7 +1721,11 @@ class MateLive:
                 reply = mate.Reply(('没查成',),None,False,'','',False,'','','')
             else:
                 return self._finish(t,err)
+        if t.report:
+            reply = replace(reply,errand=None,forward='',poke=False,react='',sticker='',to=None,cites=())
         target = view.by_n(reply.to)
+        requested = visit_on and not t.report and type(raw) is dict and bool(raw.get('errand'))
+        source = target
         t.crisis = t.crisis or self._marked(room,t.peer) or any(
             x.new and x.who!='self' and _CRISIS.search(turns.norm(voice_text.own(x.text))) for x in view.lines)
         if target and not (t.encounter and t.encounter.ai) and target.who!='self' and other_ai.detail(
@@ -1640,6 +1786,19 @@ class MateLive:
                 t.trace.append('想发表情包，没翻到合适的')
         if not self._guard(t):
             return self._finish(t,'blocked')
+        if requested:
+            error = 'errand_to'
+            if source and source.who!='self' and not source.away and target is source and queue:
+                uid = self._uid(room,source.who)
+                mentions = [(self._uid(room,code),label) for code,label in zip(source.at_codes,source.at)
+                            if code.startswith('p')]
+                error = 'errand_shape' if reply.need else queue.accept(
+                    reply.errand,uid,source.name,source.mid,source.ts,room=room,mentions=mentions,epoch=epoch)
+            elif not queue:
+                error = 'errand_list'
+            if error:
+                return self._finish(t,error) if retry else error
+            t.trace.insert(0,'托你：'+reply.errand.get('about','不用去了'))
         packet = None
         if choices:
             evidence = raw.get('evidence')
@@ -1713,7 +1872,18 @@ class MateLive:
                     text=text,need=t.reply.need,cards=tuple(sources[:2]),
                     recent=recent,quote=dict(who=quote.who,said=quote.text) if quote else None,
                     quote_id=quote_id,quote_images=len(pictures[1]) if pictures else None,
-                    images=tuple(images),raw=trigger[0] if trigger else None,private=None,zone=t.cfg.timezone)
+                    images=tuple(images),raw=trigger[0] if trigger else None,private=None,zone=t.cfg.timezone,
+                    video_resume=t.video_resume, on_watching=lambda db,tickets: self._owe_video(db,t,tickets))
+
+    def _owe_video(self,db,t,tickets):
+        if t.video_resume or not self._valid(t):
+            return
+        with db:
+            changed = db.execute("""UPDATE owed SET peer=? WHERE room=? AND mid=? AND peer NOT LIKE 'errand:%'""",
+                                 ('video:'+json.dumps(tickets),t.room,t.target)).rowcount
+        if changed:
+            self.video_epochs[t.room,t.target] = t.job.epoch
+            self.video_waiting = True
 
     def _collect(self,t,e):
         if e.controls['lookup']=='off' or not self._guard(t):
@@ -1725,6 +1895,7 @@ class MateLive:
         except Exception:
             t.found = SimpleNamespace(text='',urls=(),error='工具没有返回结果',trace=(),session=None)
         t.spoke = False  # 「我查查」 was not the answer.
+        t.mused.found((t.ask or {}).get('need',''),t.found)
         if not self._guard(t):
             return self._finish(t,t.cancel or 'blocked')
         recheck = getattr(t.found.session,'recheck',None)
@@ -1751,7 +1922,11 @@ class MateLive:
     def _look_up(self,t,e):
         from . import mate_tools
         t.query, ask, pool = Future(), mate_tools.Ask(**t.ask), getattr(e.model,'delegate',e.model)
-        valid = lambda: self._valid(t)
+        def valid():
+            # Only a promised video may still be waiting for its speech slot after lookup.
+            background = t.query.done() and (t.room,t.target) in self.video_epochs
+            return self._valid(t,background=background)
+
         def run():
             try:
                 with self.slots, closing(storage.connect(self.live.path)) as db:
@@ -1945,7 +2120,7 @@ class MateLive:
                     k += 1
                     key = f'{mid}#{k}'
                 mid = key
-            t.row = replace(t.job,event=dict(group_id=room,message_id=mid),model=getattr(e.model,'model',''),
+            t.row = replace(t.job,event=dict(group_id=room,message_id=mid),model=t.answered or getattr(e.model,'model',''),
                             mate_guard=lambda:self._guard(t))
             return e._stage(room,t.speaker,now,t.target,mid,t.look.reason,packet)
 
@@ -1969,6 +2144,11 @@ class MateLive:
         if not self._guard(t) or packet.get('_sticker_only') and (
                 self._marked(t.room,t.speaker) or self._marked(t.room,t.peer) or e.controls['stickers']=='off'):
             return self._finish(t,'blocked')
+        if t.report and not t.row:
+            order,prompt = t.report
+            if not self._errands().claim_report(order):
+                return self._finish(t,'blocked')
+            t.report = order._replace(state='reporting'),prompt
         result = self._stage(t,e,packet)
         e.research = getattr(t.found,'session',None)
         if not self.live._deliver(self.db,t.row,e,result,self.live._blocked(t.row),trace=t.trace):

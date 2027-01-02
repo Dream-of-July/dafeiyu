@@ -35,7 +35,7 @@ def disposable(release, *, tool=False):
 
 
 def bounded(container, executable, args, work, end, *, proxy=None, memory=512, cancelled=lambda: False,
-            pair_server=None, processes=1):
+            pair_server=None, processes=1, links=False):
     """Limit stdout + stderr at the pipe, including programs which never exit or read a reply."""
     output = bytearray()
     failed = threading.Event()
@@ -93,7 +93,7 @@ def bounded(container, executable, args, work, end, *, proxy=None, memory=512, c
                 else:
                     sink.close()
                     start(collect, source)
-                code = watch(wait, work, end, cancelled, failed)
+                code = watch(wait, work, end, cancelled, failed, links)
             if any(reader.is_alive() for reader in readers) or failed.is_set():
                 raise ValueError('incomplete or excessive output')
         except (OSError, ValueError) as error:
@@ -102,11 +102,11 @@ def bounded(container, executable, args, work, end, *, proxy=None, memory=512, c
         return code, bytes(output)
 
 
-def watch(wait, work, end, cancelled, failed):
+def watch(wait, work, end, cancelled, failed, links=False):
     from .workspace import disk_check
     while not failed.is_set():
         began = time.monotonic()
-        disk_check(work)
+        disk_check(work, links=links)
         remaining = min(end, began+.1) - time.monotonic()
         if time.monotonic() >= end or cancelled():
             raise TimeoutError()
@@ -114,7 +114,7 @@ def watch(wait, work, end, cancelled, failed):
             code = wait(max(.001, remaining))
         except subprocess.TimeoutExpired:
             continue
-        disk_check(work)
+        disk_check(work, links=links)
         if cancelled() or time.monotonic() >= end:
             raise TimeoutError()
         return code

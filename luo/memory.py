@@ -2,7 +2,7 @@
 import json
 import re
 import sqlite3
-from . import names, other_ai
+from . import musing, names, other_ai
 from .turns import norm, overlap, overlap_count
 
 
@@ -93,6 +93,7 @@ def cleanup(db, room, now):
     db.execute('DELETE FROM turn_inputs WHERE room=? AND ts<?',(room,now-60*86400))
     db.execute('DELETE FROM drafts WHERE room=? AND ts<?',(room,now-86400))
     db.execute('DELETE FROM pause WHERE room=? AND until_ts<?',(room,now))
+    musing.prune(db, now)
     # The room index ends with rowid (= seq). Two seeks can prove the
     # cap even with gaps. Interleaved rooms still use the exact offset.
     cap = 30000
@@ -122,7 +123,9 @@ def withdraw(db, room, mid, ts):
     from . import cards, voice_text
     db.execute('INSERT OR IGNORE INTO withdrawn VALUES(?,?,?)', (room, mid, ts))
     other_ai.recalled(db,room,mid)
-    body = first(db, 'SELECT body FROM lines WHERE room=? AND mid=?', room, mid).get('body') or ''
+    line = first(db, 'SELECT body,ts FROM lines WHERE room=? AND mid=?', room, mid)
+    body = line.get('body') or ''
+    musing.erase(db, room, (line.get('ts') or ts-240)-60)
     db.execute("UPDATE lines SET body='' WHERE room=? AND mid=?", (room, mid))
     head = first(db, 'SELECT head FROM turn_inputs WHERE room=? AND mid=?', room, mid).get('head', mid)
     db.execute("""UPDATE notes SET topic='',point='',stance='',revision='',pending='',bridge='',move=''

@@ -1341,10 +1341,11 @@ class OneBot:
         self._status('starting')
         try:
             while not self.halt.is_set():
-                started, state = time.monotonic(), 'reconnecting'
+                started, state = time.monotonic(), 'unreachable'
                 try:
                     connect = self._connect or socket.create_connection
                     with connect(('127.0.0.1',self.port),timeout=2) as sock:
+                        state = 'reconnecting'
                         sock.settimeout(.4)
                         wire = _Wire(sock,self.halt)
                         try:

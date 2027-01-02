@@ -1,4 +1,4 @@
-// Her day: the tide of a whole day, the times it is made of, staying up for a while, and whose clock she keeps.
+// Her day, drawn by ui-voice.mjs: the tide of a whole day, the times it is made of, staying up for a while, and whose clock she keeps.
 import {html, attr, clock} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
 import {button, group, row, said, text, toggle} from './ui-kit.mjs';
@@ -84,77 +84,77 @@ function awake(app, time) {
 }
 
 /** Talking wears her out. How far along she is, and whether it counts at all. */
-function tired(app) {
+export function tired(app) {
   const {fatigue: f, controls} = app.S;
   if (typeof controls.fatigue !== 'boolean') return '';
   return group('', html`${toggle(app, 'controls.fatigue', '疲劳值', {sub: '聊得越久越高，发言频率越高则涨得越慢。满了她会去歇约 20 分钟，期间只回复你和急事，其他消息等她回来再看。'})}
-    ${controls.fatigue && f?.on ? html`<div class="row col" data-key="tired"><span class="main tired"><span>${f.resting ? '正在恢复' : '现在'}</span><b class="num">${f.value}</b></span>
+    ${controls.fatigue && f?.on ? html`<div class="row col" data-key="tired"><span class="main tired"><span>${f.resting ? '正在恢复' : '现在'}</span><b class="num">${f.value}</b>${said(app, 'fatigue')}${f.resting || f.value >= 70 ? button('重置', 'fatigue', '', {disabled: app.note('fatigue').busy}) : ''}</span>
       <div class="bar-track ${f.resting || f.value >= 70 ? 'warn' : ''}" role="progressbar" aria-label="疲劳值" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${f.value}"><i style="width:${f.value}%"></i></div></div>` : ''}`, {key: 'fatigue'});
 }
 
-export default {
-  title: '作息',
-  view(app) {
-    const S = app.S;
-    if (!S.settings.schedule?.length) return {body: html`<div class="page"></div>`};
-    const rows = slots(app), time = clock(app.now, app.zone), {city, land} = place(app.zone), [head, line] = headline(app, time);
-    const changed = JSON.stringify(S.settings.schedule) !== JSON.stringify(S.defaults?.schedule);
-    return {body: html`<div class="page">
-      <section class="group" data-key="today"><div class="card today">
-        <div class="today-head"><h2>${head}</h2><time class="num">${time}</time><p>${line}</p><span>${city}</span></div>
-        ${tide(app, time, S.phases || {})}
+/** Now, what today looks like, and staying up for a while. */
+export const today = app => {
+  const time = clock(app.now, app.zone), [head, line] = headline(app, time);
+  return html`<section class="group" data-key="today"><div class="card today">
+        <div class="today-head"><h2>${head}</h2><time class="num">${time}</time><p>${line}</p><span>${place(app.zone).city}</span></div>
+        ${tide(app, time, app.S.phases || {})}
         ${awake(app, time)}
-      </div></section>
-      ${tired(app)}
-      ${group('每日安排', html`${rows.map(r => slot(app, r, time))}
+      </div></section>`;
+};
+export const agenda = app => {
+  const S = app.S, rows = slots(app), time = clock(app.now, app.zone);
+  return group('每日安排', html`${rows.map(r => slot(app, r, time))}
         <div class="row" data-key="slot-more">${button('添加时段', 'slot-add', '', {disabled: rows.length >= MOST})}<span class="main sub">${rows.length >= MOST ? `最多 ${MOST} 个时段。` : ''}</span></div>`,
-      {key: 'slots', aside: html`${app.ui.mark === 'all' ? said(app, PATH) : ''}${changed ? text('恢复默认', 'slot-first') : ''}`,
-        note: html`睡眠时不在群聊中发言，醒来后约 15 分钟内回复期间提到她的消息。私聊不受作息影响。`})}
-      ${group('时区', html`<button type="button" class="row" data-do="city"><span class="main">${city}<small>${land ? land + '，' : ''}${app.zone}</small></span>${said(app, 'settings.timezone')}<span class="value num">${time}</span>${icon('go', 'go')}</button>`,
-        {key: 'zone'})}
-    </div>`};
+      {key: 'slots', aside: html`${app.ui.mark === 'all' ? said(app, PATH) : ''}${JSON.stringify(S.settings.schedule) !== JSON.stringify(S.defaults?.schedule) ? text('恢复默认', 'slot-first') : ''}`,
+        note: html`睡眠时不在群聊中发言，醒来后约 15 分钟内回复期间提到她的消息。私聊不受作息影响。`});
+};
+export const clockOf = app => {
+  const {city, land} = place(app.zone);
+  return group('时区', html`<button type="button" class="row" data-do="city"><span class="main">${city}<small>${land ? land + '，' : ''}${app.zone}</small></span>${said(app, 'settings.timezone')}<span class="value num">${clock(app.now, app.zone)}</span>${icon('go', 'go')}</button>`,
+        {key: 'zone'});
+};
+/** A new time of day is typed right away. */
+export function focusSlot(app, el) {
+  const want = app.ui.focus;
+  if (!want) return;
+  app.ui.focus = '';
+  el.querySelector(`[data-key="${want}"] input`)?.focus();
+}
+export const rhythmActions = {
+  ...zoneActions,
+  'slot-time': (app, el) => {
+    const r = app.ui.rows.find(x => x.id === el.dataset.arg);
+    if (!r) return;
+    el.value = r.at = readTime(el.value);
+    return commit(app, r);
   },
-  painted(app, el) {
-    const want = app.ui.focus;
-    if (!want) return;
-    app.ui.focus = '';
-    el.querySelector(`[data-key="${want}"] input`)?.focus();
+  'slot-phase': (app, el) => { const r = app.ui.rows.find(x => x.id === el.dataset.arg); if (r) { r.phase = el.value; if (r.fresh && !r.at) app.draw(); else commit(app, r); } },
+  'slot-again': (app, el) => { const r = app.ui.rows.find(x => x.id === el.dataset.arg); if (r) commit(app, r); },
+  'slot-add': app => {
+    const r = {id: 'slot-' + ++made, at: '', phase: app.S.phases?.free ? 'free' : Object.keys(app.S.phases || {})[0], saved: null, fresh: true};
+    app.ui.rows.push(r);
+    app.ui.focus = r.id;
+    app.draw();
   },
-  actions: {
-    ...zoneActions,
-    'slot-time': (app, el) => {
-      const r = app.ui.rows.find(x => x.id === el.dataset.arg);
-      if (!r) return;
-      el.value = r.at = readTime(el.value);
-      return commit(app, r);
-    },
-    'slot-phase': (app, el) => { const r = app.ui.rows.find(x => x.id === el.dataset.arg); if (r) { r.phase = el.value; if (r.fresh && !r.at) app.draw(); else commit(app, r); } },
-    'slot-again': (app, el) => { const r = app.ui.rows.find(x => x.id === el.dataset.arg); if (r) commit(app, r); },
-    'slot-add': app => {
-      const r = {id: 'slot-' + ++made, at: '', phase: app.S.phases?.free ? 'free' : Object.keys(app.S.phases || {})[0], saved: null, fresh: true};
-      app.ui.rows.push(r);
-      app.ui.focus = r.id;
-      app.draw();
-    },
-    'slot-drop': (app, el) => {
-      const r = app.ui.rows.find(x => x.id === el.dataset.arg);
-      if (!r || r.saved && app.ui.rows.filter(o => o.saved).length < 2) return;
-      app.ui.rows = app.ui.rows.filter(x => x !== r);
-      return r.saved ? commit(app, r) : app.draw();
-    },
-    'slot-show': (app, el) => {
-      const r = app.ui.rows.find(x => x.at === el.dataset.arg), at = r && document.querySelector(`[data-key="${r.id}"]`);
-      at?.scrollIntoView({block: 'center', behavior: 'smooth'});
-      at?.animate({background: ['var(--fill-press)', 'transparent']}, {duration: 1400, easing: 'ease-out'});
-    },
-    'slot-first': async app => {
-      if (!await app.confirm({title: '要恢复默认作息吗？', text: `将恢复为默认的 ${app.S.defaults.schedule.length} 个时段，当前安排会被替换。`, yes: '恢复默认'})) return;
-      app.ui.mark = 'all';
-      if (await app.save(PATH, structuredClone(app.S.defaults.schedule))) { app.ui.rows = null; app.draw(); }
-    },
-    online: (app, el) => {
-      const v = el.dataset.arg, u = app.ui;
-      return app.run('online', async () => { app.S = await app.api('online-override', {room: app.room, hours: v === 'next' ? v : Number(v)}); if (app.ui === u) app.draw(); }, v === '0' ? '已结束' : '');
-    },
+  'slot-drop': (app, el) => {
+    const r = app.ui.rows.find(x => x.id === el.dataset.arg);
+    if (!r || r.saved && app.ui.rows.filter(o => o.saved).length < 2) return;
+    app.ui.rows = app.ui.rows.filter(x => x !== r);
+    return r.saved ? commit(app, r) : app.draw();
+  },
+  'slot-show': (app, el) => {
+    const r = app.ui.rows.find(x => x.at === el.dataset.arg), at = r && document.querySelector(`[data-key="${r.id}"]`);
+    at?.scrollIntoView({block: 'center', behavior: 'smooth'});
+    at?.animate({background: ['var(--fill-press)', 'transparent']}, {duration: 1400, easing: 'ease-out'});
+  },
+  fatigue: app => app.run('fatigue', async () => { app.S = await app.api('fatigue-reset', {room: app.room}); app.draw(); }),
+  'slot-first': async app => {
+    if (!await app.confirm({title: '要恢复默认作息吗？', text: `将恢复为默认的 ${app.S.defaults.schedule.length} 个时段，当前安排会被替换。`, yes: '恢复默认'})) return;
+    app.ui.mark = 'all';
+    if (await app.save(PATH, structuredClone(app.S.defaults.schedule))) { app.ui.rows = null; app.draw(); }
+  },
+  online: (app, el) => {
+    const v = el.dataset.arg, u = app.ui;
+    return app.run('online', async () => { app.S = await app.api('online-override', {room: app.room, hours: v === 'next' ? v : Number(v)}); if (app.ui === u) app.draw(); }, v === '0' ? '已结束' : '');
   },
 };
