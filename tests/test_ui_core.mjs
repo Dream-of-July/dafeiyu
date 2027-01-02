@@ -1575,6 +1575,22 @@ await check('a sticker put aside can come back, unless the shop or QQ took it aw
   assert(acts({intent: '', note: '小猫挥手'}).includes('重新启用'));
   for (const more of [{locked: true}, {intent: ''}, {state: 'approved', usable: true}]) assert(!acts(more).includes('重新启用'));
 });
+await check('the picture chooser stays in the page until a picture is chosen', async () => {
+  const {choose} = await import(new URL('ui-cast-file.mjs', WEB)), kept = globalThis.document, page = [], got = [];
+  globalThis.document = {body: {append: x => page.push(x)}, createElement: () => ({files: [], click() { this.open = page.includes(this); }, remove() { if (page.includes(this)) page.splice(page.indexOf(this), 1); }})};
+  try {
+    choose(x => got.push(x));
+    const [first] = page;
+    assert(first.open, 'Safari on a phone drops an input that is in no page');
+    choose(x => got.push(x)); // The first one was closed without choosing.
+    assert.equal(page.length, 1);
+    const [second] = page;
+    assert.notEqual(second, first);
+    second.files = ['picture'];
+    second.onchange();
+    assert.deepEqual([got, page], [['picture'], []]);
+  } finally { globalThis.document = kept; }
+});
 await check('a small picture is not called too big', async () => {
   const {ready} = await import(new URL('ui-cast-file.mjs', WEB));
   const kept = [globalThis.createImageBitmap, globalThis.document, globalThis.FileReader], sizes = [];

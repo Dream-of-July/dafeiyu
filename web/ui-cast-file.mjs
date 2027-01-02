@@ -7,10 +7,13 @@ import {change, noteOf, viewed} from './ui-cast.mjs';
 
 const MOST = 2 * 1024 * 1024;
 
-/** Ask for a picture from this device. */
+let asked;
+/** Ask for a picture from this device. Safari on a phone forgets an input that is in no page while the photos are open, and then nothing happens. */
 export function choose(then) {
-  const pick = Object.assign(document.createElement('input'), {type: 'file', accept: 'image/*'});
-  pick.onchange = () => pick.files[0] && then(pick.files[0]);
+  asked?.remove();
+  const pick = asked = Object.assign(document.createElement('input'), {type: 'file', accept: 'image/*', hidden: true});
+  pick.onchange = () => { pick.remove(); if (pick.files[0]) then(pick.files[0]); };
+  document.body.append(pick);
   pick.click();
 }
 /** A square JPEG for QQ, which shows no transparency: the sky of her place comes behind her. */
