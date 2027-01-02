@@ -1,4 +1,5 @@
 """What she thought before a reply: kept apart, shown to the owner, gone with the message."""
+from contextlib import closing
 import copy
 import json
 from pathlib import Path
@@ -140,7 +141,7 @@ class Group(unittest.TestCase):
 
     def test_withdrawn_while_she_was_thinking(self):
         def gone():
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db, db:  # Windows cannot remove a file that is still open.
                 memory.withdraw(db, '10', '1', int(self.now))
             return answer(say=[])
         self.script.append(gone)
@@ -173,7 +174,7 @@ class Group(unittest.TestCase):
         def forget(worker, turn):
             paid(worker, turn)
             called.append(turn.target)
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db, db:
                 person.forget_all(self.app, db, '101', int(self.now))
 
         self.script.append(answer(say=['好']))

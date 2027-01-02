@@ -134,28 +134,28 @@ class Calls(unittest.TestCase):
 
     @unittest.skipUnless((Path(__file__).resolve().parents[1] / 'scripts').is_dir(), 'scripts/ is not shipped')
     def test_report_upgrade_and_expiry(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp)/'old file #1.db'
-            db = sqlite3.connect(path)
-            self.addCleanup(db.close)
-            db.execute('CREATE TABLE ops(ts,lane,task,outcome,prompt,completion,charged)')
-            now = int(time.time())
-            def old():
-                db.execute("INSERT INTO ops VALUES(?,'local','群聊','ok',100,1,101)",(now,))
-                db.commit()
-            def report():
-                before = path.read_bytes()
-                out = subprocess.check_output([sys.executable,'scripts/cache_report.py',str(path),'--hours','1'],text=True)
-                self.assertEqual(before,path.read_bytes())
-                return out
-            old()
-            self.assertRegex(report(),r'other\s+1\s+100\s+100\s+0\.00%')
-            model.init_ops(db)
-            for ts in (now-15*86400,now):
-                model.record_op(db,ts,'local','群聊','ok',200,5,205,150,kind='correction')
-            old()
-            self.assertEqual(db.execute('SELECT count(*) FROM ops_cache_calls').fetchone(),(1,))
-            self.assertEqual(len(db.execute('SELECT * FROM ops').fetchone()),7)
-            out = report()
-            self.assertRegex(out,r'other\s+2\s+200\s+200\s+0\.00%')
-            self.assertRegex(out,r'correction\s+1\s+200\s+50\s+75\.00%')
+        tmp = self.enterContext(tempfile.TemporaryDirectory())  # Goes after the database is closed.
+        path = Path(tmp)/'old file #1.db'
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE ops(ts,lane,task,outcome,prompt,completion,charged)')
+        now = int(time.time())
+        def old():
+            db.execute("INSERT INTO ops VALUES(?,'local','群聊','ok',100,1,101)",(now,))
+            db.commit()
+        def report():
+            before = path.read_bytes()
+            out = subprocess.check_output([sys.executable,'scripts/cache_report.py',str(path),'--hours','1'],text=True)
+            self.assertEqual(before,path.read_bytes())
+            return out
+        old()
+        self.assertRegex(report(),r'other\s+1\s+100\s+100\s+0\.00%')
+        model.init_ops(db)
+        for ts in (now-15*86400,now):
+            model.record_op(db,ts,'local','群聊','ok',200,5,205,150,kind='correction')
+        old()
+        self.assertEqual(db.execute('SELECT count(*) FROM ops_cache_calls').fetchone(),(1,))
+        self.assertEqual(len(db.execute('SELECT * FROM ops').fetchone()),7)
+        out = report()
+        self.assertRegex(out,r'other\s+2\s+200\s+200\s+0\.00%')
+        self.assertRegex(out,r'correction\s+1\s+200\s+50\s+75\.00%')

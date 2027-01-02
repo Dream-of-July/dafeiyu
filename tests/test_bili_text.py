@@ -277,6 +277,8 @@ class Toolbox(unittest.TestCase):
         self.addCleanup(self.case.doCleanups)
         self.case.setUp()
         self.case.app.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Windows does not offer this; the first test says so on every system.
+        self.enterContext(patch('platforms.capabilities.windows_host',return_value=False))
 
     def test_disabled_identical_and_opening_scope(self):
         c = self.case
