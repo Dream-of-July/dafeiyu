@@ -263,3 +263,15 @@ class MateTests(unittest.TestCase):
             self.assertIn(reply.react, ('', *mate_text.REACTS))
             self.assertIs(type(reply.poke), bool)
         self.assertGreater(valid, 50)
+
+
+class WatchingVideos(unittest.TestCase):
+    def test_the_line_about_videos_is_only_there_while_it_is_on(self):
+        for private in (False, True):
+            with self.subTest(private=private):
+                off, on = (mate.system('n', 'p', (), private=private, **extra) for extra in ({}, dict(watch=True)))
+                self.assertNotIn('看完整视频', off)
+                self.assertEqual(on.replace('\n' + mate.WATCH, '', 1), off)
+                before = on[:on.index(mate.WATCH)].rstrip('\n').rsplit('\n', 1)[1]
+                self.assertTrue(before.startswith('你能上网搜'))
+

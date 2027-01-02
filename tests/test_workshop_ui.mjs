@@ -9,6 +9,8 @@ import persona from '../web/ui-persona.mjs';
 import skills from '../web/ui-skills.mjs';
 import {waitingFiles} from '../web/ui-talk-files.mjs';
 import system from '../web/ui-system.mjs';
+import usage from '../web/ui-usage.mjs';
+import {auto} from '../web/ui-usage-auto.mjs';
 
 const sample = JSON.parse(readFileSync(new URL('./fixtures/ui_state.json', import.meta.url), 'utf8'));
 const injection = '<img src=x onerror=alert(1)>';
@@ -828,13 +830,13 @@ const spend = {day: '2026-12-19', cap: 2, talk: {usd: .42, tokens: 1, unpriced: 
 await check('spending: talking is not limited, working by herself is, and more is only offered once it is used up', async () => {
   const {app, calls} = setup();
   app.ws.spend = structuredClone(spend);
-  contains(render(app, 'more'), '跟你聊', '$0.42', '不设上限', '$0.80 / $2.00', 'width:40%', '以账单为准');
-  omits(render(app, 'more'), 'data-do="spend-more"');
+  contains(String(auto(app)), '跟你聊', '$0.42', '不设上限', '$0.80 / $2.00', 'width:40%', '以账单为准');
+  omits(String(auto(app)), 'data-do="spend-more"');
   contains(chat(app), '今天花了 $1.22');
   Object.assign(app.ws.spend.auto, {usd: 2.1, left: 0});
-  contains(render(app, 'more'), '你仍然可以跟她聊', 'data-do="spend-more"');
-  await skills.actions['spend-more'](app, el());
-  await skills.actions['spend-cap'](app, el('', '5'));
+  contains(String(auto(app)), '你仍然可以跟她聊', 'data-do="spend-more"');
+  await usage.actions['spend-more'](app, el());
+  await usage.actions['spend-cap'](app, el('', '5'));
   assert.deepEqual(calls.filter(([r]) => r.startsWith('ws-spend')), [['ws-spend-more', {}], ['ws-spend-cap', {usd: 5}]]);
   app.ws.spend = {...spend, subscription: true};
   contains(chat(app), '订阅内，今天约合 $1.22');

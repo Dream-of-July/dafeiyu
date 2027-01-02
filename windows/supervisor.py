@@ -83,7 +83,9 @@ def network_http(operation, value, timeout):
     try:
         return _network_http(operation, value, end)
     except ssl.SSLCertVerificationError:
-        if operation == 'search':  # Wikinews shares the certificate of Wikipedia.
+        if operation == 'bili':
+            host = urlsplit(value[1]).hostname
+        elif operation == 'search':  # Wikinews shares the certificate of Wikipedia.
             host = {'cna': 'www.cna.com.tw', 'nasa': 'images-api.nasa.gov'}.get(value[0], 'zh.wikipedia.org')
         else:
             host = urlsplit(value).hostname
@@ -95,6 +97,9 @@ def network_http(operation, value, timeout):
 def _network_http(operation, value, end):
     from luo import events, public_browse, public_reader, web_lookup
 
+    if operation == 'bili':
+        from luo import bili_text
+        return bili_text.broker_fetch(value, end)
     if operation == 'page':
         return public_reader._request(value, end, lambda: True)
     if operation == 'feed':
@@ -291,6 +296,8 @@ def workbench(folder, installation, *, probe=False, port=PORT, stop_requested=la
                 stopping=stop_requested))
         from .first_run import Manager as FirstRun
         features = [] if probe else ['updates']
+        if routes and not probe:
+            features.append('bili-text')
         workshop = None
         if not probe:
             from .workshop_job import available, startup_checks

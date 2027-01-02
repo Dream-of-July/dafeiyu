@@ -8,18 +8,20 @@ import {abilities} from './ui-skill-list.mjs';
 import {sent} from './ui-talk-files.mjs';
 import {sofar, way} from './ui-talk-steps.mjs';
 import {questions, unseen} from './ui-talk-turn.mjs';
+import {pronoun} from './ui-cast.mjs';
 
 /** The open conversation, or '' before the first message. */
 export const id = app => app.route.rest || '';
 export const chats = app => list(app.ws?.chats);
 export const unread = app => chats(app).filter(c => c.unread && c.id !== (app.route?.part === 'chat' ? id(app) : '')).length;
 
+export const able = app => pronoun(app) + '会的';
 const STATE = {working: ['在做', 'go'], waiting: ['等你', 'ask'], failed: ['没做成', 'warn'], stopped: ['已停止', '']};
 export function side(app) {
   const here = app.route.part, open = id(app), all = chats(app), w = app.ws, made = abilities(app).filter(x => x.on).length;
   const place = (hash, label, pic, value, on) => html`<a class="item" href="#${hash}"${attr('aria-current', on, 'true')}>${icon(pic)}<span class="main">${label}</span>${value ? html`<small class="num">${value}</small>` : ''}</a>`;
   return html`<div class="list-head">${here ? html`<h2>能力</h2>` : html`<h1>能力</h1>`}<a class="glass new" data-lens href="#skills/chat" aria-label="新对话" title="新对话">${icon('plus')}</a></div>
-    <nav class="folks places" aria-label="能力">${place('skills/known', '她会的', 'star', made, here === 'known')}${place('skills/more', '更多', 'gear', 0, here === 'more')}</nav>
+    <nav class="folks places" aria-label="能力">${place('skills/known', able(app), 'star', made, here === 'known')}${place('skills/more', '权限和记录', 'gear', 0, here === 'more')}</nav>
     <h3 class="list-part">对话</h3>
     <div class="folks">${all.map(c => {
     const [word, tone] = STATE[c.state] || [];

@@ -13,6 +13,7 @@ import memory from '../web/ui-memory.mjs';
 import emoji from '../web/ui-emoji.mjs';
 import groups from '../web/ui-groups.mjs';
 import usage from '../web/ui-usage.mjs';
+import interests from '../web/ui-interests.mjs';
 import chats from '../web/ui-chats.mjs';
 import {advanced, advancedActions} from '../web/ui-advanced.mjs';
 import {prepare} from '../web/ui-private-why.mjs';
@@ -108,14 +109,15 @@ const profileWrite = (op, payload, version = VERSION) => ['api-profile', {versio
 const controlsWrite = (controls, version = VERSION, credentials) => ['controls', {room: ROOM, version, controls, ...(credentials === undefined ? {} : {credentials, manual: true})}];
 
 await check('settings panels have one owner per control', () => {
-  const {app, calls} = setup();
-  const html = Object.fromEntries(Object.entries({model, voice, memory, emoji, groups, usage, chats}).map(([name, page]) => [name, shown(page, app)]));
+  const {app, calls} = setup({watch: true}, {hearing: []});
+  const html = Object.fromEntries(Object.entries({model, voice, memory, emoji, groups, usage, chats, interests}).map(([name, page]) => [name, shown(page, app)]));
   html.tools = String(grants(app));
   const owners = {
     route: ['model', 'data-do="swap"'], backup: ['model', 'data-change="backup"'], retry: ['model', 'data-change="retry"'],
     cooldown: ['model'], channelModel: ['model', 'data-change="channelModel"'], lookup: ['tools'],
     stickers: ['emoji'], collect: ['emoji'], review: ['emoji'],
     background: ['memory'], moderateMute: ['groups'], moderateRecall: ['groups'], moderateRelease: ['groups'], shield: ['chats'],
+    bili_card: ['interests'], share: ['interests', 'data-save="settings.share"'], watch: ['interests', 'data-change="watch"'], join: ['voice', 'data-change="join"'], mode: ['chats', 'data-change="mode"'],
   };
   for (const [name, [owner, tag = 'data-save="controls.' + name + '"']] of Object.entries(owners)) {
     assert.deepEqual(Object.keys(html).filter(page => html[page].includes(tag)), [owner]);
@@ -254,11 +256,11 @@ await check('a model that is refused late does not write into the sheet opened s
 
 await check('how she takes part in a group is chosen once at a time', async () => {
   const {app, calls} = setup();
-  const radios = () => [...shown(groups, app).matchAll(/<input[^>]*data-change="mode"[^>]*>/g)].map(([tag]) => tag);
+  const radios = () => [...shown(chats, app).matchAll(/<input[^>]*data-change="mode"[^>]*>/g)].map(([tag]) => tag);
   assert(radios().length === 3 && !radios().some(tag => tag.includes('disabled')));
   let answer;
   app.respond = route => route === 'mode' ? new Promise(yes => { answer = yes; }) : clone({...app.S});
-  const saving = groups.actions.mode(app, element('direct', ROOM));
+  const saving = chats.actions.mode(app, element('direct', ROOM));
   await turn();
   assert(radios().every(tag => tag.includes('disabled')), 'a second choice would be shown and never saved');
   assert(radios()[1].includes('checked'));
@@ -389,8 +391,8 @@ await check('retry asks before sending the failed turn to a paid provider', asyn
 });
 
 await check('a recording is only sent out after the owner agrees, and the page names the service', async () => {
-  const hearing = [{id: P1, name: '<示例甲>', host: 'alpha.example.test'}], {app, calls, asked} = setup({hearing: ''}, {hearing});
-  has(shown(model, app), '语音转文字', '使用 &lt;示例甲&gt;');
+  const hearing = [{id: P1, name: '<示例甲>', host: 'alpha.example.test', price: 4500, video: true}], {app, calls, asked} = setup({hearing: ''}, {hearing});
+  has(shown(model, app), '语音识别', '&lt;示例甲&gt;', '硅基流动…');
   app.answer = false;
   await act(app, 'hearing', element(P1));
   assert.deepEqual(calls, []);
@@ -402,8 +404,38 @@ await check('a recording is only sent out after the owner agrees, and the page n
   await act(app, 'hearing', element(''));
   await turn();
   assert.equal(asked.length, 2, 'turning it off needs no question');
-  has(shown(model, setup({hearing: ''}, {hearing: []}).app), '需要 OpenAI 或 DeepSeek 的密钥');
+  has(shown(model, setup({hearing: ''}, {hearing: []}).app), 'OpenAI…', 'DeepSeek…');
   has(shown(model, setup({hearing: P2}, {hearing}).app), '所选服务已不可用');
+});
+
+await check('a speech service only asks for a key, which the chat models share, and DeepSeek says it cannot do videos', async () => {
+  const deep = {id: P1, name: 'DeepSeek', host: 'api.deepseek.com', price: 1934, video: false};
+  const {app, calls, asked, apply} = setup({hearing: P1, watch: false}, {hearing: [deep]});
+  has(shown(model, app), 'DeepSeek 无法转视频', '硅基流动…');
+  lacks(shown(model, app), '看完整视频');
+  has(shown(interests, app), '看完整视频', '可能增加费用，计入每日上限');
+  lacks(shown(interests, app), 'DeepSeek 无法转视频');
+  app.S.controls.watch = true;
+  has(shown(interests, app), 'DeepSeek 无法转视频', '#settings/model');
+  app.phone = true;
+  lacks(shown(model, app), '硅基流动…');
+  app.phone = false;
+  await act(app, 'hearing', element('api.siliconflow.cn'));
+  has(sheet(app), '硅基流动', 'name="key"');
+  lacks(sheet(app), 'name="base"', 'name="model"');
+  await act(app, 'hearing-key', profileForm());
+  assert.deepEqual(calls, []);
+  await act(app, 'hearing-key', profileForm(sampleKey()));
+  await turn();
+  const made = '4'.repeat(32);
+  assert.deepEqual(calls.filter(([route]) => route !== 'state'), [
+    profileWrite('save', {profile: {id: '', name: '硅基流动', model: 'deepseek-ai/DeepSeek-V4.1-Flash', base: 'https://api.siliconflow.cn/v1', format: 'openai', style: 'chat', key: sampleKey()}}),
+    controlsWrite({hearing: made}, VERSION + 1),
+  ]);
+  const free = setup({hearing: P2, watch: false}, {hearing: [{id: P2, name: '硅基流动', host: 'api.siliconflow.cn', price: 0, video: true}]});
+  await interests.actions.watch(free.app, {checked: true});
+  has(free.asked.at(-1).text, 'api.siliconflow.cn');
+  lacks(free.asked.at(-1).text, '计费');
 });
 
 await check('a private message that met the daily limit says so', async () => {

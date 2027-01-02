@@ -116,6 +116,7 @@ async function layout() {
               const r = e.getBoundingClientRect(), around = getComputedStyle(e, '::after'), grow = around.position === 'absolute' && around.content !== 'none' ? Math.max(0, -parseFloat(around.top) - parseFloat(around.bottom)) || 0 : 0;
               const row = e.closest('label'); return !e.closest('.thread') && Math.max(r.height + grow, row ? row.getBoundingClientRect().height : 0) < 43.5;
             }).map(e => `${(e.className || e.tagName).toString().slice(0, 30)} "${(e.getAttribute('aria-label') || e.textContent).trim().slice(0, 14)}" ${Math.round(e.getBoundingClientRect().height)}`),
+            squeezed: [...document.querySelectorAll('#body .row > .main')].filter(vis).filter(e => e.textContent.trim().length > 3 && e.clientWidth < 40 && parseFloat(getComputedStyle(e).fontSize)).map(e => e.textContent.trim().slice(0, 14)),
             leaks: (document.body.innerText.match(/undefined|\[object |NaN|null\b|Invalid Date/g) || []),
           };
         });
@@ -126,6 +127,7 @@ async function layout() {
         if (seen.current < 1 && !(width < 800 && seen.thread)) fail(where, 'nothing marked as current');
         if (seen.nameless.length) fail(where, 'no name ' + seen.nameless.join(' '));
         if (seen.small.length) fail(where, 'small targets ' + [...new Set(seen.small)].join('; '));
+        if (seen.squeezed.length) fail(where, 'no room for words ' + seen.squeezed.join('; '));
         if (seen.leaks.length) fail(where, 'raw values ' + seen.leaks);
         const dim = await lowContrast(page);
         if (dim.length) fail(where, 'contrast ' + dim.join('; '));
@@ -175,28 +177,32 @@ async function first() {
     assert.deepEqual(await sent('character-activate'), [{id: 'dragon'}]);
     assert.deepEqual(await sent('character-to-qq'), [], 'no QQ account is connected yet');
     await dim('setup 1');
+    await page.getByText('更改地址').click();
     await page.fill('[name=url]', 'ws://192.168.1.2:3001/'); await page.click('.setup form .go');
     await page.getByText('请输入以 ws://127.0.0.1: 开头的地址。').waitFor();
     assert.deepEqual(await sent('setup-connect'), []);
     await page.fill('[name=url]', 'ws://127.0.0.1:3001/'); await page.fill('.setup [name=token]', 'wrong'); await page.click('.setup form .go');
     await page.getByText('口令不正确。').waitFor();
     await page.fill('.setup [name=token]', 'secret-word'); await page.click('.setup form .go');
-    await head('选择主人和群聊');
+    await head('选择主人');
     assert(!(await page.content()).includes('secret-word') && !await page.evaluate(() => JSON.stringify([app.setup, app.found, app.choice]).includes('secret-word')), 'the password stays in no state');
-    await page.click('[data-do=setup-save]'); await page.getByText('请选择主人。').waitFor();
+    assert(!await page.locator('#nav, #tabs').locator('visible=true').count(), 'nothing but the setup is offered');
+    await page.click('[data-do=setup-next]'); await page.getByText('请选择主人。').waitFor();
     await page.fill('[data-input=setup-find-owner]', '星河'); await page.getByRole('radio', {name: '星河'}).check();
     assert.equal(await page.inputValue('[name=name]'), '星河');
+    await dim('setup 2');
+    await page.click('[data-do=setup-next]'); await head('选择群聊');
     await page.click('[data-do=setup-save]'); await page.getByText('请至少选择一个群聊。').waitFor();
     await page.getByRole('checkbox', {name: '周末散步社'}).check();
     await page.click('[data-do=setup-save]'); await page.getByText('请确认没有其他机器人在使用这个 QQ。').waitFor();
     await page.locator('[data-change=setup-sole]').check();
-    await dim('setup 2');
+    await dim('setup 3');
     await page.click('[data-do=setup-save]'); await head('正在重新启动');
     assert.deepEqual(await sent('setup-save'), [{owner: 'friend-2', name: '星河', pronoun: 'TA', groups: ['80002'], sole: true}]);
     const ask = () => page.evaluate(async () => { (await import('/ui-setup.mjs')).setupTick(app); }); // The preview has no timers.
     await ask(); await page.waitForTimeout(300); await head('正在重新启动'); // The old process still answers.
     await page.waitForTimeout(1500); await ask(); await head('连接模型');
-    await dim('setup 3');
+    await dim('setup 4');
     await page.getByRole('button', {name: '稍后再说'}).click(); await head('未连接 QQ');
   } catch (e) { fail('first setup', e.message.split('\n').slice(0, 4).join(' ')); }
   for (const e of errors) fail('first setup', e);
@@ -232,6 +238,8 @@ async function actions() {
 
   await step('allow everywhere', 'home', async () => {
     const card = page.locator('.todo', {has: page.locator('[data-change="todo-wide"]')}).first(), before = await page.locator('.todo').count();
+    assert(!await card.isVisible(), 'one line until it is opened');
+    await page.locator('details.fold', {has: card}).locator('> summary').first().click();
     await card.locator('[data-change="todo-wide"]').check();
     await page.evaluate(() => app.refresh());
     assert(await card.locator('[data-change="todo-wide"]').isChecked(), 'the tick is still there after the page was drawn again');
@@ -242,6 +250,7 @@ async function actions() {
   });
   await step('refuse an update', 'home', async () => {
     const card = page.locator('.todo[data-key^="patch-"]').first();
+    await page.locator('details.fold', {has: page.locator('.todo[data-key^="patch-"]')}).locator('> summary').first().click();
     await card.getByRole('button', {name: '拒绝'}).click();
     const [route, body] = await one();
     assert.equal(route, 'ws-update-approve'); assert.equal(body.allow, false);
@@ -254,7 +263,7 @@ async function actions() {
       assert.equal(await page.evaluate(() => app.S.paused), paused);
     }
   });
-  await step('a refused switch goes back', 'her/voice', async () => {
+  await step('a refused switch goes back', 'her/interests', async () => {
     const box = page.locator('[data-save="settings.share"]'), was = await box.isChecked();
     await page.evaluate(() => { window.failNext = '现在还不能改这一项。'; });
     await box.click();
@@ -300,10 +309,13 @@ async function actions() {
     await page.locator('.hero h2').getByText('小团子').waitFor();
     await sent();
     const file = async (button, answer) => { const [ask] = await Promise.all([page.waitForEvent('filechooser'), page.locator(button).click()]); await ask.setFiles(new URL('../web/ui-icon.png', import.meta.url).pathname); await page.waitForFunction(r => window.sent.some(x => x[0] === r), answer); await idle(); return sent(); };
+    await page.locator('summary', {hasText: /^图片/}).click();
     const [[, shot]] = await file('.shots [data-do=cast-shot][data-arg=laugh]', 'character-put-picture');
     assert.deepEqual([shot.kind, shot.state, shot.data.length > 100], ['her', 'laugh', true]);
+    await page.locator('summary', {hasText: 'QQ 头像'}).click();
     const saved = await file('[data-do=qq-pick]', 'character-put-picture');
     assert.deepEqual(saved.map(([r, b]) => [r, b.kind, b.state]), [['character-put-picture', 'qq', '']], 'QQ hears nothing about one that is not in use');
+    await page.locator('summary', {hasText: '主题'}).click();
     await page.locator('input.tone').evaluate(el => { el.value = '#ffee00'; el.dispatchEvent(new Event('change', {bubbles: true})); });
     await idle();
     assert.equal((await one())[1].patch.theme.accent, '#ffee00');
@@ -398,6 +410,7 @@ async function actions() {
   });
   await step('choose groups together and people one by one', 'settings/chats', async () => {
     const save = page.getByRole('button', {name: '保存', exact: true}), run = page.getByRole('switch', {name: '参与“夜跑小分队”'});
+    await page.getByRole('button', {name: '选择群聊'}).click();
     await page.getByText('未连接 QQ。请连接后重试。').waitFor();
     await page.evaluate(() => { window.localView.connected = true; });
     await page.getByRole('button', {name: '重试'}).click();
@@ -455,16 +468,16 @@ async function actions() {
     await page.evaluate(() => { window.localView.connected = false; app.ownerAway = null; app.draw(); });
   });
   await step('change the line only after a yes', 'settings/model', async () => {
-    const now = await page.locator('input[name="route"]:checked').inputValue(), next = now === 'subscription' ? 'auto' : 'subscription';
-    const radio = page.locator(`input[name="route"][value="${next}"]`);
-    await radio.click();
+    const now = await page.evaluate(() => { app.S.apiProfiles = [{id: 'demo-own', name: '示例连接', base: 'https://api.example.com/v1', format: 'openai', style: 'chat', model: 'demo', configured: true}]; app.S.controls.apiProfile = 'demo-own'; app.draw(); return {route: app.S.controls.route, paidFirst: app.S.controls.paidFirst === true}; });
+    const swap = page.getByRole('button', {name: '交换首选和备用线路'}), order = () => page.locator('.lines .stop').evaluateAll(all => all.map(x => x.dataset.key)), was = await order();
+    await swap.click();
     await ask.getByRole('button', {name: '取消'}).click();
     await nothing();
-    assert.equal(await page.locator('input[name="route"]:checked').inputValue(), now);
-    await radio.click();
-    await ask.getByRole('button', {name: '切换'}).click();
+    assert.deepEqual(await order(), was);
+    await swap.click();
+    await ask.locator('.go').click();
     const [route, body] = await one();
-    assert.equal(route, 'controls'); assert.deepEqual(body.controls, {route: next});
+    assert.equal(route, 'controls'); assert.deepEqual(body.controls, now.route === 'auto' ? {route: 'auto', paidFirst: !now.paidFirst} : {route: now.route === 'api' ? 'subscription' : 'api', paidFirst: now.route !== 'api'});
   });
   await step('marking text past the edge keeps the sheet', 'her/persona', async () => {
     await page.locator('[data-do="edit"]').first().click();
@@ -497,7 +510,7 @@ async function actions() {
     assert(!await sheet.isVisible());
   });
   await step('Escape gives up a half typed time', 'her/rhythm', async () => {
-    const at = page.locator('#body input[data-change]').first(), was = await at.inputValue();
+    const at = page.locator('#body input[data-change="slot-time"]').first(), was = await at.inputValue();
     await at.fill('2');
     await at.press('Escape');
     assert.equal(await at.inputValue(), was);
@@ -505,7 +518,7 @@ async function actions() {
     await nothing();
   });
   await step('the Enter that picks a word is not the end of the line', 'her/rhythm', async () => {
-    const at = page.locator('#body input[data-change]').first(), was = await at.inputValue();
+    const at = page.locator('#body input[data-change="slot-time"]').first(), was = await at.inputValue();
     await at.fill('6:45');
     // Safari ends the composition first and then sends this key, so only the old key code tells.
     assert(await at.evaluate(el => { el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', keyCode: 229, bubbles: true})); return document.activeElement === el; }));
@@ -634,12 +647,13 @@ async function actions() {
   await context.close();
 
   // She is never behind the cards: beside them in a wide window, above them in a narrow one.
+  // The second column takes room from her page, so there she moves above the words a little sooner.
   for (const [width, height] of [[1440, 900], [1280, 800], [1100, 760], [1000, 720], [900, 900], [820, 1180], [390, 844]]) {
     const {page, context, errors} = await open(base, {viewport: {width, height}});
     for (const route of ['home', 'her/persona']) {
       await visit(page, base, route);
       const [her, words, back] = await page.evaluate(() => ['.sea-her', '.open .hero', '#bar a[aria-label="返回"]'].map(s => { const r = document.querySelector(s)?.getBoundingClientRect(); return r && {left: r.left, right: r.right, top: r.top, bottom: r.bottom, tall: r.height}; }));
-      const clear = width >= 1000 ? her.left >= words.right - 1 && her.right <= width : her.bottom <= words.top + 24 && her.top >= -4;
+      const beside = width >= (route === 'home' ? 1000 : 1240), clear = beside ? her.left >= words.right - 1 && her.right <= width : her.bottom <= words.top + 24 && her.top >= -4;
       if (!clear || her.tall < 200) fail(`${route} ${width}`, 'she is covered or too small ' + JSON.stringify([her, words]));
       if (width < 800 && route !== 'home' && !(back?.left < 40)) fail(`${route} ${width}`, 'the way back is not at the top left');
     }

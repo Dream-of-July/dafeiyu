@@ -15,6 +15,8 @@ export async function read(app) {
 export const viewed = app => all(app).find(c => c.id === app.ui.who) || all(app).find(c => c.id === inUse(app.S).id) || {...inUse(app.S), builtin: true, bare: true};
 /** A sheet stays with the one it was opened for, even when somebody else is put on from another device meanwhile. */
 export const hold = app => { app.ui.who = viewed(app).id; };
+/** What to call the one in use. Only the list of characters knows it. */
+export const pronoun = app => all(app).find(c => c.id === inUse(app.S).id)?.pronoun || '她';
 export const isOn = (app, c = viewed(app)) => c.id === inUse(app.S).id;
 const direct = (app, field) => SHARED.has(field) && isOn(app);
 export const got = (app, field) => direct(app, field) ? app.S.settings[field] : viewed(app)[field] ?? app.S.settings[field];

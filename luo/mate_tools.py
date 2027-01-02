@@ -31,6 +31,8 @@ class Ask:
     quote_id: str = ""
     quote_images: int | None = None
     opening: bool = False
+    video_resume: tuple = ()
+    on_watching: object = None
 
 
 @dataclass(frozen=True)
@@ -44,7 +46,7 @@ class Found:
 
 
 _SECONDS = 90
-_MEMBER = frozenset('groups find recent history around topics member members public web_search read_page '
+_MEMBER = frozenset('groups find recent history around topics member members public web_search read_page watch_video '
                     'snow_docs qq_action dev_status reply_delay direct image_match fix_name'.split())
 _LOCAL = frozenset('groups find recent history around topics member image_match'.split())
 # The account's request queue, filesets and posts, and the public feed/comment objects
@@ -292,7 +294,7 @@ def _restrict(s, ask, owner, clock, urls, given, steps):
                 raise
             if value:
                 result = value[0]
-                if key == 'read_page' and isinstance(result, dict) and result.get('available') and getattr(s, 'read_pages', None):
+                if key in ('read_page', 'watch_video') and isinstance(result, dict) and result.get('available') and getattr(s, 'read_pages', None):
                     result = dict(result, url=next(reversed(s.read_pages)))  # The page just opened.
                 steps.append(musing.step(key, title, kwargs, result))
             return value
@@ -324,6 +326,9 @@ def _restrict(s, ask, owner, clock, urls, given, steps):
             else:
                 value = clock.call(execute, *args, **kwargs)
             if value:
+                # Persist before the model sees "watching", on the lookup connection's thread.
+                if (key == 'watch_video' and ask.on_watching and value[0].get('status') == 'watching'):
+                    ask.on_watching(s.db, s.video_tickets)
                 if key == 'snow_docs' and isinstance(value[0], dict):
                     workshop_tools.routes(value[0], dict(s.workshop_ids, kind='group' if ask.room else 'private'),
                                           broker=getattr(s.app.forge, 'qq', None), owner=owner,
@@ -350,7 +355,9 @@ def _restrict(s, ask, owner, clock, urls, given, steps):
                     s.name_fixed = value[0]['message']  # It stays changed, whatever happens to the rest of the turn.
                 # Collect actual results before the loop trims old events.
                 found = list(_links(value[0]))
-                if key == 'read_page':
+                if key == 'watch_video':
+                    found = list(getattr(s, 'video_pages', ()))
+                elif key == 'read_page':
                     # A page may name any address. Pass on only the site she was sent to.
                     sites = {_host(url) for url in (*given, *urls)}
                     found = [url for url in found if _host(url) in sites]
@@ -427,6 +434,8 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         s.moderation_succeeded = s.other_results = False
         s.observing = False
         s.search_request = ask.text
+        s.video_resume = ask.video_resume
+        s.lookup_end = clock.end
         s.limits = dict(s.limits, turn_seconds=min(_SECONDS, s.limits['turn_seconds']))
         owner = bool(ask.uid and ask.uid == getattr(studio, 'july', None))
         urls = {}
@@ -441,6 +450,9 @@ def collect(studio, db, model, ask, *, now, guard) -> Found:
         payload = dict(task='群聊' if ask.room else '私聊', route='direct', speaker=ask.speaker,
                        text=ask.text, direct_text=ask.text, need=ask.need, recent=list(ask.recent),
                        quote=ask.quote, is_july=owner, local_time=s.date(now))
+        if ask.video_resume:
+            from . import bili_text
+            payload['video_urls'] = bili_text.links(ask.video_resume)
         # A quoted card may have scrolled out of recent. Its title alone
         # gives the lookup model no URL to pass to read_page.
         if ask.room and (shared := [card['url'] for card in s.card_sources if isinstance(card, dict)]):

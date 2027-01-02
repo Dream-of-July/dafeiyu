@@ -1,7 +1,7 @@
 // One group: what was said, and on the side who is here and why she did or did not speak.
 import {html, clock, num} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {button, empty, glass, group, picture, said, search, sideBar, tech, waiting} from './ui-kit.mjs';
+import {button, empty, glass, group, picture, said, search, sideBar, tech, text, waiting} from './ui-kit.mjs';
 import {thread, typing, local, content, ending, marking} from './ui-bubbles.mjs';
 import {why} from './ui-status.mjs';
 import {named, reasons} from './ui-why.mjs';
@@ -84,7 +84,7 @@ export default {
     return {title: c.alias, stick: !app.ui.jump && ending(c.lines), back: '#chat',
       bar: html`<button type="button" class="glass who" data-lens data-do="side" data-arg="info" aria-expanded="${String(side === 'info')}">${picture(local(c.avatar), c.alias, 26)}<b class="cut">${c.alias}</b>${icon('go')}</button>`,
       tools: html`${glass('search', '搜索聊天记录', 'side', 'find', side === 'find')}${glass('info', '此群聊', 'side', 'info', side === 'info')}`,
-      body: html`<div class="thread">${c.lines.length ? thread(c.lines, {now: app.now, zone: app.zone, pick: 'line', chosen: side === 'line' ? app.ui.line : '', after: quiet, person: 'person'}) : empty('暂无消息', '新消息将显示在这里。')}
+      body: html`${c.mode === 'mute' ? html`<div class="chat-top" data-key="paused"><p class="halt">${icon('pause')}<span>已暂停</span>${said(app, 'mode')}${text('恢复', 'resume', '', {disabled: app.note('mode').busy})}</p></div>` : ''}<div class="thread">${c.lines.length ? thread(c.lines, {now: app.now, zone: app.zone, pick: 'line', chosen: side === 'line' ? app.ui.line : '', after: quiet, person: 'person'}) : empty('暂无消息', '新消息将显示在这里。')}
         ${['thinking', 'sending'].includes(c.phase) ? typing() : ''}</div>`,
       side: side === 'line' ? lineSide(app, c) : side === 'info' ? infoSide(app, c) : side === 'find' ? findSide(app, c) : side === 'person' ? html`${sideBar('', 'info')}${memberSide(app)}` : ''};
   },
@@ -96,6 +96,7 @@ export default {
     'member-said': (app, el) => { const who = el.dataset.arg; Object.assign(app.ui, {side: 'find', find: {who, q: ''}}); find(app); },
     everyone: app => { app.ui.everyone = true; app.draw(); },
     mode: (app, el) => app.run('mode', async () => { app.S = await app.api('mode', {room: app.room, mode: el.value}); }, '已保存'),
+    resume: app => app.run('mode', async () => { app.S = await app.api('mode', {room: app.room, mode: 'auto'}); }, '已恢复'),
     release: async (app, el) => {
       const m = app.S.current.moderation.active.find(x => x.id === el.dataset.arg);
       if (m && await app.confirm({title: `要解除对${m.name}的禁言吗？`, text: '立即生效，群成员可以看到。', yes: '解除禁言'})) app.run('mode', async () => { app.S = await app.api('release-mute', {room: app.room, id: m.id}); }, '已解除禁言');

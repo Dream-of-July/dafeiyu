@@ -1,6 +1,6 @@
 // 模型线路: the left line answers first, the right one stands by. Drag a card across, or press the button between them.
 import {html, attr} from './ui-dom.mjs';
-import {button, choose, group, said} from './ui-kit.mjs';
+import {button, choose, fold, group, said} from './ui-kit.mjs';
 import {flip} from './ui-settings-kit.mjs';
 import {icon} from './ui-icons.mjs';
 import {COOLDOWNS, paid, paidLeads} from './ui-model-facts.mjs';
@@ -26,9 +26,9 @@ export function lines(app, now) {
 
 export function rules(app) {
   const c = app.S.controls, p = paid(app.S), first = paidLeads(c), auto = c.route === 'auto', spare = first ? 'ChatGPT 订阅' : p.name;
-  return group('备用线路', html`${flip(app, 'controls.backup', '首选不可用时使用备用', auto, 'backup', {sub: !auto ? '已关闭。首选不可用时停止回复。' : first ? '' : '备用线路按用量计费。'})}
-    ${auto ? html`${flip(app, 'controls.retry', '出错时立即切换', c.retry, 'retry', {sub: c.retry ? `当前回复将由 ${spare} 重新生成。` : '当前回复将取消，从下一次回复开始切换。'})}
-      ${choose(app, 'controls.cooldown', '重试首选的间隔', COOLDOWNS, {kind: 'number'})}` : ''}`, {note: '更改线路时，正在生成的回复将取消。'});
+  return group('备用', html`${flip(app, 'controls.backup', '首选不可用时使用备用', auto, 'backup', {sub: !auto ? '已关闭。首选不可用时停止回复。' : first ? '' : '备用线路按用量计费。'})}
+    ${auto ? fold('切换方式', html`${flip(app, 'controls.retry', '出错时立即切换', c.retry, 'retry', {sub: c.retry ? `当前回复将由 ${spare} 重新生成。` : '当前回复将取消，从下一次回复开始切换。'})}
+      ${choose(app, 'controls.cooldown', '重试首选的间隔', COOLDOWNS, {kind: 'number'})}`, {key: 'when'}) : ''}`, {note: '更改线路时，正在生成的回复将取消。'});
 }
 
 async function save(app, key, first, backup, title, yes) {

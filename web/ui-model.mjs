@@ -70,16 +70,16 @@ export default {
     if (direct(S)) {
       return {body: html`<div class="page model">${group('直连 API', row('已配置的模型', S.session.model, {sub: SETUP[S.platform] || '要更换线路，请先停止工作台，再运行 Setup.command。'}))}${hearing(app)}</div>`};
     }
-    if (!S.controls) return {body: html`<div class="page model">${empty('无法载入模型设置', '请重新启动后再试。', html`<a class="btn" href="#settings/system">打开“维护”</a>`)}</div>`};
+    if (!S.controls) return {body: html`<div class="page model">${empty('无法载入模型设置', '请重新启动后再试。', html`<a class="btn" href="#settings/system">打开“状态和更新”</a>`)}</div>`};
     if (S.modelLink?.subscriptionOnly) return {body: html`<div class="page model">${plan(app)}${hearing(app)}${details(app)}</div>`};
     const now = present(app);
     return {body: html`<div class="page model">
       ${lead(now.tone, now.head, now.line, fix(app, now), lines(app, now))}
-      ${rules(app)}
       ${plan(app)}
+      ${directory(app)}
       ${group('付费接口', profiles(app), {note: S.controls.route === 'subscription' ? '当前仅使用订阅，此处的选择暂不生效。' : '聊天内容将发送给选中的服务。密钥仅存储在这台电脑上，保存后不再显示。'})}
       ${hearing(app)}
-      ${directory(app)}
+      ${rules(app)}
       ${details(app)}
     </div>`};
   },

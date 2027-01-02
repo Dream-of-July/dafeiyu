@@ -49,6 +49,59 @@ def init(box):
         box._receipts_pruned = base._now()
 
 
+def _owe_video(box, j, need, tickets):
+    with box._sql, box.db:
+        if (getattr(j,'video_resume',()) or j.ts <= box._cutoff(j.uid) or box._recalled(j.uid, j.mid)
+                or j.epoch != box._epoch[j.uid]):
+            return
+        box.db.execute("""CREATE TABLE IF NOT EXISTS inbox_video(
+            uid TEXT,mid TEXT,stamp INTEGER,quoted TEXT,need TEXT,tickets TEXT,PRIMARY KEY(uid,mid))""")
+        box.db.execute('''INSERT INTO inbox_video VALUES(?,?,?,?,?,?)
+            ON CONFLICT(uid,mid) DO UPDATE SET tickets=excluded.tickets''',
+                       (j.uid, j.mid, base._now(), j.quoted, need, json.dumps(tickets)))
+        box.backlog.paid(j)
+        box.video_epochs[j.uid,j.mid] = j.epoch
+        box.video_waiting = True
+
+
+def resume_videos(box):
+    """The inbox thread claims the original line, with its existing bubble receipts."""
+    from . import bili_text
+    app, now = box.studio, base._now()
+    wire = app.transport
+    with box._sql, box._lock, box.db:
+        rows = box.db.execute('''SELECT v.uid,v.mid,v.stamp,v.quoted,v.need,v.tickets,
+            i.ts,i.text,i.answer,i.receipt,i.sent_at FROM inbox_video v LEFT JOIN inbox i USING(uid,mid)
+            ORDER BY v.stamp''').fetchall()
+        box.video_waiting = bool(rows)
+        box.video_epochs = {(u,m):box.video_epochs.get((u,m),box._epoch.get(u)) for u,m,*_ in rows}
+        for uid,mid,stamp,quoted,need,raw,ts,text,answer,receipt,sent in rows:
+            if (not bili_text.enabled(app) or not app.controls.get('mate') or app.controls.get('lookup')!='adaptive'
+                    or not box._accepting or not ts or ts<=box._cutoff(uid) or stamp+900<now
+                    or box.video_epochs[uid,mid] != box._epoch.get(uid)
+                    or uid not in box.contacts or box._key(uid) in box._refusals or not box.choices.allowed(uid)
+                    or box._recalled(uid,mid) or box._recalled(uid,quoted) or getattr(app,'paused',False)
+                    or box.db.execute('SELECT 1 FROM inbox_ai WHERE uid=? AND mid=?',(uid,mid)).fetchone()):
+                box.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid=?',(uid,mid))
+                continue
+            if not wire.connected or box._q.full() or any(peer==uid for peer,_ in box._pending):
+                continue
+            tickets = tuple(json.loads(raw))
+            reason = bili_text.completed(app,tickets)
+            if reason is None or fatigue.meter(app).blocked(now):
+                continue
+            packet = dict(message=[dict(type='text',data=dict(text=text or ' '.join(bili_text.links(tickets))))])
+            j = box._job(packet,uid,mid,ts,box._epoch[uid],wire.generation,wire)
+            j.packet,j.quoted,j.pace_plain = None,quoted,False
+            j.recovery,j.need,j.ack = True,need,(answer,receipt,sent)
+            j.video_resume,j.video_until,j.video_error = tickets,stamp+900,reason
+            if not box._allowed(j) or not box._under_limit(uid):
+                box.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid=?',(uid,mid))
+                continue
+            box._pending.add((uid,mid))
+            box._q.put_nowait(j)
+
+
 def _receipts(box, uid, mid, db=None):
     with box._sql:
         return [r[0] for r in (db or box.db).execute(
@@ -871,7 +924,7 @@ class Turn:
                 self.visit_epoch = self.box.visits.epoch if visit_on else None
                 system = mate.system(character.name, self.persona, self.tastes, private=True, rules=self.rules,
                                      stickers_on=stickers_on, collect=collect, visit=visit_on,
-                                     errand=self.app.controls.get('errand','owner'),
+                                     errand=self.app.controls.get('errand','owner'),watch=self.app.controls.get('watch',False),
                                      poke=extensions.poke_known(self.app, ''),
                                      grown=self_voice.current(self.app, self.persona))
                 tail = mate.ai_tail(self.encounter,self.name) + self.energy.tail(self.name)
@@ -1243,6 +1296,7 @@ class Turn:
         images = self.attached
         ask = mate_tools.Ask(room='', uid=self.uid, mid=j.mid, name=self.name, speaker='',
             text='\n'.join(job.text for job in self.burst), need=need, recent=recent, quote=quote,
+            video_resume=getattr(j,'video_resume',()), on_watching=lambda db,tickets: _owe_video(self.box,j,need,tickets),
             opening=bool(self.opening),
             quote_id=quote_id, quote_images=quote_images, images=images, raw=raw, private=lambda q: self._search(j, q), zone=self.zone)
         self.lookup = self.app.controls.get('lookup','off')
@@ -1360,7 +1414,10 @@ class Turn:
             self._images()
             self.view,_ = self._scene(base._now())
             self.attached = tuple(self.pictures[mid][idx-1] for _,mid,idx in self.view.images)
-            reply = yield from self._research(self.last.need)
+            if getattr(j,'video_error',''):
+                reply = yield from self._generate('没看成：'+j.video_error)
+            else:
+                reply = yield from self._research(self.last.need)
         else:
             reply = yield from self._generate()
         while True:

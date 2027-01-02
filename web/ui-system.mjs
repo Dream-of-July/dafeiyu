@@ -38,7 +38,7 @@ const track = v => v.step === undefined ? '' : html`<ol class="track" style="--p
 function parts(app) {
   const S = app.S, wired = (S.wiring || 'ready') === 'ready' && S.connected, model = present(app), alarm = [S.alarm].flat();
   const qq = wired ? null : status({...S, paused: false, modelLink: null, usage: {}, alarm: null});
-  return [{name: 'QQ', text: wired ? '已连接' : qq.head.replace(/^QQ /, ''), sub: wired ? '' : /^QQ 连接已/.test(qq.line) ? '无法接收消息，正在自动重新连接。如果持续无法连接，请在 SnowLuma 中检查 QQ 是否在线。' : qq.line, bad: !wired},
+  return [{name: 'QQ', text: wired ? '已连接' : qq.head.replace(/^QQ /, ''), sub: wired ? '' : qq.line, bad: !wired},
     {name: '模型', text: model.tone === 'bad' ? model.head.replace(/^模型/, '') : model.tone === 'warn' ? '可用，但存在问题' : '正常', to: 'settings/model', bad: model.tone === 'bad'},
     {name: '表情库', text: alarm.includes('album') ? '未启动' : '正常', sub: alarm.includes('album') ? '请重新启动后再试。' : '', bad: alarm.includes('album')},
     {name: '能力', text: S.unavailable?.includes('工具工坊') ? '暂不支持' : alarm.includes('workshop') ? '未启动' : '正常', sub: alarm.includes('workshop') ? '请重新启动后再试。' : '', bad: alarm.includes('workshop')}];
@@ -67,14 +67,14 @@ async function leave(app, key, route, question, state) {
   setTimeout(() => app.refresh(), AWAY + 500);
 }
 export default {
-  title: '维护',
+  title: '状态和更新',
   enter(app) { lookForUpdate(app); followUpdate(app); },
   view(app) {
     const v = version(app);
     return {body: html`<div class="page system">
       ${lead(v.tone, v.head, v.line, v.busy ? html`<i class="spin"></i>` : v.act && html`${v.act}${said(app, v.does)}`, track(v))}
-      ${updateGroup(app)}
       ${group('运行状态', health(app))}
+      ${updateGroup(app)}
       ${upkeep(app, v)}
       ${advanced(app)}
     </div>`};

@@ -239,6 +239,8 @@ class _Turn:
     target: str = ''
     speaker: str = ''
     report: tuple = ()
+    video_resume: tuple = ()
+    video_until: int = 0
     job: live._Turn | None = None
     row: live._Turn | None = None
     cancel: str = ''
@@ -341,6 +343,9 @@ class MateLive:
             db.execute('CREATE TABLE IF NOT EXISTS owed(room TEXT,mid TEXT,peer TEXT,ts INTEGER,PRIMARY KEY(room,mid))')
             db.execute('DELETE FROM owed WHERE ts<?',(live._now()-_OWED,))
         self.owed = set()
+        self.video_due = {}
+        self.video_epochs = {}
+        self.video_waiting = bool(db.execute("SELECT 1 FROM owed WHERE peer LIKE 'video:%' LIMIT 1").fetchone())
         self.reports = {}
         self._report_retry = {}
         self._sync_reports(start=True)
@@ -378,15 +383,53 @@ class MateLive:
             for room in {r for r,m in reports if r in self.live.rooms}:
                 self._resume(room, reports_only=True)
 
-    def _resume(self,room,reports_only=False):
+    def _sync_videos(self,now):
+        if not self.video_waiting:
+            return
+        from . import bili_text
+        rows = self.db.execute("SELECT room,mid,peer,ts FROM owed WHERE peer LIKE 'video:%'").fetchall()
+        self.video_waiting = bool(rows)
+        for room,mid,tag,stamp in rows:
+            key = room,mid
+            row = self.db.execute('''SELECT l.speaker FROM lines l WHERE l.room=? AND l.mid=?
+                AND NOT EXISTS(SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
+                AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room AND p.peer=l.speaker AND p.until_ts>?)
+                '''+scene._VISIBLE,(room,mid,now)).fetchone()
+            if (not row or room not in self.live.rooms or not self.app.live_allowed(room)
+                    or self.video_epochs.setdefault(key,self.live._epoch[room]) != self.live._epoch[room]
+                    or getattr(self.app,'modes',{}).get(room)=='mute'
+                    or self._withdrawn(room)(mid) or now>stamp+_OWED or not bili_text.enabled(self.app)
+                    or self.app.controls.get('lookup')!='adaptive' or cards.hidden(self.db,self._uid(room,row[0]))):
+                with self.db:
+                    self.db.execute('DELETE FROM owed WHERE room=? AND mid=? AND peer=?',(*key,tag))
+                self.video_due.pop(key,None)
+                self.video_epochs.pop(key,None)
+                self.owed.discard(key)
+                if room in self.live.rooms:
+                    state = self.attention._rooms[room]
+                    for k,p in list(state.pending.items()):
+                        if p.reason=='missed' and p.mid==mid:
+                            del state.pending[k]
+                continue
+            if key not in self.video_due:
+                tickets = tuple(json.loads(tag[6:]))
+                reason = bili_text.completed(self.app,tickets)
+                if reason is None:
+                    continue
+                self.video_due[key] = tickets,stamp+_OWED,reason
+            self._resume(room,videos_only=True)
+
+    def _resume(self,room,reports_only=False,videos_only=False):
         """Look again at what she promised to look up and lost on the way."""
         now = live._now()
         # Start with outstanding promises, often empty, and probe each line by its key.
-        for mid,peer,ts,seq in self.db.execute('''SELECT l.mid,l.speaker,l.ts,l.seq FROM owed o CROSS JOIN lines l USING(room,mid)
+        for mid,peer,ts,seq,tag in self.db.execute('''SELECT l.mid,l.speaker,l.ts,l.seq,o.peer FROM owed o CROSS JOIN lines l USING(room,mid)
                 WHERE o.room=? AND o.ts>=?
                 AND NOT EXISTS(SELECT 1 FROM lines_ai a WHERE a.room=l.room AND a.mid=l.mid)
                 AND NOT EXISTS(SELECT 1 FROM pause p WHERE p.room=l.room
                 AND p.peer=l.speaker AND p.until_ts>?)''' + scene._VISIBLE + ' ORDER BY l.seq',(room,now-_OWED,now)).fetchall():
+            if tag.startswith('video:') != videos_only or videos_only and (room,mid) not in self.video_due:
+                continue
             if self._report_retry.get((room,mid),0)>now or reports_only and (room,mid) not in self.reports:
                 continue
             busy = any(not t.cancel and t.room==room and mid in (t.mid,t.target) for t in self._items())
@@ -396,7 +439,7 @@ class MateLive:
 
     def _promise(self,t):
         """Off to the tools. Until she is back, this answer is owed."""
-        if t.speaker and not t.target.startswith('notice.'):
+        if t.speaker and not t.target.startswith('notice.') and not t.video_resume:
             with self.db:
                 self.db.execute('INSERT OR IGNORE INTO owed VALUES(?,?,?,?)',(t.room,t.target,t.speaker,live._now()))
         t.tool_at = time.monotonic()
@@ -404,7 +447,7 @@ class MateLive:
 
     def _paid(self,t):
         with self.db:
-            self.db.execute('DELETE FROM owed WHERE room=? AND mid IN (?,?)',(t.room,t.target,t.mid))
+            self.db.execute("DELETE FROM owed WHERE room=? AND mid IN (?,?) AND peer NOT LIKE 'video:%'",(t.room,t.target,t.mid))
         self.owed -= {(t.room,t.target),(t.room,t.mid)}
 
     def _defer(self,room,mid,peer):
@@ -579,6 +622,7 @@ class MateLive:
 
     def _due(self, now, held=()):
         self._sync_reports()
+        self._sync_videos(now)
         rate = self._configure()
         modes = {}
         for room in self.live.rooms:
@@ -614,7 +658,16 @@ class MateLive:
             asks = look.asks or ((self._line(look.room,look.mid).get('speaker',''), look.mid),)
             batch = _Batch(look,len(asks),self.seen.get(look.room,0))
             for peer,mid in asks:
-                self.ready.append(_Turn(batch,peer,mid,mid,peer,report=self.reports.get((look.room,mid),())))
+                key = look.room,mid
+                turn = _Turn(batch,peer,mid,mid,peer,report=self.reports.get(key,()))
+                if key in self.video_due:
+                    turn.video_resume,turn.video_until,reason = self.video_due.pop(key)
+                    self.video_epochs.pop(key,None)
+                    with self.db:
+                        self.db.execute("DELETE FROM owed WHERE room=? AND mid=? AND peer LIKE 'video:%'",key)
+                    if reason:
+                        turn.found = SimpleNamespace(text='',urls=(),error=reason,trace=(),session=None)
+                self.ready.append(turn)
 
     def pick(self):
         now = time.time()
@@ -651,6 +704,8 @@ class MateLive:
                 return None, None
             wait = live._IDLE_CHECK
         waits = [wait, *(t.due-now for t in replies)]
+        if self.video_waiting:
+            waits.append(1)
         if held:
             waits.append(1)
         rest = self.energy.state(now)
@@ -864,15 +919,21 @@ class MateLive:
         return (self._valid(t) and (not allowed or allowed())
                 and (t.sent or not t.encounter or t.encounter.allowed(self.reader)))
 
-    def _valid(self,t):
-        if t.cancel or not self.live._member() or self.live._blocked(t.job):
+    def _valid(self,t,*,background=False):
+        if t.cancel or not self.live._member() or self.live._blocked(t.job,lifetime=_OWED if background else None):
             return False
+        if t.video_resume:
+            from . import bili_text
+            if (not bili_text.enabled(self.app) or live._now()>t.video_until or self.app.controls.get('lookup')!='adaptive'
+                    or cards.hidden(self.reader,memory.first(self.reader,'SELECT user FROM handles WHERE room=? AND id=?',
+                                                            t.room,t.peer[1:]).get('user',''))):
+                return False
         timeline = getattr(self.app,'timeline',None)
         if timeline and any(timeline.withdrawn(t.room,None,m) for m in (t.mid,t.target,t.source)):
             return False
         if t.report and not self._errands().valid(self.reader,t.report[0]):
             return False
-        if t.look.reason == 'missed' and not self.reader.execute(
+        if (t.look.reason == 'missed' or t.video_resume) and not self.reader.execute(
                 'SELECT 1 FROM lines l WHERE room=? AND mid=?' + scene._VISIBLE,(t.room,t.mid)).fetchone():
             return False
         alone = t.look.peers[0] if len(t.look.peers)==1 else ''
@@ -902,7 +963,7 @@ class MateLive:
                     if t.look.reason in ('addressed','missed') and not t.cancel:
                         self._defer(t.room,t.mid,t.peer)
                     return self._finish(t,'blocked')
-            if first and t.look.reason == 'addressed' and not self.db.execute(
+            if first and t.look.reason == 'addressed' and not t.video_resume and not self.db.execute(
                     'SELECT 1 FROM rest_calls WHERE room=? AND mid=?',(t.room,t.mid)).fetchone():
                 row = memory.first(self.db,'SELECT done FROM live_turns WHERE room=? AND mid=?',t.room,t.mid)
                 if row.get('done') and live._now()-row['done'] > live.limits.get(
@@ -914,7 +975,7 @@ class MateLive:
             if first:
                 with self.db:
                     t.encounter = other_ai.begin(self.db,t.room,self._uid(t.room,t.peer),engine.cfg.july,
-                                                 self._line(t.room,t.mid).get('ts',live._now()),missed=t.look.reason!='addressed',mid=t.mid)
+                                                 self._line(t.room,t.mid).get('ts',live._now()),missed=bool(t.video_resume) or t.look.reason!='addressed',mid=t.mid)
                 if not t.encounter:
                     return self._finish(t,'blocked')
                 t.rules = mate.overlay(self.app)
@@ -993,7 +1054,7 @@ class MateLive:
                 del self.outbox[t.room]
             b.left -= 1
             b.failed |= failed
-            if failed:
+            if failed and not t.video_resume:
                 b.lost.append((t.peer,t.mid))
             if not b.left:
                 outcome = 'said' if b.answered else 'failed' if b.failed else 'pass'
@@ -1249,6 +1310,9 @@ class MateLive:
         n = line.n if line else ''
         if getattr(t,'report',None):
             return t.report[1]
+        if getattr(t,'video_resume',()):
+            said = f'（#{n}）' if line else f"：「{row['body'][:80]}」"
+            return f'你答应了{who}看视频{said}。'+('' if t.found else '视频文字已存好。')
         if row.get('kind')=='poke':
             why = f"{who}{row['body'].strip('[]') if row['body'].startswith('[') else '戳了戳你'}。"
         elif (t.room,t.mid) in self.owed:
@@ -1524,7 +1588,7 @@ class MateLive:
         if doing:
             extra.append(doing)
         system = mate.system(cfg.name,persona,cfg.tastes,rules=t.rules,
-                             visit=visit_on,errand=e.controls.get('errand','owner'),
+                             visit=visit_on,errand=e.controls.get('errand','owner'),watch=e.controls.get('watch',False),
                              poke=known,stickers_on=stickers_on,collect=collect,grown=self_voice.current(self.app,persona))
         sent = images
         if t.look.optional:
@@ -1808,7 +1872,18 @@ class MateLive:
                     text=text,need=t.reply.need,cards=tuple(sources[:2]),
                     recent=recent,quote=dict(who=quote.who,said=quote.text) if quote else None,
                     quote_id=quote_id,quote_images=len(pictures[1]) if pictures else None,
-                    images=tuple(images),raw=trigger[0] if trigger else None,private=None,zone=t.cfg.timezone)
+                    images=tuple(images),raw=trigger[0] if trigger else None,private=None,zone=t.cfg.timezone,
+                    video_resume=t.video_resume, on_watching=lambda db,tickets: self._owe_video(db,t,tickets))
+
+    def _owe_video(self,db,t,tickets):
+        if t.video_resume or not self._valid(t):
+            return
+        with db:
+            changed = db.execute("""UPDATE owed SET peer=? WHERE room=? AND mid=? AND peer NOT LIKE 'errand:%'""",
+                                 ('video:'+json.dumps(tickets),t.room,t.target)).rowcount
+        if changed:
+            self.video_epochs[t.room,t.target] = t.job.epoch
+            self.video_waiting = True
 
     def _collect(self,t,e):
         if e.controls['lookup']=='off' or not self._guard(t):
@@ -1847,7 +1922,11 @@ class MateLive:
     def _look_up(self,t,e):
         from . import mate_tools
         t.query, ask, pool = Future(), mate_tools.Ask(**t.ask), getattr(e.model,'delegate',e.model)
-        valid = lambda: self._valid(t)
+        def valid():
+            # Only a promised video may still be waiting for its speech slot after lookup.
+            background = t.query.done() and (t.room,t.target) in self.video_epochs
+            return self._valid(t,background=background)
+
         def run():
             try:
                 with self.slots, closing(storage.connect(self.live.path)) as db:

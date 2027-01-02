@@ -1,11 +1,12 @@
 // Who she is: the characters to choose from, and everything about the chosen one. Every text opens in a sheet to change.
 import {html, attr} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {GONE, button, said, spaced, text, unseen, waiting} from './ui-kit.mjs';
+import {GONE, button, fold, said, spaced, text, unseen} from './ui-kit.mjs';
 import {status} from './ui-status.mjs';
 import * as owner from './ui-owner.mjs';
 import {got, hold, intro, isOn, noteOf, put, read, sample, tiles, viewed} from './ui-cast.mjs';
 import {account, news} from './ui-cast-qq.mjs';
+import {learned, learnedActions} from './ui-learned.mjs';
 import {editActions, ending, lines, nameRow, pictures, place as places, split} from './ui-cast-edit.mjs';
 
 const texts = ({owner_name: name = '机主', defaults}) => ({
@@ -39,41 +40,41 @@ function tasteEditor(app) {
     <div class="foot">${d.was ? html`<span class="said">${text('删除', 'taste-drop', '', {cls: 'bad', disabled})}</span>` : ''}<button type="button" class="btn" data-do="sheet-no">取消</button><button class="btn go"${attr('disabled', disabled)}>保存</button></div></form>`;
 }
 
-const block = (app, id, body, ready = true) => html`<section class="group" data-key="${id}"><header><h2>${texts(app.S)[id].title}</h2>${said(app, noteKey(app, id))}${ready ? html`<button type="button" class="btn" data-do="edit" data-arg="${id}">编辑</button>` : ''}</header><div class="block clear" data-lens>${body}</div></section>`;
-const prose = words => html`<div class="prose">${words}</div>`;
+const block = (title, key, body) => html`<section class="group" data-key="${key}"><header><h2>${title}</h2></header><div class="block clear" data-lens>${body}</div></section>`;
+/** One line of a text, which opens to be read and changed. */
+const entry = (app, id) => html`<button type="button" class="row" data-key="${id}" data-do="edit" data-arg="${id}"><span class="main">${texts(app.S)[id].title}<small class="cut">${value(app, id) || '未填写'}</small></span>${said(app, noteKey(app, id))}${icon('go', 'go')}</button>`;
 /** Until the rules were read nobody may write new ones over them. */
 function rules(app) {
   if (app.ws?.available === false) return '';
-  const now = app.ws?.overlay;
-  if (typeof now !== 'string') return block(app, 'overlay', app.wsError ? html`<div class="row"><span class="main">无法载入长期要求<small>${app.wsError}</small></span>${button('重试', 'rules-again')}</div>` : waiting(), false);
-  return block(app, 'overlay', now ? prose(now) : html`<div class="row"><span class="main">暂无长期要求。<small>可添加需要她始终遵守的规则。</small></span></div>`);
+  if (typeof app.ws?.overlay === 'string') return entry(app, 'overlay');
+  return html`<div class="row" data-key="overlay">${app.wsError ? html`<span class="main">无法载入长期要求<small>${app.wsError}</small></span>${button('重试', 'rules-again')}` : html`<span class="main">长期要求</span><i class="spin"></i>`}</div>`;
+}
+function likes(app) {
+  const list = got(app, 'tastes') || [];
+  return fold('喜好', html`${list.length ? list.map((t, i) => html`<button type="button" class="row" data-do="taste" data-arg="${i}"><span class="main">${t.topic}<small>${t.stance}</small></span>${icon('go', 'go')}</button>`) : html`<p class="sub">添加她喜欢或讨厌的事物，让她的表达更有主见。</p>`}
+    ${list.length < 60 ? html`<div class="row">${button('添加', 'taste', -1)}</div>` : ''}`, {key: 'tastes', sub: list.length ? `${list.length} 项` : '未添加', aside: said(app, noteOf(app, 'tastes'))});
 }
 
 export default {
-  title: '形象',
+  title: '形象和性格',
   enter: read,
   /** Somebody else is tried on: the page takes her look, and nothing changes in the chats. */
   her: app => isOn(app) ? null : viewed(app),
   view(app) {
-    const S = app.S, c = viewed(app), on = isOn(app, c), full = !c.bare, tastes = got(app, 'tastes') || [];
+    const S = app.S, c = viewed(app), on = isOn(app, c), full = !c.bare;
     return {flush: true, body: html`<div class="open">
       <section class="hero"><h2>${c.name}</h2><p>${on ? status(S).short : intro(c)}</p></section>
       ${full ? tiles(app) : app.castError ? html`<p class="cast-note">无法载入其他形象。${text('重试', 'cast-again')}</p>` : ''}
       ${on ? '' : html`<section data-key="try"><div class="hero-act">${button('切换为' + c.name, 'cast-on', '', {cls: 'go big', busy: app.note('cast-on').busy})}${said(app, 'cast-on')}</div><p class="cast-note">QQ 的头像、昵称和群昵称会一起更换。</p>${sample(c)}</section>`}
       ${news(app)}
-      ${full ? html`${nameRow(app)}${account(app)}` : ''}
-      ${block(app, 'persona', prose(value(app, 'persona')))}
-      ${on ? owner.block(app) : ''}
-      ${block(app, 'relationship', prose(value(app, 'relationship')))}
-      <section class="group" data-key="tastes"><header><h2>喜好</h2>${said(app, noteOf(app, 'tastes'))}${tastes.length < 60 ? button('添加', 'taste', -1) : ''}</header>
-        <div class="block clear" data-lens>${tastes.length ? tastes.map((t, i) => html`<button type="button" class="row" data-do="taste" data-arg="${i}"><span class="main">${t.topic}<small>${t.stance}</small></span>${icon('go', 'go')}</button>`) : html`<div class="row"><span class="main">暂无喜好。<small>添加她喜欢或讨厌的事物，让她的表达更有主见。</small></span></div>`}</div></section>
-      ${full ? html`${block(app, 'manner', prose(value(app, 'manner') || '未填写'))}${lines(app)}${places(app)}${pictures(app)}` : ''}
-      ${on ? rules(app) : ''}
+      ${full ? block('形象', 'looks', html`${nameRow(app)}${account(app)}${places(app)}${pictures(app)}`) : ''}
+      ${block('性格和说话', 'character', html`${entry(app, 'persona')}${full ? html`${entry(app, 'manner')}${on ? learned(app) : ''}${lines(app)}` : ''}${likes(app)}${on ? rules(app) : ''}`)}
+      ${block('主人', 'orders', html`${on ? owner.row(app) : ''}${entry(app, 'relationship')}`)}
       ${ending(app)}
     </div>`};
   },
   actions: {
-    ...owner.actions, ...editActions,
+    ...owner.actions, ...editActions, ...learnedActions,
     'cast-again': read,
     'rules-again': app => app.workshop(),
     edit: (app, el) => { hold(app); const id = el.dataset.arg; app.ui.draft = {id, text: value(app, id), error: ''}; app.open(() => editor(app, id), {size: 'wide'}); },

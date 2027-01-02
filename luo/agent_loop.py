@@ -57,7 +57,7 @@ class Session:
                 if value is None:continue
                 if not self.allowed():return []
                 result,summary=value
-                if name not in ('web_search','read_page'):
+                if name not in ('web_search','read_page','watch_video'):
                     self.attempted.add(name)
                 # A request rejected before consulting the docs can be retried after a lookup.
                 if not (type(result) is dict and (

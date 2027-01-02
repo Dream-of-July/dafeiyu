@@ -28,7 +28,7 @@ assert.equal(mind(app, {}, {room: '1'}), '');
 assert.match(String(mind(app, {mind: 3}, {room: '1'})), /正在读取/);
 await new Promise(r => setTimeout(r));
 const shown = String(mind(app, {mind: 3}, {room: '1'}));
-for (const part of ['想过的说法', '原始思考', '思维链', '&lt;b&gt;看', '第一行\n第二行']) assert.ok(shown.includes(part), part);
+for (const part of ['想过的说法', '原始思考', '当时怎么想的', '&lt;b&gt;看', '第一行\n第二行']) assert.ok(shown.includes(part), part);
 mind(app, {mind: 9}, {contact: 'a'});
 await new Promise(r => setTimeout(r));
 assert.match(String(mind(app, {mind: 9}, {contact: 'a'})), /暂时无法读取/);

@@ -4,7 +4,7 @@ import {icon} from './ui-icons.mjs';
 import {content} from './ui-bubbles.mjs';
 import {fold, group, waiting} from './ui-kit.mjs';
 
-const kept = new WeakMap();
+const kept = new WeakMap(), TITLE = '当时怎么想的';
 const link = p => html`<a href="${p.url}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${p.title || p.url}</a>`;
 const site = p => { try { return new URL(p.url).hostname.replace(/^www\./, ''); } catch { return ''; } };
 const row = (sign, title, body = '') => html`<li>${icon(sign)}<div><b>${title}</b>${body}</div></li>`;
@@ -35,10 +35,10 @@ export function mind(app, line, place, lines = []) {
     app.api('mind', {...place, id: line.mind}).then(data => all.set(key, {data: data || {}}), () => all.set(key, {error: true})).then(() => app.draw());
   }
   const {data, error} = all.get(key);
-  if (error) return group('思维链', html`<div class="pad sub">暂时无法读取。</div>`);
+  if (error) return group(TITLE, html`<div class="pad sub">暂时无法读取。</div>`);
   if (!data) return waiting();
   const steps = data.steps || (data.see || data.ideas?.length || data.chain ? [{kind: 'think', ...data}] : []);
   const said = lines.filter(l => l.side === 'self' && l.mind === line.mind && !l.recalled && l.status !== 'failed');
-  return steps.length ? group('思维链', html`<ol class="steps">${steps.map((x, i) => shown(x, `step-${line.mind}-${i}`))}
+  return steps.length ? group(TITLE, html`<ol class="steps">${steps.map((x, i) => shown(x, `step-${line.mind}-${i}`))}
     ${said.length ? row('chat', '最后的回复', html`<div class="said-lines">${said.map(content)}</div>`) : ''}</ol>`) : '';
 }

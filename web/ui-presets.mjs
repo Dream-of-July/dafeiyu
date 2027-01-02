@@ -30,7 +30,7 @@ export const vendorField = d => html`<label class="field"><span>服务商</span>
   <option value="">自定义</option>${PRESETS.map(p => html`<option value="${p.name}"${attr('selected', p === at(d.base))}>${p.name}</option>`)}</select></label>`;
 
 /** Two connections may not share a name. */
-function unused(app, name) {
+export function unused(app, name) {
   const taken = new Set((app.S.apiProfiles || []).map(p => p.name.toLowerCase()));
   let out = name;
   for (let n = 2; taken.has(out.toLowerCase()); n++) out = `${name} ${n}`;

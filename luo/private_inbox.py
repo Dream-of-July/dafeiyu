@@ -235,6 +235,10 @@ class Inbox:
                 (SELECT 1 FROM inbox i WHERE i.uid=inbox_rest.uid AND i.mid=inbox_rest.mid
                  AND i.receipt IS NULL AND i.status IN ('silent','skipped'))''')
             self.rest_waiting = bool(self.db.execute('SELECT 1 FROM inbox_rest LIMIT 1').fetchone())
+            self.video_epochs = {}
+            self.video_waiting = bool(self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbox_video'").fetchone()
+                and self.db.execute('SELECT 1 FROM inbox_video LIMIT 1').fetchone())
             self._rest_next = 0
 
         from .private_catchup import Backlog
@@ -332,6 +336,10 @@ class Inbox:
         if type(enabled) is not bool:
             raise ValueError()
         with self._sql,self._lock:
+            if self.video_waiting:
+                with self.db:
+                    self.db.execute('DELETE FROM inbox_video')
+                self.video_waiting = False
             self.backlog.reset(self.contacts)
             emoji_library._write(self._pause,b'{"paused":false}' if enabled else b'{"paused":true}')
             self.revoke()
@@ -349,6 +357,8 @@ class Inbox:
                             DO UPDATE SET ts=max(ts,excluded.ts)""",(uid,cutoff))
             cutoff=self._cutoff(uid)
             self.visits.drop(uid,cutoff=cutoff)
+            if self.video_waiting:
+                self.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute('DELETE FROM inbox_rest WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute('DELETE FROM inbox_owed WHERE uid=? AND mid IN (SELECT mid FROM inbox WHERE uid=? AND ts<=?)',(uid,uid,cutoff))
             self.db.execute("UPDATE inbox SET text='',answer='' WHERE uid=? AND ts<=?",(uid,cutoff))
@@ -376,6 +386,8 @@ class Inbox:
         with other_ai.private(self) as db, db:
             other_ai.recalled(db,'private:'+uid,mid)
         with self._sql,self.db:
+            if self.video_waiting:
+                self.db.execute('DELETE FROM inbox_video WHERE uid=? AND (mid=? OR quoted=?)',(uid,mid,mid))
             self.visits.drop(uid,mid)
             row=self.db.execute('SELECT min(ts) FROM inbox WHERE uid=? AND (mid=? OR receipt=?)',(uid,mid,mid)).fetchone()
             musing.erase(self.db,uid,(row[0] or _now()-240)-60)
@@ -407,6 +419,11 @@ class Inbox:
 
     def _allowed(self, j, *, ignore_age=False):
         try:
+            if getattr(j,'video_resume',()):
+                from . import bili_text
+                if (not bili_text.enabled(self.studio) or _now()>j.video_until or self._recalled(j.uid,j.quoted)
+                        or self.studio.controls.get('lookup')!='adaptive' or not self.choices.allowed(j.uid)):
+                    return False
             rested=getattr(j,'rested',False)
             if rested and (j.ts<=self._cutoff(j.uid) or self._recalled(j.uid,j.quoted)):return False
             recovery=getattr(j,'recovery',False)
@@ -630,6 +647,12 @@ class Inbox:
                     if self._since is not None and self._since>_now()+15:self._since=_now()
                     for key,entry in list(self._visual.items()):
                         if entry[0]<time.monotonic():self._visual.pop(key,None)
+                if self.video_waiting:
+                    from . import mate_private
+                    try:
+                        mate_private.resume_videos(self)
+                    except (ValueError,OSError,sqlite3.Error):
+                        pass
                 if self.rest_waiting and time.monotonic() >= self._rest_next:
                     # A line that must not be answered now, such as one from a friend who was
                     # switched off, stays for ten hours. Do not ask for it five times a second.
@@ -882,6 +905,8 @@ class Inbox:
             if rested:
                 if not self.db.execute('SELECT 1 FROM inbox_rest WHERE uid=? AND mid=?',(j.uid,j.mid)).fetchone():return
                 self.db.execute("UPDATE inbox SET status='thinking' WHERE uid=? AND mid=?",(j.uid,j.mid))
+            elif getattr(j,'video_resume',()):
+                if not self.db.execute('DELETE FROM inbox_video WHERE uid=? AND mid=?',(j.uid,j.mid)).rowcount:return
             elif getattr(j,'recovery',False):
                 if not self.backlog.claim(j):return
             elif not persisted_stop and not self.db.execute("""INSERT OR IGNORE INTO inbox(uid,mid,ts,text,status)

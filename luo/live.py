@@ -414,7 +414,7 @@ class Live:
             self._cv.notify()
             return True
 
-    def _blocked(self, job):
+    def _blocked(self, job, *, lifetime=None):
         room = job.key[0]
         timeline=getattr(self.app,'timeline',None)
         if timeline and timeline.withdrawn(room,None,job.key[1]):
@@ -423,7 +423,8 @@ class Live:
             return job.cancel
         if job.mate_guard and not job.mate_guard():
             return 'revoked'
-        lifetime = limits.get(getattr(self.app, 'home', None), 'message_age_seconds')
+        if lifetime is None:
+            lifetime = limits.get(getattr(self.app, 'home', None), 'message_age_seconds')
         if time.monotonic() - job.queued > lifetime or not -15 <= _now() - job.event.get('time', job.received) <= lifetime:
             return 'expired'
         try:

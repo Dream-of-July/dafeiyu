@@ -2,18 +2,20 @@
 import {html, attr} from './ui-dom.mjs';
 import {button, empty, picture, said, search, text, waiting} from './ui-kit.mjs';
 import {local} from './ui-bubbles.mjs';
+import {icon} from './ui-icons.mjs';
 
 const AWAY = 45000; // ms a restart takes at most
 
 const back = app => { const a = app.ownerAway; return !a || Date.now() - a.at > AWAY || !a.same && app.S.owner_name === a.name && app.S.owner_pronoun === a.pronoun && app.S.owner?.tail === a.tail; };
 /** The sheet swaps its whole content, so the keyboard has to follow. Drawing is queued first. */
 const focus = what => queueMicrotask(() => document.querySelector('#sheet ' + what)?.focus());
-export function block(app) {
+/** The owner's row. Replacing them stays on the computer. */
+export function row(app) {
   const S = app.S, o = S.owner;
   if (!o) return '';
-  const body = back(app) ? html`<div class="row">${picture(local(o.avatar), S.owner_name, 42)}<span class="main">${S.owner_name}<small>${o.tail ? `QQ 尾号 ${o.tail}，` : ''}仅凭 QQ 号识别，与昵称无关。${app.phone ? '请在电脑上更改。' : ''}</small></span></div>`
-    : html`<div class="row"><i class="spin"></i><span class="main">正在重新启动<small>约需 30 秒${app.ownerAway.same ? '，不一致的记录已修正' : '，完成后更改生效'}。</small></span></div>`;
-  return html`<section class="group" data-key="owner"><header><h2>主人</h2>${back(app) ? said(app, 'owner') : ''}${back(app) && !app.phone ? button('更换', 'owner') : ''}</header><div class="block clear" data-lens>${body}</div></section>`;
+  const inside = html`${picture(local(o.avatar), S.owner_name, 42)}<span class="main">${S.owner_name}<small>${o.tail ? `QQ 尾号 ${o.tail}，` : ''}仅凭 QQ 号识别，与昵称无关。${app.phone ? '请在电脑上更改。' : ''}</small></span>${said(app, 'owner')}`;
+  return back(app) ? app.phone ? html`<div class="row" data-key="owner">${inside}</div>` : html`<button type="button" class="row" data-key="owner" data-do="owner">${inside}${icon('go', 'go')}</button>`
+    : html`<div class="row" data-key="owner"><i class="spin"></i><span class="main">正在重新启动<small>约需 30 秒${app.ownerAway.same ? '，不一致的记录已修正' : '，完成后更改生效'}。</small></span></div>`;
 }
 function ownerEditor(app) {
   const d = app.ui.draft, S = app.S, busy = app.note('owner').busy, now = d.pick || {name: S.owner_name, avatar: S.owner?.avatar, tail: S.owner?.tail};

@@ -1,7 +1,7 @@
 // Makes a picture from someone's computer small enough for her page. Drawing it anew also leaves out where it was taken.
 import {html, attr} from './ui-dom.mjs';
 import {icon} from './ui-icons.mjs';
-import {said} from './ui-kit.mjs';
+import {fold, said} from './ui-kit.mjs';
 import {portrait} from './ui-sea.mjs';
 import {change, noteOf, viewed} from './ui-cast.mjs';
 
@@ -45,11 +45,10 @@ const STATES = [['', '日常'], ['wake', '刚醒'], ['focus', '专注'], ['rest'
 export function pictures(app) {
   const c = viewed(app), kind = app.ui.kind || 'her', mine = c.uploaded?.[kind] || [];
   if (c.builtin) return '';
-  return html`<section class="group" data-key="pictures"><header><h2>图片</h2>${said(app, noteOf(app, 'pictures'))}</header><div class="block clear" data-lens>
-    <div class="row"><span class="seg" role="radiogroup" aria-label="图片类型">${[['her', '立绘'], ['face', '头像']].map(([v, name]) => html`<label><input type="radio" name="kind" value="${v}" data-change="cast-kind"${attr('checked', v === kind)}><span>${name}</span></label>`)}</span></div>
+  return fold('图片', html`<div class="row"><span class="seg" role="radiogroup" aria-label="图片类型">${[['her', '立绘'], ['face', '头像']].map(([v, name]) => html`<label><input type="radio" name="kind" value="${v}" data-change="cast-kind"${attr('checked', v === kind)}><span>${name}</span></label>`)}</span></div>
     <div class="shots ${kind}">${STATES.map(([id, name]) => html`<div class="${mine.includes(id) ? 'own' : ''}" data-key="${kind}-${id || 'day'}"><button type="button" data-do="cast-shot" data-arg="${id}" aria-label="更换${name}"><img src="${portrait(kind, id, c)}" alt=""><span>${name}</span></button>${
-      mine.includes(id) ? html`<button type="button" class="off" data-do="cast-unshot" data-arg="${id}" aria-label="移除${name}">${icon('close')}</button>` : ''}</div>`)}</div></div>
-    <footer>请使用透明背景的图片。</footer></section>`;
+      mine.includes(id) ? html`<button type="button" class="off" data-do="cast-unshot" data-arg="${id}" aria-label="移除${name}">${icon('close')}</button>` : ''}</div>`)}</div>
+    <p class="sub">请使用透明背景的图片。</p>`, {key: 'pictures', aside: said(app, noteOf(app, 'pictures'))});
 }
 export const pictureActions = {
   'cast-kind': (app, el) => { app.ui.kind = el.value; app.draw(); },

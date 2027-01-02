@@ -79,6 +79,14 @@ def windows_host():
     return sys.platform == 'win32'
 
 
+def bili_text(app):
+    # macOS and Docker already use the public reader's direct HTTPS transport.
+    if not windows_host() and runtime(app) is None:
+        return True
+    broker = getattr(native, 'network_broker', lambda: None)()
+    return bool(getattr(broker, 'bili_text', False))
+
+
 def standalone_mac():
     return sys.platform == 'darwin' and not outside.enabled()
 

@@ -47,19 +47,17 @@ function fresh(app) {
 
 export const nameRow = app => {
   const c = viewed(app);
-  return html`<section class="group" data-key="names"><header><h2>名字</h2>${said(app, noteOf(app, 'names'))}<button type="button" class="btn" data-do="cast-name">编辑</button></header>
-    <div class="block clear" data-lens><div class="row"><span class="main">${c.name}<small>${[others(c).join('、'), c.pronoun, c.origin && '代表 ' + c.origin].filter(Boolean).join('，')}</small></span></div></div></section>`;
+  return html`<button type="button" class="row" data-key="names" data-do="cast-name"><span class="main">名字<small class="cut">${[c.name, others(c).join('、'), c.pronoun, c.origin && '代表 ' + c.origin].filter(Boolean).join('，')}</small></span>${said(app, noteOf(app, 'names'))}${icon('go', 'go')}</button>`;
 };
 export const lines = app => {
   const list = got(app, 'examples');
-  return html`<section class="group" data-key="examples"><header><h2>对话示例</h2>${said(app, noteOf(app, 'examples'))}${list.length < 80 ? button('添加', 'cast-line', -1) : ''}</header>
-    <div class="block clear" data-lens>${list.length ? fold(`${list.length} 个示例`, list.map((x, i) => html`<button type="button" class="row" data-do="cast-line" data-arg="${i}"><span class="main">${x.say}<small>${x.when}</small></span>${icon('go', 'go')}</button>`), {key: 'lines-' + viewed(app).id}) : html`<div class="row"><span class="main">暂无示例。</span></div>`}</div></section>`;
+  return fold('对话示例', html`${list.map((x, i) => html`<button type="button" class="row" data-do="cast-line" data-arg="${i}"><span class="main">${x.say}<small>${x.when}</small></span>${icon('go', 'go')}</button>`)}
+    ${list.length < 80 ? html`<div class="row">${button('添加', 'cast-line', -1)}</div>` : ''}`, {key: 'lines-' + viewed(app).id, sub: list.length ? `${list.length} 个` : '未添加', aside: said(app, noteOf(app, 'examples'))});
 };
 export const place = app => {
   const {scene, accent} = viewed(app).theme, first = SCENES[scene]?.accent;
-  return html`<section class="group" data-key="theme"><header><h2>主题</h2>${said(app, noteOf(app, 'theme'))}</header><div class="block clear" data-lens>
-    <div class="scenes" role="radiogroup" aria-label="场景">${PLACES.map(([id, name]) => html`<label data-scene="${id}"><input type="radio" name="scene" value="${id}" data-change="cast-scene"${attr('checked', id === scene)}><i></i><span>${name}</span></label>`)}</div>
-    <div class="row"><span class="main">颜色</span>${first && first !== accent.toLowerCase() ? text('恢复默认', 'cast-accent') : ''}<input class="tone" type="color" value="${accent}" data-change="cast-accent" aria-label="颜色"></div></div></section>`;
+  return fold('主题', html`<div class="scenes" role="radiogroup" aria-label="场景">${PLACES.map(([id, name]) => html`<label data-scene="${id}"><input type="radio" name="scene" value="${id}" data-change="cast-scene"${attr('checked', id === scene)}><i></i><span>${name}</span></label>`)}</div>
+    <div class="row"><span class="main">颜色</span>${first && first !== accent.toLowerCase() ? text('恢复默认', 'cast-accent') : ''}<input class="tone" type="color" value="${accent}" data-change="cast-accent" aria-label="颜色"></div>`, {key: 'theme', sub: PLACES.find(([id]) => id === scene)?.[1], aside: said(app, noteOf(app, 'theme'))});
 };
 /** What cannot be taken back is left to the Mac. */
 export const ending = app => {

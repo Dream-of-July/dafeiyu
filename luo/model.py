@@ -588,6 +588,9 @@ def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *,
     with billing.atomic(db):
         (op,), = db.execute('INSERT INTO ops VALUES(?,?,?,?,?,?,?) RETURNING rowid',
                             (ts, lane, task, outcome, prompt, output, charged)).fetchall()
+        billing.record(db, op, task, bill)
+        if lane == 'speech':
+            return
         if cached:
             _init_cached(db)
             db.execute('INSERT OR REPLACE INTO ops_cached VALUES(?,?)', (op, cached))
@@ -604,7 +607,6 @@ def record_op(db, ts, lane, task, outcome, prompt, output, charged, cached=0, *,
         if restart:
             db.execute('CREATE TABLE IF NOT EXISTS ops_restart(op INTEGER PRIMARY KEY, reason TEXT NOT NULL)')
             db.execute('INSERT OR REPLACE INTO ops_restart VALUES(?,?)', (op, restart))
-        billing.record(db, op, task, bill)
 
 
 def _answer(result, key=''):
@@ -758,9 +760,13 @@ class Model:
         self.tick = time.monotonic()
         self.written, self.hours, self.searches = 0, None, 0
         self.input_estimate = self._estimate(reserve, images)
-        self.hold = self.line.quote(self.input_estimate, self.max_output, self.started,
-                                    searches=3 if search_cap is not None else 0)
-        priced = self.hold is not None
+        hold = self.line.quote(self.input_estimate, self.max_output, self.started,
+                               searches=3 if search_cap is not None else 0)
+        self._reserve_usage(day, reserve, hold, images, search_cap)
+
+    def _reserve_usage(self, day, reserve, hold, images=0, search_cap=None):
+        self.hold = hold
+        priced = hold is not None
         with billing.atomic(self.db):
             self.db.execute('INSERT OR IGNORE INTO luo_model_usage(day) VALUES (?)', (day,))
             self.db.execute('INSERT OR IGNORE INTO luo_daily_cost(day) VALUES (?)', (day,))
@@ -838,7 +844,13 @@ class Model:
                                                            self.written, self.line.entry)
             micros = self.line.quote(inputs, output + extra, self.started, end, cached=self.cached,
                                      written=self.written, hours=self.hours, searches=self.searches)
-        self._result.bill = billing.Bill(self.line, micros, band and band['period'], estimated and micros is not None)
+        bill = billing.Bill(self.line, micros, band and band['period'], estimated and micros is not None)
+        return self._settle_usage(day, bill, failed, reserve=reserve, total=total, prompt=prompt,
+                                  output=output, charge=charge)
+
+    def _settle_usage(self, day, bill, failed, *, reserve=0, total=0, prompt=0, output=0, charge=0):
+        self._result.bill = bill
+        micros, estimated = bill.micros, bill.estimated
         with billing.atomic(self.db):
             self.db.execute("""UPDATE luo_model_usage SET failures=failures+?,
                 reserved_tokens=max(0,reserved_tokens-?),actual_tokens=actual_tokens+?, charged_tokens=charged_tokens+?,

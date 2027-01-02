@@ -48,10 +48,12 @@ def overlay(app):
     return shop.overlay().strip() if shop else ''
 
 
-def system(name, persona, tastes, *, private=False, rules='', poke=True, stickers_on=True, collect=True, grown=None, visit=False, errand=None) -> str:
+def system(name, persona, tastes, *, private=False, rules='', poke=True, stickers_on=True, collect=True, grown=None, visit=False, errand=None, watch=False) -> str:
     template = mate_text.PRIVATE if private else mate_text.GROUP
     if private and visit:
         template = mate_text.PRIVATE_VISIT
+    if watch:
+        template = '\n'.join(line + ('\n' + WATCH if line.startswith('你能上网搜') else '') for line in template.split('\n'))
     if visit and errand is not None:
         anchor = '"visit"' if private else '"poke"'
         template = '\n'.join(line + ('\n{errand}' if line.startswith(anchor) else '')
@@ -74,6 +76,12 @@ def system(name, persona, tastes, *, private=False, rules='', poke=True, sticker
         persona += f'\n\n{owner_info.name}定的规矩，照做：\n' + rules + '\n'
     rendered = '；'.join(f"{item['topic']}：{item['stance']}"[:80] for item in tastes)
     return template.format(name=name, persona=persona, tastes=rendered, errand=_errand(errand) if visit else '')
+
+
+# Only while the owner has 看完整视频 on. It follows the line about looking things up.
+WATCH = ('B 站的视频你也能真的去看，从头到尾讲了什么都能知道。不用个个都看：光看标题就接得上、随口聊两句的，不用看；'
+         '你自己好奇，或者不看就答不上来，再在 need 里写「看完整视频」和是哪一个。看要花点时间，say 里先应一声，看完会再轮到你说。'
+         '你知道的是里面说的话，画面没看到；没看过就别装看过。')
 
 
 def _errand(mode):

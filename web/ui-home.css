@@ -1,35 +1,44 @@
-/* Home stands open on the sea: her on the right, words and clear glass on the left. A narrow window has her above the words. */
-.open { width: min(100% - 40px, var(--open)); margin: 0 0 0 var(--open-left); padding: clamp(56px, 15vh, 150px) 0 40px; color: #fff; }
-.hero h2 { font-size: clamp(38px, 4.6vw, 56px); font-weight: 750; line-height: 1.12; text-shadow: 0 2px 24px rgb(8 22 64/.35); }
-.hero p { margin-top: 10px; font-size: 17px; line-height: 1.5; color: rgb(255 255 255/.92); text-shadow: 0 1px 12px rgb(8 22 64/.45); }
+/* Home stands open on the scene: her on the right, words on the left. A narrow window has her above the words. */
+.open { width: min(100% - 48px, var(--page)); margin: 0 auto; padding: 30px 0 64px; }
+.hero h2 { font-size: 26px; font-weight: 600; line-height: 1.25; }
+.hero p { margin-top: 4px; font-size: 15px; line-height: 1.5; color: var(--label2); }
+@media (min-width: 1000px) { #app.flush .open { width: min(100% - 40px, var(--open)); margin: 0 0 0 var(--open-left); padding: clamp(56px, 13vh, 130px) 0 40px; } }
+/* At dusk and at night what stands on the scene is dark as well, whatever the system shows elsewhere. */
+:root:is([data-light=dusk], [data-light=night]) :is(#app.flush:not(:has([data-key=persona])), #app.flush:not(:has([data-key=persona])) ~ #tabs) { color-scheme: dark; color: var(--label); }
+#app.flush:not(:has([data-key=persona])) {
+  --card: light-dark(#fff, color-mix(in srgb, #222225 62%, var(--sky, #2566b4)));
+  & #nav { --glass: light-dark(rgb(252 252 253/.7), rgb(58 58 64/.42)); }
+  & :is(.hero, .hero p, .hero-act .said, .group > header, .group > footer, .group > header .said, .cast-say small, .cast-note, .ack, .boot) { color: #fff; }
+  & .hero h2 { font-size: clamp(32px, 3.3vw, 42px); line-height: 1.15; }
+  & .hero p { max-width: 500px; margin-top: 8px; font-size: 16px; }
+  & .group > header h2 { font-size: 15px; }
+}
 .hero-also { display: flex; align-items: center; gap: 8px; }
-.hero-act { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 22px; }
-.hero-act .clear { display: inline-flex; align-items: center; justify-content: center; height: 44px; padding: 0 24px; border: 0; border-radius: 22px; white-space: nowrap; font-size: 15px; font-weight: 650; transition: scale .3s var(--spring), background .2s; }
-.hero-act .clear:hover { background: rgb(255 255 255/.2); } .hero-act .clear:active { scale: .94; }
-.open .group { margin-top: 34px; }
-.open .group > header { padding: 0 6px 10px; text-shadow: 0 1px 10px rgb(8 22 64/.5); }
-.open .group > header h2 { font-size: 17px; }
-.open .block { --tint: var(--tint-block); border-radius: 28px; padding: 4px 20px; }
-.open .said { color: #fff; }
+.hero-act { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 20px; }
+.hero-act .clear { display: inline-flex; align-items: center; justify-content: center; height: 44px; padding: 0 24px; border: 0; border-radius: 22px; white-space: nowrap; font-size: 15px; font-weight: 500; }
+.hero-act .clear:is(:hover, :active) { background: linear-gradient(var(--fill), var(--fill)), var(--glass); }
 
 .todo { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 17px 0 15px; }
-.todo + .todo, .todo + .fold { border-top: 1px solid var(--line); }
-.todo h3 { font-size: 16px; font-weight: 700; }
-.todo .where { font-size: 12.5px; color: var(--label2); margin-bottom: 5px; }
+.todo + .todo, .todo + .fold { border-top: .5px solid var(--line); }
+.todo h3 { font-size: 15px; font-weight: 600; }
+.todo .where { font-size: 12px; color: var(--label2); margin-bottom: 5px; }
 .todo-acts { display: flex; align-items: center; justify-content: flex-end; gap: 9px; margin-top: 8px; }
 .todo-wide { display: inline-flex; align-items: center; gap: 9px; margin-top: 9px; }
 .todo .fold > summary { min-height: 30px; padding: 6px 0 0; justify-content: flex-start; } .todo .fold > summary span { flex: none !important; } .todo .fold > div { padding: 8px 0 2px; }
 .diff .add { color: var(--green-text); } .diff .del { color: var(--red-text); }
 
 .talk { display: block; padding: 13px 0 12px; color: inherit; }
-.talk + .talk { border-top: 1px solid var(--line); }
+.talk + .talk { border-top: .5px solid var(--line); }
 .talk-from { display: flex; align-items: center; gap: 9px; color: var(--label2); } .talk-from b { font-weight: 600; color: var(--label); margin-right: 5px; }
 .talk-her { display: grid; justify-items: start; gap: 4px; margin: 8px 0 6px 33px; }
-.talk-her span:not(.photo) { max-width: 100%; padding: 7px 15px; border-radius: 19px; background: linear-gradient(var(--accent-hi), var(--accent) 80%); box-shadow: inset 0 1px 0 rgb(255 255 255/.4); color: #fff; font-weight: 500; overflow-wrap: anywhere; }
+.talk-her span:not(.photo) { max-width: 100%; padding: 6px 12px; border-radius: 17px; background: var(--accent); color: #fff; overflow-wrap: anywhere; }
 .talk-her .photo { display: block; } .talk-her .photo img { display: block; max-width: 132px; max-height: 132px; }
 .talk small { display: block; margin-left: 33px; font-size: 12px; color: var(--label2); }
-@media (max-width: 999px) { .open { margin: 0 auto; padding-top: 50vh; } }
+@media (max-width: 999px) {
+  #app.flush .open { width: auto; margin: calc(66px + env(safe-area-inset-top) + max(206px, 30vh)) 0 0; padding: 10px max(16px, (100% - var(--page))/2) 20px; background: var(--pane-solid); } /* slides over her */
+  #app.flush:not(:has([data-key=persona])) .open { width: min(100% - 40px, var(--open)); margin: 0 auto; padding: 50vh 0 40px; background: none; }
+}
 @media (max-width: 799px) {
-  .open { width: calc(100% - 28px); margin: 0 14px; padding: 52vh 0 20px; }
-  .hero h2 { font-size: 40px; } .todo-acts .btn { flex: 1; } .todo-wide { min-height: 44px; margin: 4px 0; } .todo .fold > summary { min-height: 44px; }
+  #app.flush:not(:has([data-key=persona])) { & .open { width: calc(100% - 32px); margin: 0 16px; padding: 52vh 0 20px; } & .hero h2 { font-size: 32px; } & .group > header h2 { font-size: 17px; } }
+  .todo-acts .btn { flex: 1; } .todo-wide { min-height: 44px; margin: 4px 0; } .todo .fold > summary { min-height: 44px; }
 }

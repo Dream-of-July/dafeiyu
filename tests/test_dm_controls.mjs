@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import privately from '../web/ui-private.mjs';
+import chats from '../web/ui-chats.mjs';
 import {prepare} from '../web/ui-private-why.mjs';
 import usage from '../web/ui-usage.mjs';
 import {createApp} from '../web/ui-store.mjs';
@@ -19,6 +20,12 @@ const has = (html, ...parts) => parts.forEach(part => assert(String(html).includ
 const lacks = (html, ...parts) => parts.forEach(part => assert(!String(html).includes(part), '不应显示 ' + part));
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const el = arg => ({dataset: {arg}});
+/** The settings of private chats stand with the people she may answer. */
+const settings = app => {
+  const was = app.route;
+  app.route = {page: 'settings', part: 'chats', rest: 'friends'};
+  try { return String(chats.view(app).body); } finally { app.route = was; }
+};
 
 async function openInbox(limitEnabled = true, contacts = [contact]) {
   const calls = [];
@@ -103,44 +110,38 @@ await check('slow private reads are visible and do not cross conversations', asy
 
 await check('private replies can be paused without reading a conversation', async () => {
   const {app, calls} = await openInbox(true, []);
-  has(privately.view(app).tools, '私聊设置');
-  privately.actions.side(app, el('set'));
-  const on = privately.view(app).side;
+  has(privately.view(app).tools, '私聊设置', 'href="#settings/chats/friends"');
+  const on = settings(app);
   has(on, '回复私聊');
   lacks(on, '不会主动联系他人', '主动私聊');  // An older server has no such switch.
   assert.match(String(on), /<input[^>]*data-change="switch"[^>]* checked/);
   assert.deepEqual(calls.splice(0), [['inbox', {}]]);
-  await privately.actions.switch(app, {checked: false});
-  const off = privately.view(app).side;
+  await chats.actions.switch(app, {checked: false});
+  const off = settings(app);
   has(off, '回复私聊', '重新打开后，不会补回关闭期间的消息');
   assert.doesNotMatch(String(off), /<input[^>]*data-change="switch"[^>]* checked/);
-  await privately.actions.switch(app, {checked: true});
+  await chats.actions.switch(app, {checked: true});
   assert.deepEqual(calls, [['private-switch', {enabled: false}], ['private-switch', {enabled: true}]]);
 });
 
 await check('she may write first only where the owner lets her', async () => {
   const {app, calls} = await openInbox(true, [{...contact, visit: true}]);
   app.S.controls.visit = false;
-  privately.actions.side(app, el('set'));
-  assert.match(String(privately.view(app).side), /data-save="controls\.visit"(?![^>]* checked)/);
+  assert.match(settings(app), /data-save="controls\.visit"(?![^>]* checked)/);
   app.dm.box.accepting = false;
-  assert.match(String(privately.view(app).side), /data-save="controls\.visit"[^>]* disabled/);
+  assert.match(settings(app), /data-save="controls\.visit"[^>]* disabled/);
   app.dm.box.accepting = true;
   app.route.part = contact.id;
   app.ui = {side: 'who', contact: {...contact, visit: true}, lines: [], memories: []};
   lacks(privately.view(app).side, '主动私聊对方');
   app.S.controls.visit = true;
   assert.match(String(privately.view(app).side), /data-change="visit"[^>]* checked/);
-  app.route.part = '';
-  app.ui.side = 'set';
-  lacks(privately.view(app).side, '接受谁的拜托');  // An older service does not know the setting.
+  lacks(settings(app), '接受谁的拜托');  // An older service does not know the setting.
   app.S.controls.errand = 'friends';
-  assert.match(String(privately.view(app).side), /value="friends"[^>]*data-save="controls\.errand"[^>]* checked/);
+  assert.match(settings(app), /value="friends"[^>]*data-save="controls\.errand"[^>]* checked/);
   app.S.controls.visit = false;
-  lacks(privately.view(app).side, '接受谁的拜托');
+  lacks(settings(app), '接受谁的拜托');
   app.S.controls.visit = true;
-  app.ui.side = 'who';
-  app.route.part = contact.id;
   calls.length = 0;
   await privately.actions.visit(app, {dataset: {arg: contact.id}, checked: false});
   assert.deepEqual(calls, [['private-visit', {id: contact.id, on: false}]]);
@@ -163,8 +164,7 @@ await check('what she wrote first says why, and answers nobody', async () => {
 await check('daily limit, all contacts, Beijing reset and shared budget', async () => {
   for (const enabled of [true, false]) {
     const {app, calls} = await openInbox(enabled);
-    privately.actions.side(app, el('set'));
-    const html = String(privately.view(app).side);
+    const html = settings(app);
     has(html, '每个人每天', '限制回复次数');
     lacks(html, '小满除外', '刷新联系人', '旧版', '已授权联系人');
     const toggle = html.match(/<input[^>]*data-save="settings\.privateDailyLimit"[^>]*>/)?.[0];
@@ -187,11 +187,10 @@ await check('a change of zone lengthens one allowance and says so', async () => 
   app.S.now = now;
   app.S.settings.timezone = 'Europe/London';
   Object.defineProperty(app, 'now', {configurable: true, get: () => now});
-  const settings = () => { app.ui.side = 'set'; return String(privately.view(app).side); };
-  has(settings(), '按伦敦时间每天零点重置。');
-  lacks(settings(), '刚更改过时区');
+  has(settings(app), '按伦敦时间每天零点重置。');
+  lacks(settings(app), '刚更改过时区');
   Object.assign(app.dm.box, {limitResets: Date.parse('2026-12-25T00:00:00Z') / 1000, limitExtended: true});
-  has(settings(), '按伦敦时间每天零点重置。刚更改过时区，本次额度将在明天 00:00 重置。');
+  has(settings(app), '按伦敦时间每天零点重置。刚更改过时区，本次额度将在明天 00:00 重置。');
   Object.assign(app, {route: {page: 'private', part: contact.id}});
   Object.assign(app.ui, {side: 'who', contact: app.dm.box.contacts[0], lines: []});
   const person = String(privately.view(app).side);
@@ -202,11 +201,10 @@ await check('a change of zone lengthens one allowance and says so', async () => 
 await check('daily limit values save independently of the reply switch', async () => {
   const {app, calls} = await openInbox();
   app.S.settings.privatePerPersonDaily = 9;
-  privately.actions.side(app, el('set'));
-  assert.match(String(privately.view(app).side), /<option value="9"\s+selected(?:="")?>9 次<\/option>/);
+  assert.match(settings(app), /<option value="9"\s+selected(?:="")?>9 次<\/option>/);
   // data-save controls use the shared store. Check the binding and the resulting request.
-  has(privately.view(app).side, 'data-save="settings.privatePerPersonDaily"', 'data-kind="number"');
-  has(privately.view(app).side, 'data-save="settings.privateDailyLimit"');
+  has(settings(app), 'data-save="settings.privatePerPersonDaily"', 'data-kind="number"');
+  has(settings(app), 'data-save="settings.privateDailyLimit"');
   await app.save('settings.privatePerPersonDaily', 40);
   await app.save('settings.privateDailyLimit', false);
   assert.deepEqual(calls, [
@@ -220,16 +218,13 @@ await check('daily limit values save independently of the reply switch', async (
 await check('older servers omit the unsupported daily-limit control', async () => {
   const {app} = await openInbox();
   delete app.S.settings.privateDailyLimit;
-  privately.actions.side(app, el('set'));
-  lacks(privately.view(app).side, 'data-save="settings.privateDailyLimit"', '每个人每天');
+  lacks(settings(app), 'data-save="settings.privateDailyLimit"', '每个人每天');
 });
 
 await check('private image retention notice is available before opening anyone', async () => {
   for (const contacts of [[contact], []]) {
     const {app} = await openInbox(true, contacts);
-    privately.actions.side(app, el('set'));
-    const {list, body, side} = privately.view(app);
-    has([list, body, side].join(''), '聊天记录和图片保留 14 天。');
+    has(settings(app), '聊天记录和图片保留 14 天。');
   }
 });
 
@@ -240,7 +235,7 @@ await check('a list read before the switch was pressed does not turn it back', a
   privately.tick(app, 3);
   await flush();
   assert.deepEqual(held.map(([route]) => route).filter(route => route === 'inbox'), ['inbox']);
-  const saving = privately.actions.switch(app, {checked: false});
+  const saving = chats.actions.switch(app, {checked: false});
   await flush();
   const answer = (name, value) => { const at = held.findIndex(([route]) => route === name); held.splice(at, 1)[0][1](value); return flush(); };
   await answer('private-switch', box(false));
@@ -249,7 +244,7 @@ await check('a list read before the switch was pressed does not turn it back', a
   assert.equal(app.dm.box.accepting, false, 'the older answer came last');
 
   // The list is read while the switch is still on its way.
-  const again = privately.actions.switch(app, {checked: true});
+  const again = chats.actions.switch(app, {checked: true});
   await flush();
   privately.tick(app, 6);
   await flush();

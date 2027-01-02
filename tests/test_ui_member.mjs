@@ -89,6 +89,15 @@ test('a save that ends late closes only its own sheet', async () => {
     assert.deepEqual(closed, ['the one it was pressed in']);
   }
 });
+test('the form of a person also changes the name she uses', async () => {
+  const data = person({}), {app, sent} = open(data);
+  Object.assign(data.shared, {nicknames: ['小青', '阿桃'], called: '小青'});
+  act['person-edit'](app);
+  assert.match(app.sheet, /name="nick" value="小青"/);
+  for (const nick of ['小青', '', '阿桃', '松果']) await act['person-save'](app, form({nick, into: '', note: ''}));
+  assert.deepEqual(sent.map(x => x[1]), [{id: 'x', op: 'name-use', value: '阿桃'}, {id: 'x', op: 'name-add', value: '松果'}, {id: 'x', op: 'name-use', value: '松果'}]);
+});
+
 test('nicknames are added and removed one at a time', async () => {
   const {app, sent} = open(person({}));
   app.confirm = async () => true;

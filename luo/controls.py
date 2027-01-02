@@ -44,7 +44,7 @@ def openai_api(home,c):
 BASE='gpt-6.1-terra'
 DEFAULTS=dict(route='auto',retry=True,cooldown=600,stickers='lively',lookup='adaptive',casual=True,tone=True,oldvoice=True,
               threads=True,writer=True,mate=True,bili_card=True,background=True,recipes=True,collect=True,review=True,
-              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,errand='owner',fatigue=True,beta=False,paidFirst=False,
+              moderateMute=True,moderateRecall=True,moderateRelease=True,shield=True,hearing='',visit=False,watch=False,errand='owner',fatigue=True,beta=False,paidFirst=False,
               channelModel=BASE,apiModel=BASE,apiProfiles=[],apiProfile='',**PROVIDERS)
 MODELS={'channelModel':'subscription','apiModel':'api'}
 
@@ -68,6 +68,7 @@ def validate(d):
     if 'paidFirst' not in d:d=dict(d,paidFirst=DEFAULTS['paidFirst'])
     if 'errand' not in d:d=dict(d,errand=DEFAULTS['errand'])
     if 'visit' not in d:d=dict(d,visit=DEFAULTS['visit'])
+    if 'watch' not in d:d=dict(d,watch=DEFAULTS['watch'])
     if 'shield' not in d:d=dict(d,shield=DEFAULTS['shield'])
     if 'hearing' not in d:d=dict(d,hearing=DEFAULTS['hearing'])
     if 'bili_card' not in d:d=dict(d,bili_card=DEFAULTS['bili_card'])
@@ -119,19 +120,20 @@ def edit_profile(app,p):
 
 # Older builds refuse unknown keys in controls.json, so a rollback must not meet these there.
 # paidFirst is also read by web/plan.mjs: with route auto, the paid line answers and the subscription stands by.
-SIDE=dict(paidFirst='paid-first.json',fatigue='fatigue.json',beta='beta.json',visit='visit.json',errand='errand.json',shield='shield.json',hearing='hearing.json')
+SIDE=dict(paidFirst='paid-first.json',fatigue='fatigue.json',beta='beta.json',visit='visit.json',watch='watch.json',errand='errand.json',shield='shield.json',hearing='hearing.json')
 # There is one way of chatting. The key stays for the code that reads it; mate.json is left for older builds.
 APART={'mate',*SIDE}
 
 def _side(home,k):
     path=home/SIDE[k]
     if not os.path.lexists(path):return dict(on=DEFAULTS[k])
-    if k=='errand':
+    if k in ('errand','watch'):
         try:
             saved=emoji_library._load(path)
-            if type(saved) is dict and saved.get('on') in ('owner','friends','all'):
+            value=saved.get('on') if type(saved) is dict else None
+            if (k=='watch' and type(value) is bool) or (k=='errand' and value in ('owner','friends','all')):
                 return saved
-        except (OSError,ValueError):
+        except (OSError,ValueError,RecursionError):
             pass
         return dict(on=DEFAULTS[k])
     saved=emoji_library._load(path)

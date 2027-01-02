@@ -1,5 +1,6 @@
 """The speech service for voices QQ does not turn into text."""
 import json
+import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,8 +22,11 @@ class Hearing(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()
+        meter = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(meter.close)
+        model.init_ops(meter)
         self.app = NS(home=self.home, controls=dict(controls.DEFAULTS), session=dict(lane='local', base='http://127.0.0.1:18766/v1',
-                      key='x'*20, model='gpt-6.1-terra'))
+                      key='x'*20, model='gpt-6.1-terra'), meter=meter, settings=dict(daily=20, tokens=10000))
 
     def add(self, *rows):
         self.app.controls['apiProfiles'] = list(rows)
@@ -50,7 +54,8 @@ class Hearing(unittest.TestCase):
 
     def test_the_connection_from_setup_can_hear_too(self):
         self.app.session = dict(lane='custom', base='https://api.deepseek.com/v1', key=KEY, model='deepseek-flash')
-        self.assertEqual(hearing.choices(self.app), [dict(id='setup', name='DeepSeek', host='api.deepseek.com')])
+        self.assertEqual(hearing.choices(self.app), [dict(id='setup', name='DeepSeek', host='api.deepseek.com',
+                                                         price=1934, video=False)])
         self.app.session = dict(lane='terra', key=KEY, model='gpt-6.1-terra')
         self.assertEqual(hearing.choices(self.app)[0]['host'], 'api.openai.com')
 

@@ -1,8 +1,11 @@
-// 聊天对象: every group and friend her QQ has, and which of them she talks to. Groups change together, after a restart. People change at once.
+// 群聊和私聊: every group and friend her QQ has, and which of them she talks to. Groups change together, after a restart. People change at once.
 import {html, attr} from './ui-dom.mjs';
-import {button, empty, group, picture, row, said, search, text, toggle, waiting} from './ui-kit.mjs';
+import {button, empty, group, picture, said, search, text, toggle, waiting} from './ui-kit.mjs';
 import {icon} from './ui-icons.mjs';
 import {local} from './ui-bubbles.mjs';
+import {mode, places} from './ui-places.mjs';
+import {readInbox} from './ui-private.mjs';
+import {dmSwitch, privateSettings} from './ui-private-settings.mjs';
 
 const AWAY = 45000, MANY = 8; // ms a restart takes at most; from this many names on there is a search field
 const KINDS = [['groups', '群聊'], ['friends', '私聊']];
@@ -28,6 +31,8 @@ export function changes(ui) {
 }
 /** While a switch is being saved it shows what was asked for. It stays usable, or it would lose the keyboard. */
 const wanted = (app, key, saved) => app.note(key).busy ? app.ui.want?.[key] ?? saved : saved;
+/** With groups chosen, the page shows how she takes part in them, and the list of all groups opens from there. */
+const choosing = app => app.ui.choosing ?? !app.S?.rooms?.length;
 const gone = app => app.ui.away && Date.now() - app.ui.away < AWAY;
 
 const matching = (list, q) => { const word = q.trim().toLocaleLowerCase(); return word ? list.filter(x => [x.name, x.nick, x.tail].some(v => String(v || '').toLocaleLowerCase().includes(word))) : list; };
@@ -41,12 +46,12 @@ function groups(app) {
     ${group(`已选择 ${on.size} 个群聊`, hits.length ? hits.map(g => html`<label class="row" data-key="g-${g.id}">${picture(local(g.avatar), g.name, 38)}
       <span class="main"><span class="cut name">${g.name}</span><small class="${g.gone ? 'warn' : ''}">${g.gone ? '已退出该群' : g.members ? `${g.members} 人` : '人数未知'}</small></span>
       <input class="switch" type="checkbox" role="switch" data-change="chats-group" data-arg="${g.id}" aria-label="参与“${g.name}”"${attr('checked', on.has(g.id))}></label>`) : nobody,
-      {key: 'groups', aside: text('刷新', 'chats-again'), note: '她只在选中的群聊中阅读和发言。取消选择不会删除相关记忆。'})}`;
+      {key: 'groups', aside: html`${text('刷新', 'chats-again')}${app.S.rooms?.length ? text('完成', 'chats-chosen') : ''}`, note: '她只在选中的群聊中阅读和发言。取消选择不会删除相关记忆。'})}`;
 }
 
 function friends(app) {
   const ui = app.ui, {friends: list, partial} = ui.friends, others = wanted(app, 'chats-others', ui.friends.others), hits = matching(list, ui.q || '');
-  return html`${ui.friends.accepting === false ? html`<p class="halt" data-key="shut">${icon('pause')}<span>私聊回复已关闭。</span><a class="text" href="#private">前往打开</a></p>` : ''}
+  return html`${(app.dm?.box || ui.friends).accepting === false ? html`<p class="halt" data-key="shut">${icon('pause')}<span>私聊回复已关闭。打开后，以下选择才会生效。</span></p>` : ''}
     ${group('', html`<label class="row" data-key="others"><span class="main">回复其他人<small>${others ? '未单独设置的人和新好友也会收到回复。' : '仅回复下方已打开的人。'}</small></span>${said(app, 'chats-others')}
       <input class="switch" type="checkbox" role="switch" data-change="chats-others" aria-label="回复其他人"${attr('checked', others)}></label>`, {key: 'rest'})}
     ${finder(app, list, '搜索备注、昵称或尾号')}
@@ -61,21 +66,29 @@ const shield = app => group('', toggle(app, 'controls.shield', '忽略命令和�
   {key: 'shield'});
 
 export default {
-  title: '聊天对象',
+  title: '群聊和私聊',
   unsaved: app => { const {added, removed} = changes(app.ui); return Boolean(added.length || removed.length); },
-  enter: app => read(app, kindOf(app)),
+  enter(app) {
+    if (kindOf(app) === 'friends') readInbox(app);
+    else if (!choosing(app)) return;
+    return read(app, kindOf(app));
+  },
+  tick(app, beat) { if (kindOf(app) === 'friends' && beat % 3 === 0) readInbox(app); },
   view(app) {
     const ui = app.ui, kind = kindOf(app), {added, removed} = changes(ui), failed = ui.failed?.[kind], busy = app.note('chats-save').busy;
     const body = gone(app) ? html`<div class="card">${empty('正在重新启动', '约需 30 秒。完成后，新的群聊选择将生效。', html`<i class="spin"></i>`)}</div>`
+      : kind === 'groups' && !choosing(app) ? places(app)
       : ui[kind] ? kind === 'groups' ? groups(app) : friends(app)
         : failed ? group('', empty('无法载入列表', failed, button('重试', 'chats-again'))) : waiting('正在载入…');
-    return {body: html`<div class="page chats">
+    return {back: app.route?.rest === 'friends' ? '#private' : '', body: html`<div class="page chats">
         <div class="chats-kind" data-key="kind"><span class="seg" role="radiogroup" aria-label="类别">${KINDS.map(([v, name]) => html`<label><input type="radio" name="chats-kind" value="${v}" data-change="chats-kind"${attr('checked', v === kind)}><span>${name}</span></label>`)}</span></div>
-        ${ui[kind] && failed ? html`<p class="quiet bad-text" data-key="stale">无法刷新：${failed}</p>` : ''}${gone(app) ? '' : shield(app)}${body}</div>`,
+        ${ui[kind] && failed ? html`<p class="quiet bad-text" data-key="stale">无法刷新：${failed}</p>` : ''}${kind === 'friends' ? privateSettings(app) : ''}${body}${gone(app) ? '' : shield(app)}</div>`,
       tools: !gone(app) && kind === 'groups' && (added.length || removed.length) ? html`${said(app, 'chats-save')}${button('取消', 'chats-undo', '', {disabled: busy})}${button('保存', 'chats-save', '', {cls: 'go', busy})}` : ''};
   },
   actions: {
-    'chats-kind'(app, el) { app.ui.kind = el.value; app.ui.q = ''; app.draw(); return app.ui[el.value] || gone(app) ? undefined : read(app, el.value); },
+    'chats-kind'(app, el) { app.ui.kind = el.value; app.ui.q = ''; app.draw(); if (el.value === 'friends') readInbox(app); else if (!choosing(app)) return; return app.ui[el.value] || gone(app) ? undefined : read(app, el.value); },
+    'chats-choose': app => { app.ui.choosing = true; app.draw(); return app.ui.groups ? undefined : read(app, 'groups'); },
+    'chats-chosen': app => { app.ui.choosing = false; app.draw(); },
     'chats-find': (app, el) => { app.ui.q = el.value; app.draw(); },
     'chats-again': app => read(app, kindOf(app)),
     'chats-undo': app => { app.ui.pick = null; app.notes.delete('chats-save'); app.draw(); },
@@ -93,13 +106,14 @@ export default {
       if (!await app.confirm({title: '要更改参与的群聊吗？', text: `${added.length ? `新增${names(added)}。` : ''}${removed.length ? `移除${names(removed)}。` : ''}${app.S.restart?.waiting ? '待安装的更新将一并安装。' : ''}需要重新启动，约 30 秒内无法回复，正在生成的回复将取消。`, yes: '保存并重新启动'})) return;
       const out = await app.run('chats-save', () => app.api('chat-groups', {chosen: [...ui.pick]}));
       if (!out || app.ui !== ui) return;
-      ui.pick = null;
+      ui.pick = ui.choosing = null;
       if (out.restarting) {
         ui.away = Date.now(); ui.groups = ui.friends = null; // She names people anew after a restart.
         setTimeout(() => { if (app.ui === ui) read(app, kindOf(app)); app.refresh(); }, AWAY + 500);
       } else read(app, 'groups');
       app.draw();
     },
+    mode, switch: dmSwitch,
     'chats-friend': (app, el) => choose(app, 'chats-' + el.dataset.arg, {id: el.dataset.arg, on: el.checked}),
     'chats-others': (app, el) => choose(app, 'chats-others', {others: el.checked}),
   },

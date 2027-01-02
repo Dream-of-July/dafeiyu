@@ -24,7 +24,7 @@ function limits(app) {
 }
 function background(app) {
   const S = app.S;
-  return group('后台', html`${flip(app, 'media', '处理表情和图片', !S.mediaPaused, 'media')}`, {key: 'background'});
+  return group('后台', html`${flip(app, 'media', '处理表情和图片', !S.mediaPaused, 'media', {sub: '关闭后，也不识别语音和视频。'})}`, {key: 'background'});
 }
 const FILES = {
   Windows: [['数据', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\'], ['接入配置', '%LOCALAPPDATA%\\Dafeiyu\\data-live\\live.json'], ['密钥', '已加密，仅限当前 Windows 用户读取']],
