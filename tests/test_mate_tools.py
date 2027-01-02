@@ -283,8 +283,14 @@ class ToolTurn(unittest.TestCase):
         ask = replace(self.ask, text='这是哪个角色？', recent=(), quote=dict(said='[卡片 · 测试卡片]'),
                       cards=(card, card))
         self.collect(dict(move='answer', text='合成结果'), ask=ask)
-        self.assertEqual(self.body().get('bilibili_urls'), [url])
+        self.assertEqual(self.body().get('card_urls'), [url])
         self.assertEqual(self.body()['quote'], ask.quote)
+        # Any site she may open counts, and each link is named once.
+        note = mate_tools.qq.card_source(dict(data=dict(jumpUrl='https://example.org/notes/42')))
+        self.collect(dict(move='answer', text='合成结果'), ask=replace(ask, cards=(card, note)))
+        self.assertEqual(self.body()['card_urls'], [url, note['url']])
+        self.collect(dict(move='answer', text='合成结果'), ask=replace(ask, cards=()))
+        self.assertNotIn('card_urls', self.body())
 
     def test_unmodified_factual_answer_and_payload(self):
         def attach(s):

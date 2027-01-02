@@ -16,7 +16,7 @@ from private_permissions import assert_private_file
 from luo import attention, character, commands, extensions, phones, studio, turns
 from luo import cards, devagent, mate, mate_text, owner, self_voice, visits, voice
 
-from test_timezone import MANNER
+from test_timezone import MANNER, SHARED
 
 CHANGED = MANNER[:3] + [
     # The examples have to fit every character.
@@ -62,7 +62,10 @@ class Frozen(unittest.TestCase):
             old, new = (json.dumps(text, ensure_ascii=False)[1:-1] for text in (old, new))
             self.assertIn(old, frozen)
             frozen = frozen.replace(old, new)
-        self.assertEqual(prompts(), json.loads(frozen))
+        frozen = json.loads(frozen)
+        self.assertEqual(frozen['group'].count(SHARED[0]), 1)
+        frozen['group'] = frozen['group'].replace(*SHARED)  # a private share shows its link already
+        self.assertEqual(prompts(), frozen)
 
 
 WEBP = 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA'
