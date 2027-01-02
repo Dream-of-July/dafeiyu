@@ -11,8 +11,6 @@
 /* Her picture starts where the second column ends. */
 #app.has-list.flush { grid-template-columns: [nav] var(--side) [list] 220px [main] minmax(0, 1fr); }
 html:has(#app.has-list.flush) { --lane: calc(var(--side) + 220px + 2*var(--gap)); --open: clamp(420px, 34vw, 540px); --open-left: 32px; }
-/* Some of her pictures end at the water. Without it they fade out. */
-.sea-her img { -webkit-mask: linear-gradient(#000 92%, transparent 99%); mask: linear-gradient(#000 92%, transparent 99%); }
 /* The house stood where the words are now. */
 @media (min-width: 1000px) { html:has(#app.has-list.flush) .sea[data-scene=glasshouse] .sea-isles { right: -3%; width: min(36vw, 500px); } }
 /* Too narrow for her beside the words: she stands above them, as in every narrow window. */
